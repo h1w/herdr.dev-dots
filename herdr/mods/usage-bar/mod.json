@@ -1,0 +1,10 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Refresh usage limits",
+      "command": "usage-bar.refresh",
+      "words": "usage quota limits antigravity gemini streamer"
+    }
+  ]
+}
