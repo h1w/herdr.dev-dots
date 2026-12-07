@@ -96,12 +96,12 @@ require_bin bwrap
 # Pre-flight: ensure opencode-1 is present and exposes free models
 log "Pre-flight: checking herdr-pool availability and free models ($MODEL)..."
 AVAIL_JSON="$(herdr-pool available --cwd "$TMP_ROOT")"
-if ! jq -e '.accounts_by_harness.opencode | length > 0' <<<"$AVAIL_JSON" >/dev/null; then
+if ! jq -e '.models_by_harness.opencode | length > 0' <<<"$AVAIL_JSON" >/dev/null; then
   fail "No eligible opencode account available (check keep_free_model_accounts and opencode-1)"
 fi
-if ! jq -e --arg m "$MODEL" '.models_by_harness.opencode.free | index($m) != null' <<<"$AVAIL_JSON" >/dev/null; then
+if ! jq -e --arg m "$MODEL" '[.models_by_harness.opencode[] | select(.free == true) | .id] | index($m) != null' <<<"$AVAIL_JSON" >/dev/null; then
   log "Warning: $MODEL not in free catalog; picking first available free opencode model..."
-  MODEL="$(jq -r '.models_by_harness.opencode.free[0] // empty' <<<"$AVAIL_JSON")"
+  MODEL="$(jq -r '[.models_by_harness.opencode[] | select(.free == true) | .id][0] // empty' <<<"$AVAIL_JSON")"
   [[ -n "$MODEL" ]] || fail "No free opencode models found in catalog"
   MODEL_SHORT="${MODEL#opencode/}"
 fi
@@ -154,9 +154,9 @@ run_s2() {
   SPACES_TO_RESET+=("$parent")
   herdr-pool space set "$parent" --use-default-accounts=false --allowed-accounts=opencode-1 >/dev/null
 
-  # Verify subrepo inherits parent's restricted Space policy
+  # Verify subrepo inherits parent's restricted Space policy (sanitized catalog exposes only opencode; --full confirms inherited_from)
   local avail
-  avail="$(herdr-pool available --cwd "$subrepo")"
+  avail="$(herdr-pool available --full --cwd "$subrepo")"
   local inh
   inh="$(jq -r '.policy.inherited_from // ""' <<<"$avail")"
   [[ "$inh" == "$parent" ]] || fail "Expected subrepo policy inherited_from=$parent, got '$inh'"

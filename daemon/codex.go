@@ -1116,13 +1116,16 @@ func (d *CodexDriver) SubmitAuth(reqCtx context.Context, callbackRaw string) (Us
 func parseCodexHTTPModels(body []byte) ([]ModelInfo, error) {
 	var parsed struct {
 		Models []struct {
-			Slug                  string `json:"slug"`
-			ID                    string `json:"id"`
-			DisplayName           string `json:"display_name"`
-			Description           string `json:"description"`
-			Visibility            string `json:"visibility"`
-			ContextWindow         int64  `json:"context_window"`
-			DefaultReasoningLevel string `json:"default_reasoning_level"`
+			Slug                     string `json:"slug"`
+			ID                       string `json:"id"`
+			DisplayName              string `json:"display_name"`
+			Description              string `json:"description"`
+			Visibility               string `json:"visibility"`
+			ContextWindow            int64  `json:"context_window"`
+			DefaultReasoningLevel    string `json:"default_reasoning_level"`
+			SupportedReasoningLevels []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -1146,12 +1149,22 @@ func parseCodexHTTPModels(body []byte) ([]ModelInfo, error) {
 		if name == "" {
 			name = id
 		}
+		var levels []string
+		seenLvl := map[string]bool{}
+		for _, lv := range m.SupportedReasoningLevels {
+			e := strings.ToLower(strings.TrimSpace(lv.Effort))
+			if e != "" && !seenLvl[e] {
+				seenLvl[e] = true
+				levels = append(levels, e)
+			}
+		}
 		out = append(out, ModelInfo{
 			ID:               id,
 			Name:             name,
 			Description:      strings.TrimSpace(m.Description),
 			ContextWindow:    m.ContextWindow,
 			ReasoningDefault: strings.TrimSpace(m.DefaultReasoningLevel),
+			ReasoningLevels:  levels,
 		})
 	}
 	return out, nil
@@ -1176,13 +1189,17 @@ func (d *CodexDriver) fetchModelsViaAppServer(parent context.Context) ([]ModelIn
 	}
 	var res struct {
 		Data []struct {
-			ID                     string `json:"id"`
-			Model                  string `json:"model"`
-			DisplayName            string `json:"displayName"`
-			Description            string `json:"description"`
-			Hidden                 bool   `json:"hidden"`
-			DefaultReasoningEffort string `json:"defaultReasoningEffort"`
-			IsDefault              bool   `json:"isDefault"`
+			ID                        string `json:"id"`
+			Model                     string `json:"model"`
+			DisplayName               string `json:"displayName"`
+			Description               string `json:"description"`
+			Hidden                    bool   `json:"hidden"`
+			DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
+			SupportedReasoningEfforts []struct {
+				ReasoningEffort string `json:"reasoningEffort"`
+				Effort          string `json:"effort"`
+			} `json:"supportedReasoningEfforts"`
+			IsDefault bool `json:"isDefault"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(msg.Result, &res); err != nil {
@@ -1206,11 +1223,24 @@ func (d *CodexDriver) fetchModelsViaAppServer(parent context.Context) ([]ModelIn
 		if name == "" {
 			name = id
 		}
+		var levels []string
+		seenLvl := map[string]bool{}
+		for _, lv := range m.SupportedReasoningEfforts {
+			e := strings.ToLower(strings.TrimSpace(lv.ReasoningEffort))
+			if e == "" {
+				e = strings.ToLower(strings.TrimSpace(lv.Effort))
+			}
+			if e != "" && !seenLvl[e] {
+				seenLvl[e] = true
+				levels = append(levels, e)
+			}
+		}
 		out = append(out, ModelInfo{
 			ID:               id,
 			Name:             name,
 			Description:      strings.TrimSpace(m.Description),
 			ReasoningDefault: strings.TrimSpace(m.DefaultReasoningEffort),
+			ReasoningLevels:  levels,
 			IsDefault:        m.IsDefault,
 		})
 	}

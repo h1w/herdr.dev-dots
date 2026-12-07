@@ -134,15 +134,18 @@ type agyBucket struct {
 }
 
 type agyAuthSession struct {
-	cmd    *exec.Cmd
-	ptmx   *os.File
-	url    string
-	cancel context.CancelFunc
+	cmd           *exec.Cmd
+	ptmx          *os.File
+	url           string
+	cancel        context.CancelFunc
+	prevOAuthPath string
+	prevOAuth     []byte
 
-	mu     sync.Mutex
-	buf    bytes.Buffer
-	notify chan struct{}
-	closed bool
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	notify    chan struct{}
+	closed    bool
+	succeeded bool
 }
 
 func (s *agyAuthSession) appendOutput(p []byte) {
@@ -174,6 +177,9 @@ func (s *agyAuthSession) close() {
 		return
 	}
 	s.closed = true
+	restoreBytes := s.prevOAuth
+	restorePath := s.prevOAuthPath
+	succeeded := s.succeeded
 	s.mu.Unlock()
 
 	if s.cancel != nil {
@@ -194,6 +200,13 @@ func (s *agyAuthSession) close() {
 		case <-time.After(1500 * time.Millisecond):
 			_ = s.cmd.Process.Kill()
 			<-done
+		}
+	}
+	// If re-login was cancelled or failed before writing a new token, restore the previous OAuth token safely.
+	if !succeeded && len(restoreBytes) > 0 && restorePath != "" {
+		if info, err := os.Stat(restorePath); err != nil || info.Size() <= 2 {
+			_ = os.MkdirAll(filepath.Dir(restorePath), 0o700)
+			_ = os.WriteFile(restorePath, restoreBytes, 0o600)
 		}
 	}
 }
@@ -522,8 +535,20 @@ func (d *AgyDriver) StartAuth(reqCtx context.Context) (AuthStartResult, error) {
 	d.CancelAuth()
 	_ = os.MkdirAll(d.slot.Home, 0o700)
 
+	// For re-login on an already-authenticated account, temporarily move aside the existing OAuth token
+	// so `agy` enters the fresh Google OAuth URL flow; if cancelled, close() restores it untouched.
+	authPath := filepath.Join(d.slot.Home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	var prevOAuth []byte
+	if raw, rerr := os.ReadFile(authPath); rerr == nil && len(raw) > 2 {
+		prevOAuth = raw
+		_ = os.Remove(authPath)
+	}
+
 	ptmx, slave, err := openPTY(40, 1024)
 	if err != nil {
+		if len(prevOAuth) > 0 {
+			_ = os.WriteFile(authPath, prevOAuth, 0o600)
+		}
 		return AuthStartResult{}, err
 	}
 
@@ -544,15 +569,20 @@ func (d *AgyDriver) StartAuth(reqCtx context.Context) (AuthStartResult, error) {
 		cancel()
 		_ = slave.Close()
 		_ = ptmx.Close()
+		if len(prevOAuth) > 0 {
+			_ = os.WriteFile(authPath, prevOAuth, 0o600)
+		}
 		return AuthStartResult{}, fmt.Errorf("start agy: %w", err)
 	}
 	_ = slave.Close()
 
 	sess := &agyAuthSession{
-		cmd:    cmd,
-		ptmx:   ptmx,
-		cancel: cancel,
-		notify: make(chan struct{}),
+		cmd:           cmd,
+		ptmx:          ptmx,
+		cancel:        cancel,
+		prevOAuthPath: authPath,
+		prevOAuth:     prevOAuth,
+		notify:        make(chan struct{}),
 	}
 
 	go func() {
@@ -664,6 +694,9 @@ func (d *AgyDriver) SubmitAuth(reqCtx context.Context, code string) (UsageSnapsh
 
 		snap := d.FetchUsage(reqCtx)
 		if snap.Status == "ok" {
+			sess.mu.Lock()
+			sess.succeeded = true
+			sess.mu.Unlock()
 			d.CancelAuth()
 			return snap, nil
 		}

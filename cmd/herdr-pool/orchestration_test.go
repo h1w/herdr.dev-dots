@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -1179,5 +1181,570 @@ func TestNestedSpacePolicyInheritance(t *testing.T) {
 	polOther := resolveSpacePolicy(reg, nil, otherKey)
 	if polOther.InheritedFrom != "" || len(polOther.AllowedAccounts) != 3 {
 		t.Fatalf("expected unrelated Space to use default accounts, got %+v", polOther)
+	}
+}
+
+func TestPerAccountDisabledModelsAndFailoverCornerCases(t *testing.T) {
+	reg := defaultRegistry()
+	reg.Accounts = []Account{
+		{ID: "codex-1", Harness: "codex", Number: 1, Label: "CODEX 1", AllowHerdr: true},
+		{
+			ID:             "codex-2",
+			Harness:        "codex",
+			Number:         2,
+			Label:          "CODEX 2",
+			AllowHerdr:     true,
+			DisabledModels: []string{"gpt-6.2-sol", "gpt-6.1-terra"}, // ONLY gpt-6-luna enabled!
+		},
+		{
+			ID:             "codex-3",
+			Harness:        "codex",
+			Number:         3,
+			Label:          "CODEX 3",
+			AllowHerdr:     true,
+			DisabledModels: []string{"gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"}, // ALL disabled!
+		},
+	}
+	profiles := []ProfileInfo{
+		{ID: "codex/systems-dev", Harness: "codex", Name: "systems-dev", Enabled: true, SystemPrompt: "Systems dev"},
+	}
+	st := PoolStatus{
+		Accounts: []AccountStatus{
+			{ID: "codex-1", Harness: "codex", Number: 1, Label: "CODEX 1", AllowHerdr: true},
+			{ID: "codex-2", Harness: "codex", Number: 2, Label: "CODEX 2", AllowHerdr: true, DisabledModels: reg.Accounts[1].DisabledModels},
+			{ID: "codex-3", Harness: "codex", Number: 3, Label: "CODEX 3", AllowHerdr: true, DisabledModels: reg.Accounts[2].DisabledModels},
+		},
+		Profiles: profiles,
+	}
+
+	codexModels := []ModelInfoSnap{
+		{ID: "gpt-6.2-sol", IsFree: boolPtr(false)},
+		{ID: "gpt-6.1-terra", IsFree: boolPtr(false)},
+		{ID: "gpt-6-luna", IsFree: boolPtr(false)},
+	}
+	snaps := map[string]AccountQuotaSnap{
+		"codex-1": {
+			AccountID: "codex-1", Harness: "codex", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 40}, Weekly: &QuotaBucketSnap{RemainingPercent: 50}}},
+			Models: codexModels,
+		},
+		"codex-2": {
+			AccountID: "codex-2", Harness: "codex", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 80}, Weekly: &QuotaBucketSnap{RemainingPercent: 80}}},
+			Models: codexModels,
+		},
+		"codex-3": {
+			AccountID: "codex-3", Harness: "codex", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 99}, Weekly: &QuotaBucketSnap{RemainingPercent: 99}}},
+			Models: codexModels,
+		},
+	}
+
+	pol := resolveSpacePolicy(reg, profiles, "/tmp/test-disabled-models")
+
+	// 1. codex-3 (all models disabled) must be excluded from ranked even though quota is 99%
+	ranked, exh, _ := rankAccountsForHarness(reg, st, snaps, pol, "codex", nil, map[string]int{})
+	if len(ranked) != 2 {
+		t.Fatalf("expected 2 ranked accounts (codex-1, codex-2; codex-3 disabled), got %d: %+v", len(ranked), ranked)
+	}
+	if len(exh) != 1 || exh[0].AccountID != "codex-3" || exh[0].Status != "disabled" {
+		t.Fatalf("expected codex-3 in exhausted with status=disabled, got %+v", exh)
+	}
+
+	// 2. While codex-1 is healthy, orchestrator catalog sees all 3 models, and gpt-6.2-sol routes ONLY to codex-1
+	cat1 := buildOrchestratorCatalog(reg, st, snaps, pol, "", "", nil, map[string]int{})
+	if len(cat1.ModelsByHarness["codex"]) != 3 {
+		t.Fatalf("expected 3 models while codex-1 healthy, got %+v", cat1.ModelsByHarness["codex"])
+	}
+	solCands, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "gpt-6.2-sol", nil, map[string]int{})
+	if len(solCands) != 1 || solCands[0].AccountID != "codex-1" {
+		t.Fatalf("expected gpt-6.2-sol to route ONLY to codex-1, got %+v", solCands)
+	}
+
+	// 3. CORNER CASE: codex-1 runs out of quota -> ONLY codex-2 (only gpt-6-luna enabled) survives!
+	// Catalog MUST immediately shrink to ONLY gpt-6-luna; gpt-6.2-sol must have 0 candidates!
+	snaps["codex-1"] = AccountQuotaSnap{
+		AccountID: "codex-1", Harness: "codex", Status: "ok",
+		Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 0}, Weekly: &QuotaBucketSnap{RemainingPercent: 0}}},
+		Models: codexModels,
+	}
+	cat2 := buildOrchestratorCatalog(reg, st, snaps, pol, "", "", nil, map[string]int{})
+	if len(cat2.ModelsByHarness["codex"]) != 1 || cat2.ModelsByHarness["codex"][0].ID != "gpt-6-luna" {
+		t.Fatalf("expected codex catalog to shrink strictly to [gpt-6-luna] after codex-1 exhaustion, got %+v", cat2.ModelsByHarness["codex"])
+	}
+	solCandsAfter, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "gpt-6.2-sol", nil, map[string]int{})
+	if len(solCandsAfter) != 0 {
+		t.Fatalf("expected 0 candidates for disabled gpt-6.2-sol on surviving codex-2, got %+v", solCandsAfter)
+	}
+	lunaCandsAfter, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "gpt-6-luna", nil, map[string]int{})
+	if len(lunaCandsAfter) != 1 || lunaCandsAfter[0].AccountID != "codex-2" {
+		t.Fatalf("expected gpt-6-luna to pick codex-2, got %+v", lunaCandsAfter)
+	}
+
+	// 4. Space override can BOTH re-enable a globally disabled model AND disable a globally enabled model!
+	spaceKey := canonicalPath("/tmp/test-space-model-override")
+	reg.Spaces[spaceKey] = SpacePolicy{
+		Label:              "test-space",
+		UseDefaultProfiles: true,
+		UseDefaultAccounts: true,
+		AccountModelOverrides: map[string]AccountModelPolicy{
+			"codex-2": {
+				EnabledModels:  []string{"gpt-6.2-sol"}, // re-enable in this Space!
+				DisabledModels: []string{"gpt-6-luna"},  // disable in this Space!
+			},
+		},
+	}
+	polSpace := resolveSpacePolicy(reg, profiles, spaceKey)
+	catSpace := buildOrchestratorCatalog(reg, st, snaps, polSpace, "", "", nil, map[string]int{})
+	if len(catSpace.ModelsByHarness["codex"]) != 1 || catSpace.ModelsByHarness["codex"][0].ID != "gpt-6.2-sol" {
+		t.Fatalf("expected Space override to swap codex-2 to [gpt-6.2-sol], got %+v", catSpace.ModelsByHarness["codex"])
+	}
+}
+
+func TestSanitizedOrchestratorCatalogLeaksZeroSecrets(t *testing.T) {
+	tmp := t.TempDir()
+	p := Paths{HarnessesDir: filepath.Join(tmp, "harnesses")}
+
+	// Create real profile dirs with MCP configs containing secret URLs/tokens and skills
+	agyDir := p.ProfileDir("agy", "re-cpp")
+	if err := initAgyProfileDir(agyDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "config", "mcp_config.json"), []byte(`{
+		"mcpServers": {
+			"rea": { "command": "/secret/bin/rea", "env": { "SECRET_TOKEN": "top-secret-999" } },
+			"hindsight": { "url": "http://10.0.0.5:8888/mcp", "headers": { "Authorization": "Bearer secret-hdr" } }
+		}
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillDir := filepath.Join(agyDir, "config", "skills", "cpp-re-workflow")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: cpp-re-workflow\ndescription: RE skill\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	codexDir := p.ProfileDir("codex", "reviewer")
+	if err := initCodexProfileDir(codexDir); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := defaultRegistry()
+	reg.Proxies = []ProxyEntry{
+		{ID: "proxy-1", Label: "EU", Host: "198.51.100.42", Port: 1092, URL: "socks5://proxyuser:proxypass123@198.51.100.42:1092"},
+	}
+	reg.Accounts = []Account{
+		{ID: "agy-1", Harness: "agy", Number: 1, Label: "AGY 1", AllowHerdr: true, ProxyID: "proxy-1"},
+		{ID: "codex-1", Harness: "codex", Number: 1, Label: "CODEX 1", AllowHerdr: true, ProxyID: "proxy-1"},
+		{ID: "opencode-1", Harness: "opencode", Number: 1, Label: "OC 1", AllowHerdr: false, ProxyID: "proxy-1"}, // not allowed!
+	}
+	profiles := []ProfileInfo{
+		{ID: "agy/re-cpp", Harness: "agy", Name: "re-cpp", Enabled: true, SystemPrompt: "C++ Reverse Engineer", Path: agyDir},
+		{ID: "codex/reviewer", Harness: "codex", Name: "reviewer", Enabled: true, SystemPrompt: "Code Reviewer", Path: codexDir},
+		{ID: "opencode/systems-dev", Harness: "opencode", Name: "systems-dev", Enabled: true, SystemPrompt: "OpenCode Dev", Path: filepath.Join(tmp, "none")},
+	}
+	st := PoolStatus{
+		Accounts: []AccountStatus{
+			{ID: "agy-1", Harness: "agy", Number: 1, Label: "AGY 1", AllowHerdr: true, ProxyID: "proxy-1", VaultPath: "/secret/vault/agy-1"},
+			{ID: "codex-1", Harness: "codex", Number: 1, Label: "CODEX 1", AllowHerdr: true, ProxyID: "proxy-1", VaultPath: "/secret/vault/codex-1"},
+			{ID: "opencode-1", Harness: "opencode", Number: 1, Label: "OC 1", AllowHerdr: false, ProxyID: "proxy-1", VaultPath: "/secret/vault/opencode-1"},
+		},
+		Profiles: profiles,
+	}
+	snaps := map[string]AccountQuotaSnap{
+		"agy-1": {
+			AccountID: "agy-1", Harness: "agy", Status: "ok", Email: "private.user@example.com",
+			Limits: AccountQuotaLimitsSnap{
+				Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 80}},
+				Gemini:  &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 80}},
+			},
+			Models: []ModelInfoSnap{{ID: "gemini-4-neon-high", IsFree: boolPtr(false)}},
+		},
+		"codex-1": {
+			AccountID: "codex-1", Harness: "codex", Status: "ok", Email: "codex.user@example.com",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 50}}},
+			Models: []ModelInfoSnap{{ID: "gpt-6.2-sol", IsFree: boolPtr(false)}},
+		},
+		"opencode-1": {
+			AccountID: "opencode-1", Harness: "opencode", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{Monthly: &QuotaBucketSnap{RemainingPercent: 0}}},
+			Models: []ModelInfoSnap{
+				{ID: "big-pickle", IsFree: boolPtr(true)},
+				{ID: "jev-1.13-free", Type: "decision", IsFree: boolPtr(true)},
+			},
+		},
+	}
+
+	pol := resolveSpacePolicy(reg, profiles, "/tmp/sanitized-space")
+	cat := buildOrchestratorCatalog(reg, st, snaps, pol, "", "", nil, map[string]int{})
+
+	if !cat.JevAutoSelect {
+		t.Fatalf("expected jev_auto_select default true")
+	}
+	// Only agy and codex should appear (opencode-1 has allow_herdr=false)
+	if len(cat.ModelsByHarness) != 2 || len(cat.ProfilesByHarness) != 2 {
+		t.Fatalf("expected exactly 2 active harnesses (agy, codex), got models=%+v profiles=%+v", cat.ModelsByHarness, cat.ProfilesByHarness)
+	}
+	if _, ok := cat.ModelsByHarness["opencode"]; ok {
+		t.Fatalf("disallowed harness opencode must not appear in catalog")
+	}
+
+	rawBytes, err := json.Marshal(cat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawStr := string(rawBytes)
+	forbiddenSubstrings := []string{
+		"proxyuser", "proxypass123", "198.51.100.42", "1092", "socks5",
+		"private.user@example.com", "codex.user@example.com",
+		"/secret/vault", "/secret/bin/rea", "top-secret-999", "secret-hdr", "10.0.0.5",
+		"agy-1", "codex-1", "five_hour", "weekly",
+	}
+	for _, bad := range forbiddenSubstrings {
+		if strings.Contains(rawStr, bad) {
+			t.Fatalf("sanitized orchestrator catalog leaked forbidden string %q in JSON: %s", bad, rawStr)
+		}
+	}
+
+	// Verify profile includes skills & MCP names (without configs)
+	agyProfs := cat.ProfilesByHarness["agy"]
+	if len(agyProfs) != 1 || agyProfs[0].ID != "agy/re-cpp" {
+		t.Fatalf("unexpected agy profiles: %+v", agyProfs)
+	}
+	if len(agyProfs[0].Skills) != 1 || agyProfs[0].Skills[0] != "cpp-re-workflow" {
+		t.Fatalf("expected skill [cpp-re-workflow], got %+v", agyProfs[0].Skills)
+	}
+	if len(agyProfs[0].MCPServers) != 2 || agyProfs[0].MCPServers[0] != "hindsight" || agyProfs[0].MCPServers[1] != "rea" {
+		t.Fatalf("expected MCP servers [hindsight, rea], got %+v", agyProfs[0].MCPServers)
+	}
+
+	// Verify decision models (jev-1.13-free) are filtered out even when opencode is enabled
+	reg.Accounts[2].AllowHerdr = true
+	polWithOC := resolveSpacePolicy(reg, profiles, "/tmp/sanitized-space-oc")
+	catOC := buildOrchestratorCatalog(reg, st, snaps, polWithOC, "", "", nil, map[string]int{})
+	ocMods := catOC.ModelsByHarness["opencode"]
+	if len(ocMods) != 1 || ocMods[0].ID != "opencode/big-pickle" || !ocMods[0].Free {
+		t.Fatalf("expected decision model jev-1.13-free excluded and only opencode/big-pickle remaining, got %+v", ocMods)
+	}
+}
+
+func TestJevSelectionCoherenceAndSanitizedConfig(t *testing.T) {
+	// 1. Verify global JEV toggle defaults to true and per-Space override works
+	reg := defaultRegistry()
+	reg.Defaults.JevConfig = JevConfig{
+		Provider:    JevProviderTypesafe,
+		TypesafeKey: "ts_live_supersecretkey9876",
+		OpencodeKey: "oc_live_anothersecret1234",
+	}
+	pub := sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies))
+	if pub.JevConfig.TypesafeKey != "" || pub.JevConfig.OpencodeKey != "" {
+		t.Fatalf("public defaults leaked raw JEV API keys: %+v", pub.JevConfig)
+	}
+	if !pub.JevConfig.HasTypesafeKey || !pub.JevConfig.HasOpencodeKey || pub.JevConfig.TypesafeKeyMasked == "" {
+		t.Fatalf("expected masked key presence indicators, got %+v", pub.JevConfig)
+	}
+
+	spaceOff := canonicalPath("/tmp/jev-space-off")
+	reg.Spaces[spaceOff] = SpacePolicy{JevAutoSelect: "false", UseDefaultProfiles: true, UseDefaultAccounts: true}
+	if polDef := resolveSpacePolicy(reg, nil, "/tmp/jev-space-default"); !polDef.JevAutoSelect {
+		t.Fatalf("expected global default jev_auto_select=true")
+	}
+	if polOff := resolveSpacePolicy(reg, nil, spaceOff); polOff.JevAutoSelect {
+		t.Fatalf("expected space override jev_auto_select=false")
+	}
+
+	// 2. Test JEV System One client with cross-harness conflict -> automatic Call 2 refinement!
+	var callCount int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&callCount, 1)
+		var req JevSystemOneRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer test-jev-key" {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			// Call 1 returns a cross-harness disagreement: profile=agy/re-cpp (0.99), model=codex::gpt-6.2-sol (0.95)
+			_ = json.NewEncoder(w).Encode(JevSystemOneResponse{
+				Model: req.Model,
+				Answers: map[string]JevSystemOneAnswer{
+					"profile": {
+						Type:       "choice",
+						Choice:     "agy/re-cpp",
+						Confidence: 0.99,
+						Probabilities: map[string]float64{
+							"agy/re-cpp":     0.99,
+							"codex/reviewer": 0.01,
+						},
+					},
+					"model": {
+						Type:       "choice",
+						Choice:     "codex::gpt-6.2-sol",
+						Confidence: 0.95,
+						Probabilities: map[string]float64{
+							"codex::gpt-6.2-sol":         0.95,
+							"agy::claude-opus-5-5-high":  0.03,
+							"agy::gemini-4-hydrogen-low": 0.02,
+						},
+					},
+				},
+			})
+			return
+		}
+		// Call 2 is constrained strictly to agy models!
+		if _, hasCodex := req.Questions["model"].Criteria["codex::gpt-6.2-sol"]; hasCodex {
+			t.Errorf("expected Call 2 to constrain models strictly to winning harness agy, got %+v", req.Questions["model"].Criteria)
+		}
+		_ = json.NewEncoder(w).Encode(JevSystemOneResponse{
+			Model: req.Model,
+			Answers: map[string]JevSystemOneAnswer{
+				"model": {
+					Type:       "choice",
+					Choice:     "agy::claude-opus-5-5-high",
+					Confidence: 0.92,
+					Probabilities: map[string]float64{
+						"agy::claude-opus-5-5-high":  0.92,
+						"agy::gemini-4-hydrogen-low": 0.08,
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	catalog := OrchestratorCatalog{
+		JevAutoSelect: true,
+		ModelsByHarness: map[string][]OrchestratorModel{
+			"agy": {
+				{ID: "claude-opus-5-5-high", Free: false},
+				{ID: "gemini-4-hydrogen-low", Free: false},
+			},
+			"codex": {
+				{ID: "gpt-6.2-sol", Free: false},
+			},
+		},
+		ProfilesByHarness: map[string][]OrchestratorProfile{
+			"agy":   {{ID: "agy/re-cpp", Name: "re-cpp", SystemPrompt: "C++ RE with REA MCP", Skills: []string{"cpp-re-workflow"}, MCPServers: []string{"rea"}}},
+			"codex": {{ID: "codex/reviewer", Name: "reviewer", SystemPrompt: "Code Reviewer", Skills: []string{}, MCPServers: []string{"context7"}}},
+		},
+	}
+
+	backend := JevResolvedBackend{
+		Provider: JevProviderTypesafe,
+		Endpoint: srv.URL,
+		Model:    "jev-1.14.0",
+		apiKey:   "test-jev-key",
+	}
+	sel, err := selectWithJev(context.Background(), backend, "Decompile the C++ vtable in libgame.so using REA MCP", catalog)
+	if err != nil {
+		t.Fatalf("selectWithJev failed: %v", err)
+	}
+	if sel.Harness != "agy" || sel.Profile != "agy/re-cpp" || sel.Model != "claude-opus-5-5-high" || sel.Free {
+		t.Fatalf("unexpected JEV selection result: %+v", sel)
+	}
+	if sel.Calls != 2 || atomic.LoadInt32(&callCount) != 2 {
+		t.Fatalf("expected 2 JEV calls for cross-harness refinement, got %d", sel.Calls)
+	}
+}
+
+func TestReasoningLevelsCatalogJevEffortAndLaunchArgs(t *testing.T) {
+	// 1. Codex launch args include -c model_reasoning_effort=...
+	cdxArgs := buildCodexLaunchArgs(LaunchOpts{
+		BinPath:    "/usr/bin/codex",
+		Autonomous: true,
+		Model:      "gpt-6.2-sol",
+		Effort:     "high",
+		Task:       "hello",
+	})
+	joinedCdx := strings.Join(cdxArgs, " ")
+	if !strings.Contains(joinedCdx, `-c model_reasoning_effort="high"`) {
+		t.Fatalf("expected codex args to include -c model_reasoning_effort=\"high\", got %v", cdxArgs)
+	}
+
+	// 2. OpenCode model#effort formatting
+	if got := formatOpencodeModelWithEffort("opencode/deepseek-v4.1-flash-free", "max"); got != "opencode/deepseek-v4.1-flash-free#max" {
+		t.Fatalf("unexpected opencode effort model: %q", got)
+	}
+	if got := formatOpencodeModelWithEffort("opencode/deepseek-v4.1-flash-free#low", "max"); got != "opencode/deepseek-v4.1-flash-free#low" {
+		t.Fatalf("expected explicit #variant to be preserved, got %q", got)
+	}
+
+	// 3. JEV selects effort when chosen model exposes reasoning_levels
+	var effortCalled int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req JevSystemOneRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, hasEffort := req.Questions["effort"]; hasEffort {
+			atomic.AddInt32(&effortCalled, 1)
+			_ = json.NewEncoder(w).Encode(JevSystemOneResponse{
+				Model: req.Model,
+				Answers: map[string]JevSystemOneAnswer{
+					"effort": {
+						Type:          "choice",
+						Choice:        "high",
+						Confidence:    0.88,
+						Probabilities: map[string]float64{"low": 0.05, "medium": 0.07, "high": 0.88},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(JevSystemOneResponse{
+			Model: req.Model,
+			Answers: map[string]JevSystemOneAnswer{
+				"model": {
+					Type:          "choice",
+					Choice:        "codex::gpt-6.2-sol",
+					Confidence:    0.95,
+					Probabilities: map[string]float64{"codex::gpt-6.2-sol": 0.95, "codex::gpt-6-luna": 0.05},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cat := OrchestratorCatalog{
+		JevAutoSelect: true,
+		ModelsByHarness: map[string][]OrchestratorModel{
+			"codex": {
+				{ID: "gpt-6.2-sol", Free: false, ReasoningLevels: []string{"low", "medium", "high"}},
+				{ID: "gpt-6-luna", Free: false, ReasoningLevels: []string{"low", "medium"}},
+			},
+		},
+		ProfilesByHarness: map[string][]OrchestratorProfile{
+			"codex": {{ID: "codex/reviewer", Name: "reviewer", SystemPrompt: "Reviewer", Skills: []string{}, MCPServers: []string{}}},
+		},
+	}
+	sel, err := selectWithJev(context.Background(), JevResolvedBackend{
+		Provider: JevProviderTypesafe,
+		Endpoint: srv.URL,
+		Model:    "jev-1.14.0",
+		apiKey:   "k",
+	}, "Perform a deep security audit of our authentication middleware", cat)
+	if err != nil {
+		t.Fatalf("selectWithJev failed: %v", err)
+	}
+	if sel.Model != "gpt-6.2-sol" || sel.Effort != "high" || sel.EffortConfidence < 0.8 || atomic.LoadInt32(&effortCalled) != 1 {
+		t.Fatalf("expected effort=high via JEV, got %+v (effortCalled=%d)", sel, effortCalled)
+	}
+}
+
+func TestPerModelDisabledEffortsAndMultiAccountFailover(t *testing.T) {
+	reg := defaultRegistry()
+	reg.Accounts = []Account{
+		{ID: "codex-1", Harness: "codex", Number: 1, Label: "CODEX 1", AllowHerdr: true},
+		{
+			ID:         "codex-2",
+			Harness:    "codex",
+			Number:     2,
+			Label:      "CODEX 2",
+			AllowHerdr: true,
+			DisabledEfforts: map[string][]string{
+				"gpt-6.2-sol": {"high", "ultra"},
+			},
+		},
+		{
+			ID:         "codex-3",
+			Harness:    "codex",
+			Number:     3,
+			Label:      "CODEX 3",
+			AllowHerdr: true,
+			DisabledEfforts: map[string][]string{
+				"gpt-6.2-sol": {"low", "medium", "high", "ultra"}, // ALL efforts disabled!
+			},
+		},
+	}
+	profiles := []ProfileInfo{
+		{ID: "codex/systems-dev", Harness: "codex", Name: "systems-dev", Enabled: true},
+	}
+	st := PoolStatus{
+		Accounts: []AccountStatus{
+			{ID: "codex-1", Harness: "codex", Number: 1, Label: "CODEX 1", AllowHerdr: true},
+			{ID: "codex-2", Harness: "codex", Number: 2, Label: "CODEX 2", AllowHerdr: true, DisabledEfforts: reg.Accounts[1].DisabledEfforts},
+			{ID: "codex-3", Harness: "codex", Number: 3, Label: "CODEX 3", AllowHerdr: true, DisabledEfforts: reg.Accounts[2].DisabledEfforts},
+		},
+		Profiles: profiles,
+	}
+	models := []ModelInfoSnap{
+		{ID: "gpt-6.2-sol", IsFree: boolPtr(false), ReasoningDefault: "low", ReasoningLevels: []string{"low", "medium", "high", "ultra"}},
+	}
+	snaps := map[string]AccountQuotaSnap{
+		"codex-1": {
+			AccountID: "codex-1", Harness: "codex", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 40}}},
+			Models: models,
+		},
+		"codex-2": {
+			AccountID: "codex-2", Harness: "codex", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 80}}},
+			Models: models,
+		},
+		"codex-3": {
+			AccountID: "codex-3", Harness: "codex", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 99}}},
+			Models: models,
+		},
+	}
+
+	pol := resolveSpacePolicy(reg, profiles, "/tmp/test-effort-toggles")
+
+	// 1. codex-3 (all efforts disabled on its only model) must be excluded from ranked
+	ranked, exh, _ := rankAccountsForHarness(reg, st, snaps, pol, "codex", nil, map[string]int{})
+	if len(ranked) != 2 || len(exh) != 1 || exh[0].AccountID != "codex-3" || exh[0].Status != "disabled" {
+		t.Fatalf("expected codex-3 disabled when all efforts turned off, got ranked=%+v exh=%+v", ranked, exh)
+	}
+
+	// 2. While codex-1 is healthy, union exposes all 4 efforts, and requesting ultra routes ONLY to codex-1
+	cat1 := buildOrchestratorCatalog(reg, st, snaps, pol, "", "", nil, map[string]int{})
+	if got := strings.Join(cat1.ModelsByHarness["codex"][0].ReasoningLevels, ","); got != "low,medium,high,ultra" {
+		t.Fatalf("expected union reasoning_levels=low,medium,high,ultra, got %q", got)
+	}
+	ultraCands, _, _ := rankCandidatesForModelWithEffort(reg, st, snaps, pol, "", "systems-dev", "gpt-6.2-sol", "ultra", nil, map[string]int{})
+	if len(ultraCands) != 1 || ultraCands[0].AccountID != "codex-1" {
+		t.Fatalf("expected ultra to route ONLY to codex-1, got %+v", ultraCands)
+	}
+
+	// 3. codex-1 runs out of quota -> only codex-2 survives -> reasoning_levels MUST shrink to [low, medium]
+	snaps["codex-1"] = AccountQuotaSnap{
+		AccountID: "codex-1", Harness: "codex", Status: "ok",
+		Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 0}}},
+		Models: models,
+	}
+	cat2 := buildOrchestratorCatalog(reg, st, snaps, pol, "", "", nil, map[string]int{})
+	if got := strings.Join(cat2.ModelsByHarness["codex"][0].ReasoningLevels, ","); got != "low,medium" {
+		t.Fatalf("expected surviving codex-2 catalog reasoning_levels=low,medium, got %q", got)
+	}
+	ultraAfter, _, _ := rankCandidatesForModelWithEffort(reg, st, snaps, pol, "", "systems-dev", "gpt-6.2-sol", "ultra", nil, map[string]int{})
+	if len(ultraAfter) != 0 {
+		t.Fatalf("expected 0 candidates for disabled effort ultra after codex-1 exhaustion, got %+v", ultraAfter)
+	}
+
+	// 4. Space override can re-enable ultra and disable low on codex-2!
+	spKey := canonicalPath("/tmp/test-space-effort-override")
+	reg.Spaces[spKey] = SpacePolicy{
+		Label:              "eff-space",
+		UseDefaultProfiles: true,
+		UseDefaultAccounts: true,
+		AccountModelOverrides: map[string]AccountModelPolicy{
+			"codex-2": {
+				EnabledEfforts:  map[string][]string{"gpt-6.2-sol": {"ultra"}},
+				DisabledEfforts: map[string][]string{"gpt-6.2-sol": {"low"}},
+			},
+		},
+	}
+	polSp := resolveSpacePolicy(reg, profiles, spKey)
+	catSp := buildOrchestratorCatalog(reg, st, snaps, polSp, "", "", nil, map[string]int{})
+	if got := strings.Join(catSp.ModelsByHarness["codex"][0].ReasoningLevels, ","); got != "medium,ultra" {
+		t.Fatalf("expected Space override reasoning_levels=medium,ultra, got %q", got)
 	}
 }

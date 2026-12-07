@@ -50,6 +50,7 @@ type SandboxBuildCtx struct {
 	EditProfile  bool
 	Autonomous   bool
 	Model        string
+	Effort       string
 	BinPath      string
 	TrustedPaths []string
 }
@@ -61,6 +62,7 @@ type LaunchOpts struct {
 	Autonomous     bool
 	InteractiveTTY bool
 	Model          string
+	Effort         string
 	SystemPrompt   string
 	Task           string
 	ExtraArgs      []string
@@ -897,6 +899,9 @@ func buildCodexLaunchArgs(opts LaunchOpts) []string {
 	}
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "-m", strings.TrimSpace(opts.Model))
+	}
+	if eff := strings.TrimSpace(opts.Effort); eff != "" {
+		args = append(args, "-c", "model_reasoning_effort="+encodeTOMLBasicString(eff))
 	}
 	if opts.Resume {
 		args = append(args, "resume", "--last")

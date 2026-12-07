@@ -429,11 +429,18 @@ func parseOpencodeModelsPayload(body []byte, defaultGroup string, splitFreeGroup
 		Data []struct {
 			ID          string `json:"id"`
 			Name        string `json:"name"`
+			Type        string `json:"type"`
 			Description string `json:"description"`
 			Limit       *struct {
 				Context int64 `json:"context"`
 				Output  int64 `json:"output"`
 			} `json:"limit"`
+			Capabilities *struct {
+				Reasoning *struct {
+					Supported bool     `json:"supported"`
+					Effort    []string `json:"effort"`
+				} `json:"reasoning"`
+			} `json:"capabilities"`
 			Cost *struct {
 				Text *struct {
 					Input *struct {
@@ -473,12 +480,23 @@ func parseOpencodeModelsPayload(body []byte, defaultGroup string, splitFreeGroup
 		mi := ModelInfo{
 			ID:          id,
 			Name:        name,
+			Type:        strings.TrimSpace(it.Type),
 			Group:       defaultGroup,
 			Description: strings.TrimSpace(it.Description),
 		}
 		if it.Limit != nil {
 			mi.ContextWindow = it.Limit.Context
 			mi.MaxOutputTokens = it.Limit.Output
+		}
+		if it.Capabilities != nil && it.Capabilities.Reasoning != nil && len(it.Capabilities.Reasoning.Effort) > 0 {
+			seenLvl := map[string]bool{}
+			for _, lv := range it.Capabilities.Reasoning.Effort {
+				e := strings.ToLower(strings.TrimSpace(lv))
+				if e != "" && !seenLvl[e] {
+					seenLvl[e] = true
+					mi.ReasoningLevels = append(mi.ReasoningLevels, e)
+				}
+			}
 		}
 		if it.Cost != nil {
 			if it.Cost.Text != nil {

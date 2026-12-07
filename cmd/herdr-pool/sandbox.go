@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ type SessionMeta struct {
 	Profile      string `json:"profile"`
 	AccountID    string `json:"account_id"`
 	Model        string `json:"model,omitempty"`
+	Effort       string `json:"effort,omitempty"`
 	SpaceKey     string `json:"space_key"`
 	Cwd          string `json:"cwd"`
 	Task         string `json:"task,omitempty"`
@@ -424,8 +426,9 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>)")
+	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>, or 'auto' for JEV auto-selection)")
 	roleFlag := fs.String("role", "", "role profile name (e.g. systems-dev, reviewer) to auto-route across allowed harnesses by --model and quota strategy")
+	autoFlag := fs.Bool("auto", false, "let JEV automatically select profile and model from Space catalog (requires JEV auto-select enabled)")
 	accountFlag := fs.String("account", "auto", "account ID or 'auto'")
 	excludeFlag := fs.String("exclude-account", "", "comma-separated account IDs to exclude")
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
@@ -435,6 +438,7 @@ func cmdRun(p Paths, args []string) {
 	editProfileFlag := fs.Bool("edit-profile", false, "mount profile config dirs rw for interactive setup")
 	autonomousFlag := fs.Bool("autonomous", true, "run without interactive tool-approval prompts (YOLO mode; default true inside bwrap sandbox)")
 	modelFlag := fs.String("model", "", "override model for this run (defaults to profile config; used for cross-harness routing with --role)")
+	effortFlag := fs.String("effort", "", "override reasoning effort level (e.g. low, medium, high, xhigh, max, ultra)")
 	netFlag := fs.String("net", "", "override network mode (cannot weaken Space policy): host, isolated, offline")
 	sandboxProxyFlag := fs.String("sandbox-proxy", "", "override sandbox proxy: same_as_account, direct, or <proxy-id>")
 	taskFlag := fs.String("task", "", "initial interactive task prompt")
@@ -443,13 +447,21 @@ func cmdRun(p Paths, args []string) {
 	profileStr := strings.TrimSpace(*profileFlag)
 	roleStr := strings.TrimSpace(*roleFlag)
 	modelQuery := strings.TrimSpace(*modelFlag)
-	if profileStr == "" && roleStr == "" {
-		fatal("usage: herdr-pool run (--profile <%s>/<name> | --role <name>) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task \"...\"]", supportedHarnessPipe())
+	effortQuery := strings.ToLower(strings.TrimSpace(*effortFlag))
+	useAutoJev := *autoFlag || strings.EqualFold(profileStr, "auto")
+	if strings.EqualFold(profileStr, "auto") {
+		profileStr = ""
+	}
+	if !useAutoJev && profileStr == "" && roleStr == "" {
+		fatal("usage: herdr-pool run (--profile <%s>/<name> | --role <name> | --auto) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task \"...\"]", supportedHarnessPipe())
+	}
+	if useAutoJev && (profileStr != "" || roleStr != "") {
+		fatal("cannot combine --auto with explicit --profile or --role")
 	}
 	if profileStr != "" && roleStr != "" {
 		fatal("specify either --profile or --role, not both")
 	}
-	if *editProfileFlag && roleStr != "" {
+	if *editProfileFlag && (roleStr != "" || useAutoJev) {
 		fatal("--edit-profile requires an explicit --profile <harness>/<name>")
 	}
 
@@ -495,13 +507,65 @@ func cmdRun(p Paths, args []string) {
 		exclude[id] = true
 	}
 
+	// If --auto / --profile auto was requested, run JEV selection BEFORE acquiring the registry flock.
+	if useAutoJev {
+		taskText := strings.TrimSpace(*taskFlag)
+		if taskText == "" {
+			fatal("--auto requires --task \"<description>\" so JEV can select the best profile and model")
+		}
+		preReg, lerr := loadRegistry(p)
+		if lerr != nil {
+			fatal("%v", lerr)
+		}
+		preSt, lerr := computeCurrentStatus(p, preReg)
+		if lerr != nil {
+			fatal("%v", lerr)
+		}
+		prePolicy := resolveSpacePolicy(preReg, preSt.Profiles, ws.SpaceKey)
+		if !prePolicy.JevAutoSelect {
+			fatal("JEV auto-selection is disabled for Space %s; choose --profile and --model manually from `herdr-pool available`", ws.SpaceKey)
+		}
+		preSnaps := fetchAllQuotaSnapshots(preSt)
+		preLeases := pruneAndListLeases(p)
+		preLeaseCounts := countLeasesByAccount(preLeases)
+		catalog := buildOrchestratorCatalog(preReg, preSt, preSnaps, prePolicy, "", "", exclude, preLeaseCounts)
+		backend, berr := resolveJevBackend(p, preReg)
+		if berr != nil {
+			fatal("JEV backend unavailable: %v", berr)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		sel, serr := selectWithJev(ctx, backend, taskText, catalog)
+		cancel()
+		if serr != nil {
+			fatal("JEV selection failed: %v", serr)
+		}
+		var perr error
+		harness, profName, perr = parseProfileID(sel.Profile)
+		if perr != nil {
+			fatal("JEV returned invalid profile %q: %v", sel.Profile, perr)
+		}
+		var ok bool
+		spec, _, ok = findHarnessSpec(harness)
+		if !ok {
+			fatal("JEV returned unsupported harness %q", harness)
+		}
+		if modelQuery == "" {
+			modelQuery = sel.Model
+		}
+		if effortQuery == "" && sel.Effort != "" {
+			effortQuery = sel.Effort
+		}
+	}
+
 	var (
 		reg          Registry
 		profInfo     ProfileInfo
 		policy       ResolvedSpacePolicy
-		chosenAcc    AccountStatus
-		chosenRanked *RankedAccount
-		chosenProxy  string
+		chosenAcc     AccountStatus
+		chosenRanked  *RankedAccount
+		chosenSnap    AccountQuotaSnap
+		hasChosenSnap bool
+		chosenProxy   string
 		netMode      string
 		sandboxProxy string
 		binPath      string
@@ -527,11 +591,14 @@ func cmdRun(p Paths, args []string) {
 				snaps := fetchAllQuotaSnapshots(st)
 				leases := pruneAndListLeases(p)
 				leaseCounts := countLeasesByAccount(leases)
-				ranked, _, earliestReset := rankCandidatesForModel(reg, st, snaps, policy, "", roleStr, modelQuery, exclude, leaseCounts)
+				ranked, _, earliestReset := rankCandidatesForModelWithEffort(reg, st, snaps, policy, "", roleStr, modelQuery, effortQuery, exclude, leaseCounts)
 				if len(ranked) == 0 {
 					target := "role " + roleStr
 					if modelQuery != "" {
 						target += " with model " + modelQuery
+					}
+					if effortQuery != "" {
+						target += " (effort " + effortQuery + ")"
 					}
 					if earliestReset != "" {
 						return fmt.Errorf("no eligible harness/account available for %s in Space %s (earliest reset: %s)", target, ws.SpaceKey, earliestReset)
@@ -540,6 +607,7 @@ func cmdRun(p Paths, args []string) {
 				}
 				best := ranked[0]
 				chosenRanked = &best
+				chosenSnap, hasChosenSnap = snaps[best.AccountID]
 				harness = best.Harness
 				profName = roleStr
 				var ok bool
@@ -647,7 +715,7 @@ func cmdRun(p Paths, args []string) {
 				var ranked []RankedAccount
 				var earliestReset string
 				if !*editProfileFlag && modelQuery != "" {
-					ranked, _, earliestReset = rankCandidatesForModel(reg, st, snaps, policy, harness, "", modelQuery, exclude, leaseCounts)
+					ranked, _, earliestReset = rankCandidatesForModelWithEffort(reg, st, snaps, policy, harness, "", modelQuery, effortQuery, exclude, leaseCounts)
 				} else {
 					ranked, _, earliestReset = rankAccountsForHarness(reg, st, snaps, policy, harness, exclude, leaseCounts)
 				}
@@ -666,7 +734,11 @@ func cmdRun(p Paths, args []string) {
 					} else {
 						target := harness
 						if modelQuery != "" {
-							target += " (model " + modelQuery + ")"
+							target += " (model " + modelQuery
+							if effortQuery != "" {
+								target += ", effort " + effortQuery
+							}
+							target += ")"
 						}
 						if earliestReset != "" {
 							return fmt.Errorf("no eligible %s account available (earliest reset: %s)", target, earliestReset)
@@ -676,6 +748,7 @@ func cmdRun(p Paths, args []string) {
 				} else {
 					best := ranked[0]
 					chosenRanked = &best
+					chosenSnap, hasChosenSnap = snaps[best.AccountID]
 					bestID := best.AccountID
 					for _, a := range st.Accounts {
 						if a.ID == bestID {
@@ -710,6 +783,16 @@ func cmdRun(p Paths, args []string) {
 					if !allowed {
 						return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
 					}
+					if modelQuery != "" && isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery) {
+						return fmt.Errorf("model %q is disabled on account %q by policy", modelQuery, chosenAcc.ID)
+					}
+					if modelQuery != "" && effortQuery != "" && isEffortDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery, effortQuery) {
+						return fmt.Errorf("effort %q is disabled for model %q on account %q by policy", effortQuery, modelQuery, chosenAcc.ID)
+					}
+					if len(policy.EffectiveDisabledEfforts[chosenAcc.ID]) > 0 {
+						snaps := fetchAllQuotaSnapshots(st)
+						chosenSnap, hasChosenSnap = snaps[chosenAcc.ID]
+					}
 				}
 			}
 		}
@@ -742,18 +825,70 @@ func cmdRun(p Paths, args []string) {
 	effectiveModel := modelQuery
 	if chosenRanked != nil && strings.TrimSpace(chosenRanked.ResolvedModel) != "" {
 		effectiveModel = strings.TrimSpace(chosenRanked.ResolvedModel)
-	} else if !*editProfileFlag && effectiveModel == "" && chosenRanked != nil && chosenRanked.FreeModelsOnly && len(chosenRanked.FreeModels) > 0 {
-		defaultIsFree := false
-		if profModel := strings.TrimSpace(profInfo.DefaultModel); profModel != "" {
-			for _, fm := range chosenRanked.FreeModels {
-				if strings.EqualFold(fm, profModel) {
-					defaultIsFree = true
-					break
+	} else if !*editProfileFlag && effectiveModel == "" && chosenRanked != nil {
+		if chosenRanked.FreeModelsOnly && len(chosenRanked.FreeModels) > 0 {
+			defaultIsFree := false
+			if profModel := strings.TrimSpace(profInfo.DefaultModel); profModel != "" {
+				for _, fm := range chosenRanked.FreeModels {
+					if strings.EqualFold(fm, profModel) {
+						defaultIsFree = true
+						break
+					}
 				}
 			}
+			if !defaultIsFree {
+				effectiveModel = chooseFallbackFreeModel(chosenRanked.FreeModels)
+			}
+		} else if len(chosenRanked.AvailableModels) > 0 && len(policy.EffectiveDisabledModels[chosenAcc.ID]) > 0 {
+			// Corner case: the chosen account has per-account disabled models (e.g. only Luna enabled on codex-2).
+			// If the profile's default model is empty or disabled on this account, force an enabled model so the
+			// harness CLI never falls back to its built-in disabled default.
+			profModel := strings.TrimSpace(profInfo.DefaultModel)
+			defaultAllowed := false
+			if profModel != "" && !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, profModel, profModel) {
+				for _, am := range chosenRanked.AvailableModels {
+					if strings.EqualFold(am, profModel) {
+						defaultAllowed = true
+						break
+					}
+				}
+			}
+			if !defaultAllowed {
+				effectiveModel = chooseFallbackFreeModel(chosenRanked.AvailableModels)
+			}
 		}
-		if !defaultIsFree {
-			effectiveModel = chooseFallbackFreeModel(chosenRanked.FreeModels)
+	}
+
+	// Corner case: if --effort was omitted, and the chosen account disables some reasoning efforts for effectiveModel,
+	// ensure we never silently fall back to a disabled default effort!
+	if !*editProfileFlag && effortQuery == "" && hasChosenSnap && len(policy.EffectiveDisabledEfforts[chosenAcc.ID]) > 0 {
+		targetModel := effectiveModel
+		if targetModel == "" {
+			targetModel = strings.TrimSpace(profInfo.DefaultModel)
+		}
+		if targetModel != "" {
+			if modInfo, fid, matched := matchAccountModel(harness, chosenSnap, targetModel); matched && len(modInfo.ReasoningLevels) > 0 {
+				allowedLvls, allOff := allowedReasoningLevelsForAccount(policy, chosenAcc.ID, harness, fid, modInfo)
+				if allOff {
+					fatal("all reasoning efforts are disabled for model %q on account %q", fid, chosenAcc.ID)
+				}
+				if len(allowedLvls) > 0 && len(allowedLvls) < len(modInfo.ReasoningLevels) {
+					defEff := strings.ToLower(strings.TrimSpace(profInfo.ReasoningEffort))
+					if defEff == "" {
+						defEff = strings.ToLower(strings.TrimSpace(modInfo.ReasoningDefault))
+					}
+					defAllowed := false
+					for _, lv := range allowedLvls {
+						if lv == defEff {
+							defAllowed = true
+							break
+						}
+					}
+					if !defAllowed {
+						effortQuery = allowedLvls[0]
+					}
+				}
+			}
 		}
 	}
 
@@ -765,6 +900,7 @@ func cmdRun(p Paths, args []string) {
 		Profile:      profInfo.ID,
 		AccountID:    chosenAcc.ID,
 		Model:        effectiveModel,
+		Effort:       effortQuery,
 		SpaceKey:     ws.SpaceKey,
 		Cwd:          ws.Cwd,
 		Task:         strings.TrimSpace(*taskFlag),
@@ -787,6 +923,7 @@ func cmdRun(p Paths, args []string) {
 		EditProfile:  *editProfileFlag,
 		Autonomous:   *autonomousFlag,
 		Model:        effectiveModel,
+		Effort:       effortQuery,
 		BinPath:      binPath,
 		TrustedPaths: []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
 	})
@@ -931,6 +1068,7 @@ func cmdRun(p Paths, args []string) {
 		Autonomous:     *autonomousFlag,
 		InteractiveTTY: interactiveTTY,
 		Model:          effectiveModel,
+		Effort:         effortQuery,
 		SystemPrompt:   profInfo.SystemPrompt,
 		Task:           *taskFlag,
 		ExtraArgs:      extraArgs,

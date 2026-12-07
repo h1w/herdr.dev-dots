@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, Popover } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, Popover, ScrollHandle } from "gpui-base";
 import {
   checking,
   closeOverlay,
@@ -185,11 +185,96 @@ function formatModelTooltip(m) {
   const limBits = [];
   if (m?.context_window > 0) limBits.push(`Context: ${formatContextTokens(m.context_window)}`);
   if (m?.max_output_tokens > 0) limBits.push(`Max out: ${formatContextTokens(m.max_output_tokens)}`);
-  if (m?.reasoning_default) limBits.push(`Reasoning: ${m.reasoning_default}`);
+  if (m?.reasoning_default) limBits.push(`Default reasoning: ${m.reasoning_default}`);
+  if (Array.isArray(m?.reasoning_levels) && m.reasoning_levels.length > 0) {
+    limBits.push(`Reasoning levels: ${m.reasoning_levels.join(" · ")}`);
+  }
   if (limBits.length > 0) parts.push(limBits.join(" · "));
   if (m?.description) parts.push(m.description);
   parts.push("Click to copy model ID");
   return parts.join("\n");
+}
+
+function formatReasoningLevels(m) {
+  if (!Array.isArray(m?.reasoning_levels) || m.reasoning_levels.length === 0) return "";
+  return m.reasoning_levels.join(" · ");
+}
+
+function isDecisionModel(m) {
+  const typ = String(m?.type || "").trim().toLowerCase();
+  if (typ === "decision") return true;
+  const id = String(m?.id || "").trim().toLowerCase();
+  return id.startsWith("jev-") || id.includes("/jev-");
+}
+
+function formatPoolModelId(harness, m) {
+  const id = String(m?.id || "").trim();
+  if (!id) return "";
+  if (String(harness || "").toLowerCase() === "opencode" && !id.includes("/")) {
+    const grp = String(m?.group || "").trim().toLowerCase();
+    if (grp === "opencode go") return `opencode-go/${id}`;
+    return `opencode/${id}`;
+  }
+  return id;
+}
+
+function catalogModelsForAccount(acc, snap) {
+  const list = Array.isArray(snap?.models) ? snap.models : [];
+  const harness = String(acc?.harness || snap?.harness || "").toLowerCase();
+  const plan = String(snap?.plan_type || "").trim().toLowerCase();
+  const seen = new Set();
+  const out = [];
+  for (const m of list) {
+    if (!m || !m.id || isDecisionModel(m)) continue;
+    if (harness === "opencode" && plan === "go" && m.is_free !== true && String(m.group || "").trim().toLowerCase() === "opencode zen") {
+      continue;
+    }
+    const fid = formatPoolModelId(harness, m);
+    if (!fid) continue;
+    const key = fid.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...m, _fid: fid });
+  }
+  return out;
+}
+
+function makeDisabledModelSet(list) {
+  const set = new Set();
+  if (Array.isArray(list)) {
+    for (const s of list) {
+      const k = String(s || "").trim().toLowerCase();
+      if (k) set.add(k);
+    }
+  }
+  return set;
+}
+
+function isModelDisabledInSet(disabledSet, harness, m, fid) {
+  if (!disabledSet || disabledSet.size === 0) return false;
+  const raw = String(m?.id || "").trim().toLowerCase();
+  const full = String(fid || formatPoolModelId(harness, m)).trim().toLowerCase();
+  if (full && disabledSet.has(full)) return true;
+  if (raw && disabledSet.has(raw)) return true;
+  return false;
+}
+
+function getDisabledEffortsForModel(disabledEffortsMap, harness, m, fid) {
+  const out = new Set();
+  if (!disabledEffortsMap || typeof disabledEffortsMap !== "object") return out;
+  const raw = String(m?.id || "").trim().toLowerCase();
+  const full = String(fid || formatPoolModelId(harness, m)).trim().toLowerCase();
+  for (const [k, lvls] of Object.entries(disabledEffortsMap)) {
+    const kl = String(k || "").trim().toLowerCase();
+    if (!kl || !Array.isArray(lvls)) continue;
+    if (kl === full || kl === raw) {
+      for (const lv of lvls) {
+        const el = String(lv || "").trim().toLowerCase();
+        if (el) out.add(el);
+      }
+    }
+  }
+  return out;
 }
 
 function primaryLimits(snap) {
@@ -638,6 +723,7 @@ export default class UsageBar extends View {
       this.spLoading = true;
       this.spError = "";
       this.spProfileProxyPickerId = null;
+      this.spExpandedAccountModelsId = null;
 
       if (!checking()) {
         this.loadSpacePolicy(cx);
@@ -667,6 +753,51 @@ export default class UsageBar extends View {
       this.confirmDeleteId = null;
       this.confirmDeleteProfileId = null;
       this.copiedErrorId = null;
+      this.expandedAccountModelsId = null;
+
+      // JEV Smart Router tab state
+      this.jevStatus = null;
+      this.jevTesting = false;
+      this.jevTestResult = null;
+      this.jevError = "";
+      this.jevNotice = "";
+      this.jevTypesafeKeyValue = "";
+      this.jevTypesafeKeyFocused = false;
+      this.jevTypesafeKeyInput = InputState.new({
+        placeholder: "Paste Typesafe API key (optional — or use OpenCode Zen/Go)",
+      });
+      this.jevTypesafeKeyInput.on("change", (_e, cx) => {
+        this.jevTypesafeKeyValue = this.jevTypesafeKeyInput.value();
+        cx.notify();
+      });
+      this.jevTypesafeKeyInput.on("submit", (_e, cx) => this.saveJevTypesafeKey(cx));
+      this.jevTypesafeKeyInput.on("focus", (_e, cx) => {
+        this.jevTypesafeKeyFocused = true;
+        cx.notify();
+      });
+      this.jevTypesafeKeyInput.on("blur", (_e, cx) => {
+        this.jevTypesafeKeyFocused = false;
+        cx.notify();
+      });
+
+      this.jevOpencodeKeyValue = "";
+      this.jevOpencodeKeyFocused = false;
+      this.jevOpencodeKeyInput = InputState.new({
+        placeholder: "Optional OpenCode Zen/Go API key (leave empty to auto-use connected account)",
+      });
+      this.jevOpencodeKeyInput.on("change", (_e, cx) => {
+        this.jevOpencodeKeyValue = this.jevOpencodeKeyInput.value();
+        cx.notify();
+      });
+      this.jevOpencodeKeyInput.on("submit", (_e, cx) => this.saveJevOpencodeKey(cx));
+      this.jevOpencodeKeyInput.on("focus", (_e, cx) => {
+        this.jevOpencodeKeyFocused = true;
+        cx.notify();
+      });
+      this.jevOpencodeKeyInput.on("blur", (_e, cx) => {
+        this.jevOpencodeKeyFocused = false;
+        cx.notify();
+      });
 
       this.checkingProxyIds = new Set();
       this.proxyPickerAccountId = null;
@@ -771,11 +902,15 @@ export default class UsageBar extends View {
       if (!checking()) {
         this.reloadSettings(cx, false);
         this.refreshHindsightStatus(cx);
+        this.refreshJevStatus(cx);
         cx.timer.every(5000, (cx) => {
           if (
             window()?.visible === false ||
             this.busy ||
             this.hsBusy ||
+            this.jevTesting ||
+            this.jevTypesafeKeyFocused ||
+            this.jevOpencodeKeyFocused ||
             this.proxyPickerAccountId ||
             this.profileAccPickerId ||
             this.profileProxyPickerId ||
@@ -787,6 +922,8 @@ export default class UsageBar extends View {
           }
           if (this.settingsTab === "hindsight") {
             this.refreshHindsightStatus(cx);
+          } else if (this.settingsTab === "jev") {
+            this.refreshJevStatus(cx);
           } else {
             this.reloadSettings(cx, false);
           }
@@ -831,6 +968,7 @@ export default class UsageBar extends View {
       };
       this.pollMs = Number(p.pollMs) >= 3000 ? Number(p.pollMs) : 10000;
       this.refreshing = false;
+      this.popupBusy = false;
       this.popupTab = "limits"; // "limits" | "models"
       this.popupModelsFilter = "all"; // "all" | "free"
       this.copiedModelId = null;
@@ -861,6 +999,10 @@ export default class UsageBar extends View {
     this.loadedPool = false;
     this.refreshing = false;
     this.refreshStartedAt = 0;
+    this.barScrollHandle = ScrollHandle.new();
+    this.barScrollIndex = 0;
+    this.barLastOverflow = false;
+    this.barLastViewW = 0;
 
     if (checking()) return;
 
@@ -893,6 +1035,11 @@ export default class UsageBar extends View {
   }
 
   async close() {
+    if (this.barScrollHandle) {
+      try {
+        this.barScrollHandle.release();
+      } catch (_e) {}
+    }
     if (this.input) {
       try {
         this.input.release();
@@ -926,6 +1073,16 @@ export default class UsageBar extends View {
     if (this.orKeyInput) {
       try {
         this.orKeyInput.release();
+      } catch (_e) {}
+    }
+    if (this.jevTypesafeKeyInput) {
+      try {
+        this.jevTypesafeKeyInput.release();
+      } catch (_e) {}
+    }
+    if (this.jevOpencodeKeyInput) {
+      try {
+        this.jevOpencodeKeyInput.release();
       } catch (_e) {}
     }
     for (const st of [
@@ -1200,11 +1357,282 @@ export default class UsageBar extends View {
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
         if (st.spaces) publishSpaceOverrides(st.spaces);
         run("usage-bar.sync");
+        if (flagName === "jev-auto-select") {
+          this.refreshJevStatus(cx);
+        }
       } catch (err) {
         this.profileError = String(err?.message || err);
       } finally {
         this.busy = false;
         this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  refreshJevStatus(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const rep = await runPool(["jev", "status"]);
+        this.jevStatus = rep;
+        cx.notify();
+      } catch (_err) {}
+    });
+  }
+
+  saveJevConfig(cx, flags, noticeText = "") {
+    if (this.busy) return;
+    this.busy = true;
+    this.busyLabel = "Saving JEV settings…";
+    this.jevError = "";
+    this.jevNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["config", "set", ...flags]);
+        if (st.defaults) this.defaults = st.defaults;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        const rep = await runPool(["jev", "status"]);
+        this.jevStatus = rep;
+        if (noticeText) this.jevNotice = noticeText;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.jevError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  saveJevTypesafeKey(cx) {
+    const val = (this.jevTypesafeKeyInput?.value() ?? this.jevTypesafeKeyValue ?? "").trim();
+    if (!val) {
+      this.jevError = "Paste a Typesafe API key first, or click Clear to remove the saved key.";
+      cx.notify();
+      return;
+    }
+    this.jevTypesafeKeyValue = "";
+    this.jevTypesafeKeyInput?.set_value("");
+    this.saveJevConfig(cx, [`--jev-typesafe-key=${val}`], "Typesafe API key saved.");
+  }
+
+  saveJevOpencodeKey(cx) {
+    const val = (this.jevOpencodeKeyInput?.value() ?? this.jevOpencodeKeyValue ?? "").trim();
+    if (!val) {
+      this.jevError = "Paste an OpenCode API key first, or click Clear to use your connected OpenCode account.";
+      cx.notify();
+      return;
+    }
+    this.jevOpencodeKeyValue = "";
+    this.jevOpencodeKeyInput?.set_value("");
+    this.saveJevConfig(cx, [`--jev-opencode-key=${val}`], "OpenCode JEV API key saved.");
+  }
+
+  testJevRouter(cx) {
+    if (this.jevTesting) return;
+    this.jevTesting = true;
+    this.jevError = "";
+    this.jevNotice = "";
+    this.jevTestResult = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["jev", "test"]);
+        this.jevTestResult = res;
+        if (res?.status) this.jevStatus = res.status;
+        if (res?.ok) {
+          this.jevNotice = `JEV OK · ${res.provider} · ${res.model} · ${res.latency_ms}ms (choice: ${res.choice})`;
+        } else {
+          this.jevError = res?.error || "JEV test failed";
+        }
+      } catch (err) {
+        this.jevError = String(err?.message || err);
+      } finally {
+        this.jevTesting = false;
+        cx.notify();
+      }
+    });
+  }
+
+  toggleAccountModelGlobal(cx, account, modelId, nextEnabled) {
+    if (this.busy || !account?.id || !modelId) return;
+    this.busy = true;
+    this.busyLabel = `Updating models for ${account.label}…`;
+    this.settingsError = "";
+    cx.notify();
+
+    const flagArg = nextEnabled ? `--enable-model=${modelId}` : `--disable-model=${modelId}`;
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["set", account.id, flagArg]);
+        if (Array.isArray(st.accounts)) this.accounts = st.accounts;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  setAccountAllModelsGlobal(cx, account, enableAll, allModelIds) {
+    if (this.busy || !account?.id) return;
+    this.busy = true;
+    this.busyLabel = `Updating models for ${account.label}…`;
+    this.settingsError = "";
+    cx.notify();
+
+    const flagArg = enableAll
+      ? "--disabled-models=none"
+      : `--disabled-models=${allModelIds.length ? allModelIds.join(",") : "none"}`;
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["set", account.id, flagArg]);
+        if (Array.isArray(st.accounts)) this.accounts = st.accounts;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  togglePopupModelGlobal(cx, modelId, nextEnabled) {
+    if (this.popupBusy || !this.account?.id || !modelId) return;
+    this.popupBusy = true;
+    cx.notify();
+
+    const flagArg = nextEnabled ? `--enable-model=${modelId}` : `--disable-model=${modelId}`;
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["set", this.account.id, flagArg]);
+        const updated = (st.accounts ?? []).find((a) => a.id === this.account.id);
+        if (updated) this.account = updated;
+        run("usage-bar.sync");
+      } catch (_err) {
+      } finally {
+        this.popupBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  toggleAccountEffortGlobal(cx, account, modelId, effort, nextEnabled) {
+    if (this.busy || !account?.id || !modelId || !effort) return;
+    this.busy = true;
+    this.busyLabel = `Updating ${modelId} (${effort})…`;
+    this.settingsError = "";
+    cx.notify();
+
+    const flagArg = nextEnabled ? `--enable-effort=${modelId}:${effort}` : `--disable-effort=${modelId}:${effort}`;
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["set", account.id, flagArg]);
+        if (Array.isArray(st.accounts)) this.accounts = st.accounts;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  togglePopupEffortGlobal(cx, modelId, effort, nextEnabled) {
+    if (this.popupBusy || !this.account?.id || !modelId || !effort) return;
+    this.popupBusy = true;
+    cx.notify();
+
+    const flagArg = nextEnabled ? `--enable-effort=${modelId}:${effort}` : `--disable-effort=${modelId}:${effort}`;
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["set", this.account.id, flagArg]);
+        const updated = (st.accounts ?? []).find((a) => a.id === this.account.id);
+        if (updated) this.account = updated;
+        run("usage-bar.sync");
+      } catch (_err) {
+      } finally {
+        this.popupBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  renderEffortChips(t, idPrefix, levels, disabledSet, globalDisabledSet, busy, onToggle) {
+    if (!Array.isArray(levels) || levels.length === 0) return null;
+    return h_flex()
+      .gap(4)
+      .items_center()
+      .flex_wrap()
+      .children(
+        levels.map((rawLv) => {
+          const lv = String(rawLv || "").trim().toLowerCase();
+          const enabled = !disabledSet.has(lv);
+          const hasGlobalRef = globalDisabledSet instanceof Set;
+          const globEnabled = hasGlobalRef ? !globalDisabledSet.has(lv) : enabled;
+          const isOverride = hasGlobalRef && enabled !== globEnabled;
+          const tip = hasGlobalRef
+            ? isOverride
+              ? `Reasoning effort "${lv}": ${enabled ? "enabled" : "disabled"} (Space override; global: ${globEnabled ? "enabled" : "disabled"}). Click to toggle.`
+              : `Reasoning effort "${lv}": ${enabled ? "enabled" : "disabled"} (inheriting global). Click to toggle.`
+            : `Reasoning effort "${lv}": ${enabled ? "enabled" : "disabled"} globally on this account. Click to toggle.`;
+          return h_flex()
+            .id(`${idPrefix}-${lv}`)
+            .h(18)
+            .px(5)
+            .items_center()
+            .flex_none()
+            .rounded(4)
+            .border_1()
+            .border_color(enabled ? t.accent : t.border)
+            .bg(enabled ? t.selected : t.background)
+            .text_size(9)
+            .font_medium()
+            .text_color(enabled ? t.foreground : t.dim)
+            .when(!enabled, (el) => el.opacity(0.45))
+            .when(!busy, (el) =>
+              el
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  cx.stop_propagation();
+                  onToggle(cx, lv, !enabled);
+                })
+            )
+            .tooltip(tip)
+            .child(isOverride ? `${lv}*` : lv);
+        })
+      );
+  }
+
+  enableAllPopupModelsGlobal(cx) {
+    if (this.popupBusy || !this.account?.id) return;
+    this.popupBusy = true;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["set", this.account.id, "--disabled-models=none"]);
+        const updated = (st.accounts ?? []).find((a) => a.id === this.account.id);
+        if (updated) this.account = updated;
+        run("usage-bar.sync");
+      } catch (_err) {
+      } finally {
+        this.popupBusy = false;
         cx.notify();
       }
     });
@@ -2830,6 +3258,7 @@ export default class UsageBar extends View {
       .px(8)
       .gap(6)
       .items_center()
+      .flex_none()
       .rounded(5)
       .bg(t.surface)
       .border_1()
@@ -2918,6 +3347,23 @@ export default class UsageBar extends View {
     );
   }
 
+  scrollBarPills(cx, visibleCount, delta) {
+    if (!this.barScrollHandle || visibleCount <= 1) return;
+    const contentW = this.barScrollHandle.content_size?.()?.width ?? 0;
+    const viewW = this.barScrollHandle.viewport_size?.()?.width ?? 0;
+    if (contentW > 0 && viewW > 0 && contentW <= viewW + 1) return;
+    const curOffX = this.barScrollHandle.offset?.()?.x ?? 0;
+    if (contentW > viewW && viewW > 0) {
+      const approxIdx = Math.round((curOffX / Math.max(1, contentW - viewW)) * (visibleCount - 1));
+      if (delta > 0 && this.barScrollIndex < approxIdx) this.barScrollIndex = approxIdx;
+      if (delta < 0 && this.barScrollIndex > approxIdx) this.barScrollIndex = approxIdx;
+    }
+    const next = Math.max(0, Math.min(visibleCount - 1, this.barScrollIndex + delta));
+    this.barScrollIndex = next;
+    this.barScrollHandle.scroll_to_item(next);
+    cx.notify();
+  }
+
   renderBar(_cx) {
     const t = theme();
     const visibleAccounts = this.accounts.filter((a) => a.show_usage);
@@ -2931,11 +3377,42 @@ export default class UsageBar extends View {
       .map((c) => `${c.name}: ${(c.slots || []).join(", ")}`)
       .join(" | ");
 
+    const contentW = this.barScrollHandle?.content_size?.()?.width ?? 0;
+    const viewW = this.barScrollHandle?.viewport_size?.()?.width ?? 0;
+    const offX = this.barScrollHandle?.offset?.()?.x ?? 0;
+    const isOverflowing = visibleAccounts.length > 0 && contentW > 0 && viewW > 0 && contentW > viewW + 2;
+    const canScrollLeft = isOverflowing && offX > 1;
+    const canScrollRight = isOverflowing && offX + viewW < contentW - 1;
+
+    const scrollBtn = (id, label, enabled, delta) =>
+      h_flex()
+        .id(id)
+        .h(20)
+        .w(16)
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .rounded(4)
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.border)
+        .text_size(11)
+        .text_color(enabled ? t.muted : t.dim)
+        .when(!enabled, (el) => el.opacity(0.4))
+        .when(enabled, (el) =>
+          el
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.scrollBarPills(cx, visibleAccounts.length, delta))
+        )
+        .child(label);
+
     return h_flex()
       .size_full()
       .px(8)
       .gap(8)
       .items_center()
+      .overflow_hidden()
       .bg(t.chrome)
       .border_t(1)
       .border_color(t.border)
@@ -2982,38 +3459,75 @@ export default class UsageBar extends View {
           .on_click(() => this.openLimitsDialog())
           .child("LIMITS")
       )
-      .when(visibleAccounts.length > 0, (el) =>
-        el.children(visibleAccounts.map((a) => this.renderPill(t, a)))
+      .when(isOverflowing, (el) => el.child(scrollBtn("usage-bar-scroll-left", "‹", canScrollLeft, -1)))
+      .child(
+        h_flex()
+          .id("usage-bar-pills-scroll")
+          .flex_1()
+          .min_w(0)
+          .h_full()
+          .gap(8)
+          .items_center()
+          .overflow_x_scroll()
+          .track_scroll(this.barScrollHandle)
+          .on_size_change((sz, cx) => {
+            const w = Math.round(sz?.width ?? 0);
+            const cw = this.barScrollHandle?.content_size?.()?.width ?? 0;
+            const vw = this.barScrollHandle?.viewport_size?.()?.width ?? 0;
+            const ov = cw > 0 && vw > 0 && cw > vw + 2;
+            if (w !== this.barLastViewW || ov !== this.barLastOverflow) {
+              this.barLastViewW = w;
+              this.barLastOverflow = ov;
+              cx.notify();
+            }
+          })
+          .on_scroll_wheel((e, cx) => {
+            if (visibleAccounts.length <= 1) return;
+            const dx = e?.delta?.x ?? 0;
+            const dy = e?.delta?.y ?? 0;
+            if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 0.5) {
+              // Convert vertical mouse wheel into horizontal stepping across limit pills
+              this.scrollBarPills(cx, visibleAccounts.length, dy < 0 ? 1 : -1);
+            } else {
+              // Refresh overflow chevrons after native horizontal scroll
+              cx.notify();
+            }
+          })
+          .when(visibleAccounts.length > 0, (el) =>
+            el.children(visibleAccounts.map((a) => this.renderPill(t, a)))
+          )
+          .when(visibleAccounts.length === 0 && this.loadedPool && !this.poolError, (el) =>
+            el.child(
+              h_flex()
+                .id("usage-empty-add")
+                .h(20)
+                .px(8)
+                .items_center()
+                .flex_none()
+                .rounded(5)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(11)
+                .text_color(t.muted)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .cursor_pointer()
+                .on_click(() => this.openSettingsDialog())
+                .child("+ Add account")
+            )
+          )
+          .when(Boolean(this.poolError), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .text_size(10.5)
+                .text_color(t.blocked)
+                .tooltip(this.poolError)
+                .child("pool error (click ⚙)")
+            )
+          )
       )
-      .when(visibleAccounts.length === 0 && this.loadedPool && !this.poolError, (el) =>
-        el.child(
-          h_flex()
-            .id("usage-empty-add")
-            .h(20)
-            .px(8)
-            .items_center()
-            .rounded(5)
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
-            .text_size(11)
-            .text_color(t.muted)
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .cursor_pointer()
-            .on_click(() => this.openSettingsDialog())
-            .child("+ Add account")
-        )
-      )
-      .when(Boolean(this.poolError), (el) =>
-        el.child(
-          div()
-            .text_size(10.5)
-            .text_color(t.blocked)
-            .tooltip(this.poolError)
-            .child("pool error (click ⚙)")
-        )
-      )
-      .child(div().flex_1())
+      .when(isOverflowing, (el) => el.child(scrollBtn("usage-bar-scroll-right", "›", canScrollRight, 1)))
       .when(this.containers.length > 0, (el) =>
         el.child(
           div()
@@ -3042,6 +3556,7 @@ export default class UsageBar extends View {
           .h(20)
           .px(7)
           .items_center()
+          .flex_none()
           .rounded(5)
           .text_size(11)
           .text_color(this.refreshing ? t.accent : t.dim)
@@ -3743,6 +4258,7 @@ export default class UsageBar extends View {
     const curStrategy = this.defaults?.account_strategy || "smallest_first";
     const curNet = this.defaults?.network_mode || "host";
     const curKeepFree = this.defaults?.keep_free_model_accounts !== false;
+    const curJevAuto = this.defaults?.jev_auto_select !== false;
 
     const defaultsCard = v_flex()
       .w_full()
@@ -3816,6 +4332,31 @@ export default class UsageBar extends View {
               this.busy,
               (_e, cx) => this.updateGlobalDefault(cx, "keep-free-model-accounts", String(!curKeepFree))
             )
+          )
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .flex_wrap()
+          .child(div().w(125).flex_none().text_size(11).text_color(t.dim).child("JEV router:"))
+          .child(
+            this.renderCheckbox(
+              t,
+              "g-jev-auto-select",
+              curJevAuto,
+              "JEV auto-select profile & model",
+              "Let TypeSafe JEV choose the best profile and model for each task from the sanitized Space catalog (overrideable per Space)",
+              this.busy,
+              (_e, cx) => this.updateGlobalDefault(cx, "jev-auto-select", String(!curJevAuto))
+            )
+          )
+          .child(
+            segBtn("g-jev-open-tab", "Configure JEV…", false, (_e, cx) => {
+              this.settingsTab = "jev";
+              this.refreshJevStatus(cx);
+              cx.notify();
+            })
           )
       );
 
@@ -5774,6 +6315,333 @@ export default class UsageBar extends View {
       );
   }
 
+  renderJevTab(t, actionBtn) {
+    const defs = this.defaults ?? {};
+    const cfg = defs.jev_config ?? {};
+    const rep = this.jevStatus ?? {};
+    const curEnabled = defs.jev_auto_select !== false;
+    const curProvider = cfg.provider || "auto";
+    const curModel = cfg.model || "";
+    const curAccount = cfg.account_id || "";
+    const curProxy = cfg.proxy_id || "auto";
+    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode");
+
+    const segBtn = (id, label, active, onClick) =>
+      h_flex()
+        .id(id)
+        .h(24)
+        .px(9)
+        .items_center()
+        .rounded(5)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? t.selected : t.background)
+        .text_size(11)
+        .text_color(active ? t.foreground : t.muted)
+        .when(!this.busy && !this.jevTesting, (el) =>
+          el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick)
+        )
+        .child(label);
+
+    const modelPresets =
+      curProvider === "typesafe"
+        ? [
+            { id: "", label: "Auto (jev-1.14.0)" },
+            { id: "jev-1.14.0", label: "jev-1.14.0" },
+            { id: "jev-1.13.0", label: "jev-1.13.0" },
+            { id: "jev-latest", label: "jev-latest" },
+          ]
+        : curProvider === "opencode_go"
+        ? [
+            { id: "", label: "Auto (jev-1.14)" },
+            { id: "jev-1.14", label: "jev-1.14" },
+          ]
+        : [
+            { id: "", label: curProvider === "opencode_zen" ? "Auto (jev-1.13-free)" : "Auto" },
+            { id: "jev-1.13-free", label: "jev-1.13-free (Free)" },
+            { id: "jev-1.14", label: "jev-1.14" },
+            { id: "jev-1.13", label: "jev-1.13" },
+          ];
+
+    const statusDotColor = rep.ready ? PROXY_COLORS.green : PROXY_COLORS.red;
+    const statusSummary = rep.ready
+      ? `Active: ${rep.effective_provider || "?"} · ${rep.effective_model || "?"} (${rep.source || "configured"})`
+      : rep.error || "Checking JEV status…";
+
+    return v_flex()
+      .id("jev-tab-scroll")
+      .w_full()
+      .flex_1()
+      .min_h(0)
+      .overflow_y_scroll()
+      .gap(10)
+      .pb(4)
+      .child(
+        v_flex()
+          .w_full()
+          .flex_shrink_0()
+          .p(10)
+          .gap(8)
+          .rounded(7)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(
+                h_flex()
+                  .gap(7)
+                  .items_center()
+                  .child(div().size(8).rounded_full().bg(statusDotColor).flex_none())
+                  .child(div().text_size(12).font_semibold().text_color(t.foreground).child("TypeSafe JEV Smart Router"))
+              )
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(
+                    actionBtn("jev-test-btn", this.jevTesting ? "Testing…" : "Test JEV", true, this.busy || this.jevTesting, (_e, cx) =>
+                      this.testJevRouter(cx)
+                    )
+                  )
+              )
+          )
+          .child(
+            div()
+              .text_size(10.5)
+              .text_color(rep.ready ? t.muted : PROXY_COLORS.red)
+              .child(statusSummary)
+          )
+          .child(
+            this.renderCheckbox(
+              t,
+              "jev-tab-global-enable",
+              curEnabled,
+              "Enable JEV automatic profile & model selection globally (default: On)",
+              "When enabled, orchestrators ask JEV to choose the best profile and model from the sanitized catalog. Can be overridden per Space.",
+              this.busy,
+              (_e, cx) => this.saveJevConfig(cx, [`--jev-auto-select=${!curEnabled}`])
+            )
+          )
+      )
+      .when(Boolean(this.jevError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.jevError)
+        )
+      )
+      .when(Boolean(this.jevNotice), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(PROXY_COLORS.green)
+            .text_size(11)
+            .text_color(PROXY_COLORS.green)
+            .child(this.jevNotice)
+        )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .flex_shrink_0()
+          .p(10)
+          .gap(8)
+          .rounded(7)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Backend Provider & Model"))
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .flex_wrap()
+              .child(div().w(90).flex_none().text_size(11).text_color(t.dim).child("Provider:"))
+              .child(segBtn("jev-prov-auto", "Auto", curProvider === "auto", (_e, cx) => this.saveJevConfig(cx, ["--jev-provider=auto"])))
+              .child(segBtn("jev-prov-ts", "Typesafe API", curProvider === "typesafe", (_e, cx) => this.saveJevConfig(cx, ["--jev-provider=typesafe"])))
+              .child(segBtn("jev-prov-zen", "OpenCode Zen", curProvider === "opencode_zen", (_e, cx) => this.saveJevConfig(cx, ["--jev-provider=opencode_zen"])))
+              .child(segBtn("jev-prov-go", "OpenCode Go", curProvider === "opencode_go", (_e, cx) => this.saveJevConfig(cx, ["--jev-provider=opencode_go"])))
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .flex_wrap()
+              .child(div().w(90).flex_none().text_size(11).text_color(t.dim).child("JEV model:"))
+              .children(
+                modelPresets.map((mp) =>
+                  segBtn(`jev-mod-${mp.id || "auto"}`, mp.label, curModel === mp.id, (_e, cx) =>
+                    this.saveJevConfig(cx, [`--jev-model=${mp.id || "auto"}`])
+                  )
+                )
+              )
+          )
+          .when(opencodeAccounts.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .flex_wrap()
+                .child(div().w(90).flex_none().text_size(11).text_color(t.dim).child("OC account:"))
+                .child(segBtn("jev-acc-auto", "Auto", curAccount === "", (_e, cx) => this.saveJevConfig(cx, ["--jev-account=auto"])))
+                .children(
+                  opencodeAccounts.map((a) =>
+                    segBtn(`jev-acc-${a.id}`, a.label, curAccount === a.id, (_e, cx) =>
+                      this.saveJevConfig(cx, [`--jev-account=${a.id}`])
+                    )
+                  )
+                )
+            )
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .flex_wrap()
+              .child(div().w(90).flex_none().text_size(11).text_color(t.dim).child("Proxy:"))
+              .child(segBtn("jev-px-auto", "Auto (account)", curProxy === "auto", (_e, cx) => this.saveJevConfig(cx, ["--jev-proxy=auto"])))
+              .child(segBtn("jev-px-direct", "Direct", curProxy === "direct", (_e, cx) => this.saveJevConfig(cx, ["--jev-proxy=direct"])))
+              .children(
+                (this.proxies ?? []).map((px) =>
+                  segBtn(`jev-px-${px.id}`, px.label || `${px.host}:${px.port}`, curProxy === px.id, (_e, cx) =>
+                    this.saveJevConfig(cx, [`--jev-proxy=${px.id}`])
+                  )
+                )
+              )
+          )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .flex_shrink_0()
+          .p(10)
+          .gap(8)
+          .rounded(7)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Typesafe API Key (api.typesafe.ai)"))
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(cfg.has_typesafe_key ? PROXY_COLORS.green : t.dim)
+                  .child(cfg.has_typesafe_key ? `Saved: ${cfg.typesafe_key_masked || "configured"}` : "Not set")
+              )
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .gap(6)
+              .items_center()
+              .child(
+                Input.new(this.jevTypesafeKeyInput)
+                  .flex_1()
+                  .min_w(0)
+                  .h(26)
+                  .px(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.jevTypesafeKeyFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_color(t.foreground)
+                  .text_size(11)
+              )
+              .child(actionBtn("jev-ts-save", "Save", true, this.busy, (_e, cx) => this.saveJevTypesafeKey(cx)))
+              .when(Boolean(cfg.has_typesafe_key), (el) =>
+                el.child(
+                  actionBtn("jev-ts-clear", "Clear", false, this.busy, (_e, cx) =>
+                    this.saveJevConfig(cx, ["--jev-typesafe-key=none"], "Typesafe API key cleared.")
+                  )
+                )
+              )
+          )
+      )
+      .child(
+        v_flex()
+          .w_full()
+          .flex_shrink_0()
+          .p(10)
+          .gap(8)
+          .rounded(7)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("OpenCode Zen / Go API Key (optional override)"))
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(cfg.has_opencode_key ? PROXY_COLORS.green : t.dim)
+                  .child(
+                    cfg.has_opencode_key
+                      ? `Saved: ${cfg.opencode_key_masked || "configured"}`
+                      : opencodeAccounts.length > 0
+                      ? "Auto-using connected OpenCode account"
+                      : "Not set"
+                  )
+              )
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .gap(6)
+              .items_center()
+              .child(
+                Input.new(this.jevOpencodeKeyInput)
+                  .flex_1()
+                  .min_w(0)
+                  .h(26)
+                  .px(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.jevOpencodeKeyFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_color(t.foreground)
+                  .text_size(11)
+              )
+              .child(actionBtn("jev-oc-save", "Save", true, this.busy, (_e, cx) => this.saveJevOpencodeKey(cx)))
+              .when(Boolean(cfg.has_opencode_key), (el) =>
+                el.child(
+                  actionBtn("jev-oc-clear", "Clear", false, this.busy, (_e, cx) =>
+                    this.saveJevConfig(cx, ["--jev-opencode-key=none"], "OpenCode JEV key cleared (using connected account).")
+                  )
+                )
+              )
+          )
+          .child(
+            div()
+              .text_size(10)
+              .text_color(t.dim)
+              .child("In Auto mode: uses Typesafe API if a Typesafe key is saved, otherwise uses OpenCode Zen jev-1.13-free (free) via your connected OpenCode account.")
+          )
+      );
+  }
+
   renderSpacePolicyDialog(cx) {
     const t = theme();
     const raw = this.policy?.raw_policy ?? {
@@ -5781,10 +6649,12 @@ export default class UsageBar extends View {
       network_mode: "inherit",
       sandbox_proxy: "inherit",
       keep_free_model_accounts: "inherit",
+      jev_auto_select: "inherit",
       use_default_profiles: true,
       allowed_profiles: [],
       use_default_accounts: true,
       allowed_accounts: [],
+      account_model_overrides: {},
     };
     const defs = this.defaults ?? {};
     const rawKeepFree = raw.keep_free_model_accounts || "inherit";
@@ -5797,6 +6667,16 @@ export default class UsageBar extends View {
         : rawKeepFree === "false"
         ? false
         : globalKeepFree;
+    const rawJevAuto = raw.jev_auto_select || "inherit";
+    const globalJevAuto = defs.jev_auto_select !== false;
+    const effJevAuto =
+      this.policy?.jev_auto_select !== undefined
+        ? Boolean(this.policy.jev_auto_select)
+        : rawJevAuto === "true"
+        ? true
+        : rawJevAuto === "false"
+        ? false
+        : globalJevAuto;
 
     const segBtn = (id, label, active, onClick) =>
       h_flex()
@@ -6168,6 +7048,48 @@ export default class UsageBar extends View {
                       )
                     )
                 )
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().w(118).flex_none().text_size(11).text_color(t.muted).child("JEV router:"))
+                    .child(
+                      this.renderCheckbox(
+                        t,
+                        "sp-jev-auto-select",
+                        effJevAuto,
+                        "JEV auto-select profile & model",
+                        rawJevAuto === "inherit"
+                          ? `Inheriting global default (${globalJevAuto ? "On" : "Off"}). Click to override for this Space.`
+                          : "Space override active. Click to toggle.",
+                        this.spBusy,
+                        (_e, cx) =>
+                          this.saveSpacePolicy(cx, [`--jev-auto-select=${effJevAuto ? "false" : "true"}`])
+                      )
+                    )
+                    .when(rawJevAuto === "inherit", (el) =>
+                      el.child(
+                        div()
+                          .px(6)
+                          .py(2)
+                          .rounded(4)
+                          .bg(t.background)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(10)
+                          .text_color(t.dim)
+                          .child(`Default (${globalJevAuto ? "On" : "Off"})`)
+                      )
+                    )
+                    .when(rawJevAuto !== "inherit", (el) =>
+                      el.child(
+                        segBtn("sp-jev-auto-reset", "Use default", false, (_e, cx) =>
+                          this.saveSpacePolicy(cx, ["--jev-auto-select=inherit"])
+                        ).tooltip(`Revert to global default: ${globalJevAuto ? "On" : "Off"}`)
+                      )
+                    )
+                )
             )
             .child(
               v_flex()
@@ -6295,9 +7217,25 @@ export default class UsageBar extends View {
                         this.accounts.map((acc) => {
                           const snap = this.snapshots[acc.id];
                           const lim = primaryLimits(snap);
-                          const freeCount = Array.isArray(snap?.models)
-                            ? snap.models.filter((m) => m?.is_free === true).length
-                            : 0;
+                          const accModels = catalogModelsForAccount(acc, snap);
+                          const freeCount = accModels.filter((m) => m?.is_free === true).length;
+                          const effDisSet = makeDisabledModelSet(this.policy?.effective_disabled_models?.[acc.id]);
+                          const globDisSet = makeDisabledModelSet(acc.disabled_models);
+                          const effDisEffortsMap = this.policy?.effective_disabled_efforts?.[acc.id] ?? {};
+                          const globDisEffortsMap = acc.disabled_efforts ?? {};
+                          const accOv = raw.account_model_overrides?.[acc.id];
+                          const hasEffortOv = Boolean(
+                            Object.keys(accOv?.disabled_efforts ?? {}).length > 0 ||
+                            Object.keys(accOv?.enabled_efforts ?? {}).length > 0
+                          );
+                          const hasModelOv = Boolean(
+                            (accOv?.disabled_models?.length || 0) > 0 ||
+                            (accOv?.enabled_models?.length || 0) > 0 ||
+                            hasEffortOv
+                          );
+                          const enabledCount = accModels.filter((m) => !isModelDisabledInSet(effDisSet, acc.harness, m, m._fid)).length;
+                          const isModelsOpen = this.spExpandedAccountModelsId === acc.id;
+
                           const qParts = [];
                           if (lim?.five_hour) qParts.push(`5h ${lim.five_hour.remaining_percent}%`);
                           if (lim?.weekly) qParts.push(`W ${lim.weekly.remaining_percent}%`);
@@ -6305,32 +7243,191 @@ export default class UsageBar extends View {
                           if (freeCount > 0) qParts.push(`${freeCount} free`);
                           if (snap?.plan_type) qParts.push(snap.plan_type);
                           const detail = qParts.join(" · ") || snap?.status || "";
-                          return h_flex()
+
+                          return v_flex()
                             .id(`sp-acc-${acc.id}`)
                             .px(8)
                             .py(5)
-                            .gap(8)
-                            .items_center()
+                            .gap(6)
                             .rounded(5)
                             .bg(t.background)
                             .child(
-                              this.renderCheckbox(
-                                t,
-                                `sp-chk-acc-${acc.id}`,
-                                allowedAccSet.has(acc.id),
-                                acc.label,
-                                detail,
-                                this.spBusy,
-                                (_e, cx) => toggleAccountAllowed(cx, acc.id)
-                              )
+                              h_flex()
+                                .gap(8)
+                                .items_center()
+                                .child(
+                                  this.renderCheckbox(
+                                    t,
+                                    `sp-chk-acc-${acc.id}`,
+                                    allowedAccSet.has(acc.id),
+                                    acc.label,
+                                    detail,
+                                    this.spBusy,
+                                    (_e, cx) => toggleAccountAllowed(cx, acc.id)
+                                  )
+                                )
+                                .child(
+                                  div()
+                                    .flex_1()
+                                    .min_w(0)
+                                    .text_size(10.5)
+                                    .text_color(t.dim)
+                                    .truncate()
+                                    .child(detail)
+                                )
+                                .when(accModels.length > 0, (el) =>
+                                  el.child(
+                                    h_flex()
+                                      .id(`sp-acc-models-btn-${acc.id}`)
+                                      .h(22)
+                                      .px(7)
+                                      .gap(4)
+                                      .items_center()
+                                      .flex_none()
+                                      .rounded(5)
+                                      .border_1()
+                                      .border_color(isModelsOpen || hasModelOv ? t.accent : t.border)
+                                      .bg(isModelsOpen ? t.selected : t.surface)
+                                      .text_size(10)
+                                      .text_color(hasModelOv || enabledCount < accModels.length ? t.foreground : t.muted)
+                                      .cursor_pointer()
+                                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                      .tooltip("Enable or disable specific models on this account for this Space")
+                                      .on_click((_e, cx) => {
+                                        this.spExpandedAccountModelsId = isModelsOpen ? null : acc.id;
+                                        cx.notify();
+                                      })
+                                      .child(`Models ${enabledCount}/${accModels.length}${hasModelOv ? " *" : ""}`)
+                                      .child(div().text_size(8.5).text_color(t.dim).child(isModelsOpen ? "▴" : "▾"))
+                                  )
+                                )
                             )
-                            .child(
-                              div()
-                                .flex_1()
-                                .text_size(10.5)
-                                .text_color(t.dim)
-                                .truncate()
-                                .child(detail)
+                            .when(isModelsOpen && accModels.length > 0, (el) =>
+                              el.child(
+                                v_flex()
+                                  .p(7)
+                                  .gap(5)
+                                  .rounded(5)
+                                  .bg(t.surface)
+                                  .border_1()
+                                  .border_color(t.border)
+                                  .child(
+                                    h_flex()
+                                      .items_center()
+                                      .justify_between()
+                                      .gap(6)
+                                      .child(
+                                        div()
+                                          .text_size(10)
+                                          .text_color(t.dim)
+                                          .child(`Space model toggles for ${acc.label} (${enabledCount}/${accModels.length} enabled)`)
+                                      )
+                                      .when(hasModelOv, (e2) =>
+                                        e2.child(
+                                          segBtn(`sp-acc-mod-reset-${acc.id}`, "Use global", false, (_e, cx) =>
+                                            this.saveSpacePolicy(cx, [`--reset-account-models=${acc.id}`])
+                                          )
+                                        )
+                                      )
+                                  )
+                                  .child(
+                                    div()
+                                      .id(`sp-acc-mod-scroll-${acc.id}`)
+                                      .max_h(190)
+                                      .overflow_y_scroll()
+                                      .child(
+                                        v_flex()
+                                          .gap(3)
+                                          .children(
+                                            accModels.map((m, mIdx) => {
+                                              const effEnabled = !isModelDisabledInSet(effDisSet, acc.harness, m, m._fid);
+                                              const globEnabled = !isModelDisabledInSet(globDisSet, acc.harness, m, m._fid);
+                                              const differsFromGlobal = effEnabled !== globEnabled;
+                                              const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
+                                              const effDisLvls = getDisabledEffortsForModel(effDisEffortsMap, acc.harness, m, m._fid);
+                                              const globDisLvls = getDisabledEffortsForModel(globDisEffortsMap, acc.harness, m, m._fid);
+                                              return v_flex()
+                                                .id(`sp-acc-mod-${acc.id}-${mIdx}`)
+                                                .px(6)
+                                                .py(4)
+                                                .gap(4)
+                                                .rounded(4)
+                                                .bg(t.background)
+                                                .child(
+                                                  h_flex()
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .child(
+                                                      this.renderCheckbox(
+                                                        t,
+                                                        `sp-chk-mod-${acc.id}-${mIdx}`,
+                                                        effEnabled,
+                                                        m._fid,
+                                                        differsFromGlobal
+                                                          ? `Space override (global default: ${globEnabled ? "enabled" : "disabled"})`
+                                                          : `Inheriting global (${globEnabled ? "enabled" : "disabled"})`,
+                                                        this.spBusy,
+                                                        (_e, cx) =>
+                                                          this.saveSpacePolicy(cx, [
+                                                            `--account-model=${acc.id}:${m._fid}=${effEnabled ? "disabled" : "enabled"}`,
+                                                          ])
+                                                      )
+                                                    )
+                                                    .child(div().flex_1())
+                                                    .when(m.is_free === true, (e3) =>
+                                                      e3.child(
+                                                        div()
+                                                          .px(4)
+                                                          .py(1)
+                                                          .rounded(3)
+                                                          .bg("#16a34a22")
+                                                          .text_size(9)
+                                                          .font_semibold()
+                                                          .text_color("#22c55e")
+                                                          .child("FREE")
+                                                      )
+                                                    )
+                                                    .when(differsFromGlobal, (e3) =>
+                                                      e3.child(
+                                                        div()
+                                                          .px(4)
+                                                          .py(1)
+                                                          .rounded(3)
+                                                          .bg(t.selected)
+                                                          .text_size(9)
+                                                          .text_color(t.accent)
+                                                          .child("override")
+                                                      )
+                                                    )
+                                                )
+                                                .when(lvls.length > 0 && effEnabled, (e3) =>
+                                                  e3.child(
+                                                    h_flex()
+                                                      .pl(24)
+                                                      .gap(5)
+                                                      .items_center()
+                                                      .child(div().text_size(9).text_color(t.dim).child("Effort:"))
+                                                      .child(
+                                                        this.renderEffortChips(
+                                                          t,
+                                                          `sp-eff-${acc.id}-${mIdx}`,
+                                                          lvls,
+                                                          effDisLvls,
+                                                          globDisLvls,
+                                                          this.spBusy,
+                                                          (cx, lv, nextOn) =>
+                                                            this.saveSpacePolicy(cx, [
+                                                              `--account-effort=${acc.id}:${m._fid}:${lv}=${nextOn ? "enabled" : "disabled"}`,
+                                                            ])
+                                                        )
+                                                      )
+                                                  )
+                                                );
+                                            })
+                                          )
+                                      )
+                                  )
+                              )
                             );
                         })
                       )
@@ -6423,6 +7520,11 @@ export default class UsageBar extends View {
         statusText = snap?.email ? `${snap.email} · ${status}` : status;
       }
 
+      const accModels = catalogModelsForAccount(acc, snap);
+      const disSet = makeDisabledModelSet(acc.disabled_models);
+      const enabledModelCount = accModels.filter((m) => !isModelDisabledInSet(disSet, acc.harness, m, m._fid)).length;
+      const isModelsOpen = this.expandedAccountModelsId === acc.id;
+
       const mainRow = h_flex()
         .gap(8)
         .items_center()
@@ -6480,6 +7582,32 @@ export default class UsageBar extends View {
             .items_center()
             .flex_none()
             .child(this.renderAccountProxyPicker(t, acc))
+            .when(accModels.length > 0, (el) =>
+              el.child(
+                h_flex()
+                  .id(`settings-acc-models-${acc.id}`)
+                  .h(24)
+                  .px(7)
+                  .gap(3)
+                  .items_center()
+                  .flex_none()
+                  .rounded(5)
+                  .border_1()
+                  .border_color(isModelsOpen || enabledModelCount < accModels.length ? t.accent : t.border)
+                  .bg(isModelsOpen ? t.selected : t.background)
+                  .text_size(10)
+                  .text_color(enabledModelCount < accModels.length ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .tooltip(`Global enabled models for ${acc.label} (${enabledModelCount}/${accModels.length})`)
+                  .on_click((_e, cx) => {
+                    this.expandedAccountModelsId = isModelsOpen ? null : acc.id;
+                    cx.notify();
+                  })
+                  .child(`Models ${enabledModelCount}/${accModels.length}`)
+                  .child(div().text_size(8.5).text_color(t.dim).child(isModelsOpen ? "▴" : "▾"))
+              )
+            )
             .child(
               this.renderCheckbox(
                 t,
@@ -6542,6 +7670,51 @@ export default class UsageBar extends View {
                     .child("File")
                 )
             )
+            .when(acc.active && status !== "unauthenticated", (el) =>
+              el
+                .child(
+                  h_flex()
+                    .id(`settings-reauth-${acc.id}`)
+                    .h(24)
+                    .px(7)
+                    .items_center()
+                    .flex_none()
+                    .rounded(5)
+                    .border_1()
+                    .border_color(status === "error" || status === "offline" ? PROXY_COLORS.red : t.border)
+                    .bg(status === "error" || status === "offline" ? t.selected : t.raised)
+                    .text_color(status === "error" || status === "offline" ? t.foreground : t.muted)
+                    .text_size(10.5)
+                    .font_medium()
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .tooltip("Sign in again / update API key or OAuth token without deleting this account")
+                    .on_click(() => this.openAuthDialog(acc))
+                    .child("Re-auth")
+                )
+                .when(status === "error" || status === "offline", (e2) =>
+                  e2.child(
+                    h_flex()
+                      .id(`settings-reimport-${acc.id}`)
+                      .h(24)
+                      .px(7)
+                      .items_center()
+                      .flex_none()
+                      .rounded(5)
+                      .border_1()
+                      .border_color(t.border)
+                      .bg(t.raised)
+                      .text_color(t.muted)
+                      .text_size(10.5)
+                      .font_medium()
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .tooltip("Import prepared OAuth file or JSON into this account")
+                      .on_click(() => this.openImportDialog({ targetAccount: acc }))
+                      .child("File")
+                  )
+                )
+            )
             .child(
               h_flex()
                 .id(`settings-del-${acc.id}`)
@@ -6580,6 +7753,150 @@ export default class UsageBar extends View {
         .border_1()
         .border_color(errorDetail ? PROXY_COLORS.red : t.border)
         .child(mainRow)
+        .when(isModelsOpen && accModels.length > 0, (el) =>
+          el.child(
+            v_flex()
+              .p(8)
+              .gap(5)
+              .rounded(5)
+              .bg(t.background)
+              .border_1()
+              .border_color(t.border)
+              .child(
+                h_flex()
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .child(
+                    div()
+                      .text_size(10)
+                      .text_color(t.dim)
+                      .child(`Global models on ${acc.label} (${enabledModelCount}/${accModels.length} enabled · unchecked models will never run on this account)`)
+                  )
+                  .child(
+                    h_flex()
+                      .gap(5)
+                      .child(
+                        h_flex()
+                          .id(`settings-acc-mod-allon-${acc.id}`)
+                          .h(20)
+                          .px(6)
+                          .items_center()
+                          .rounded(4)
+                          .border_1()
+                          .border_color(t.border)
+                          .bg(t.surface)
+                          .text_size(9.5)
+                          .text_color(t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click((_e, cx) => this.setAccountAllModelsGlobal(cx, acc, true, []))
+                          .child("All on")
+                      )
+                      .child(
+                        h_flex()
+                          .id(`settings-acc-mod-alloff-${acc.id}`)
+                          .h(20)
+                          .px(6)
+                          .items_center()
+                          .rounded(4)
+                          .border_1()
+                          .border_color(t.border)
+                          .bg(t.surface)
+                          .text_size(9.5)
+                          .text_color(t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click((_e, cx) =>
+                            this.setAccountAllModelsGlobal(
+                              cx,
+                              acc,
+                              false,
+                              accModels.map((m) => m._fid)
+                            )
+                          )
+                          .child("All off")
+                      )
+                  )
+              )
+              .child(
+                div()
+                  .id(`settings-acc-mod-scroll-${acc.id}`)
+                  .max_h(190)
+                  .overflow_y_scroll()
+                  .child(
+                    v_flex()
+                      .gap(3)
+                      .children(
+                        accModels.map((m, mIdx) => {
+                          const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
+                          const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
+                          const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
+                          return v_flex()
+                            .id(`settings-acc-mod-${acc.id}-${mIdx}`)
+                            .px(6)
+                            .py(4)
+                            .gap(4)
+                            .rounded(4)
+                            .bg(t.surface)
+                            .child(
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .child(
+                                  this.renderCheckbox(
+                                    t,
+                                    `settings-chk-mod-${acc.id}-${mIdx}`,
+                                    enabled,
+                                    m._fid,
+                                    enabled
+                                      ? "Enabled globally on this account"
+                                      : "Disabled globally on this account (will not be offered or launched)",
+                                    this.busy,
+                                    (_e, cx) => this.toggleAccountModelGlobal(cx, acc, m._fid, !enabled)
+                                  )
+                                )
+                                .child(div().flex_1())
+                                .when(m.is_free === true, (e3) =>
+                                  e3.child(
+                                    div()
+                                      .px(4)
+                                      .py(1)
+                                      .rounded(3)
+                                      .bg("#16a34a22")
+                                      .text_size(9)
+                                      .font_semibold()
+                                      .text_color("#22c55e")
+                                      .child("FREE")
+                                  )
+                                )
+                            )
+                            .when(lvls.length > 0 && enabled, (e3) =>
+                              e3.child(
+                                h_flex()
+                                  .pl(24)
+                                  .gap(5)
+                                  .items_center()
+                                  .child(div().text_size(9).text_color(t.dim).child("Effort:"))
+                                  .child(
+                                    this.renderEffortChips(
+                                      t,
+                                      `settings-eff-${acc.id}-${mIdx}`,
+                                      lvls,
+                                      disLvls,
+                                      null,
+                                      this.busy,
+                                      (cx, lv, nextOn) => this.toggleAccountEffortGlobal(cx, acc, m._fid, lv, nextOn)
+                                    )
+                                  )
+                              )
+                            );
+                        })
+                      )
+                  )
+              )
+          )
+        )
         .when(Boolean(errorDetail), (el) =>
           el.child(
             h_flex()
@@ -6821,12 +8138,14 @@ export default class UsageBar extends View {
               .child(tabBtn("accounts", "Accounts", this.accounts.length))
               .child(tabBtn("proxies", "Proxy Pools", this.proxies.length))
               .child(tabBtn("profiles", "Profiles", this.profiles.length))
+              .child(tabBtn("jev", "JEV Router", this.defaults?.jev_auto_select !== false ? "ON" : "OFF"))
               .child(tabBtn("hindsight", "Hindsight", this.hsHealthOk ? "ON" : "OFF"))
           )
       )
       .when(this.settingsTab === "accounts", (el) => el.child(accountsTabBody))
       .when(this.settingsTab === "proxies", (el) => el.child(proxiesTabBody))
       .when(this.settingsTab === "profiles", (el) => el.child(this.renderProfilesTab(t, actionBtn)))
+      .when(this.settingsTab === "jev", (el) => el.child(this.renderJevTab(t, actionBtn)))
       .when(this.settingsTab === "hindsight", (el) => el.child(this.renderHindsightTab(t, actionBtn)))
       .child(
         h_flex()
@@ -6842,6 +8161,8 @@ export default class UsageBar extends View {
               .child(
                 this.settingsTab === "hindsight"
                   ? "opencode-router (:8787) → Hindsight (:8888 MCP / :9999 UI) · override pool via opencode-router.json"
+                  : this.settingsTab === "jev"
+                  ? "TypeSafe JEV System One auto-router · Typesafe API or OpenCode Zen/Go · per-Space override in Space Policy"
                   : this.settingsTab === "profiles"
                   ? "Profiles live in ~/.config/herdr-pool/harnesses/ · OAuth never leaks into profiles"
                   : this.settingsTab === "proxies"
@@ -7357,13 +8678,19 @@ export default class UsageBar extends View {
       .child(miniBar(bucket.remaining_fraction, 346, 6, color, t.border));
   }
 
-  renderPopupModelRow(t, m, idx) {
+  renderPopupModelRow(t, m, idx, disabledSet) {
     const id = String(m?.id || "");
+    const harness = String(this.account?.harness || this.snapshot?.harness || "");
+    const fid = formatPoolModelId(harness, m);
+    const decisionOnly = isDecisionModel(m);
+    const enabled = !decisionOnly && !isModelDisabledInSet(disabledSet, harness, m, fid);
     const name = String(m?.name || id);
     const showId = Boolean(id) && id.toLowerCase() !== name.toLowerCase();
     const isFree = m?.is_free === true;
     const costShort = !isFree ? formatModelCostShort(m) : "";
     const ctxShort = m?.context_window > 0 ? formatContextTokens(m.context_window) : "";
+    const lvls = !decisionOnly && Array.isArray(m?.reasoning_levels) ? m.reasoning_levels : [];
+    const disLvls = getDisabledEffortsForModel(this.account?.disabled_efforts, harness, m, fid);
     const copied = this.copiedModelId === id && Boolean(id);
     const tip = formatModelTooltip(m);
 
@@ -7380,10 +8707,35 @@ export default class UsageBar extends View {
       .bg(t.popover)
       .border_1()
       .border_color(copied ? t.accent : t.border)
+      .when(!decisionOnly && !enabled, (el) => el.opacity(0.55))
       .hover((s) => s.bg(t.hover))
       .cursor_pointer()
       .tooltip(tip)
       .on_click((_e, cx) => this.copyModelId(cx, id))
+      .when(!decisionOnly && Boolean(this.account?.id), (el) =>
+        el.child(
+          h_flex()
+            .id(`popup-model-chk-${idx}-${id}`)
+            .size(15)
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(3)
+            .border_1()
+            .border_color(enabled ? t.accent : t.border)
+            .bg(enabled ? t.accent : t.background)
+            .text_size(10)
+            .font_semibold()
+            .text_color(t.solid_foreground)
+            .cursor_pointer()
+            .tooltip(enabled ? "Global: enabled on this account (click to disable)" : "Global: disabled on this account (click to enable)")
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.togglePopupModelGlobal(cx, fid, !enabled);
+            })
+            .child(enabled ? "✓" : "")
+        )
+      )
       .child(
         v_flex()
           .flex_1()
@@ -7408,12 +8760,43 @@ export default class UsageBar extends View {
                 .child(id)
             )
           )
+          .when(lvls.length > 0 && !copied, (el) =>
+            el.child(
+              h_flex()
+                .pt(2)
+                .child(
+                  this.renderEffortChips(
+                    t,
+                    `popup-eff-${idx}-${id}`,
+                    lvls,
+                    disLvls,
+                    null,
+                    this.popupBusy || !enabled,
+                    (cx, lv, nextOn) => this.togglePopupEffortGlobal(cx, fid, lv, nextOn)
+                  )
+                )
+            )
+          )
       )
       .child(
         h_flex()
           .gap(4)
           .items_center()
           .flex_none()
+          .when(decisionOnly, (el) =>
+            el.child(
+              div()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(9)
+                .text_color(t.accent)
+                .child("ROUTER")
+            )
+          )
           .when(isFree, (el) =>
             el.child(
               div()
@@ -7476,6 +8859,8 @@ export default class UsageBar extends View {
 
   renderPopupModels(t, snap) {
     const allModels = Array.isArray(snap?.models) ? snap.models : [];
+    const disabledSet = makeDisabledModelSet(this.account?.disabled_models);
+    const disabledCount = disabledSet.size;
     const freeCount = allModels.filter((m) => m?.is_free === true).length;
     const hasFreeToggle = freeCount > 0 && freeCount < allModels.length;
     const filter = hasFreeToggle ? this.popupModelsFilter : "all";
@@ -7559,13 +8944,34 @@ export default class UsageBar extends View {
       .flex_1()
       .min_h(0)
       .gap(6)
-      .when(hasFreeToggle, (el) =>
+      .when(hasFreeToggle || disabledCount > 0, (el) =>
         el.child(
           h_flex()
             .gap(6)
             .items_center()
-            .child(filterPill("all", `All (${allModels.length})`))
-            .child(filterPill("free", `Free (${freeCount})`))
+            .when(hasFreeToggle, (e2) =>
+              e2.child(filterPill("all", `All (${allModels.length})`)).child(filterPill("free", `Free (${freeCount})`))
+            )
+            .child(div().flex_1())
+            .when(disabledCount > 0, (e2) =>
+              e2.child(
+                h_flex()
+                  .id("popup-models-enable-all")
+                  .h(22)
+                  .px(7)
+                  .items_center()
+                  .rounded(5)
+                  .border_1()
+                  .border_color(t.border)
+                  .bg(t.surface)
+                  .text_size(9.5)
+                  .text_color(t.accent)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => this.enableAllPopupModelsGlobal(cx))
+                  .child(`Enable all (${disabledCount} off)`)
+              )
+            )
         )
       )
       .child(
@@ -7595,7 +9001,7 @@ export default class UsageBar extends View {
                       .child(div().text_size(9.5).text_color(t.dim).child(`${grp.items.length}`))
                   )
                 )
-                .children(grp.items.map((m) => this.renderPopupModelRow(t, m, rowIdx++)))
+                .children(grp.items.map((m) => this.renderPopupModelRow(t, m, rowIdx++, disabledSet)))
             )
           )
       );

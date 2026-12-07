@@ -45,14 +45,16 @@ func harnessRank(id string) int {
 }
 
 type Account struct {
-	ID         string `json:"id"`
-	Harness    string `json:"harness"`
-	Number     int    `json:"number"`
-	Label      string `json:"label"`
-	ShowUsage  bool   `json:"show_usage"`
-	AllowHerdr bool   `json:"allow_herdr"`
-	ProxyID    string `json:"proxy_id,omitempty"`
-	CreatedAt  string `json:"created_at"`
+	ID             string   `json:"id"`
+	Harness        string   `json:"harness"`
+	Number         int      `json:"number"`
+	Label          string   `json:"label"`
+	ShowUsage      bool     `json:"show_usage"`
+	AllowHerdr     bool     `json:"allow_herdr"`
+	ProxyID         string              `json:"proxy_id,omitempty"`
+	DisabledModels  []string            `json:"disabled_models,omitempty"`
+	DisabledEfforts map[string][]string `json:"disabled_efforts,omitempty"`
+	CreatedAt       string              `json:"created_at"`
 }
 
 func (a Account) IsActive() bool {
@@ -104,25 +106,27 @@ type ContainerStatus struct {
 }
 
 type AccountStatus struct {
-	ID           string `json:"id"`
-	Harness      string `json:"harness"`
-	Number       int    `json:"number"`
-	Label        string `json:"label"`
-	ShowUsage    bool   `json:"show_usage"`
-	AllowHerdr   bool   `json:"allow_herdr"`
-	Active       bool   `json:"active"`
-	VaultPath    string `json:"vault_path"`
-	Container    string `json:"container,omitempty"`
-	Port         int    `json:"port,omitempty"`
-	BaseURL      string `json:"base_url,omitempty"`
-	UsageURL     string `json:"usage_url,omitempty"`
-	ProxyID      string `json:"proxy_id,omitempty"`
-	ProxyLabel   string `json:"proxy_label,omitempty"`
-	ProxyHost    string `json:"proxy_host,omitempty"`
-	ProxyStatus  string `json:"proxy_status,omitempty"`
-	ProxyExitIP  string `json:"proxy_exit_ip,omitempty"`
-	ProxyCountry string `json:"proxy_country,omitempty"`
-	ProxyPingMs  int    `json:"proxy_ping_ms,omitempty"`
+	ID             string   `json:"id"`
+	Harness        string   `json:"harness"`
+	Number         int      `json:"number"`
+	Label          string   `json:"label"`
+	ShowUsage      bool     `json:"show_usage"`
+	AllowHerdr     bool     `json:"allow_herdr"`
+	Active         bool     `json:"active"`
+	VaultPath      string   `json:"vault_path"`
+	Container      string   `json:"container,omitempty"`
+	Port           int      `json:"port,omitempty"`
+	BaseURL        string   `json:"base_url,omitempty"`
+	UsageURL       string   `json:"usage_url,omitempty"`
+	ProxyID        string   `json:"proxy_id,omitempty"`
+	ProxyLabel     string   `json:"proxy_label,omitempty"`
+	ProxyHost      string   `json:"proxy_host,omitempty"`
+	ProxyStatus    string   `json:"proxy_status,omitempty"`
+	ProxyExitIP    string   `json:"proxy_exit_ip,omitempty"`
+	ProxyCountry   string   `json:"proxy_country,omitempty"`
+	ProxyPingMs     int                 `json:"proxy_ping_ms,omitempty"`
+	DisabledModels  []string            `json:"disabled_models,omitempty"`
+	DisabledEfforts map[string][]string `json:"disabled_efforts,omitempty"`
 }
 
 type PoolStatus struct {
@@ -618,14 +622,16 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 	accounts := make([]AccountStatus, 0, len(sorted))
 	for _, a := range sorted {
 		as := AccountStatus{
-			ID:         a.ID,
-			Harness:    a.Harness,
-			Number:     a.Number,
-			Label:      a.Label,
-			ShowUsage:  a.ShowUsage,
-			AllowHerdr: a.AllowHerdr,
-			Active:     a.IsActive(),
-			VaultPath:  p.VaultPath(a.ID),
+			ID:             a.ID,
+			Harness:        a.Harness,
+			Number:         a.Number,
+			Label:          a.Label,
+			ShowUsage:      a.ShowUsage,
+			AllowHerdr:     a.AllowHerdr,
+			Active:         a.IsActive(),
+			VaultPath:       p.VaultPath(a.ID),
+			DisabledModels:  cleanModelIDList(a.DisabledModels),
+			DisabledEfforts: cleanEffortMap(a.DisabledEfforts),
 		}
 		if a.ProxyID != "" {
 			if pr, ok := proxyByID[a.ProxyID]; ok {
@@ -662,7 +668,7 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 
 	return PoolStatus{
 		Harnesses:    allHarnessMetas(),
-		Defaults:     normalizeGlobalDefaults(reg.Defaults, reg.Proxies),
+		Defaults:     sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
 		Containers:   containers,
 		Accounts:     accounts,
 		Proxies:      proxies,
@@ -857,6 +863,9 @@ func cmdRemove(p Paths, args []string) {
 				}
 			}
 			sp.AllowedAccounts = kept
+			if sp.AccountModelOverrides != nil {
+				delete(sp.AccountModelOverrides, targetID)
+			}
 			reg.Spaces[k] = sp
 		}
 		if err := saveRegistry(p, reg); err != nil {
@@ -884,7 +893,7 @@ func cmdRemove(p Paths, args []string) {
 
 func cmdSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]")
+		fatal("usage: herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>] [--disable-model=<id,...>] [--enable-model=<id,...>] [--disabled-models=<csv|none>]")
 	}
 	targetID := strings.TrimSpace(args[0])
 	fs := flag.NewFlagSet("set", flag.ExitOnError)
@@ -892,7 +901,22 @@ func cmdSet(p Paths, args []string) {
 	allowHerdrStr := fs.String("allow-herdr", "", "true or false")
 	labelStr := fs.String("label", "", "new label")
 	proxyStr := fs.String("proxy", "", "proxy ID from pool, or none/direct to clear")
+	disableModelStr := fs.String("disable-model", "", "comma-separated model IDs to disable globally on this account")
+	enableModelStr := fs.String("enable-model", "", "comma-separated model IDs to re-enable globally on this account")
+	disabledModelsStr := fs.String("disabled-models", "", "replace full global disabled model list (comma-separated, or 'none' to enable all)")
+	disableEffortStr := fs.String("disable-effort", "", "comma-separated <model-id>:<effort> pairs to disable globally on this account")
+	enableEffortStr := fs.String("enable-effort", "", "comma-separated <model-id>:<effort> pairs to re-enable globally on this account")
+	resetEffortsStr := fs.String("reset-model-efforts", "", "model ID whose disabled efforts to clear (or 'all')")
 	_ = fs.Parse(args[1:])
+
+	disabledModelsSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "disabled-models" {
+			disabledModelsSet = true
+		}
+	})
+
+	needsReconcile := *showUsageStr != "" || *allowHerdrStr != "" || strings.TrimSpace(*labelStr) != "" || *proxyStr != ""
 
 	var st PoolStatus
 	err := p.withLock(func() error {
@@ -939,10 +963,90 @@ func cmdSet(p Paths, args []string) {
 				reg.Accounts[idx].ProxyID = pv
 			}
 		}
+		if disabledModelsSet {
+			raw := strings.TrimSpace(*disabledModelsStr)
+			if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
+				reg.Accounts[idx].DisabledModels = nil
+			} else {
+				reg.Accounts[idx].DisabledModels = cleanModelIDList(splitCSV(raw))
+			}
+		}
+		if strings.TrimSpace(*disableModelStr) != "" {
+			next := append([]string(nil), reg.Accounts[idx].DisabledModels...)
+			next = append(next, splitCSV(*disableModelStr)...)
+			reg.Accounts[idx].DisabledModels = cleanModelIDList(next)
+		}
+		if strings.TrimSpace(*enableModelStr) != "" {
+			rmSet := make(map[string]bool)
+			for _, m := range splitCSV(*enableModelStr) {
+				rmSet[strings.ToLower(strings.TrimSpace(m))] = true
+			}
+			var kept []string
+			for _, m := range reg.Accounts[idx].DisabledModels {
+				if !rmSet[strings.ToLower(strings.TrimSpace(m))] {
+					kept = append(kept, m)
+				}
+			}
+			reg.Accounts[idx].DisabledModels = cleanModelIDList(kept)
+		}
+		if len(reg.Accounts[idx].DisabledModels) == 0 {
+			reg.Accounts[idx].DisabledModels = nil
+		}
+		if strings.TrimSpace(*resetEffortsStr) != "" {
+			raw := strings.TrimSpace(*resetEffortsStr)
+			if strings.EqualFold(raw, "all") {
+				reg.Accounts[idx].DisabledEfforts = nil
+			} else if reg.Accounts[idx].DisabledEfforts != nil {
+				for _, m := range splitCSV(raw) {
+					delete(reg.Accounts[idx].DisabledEfforts, strings.ToLower(strings.TrimSpace(m)))
+				}
+			}
+		}
+		if strings.TrimSpace(*disableEffortStr) != "" {
+			if reg.Accounts[idx].DisabledEfforts == nil {
+				reg.Accounts[idx].DisabledEfforts = map[string][]string{}
+			}
+			for _, pair := range splitCSV(*disableEffortStr) {
+				colon := strings.LastIndexByte(pair, ':')
+				if colon <= 0 || colon >= len(pair)-1 {
+					return fmt.Errorf("invalid --disable-effort %q (expected <model-id>:<effort>)", pair)
+				}
+				mk := strings.ToLower(strings.TrimSpace(pair[:colon]))
+				eff := strings.ToLower(strings.TrimSpace(pair[colon+1:]))
+				reg.Accounts[idx].DisabledEfforts[mk] = append(reg.Accounts[idx].DisabledEfforts[mk], eff)
+			}
+		}
+		if strings.TrimSpace(*enableEffortStr) != "" && reg.Accounts[idx].DisabledEfforts != nil {
+			for _, pair := range splitCSV(*enableEffortStr) {
+				colon := strings.LastIndexByte(pair, ':')
+				if colon <= 0 || colon >= len(pair)-1 {
+					return fmt.Errorf("invalid --enable-effort %q (expected <model-id>:<effort>)", pair)
+				}
+				mk := strings.ToLower(strings.TrimSpace(pair[:colon]))
+				eff := strings.ToLower(strings.TrimSpace(pair[colon+1:]))
+				cur := reg.Accounts[idx].DisabledEfforts[mk]
+				var kept []string
+				for _, x := range cur {
+					if strings.ToLower(strings.TrimSpace(x)) != eff {
+						kept = append(kept, x)
+					}
+				}
+				if len(kept) == 0 {
+					delete(reg.Accounts[idx].DisabledEfforts, mk)
+				} else {
+					reg.Accounts[idx].DisabledEfforts[mk] = kept
+				}
+			}
+		}
+		reg.Accounts[idx].DisabledEfforts = cleanEffortMap(reg.Accounts[idx].DisabledEfforts)
 		if err := saveRegistry(p, reg); err != nil {
 			return err
 		}
-		st, err = reconcile(p, reg)
+		if needsReconcile {
+			st, err = reconcile(p, reg)
+		} else {
+			st, err = computeCurrentStatus(p, reg)
+		}
 		return err
 	})
 	if err != nil {
@@ -1362,9 +1466,11 @@ Usage:
   herdr-pool profile <list|add|set|remove|path> ...
   herdr-pool config <get|set> ...
   herdr-pool space <list|get|set|reset> ...
-  herdr-pool available [--cwd <path>] [--space <path>] [--harness <%s>]
+  herdr-pool available [--cwd <path>] [--space <path>] [--harness <%s>] [--full]
+  herdr-pool select --task "..." [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
+  herdr-pool jev <status|test>
   herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
-  herdr-pool run --profile <harness/name> [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task "..."]
+  herdr-pool run (--profile <harness/name> | --role <name> | --auto) [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task "..."]
   herdr-pool sessions [--active]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
@@ -1408,6 +1514,10 @@ func main() {
 		cmdSpace(p, os.Args[2:])
 	case "available":
 		cmdAvailable(p, os.Args[2:])
+	case "select":
+		cmdSelect(p, os.Args[2:])
+	case "jev":
+		cmdJev(p, os.Args[2:])
 	case "pick":
 		cmdPick(p, os.Args[2:])
 	case "run":

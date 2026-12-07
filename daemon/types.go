@@ -52,6 +52,7 @@ type UsageGroup struct {
 type ModelInfo struct {
 	ID               string   `json:"id"`
 	Name             string   `json:"name,omitempty"`
+	Type             string   `json:"type,omitempty"`
 	Group            string   `json:"group,omitempty"`
 	Description      string   `json:"description,omitempty"`
 	IsFree           *bool    `json:"is_free,omitempty"`
@@ -62,6 +63,7 @@ type ModelInfo struct {
 	ContextWindow    int64    `json:"context_window,omitempty"`
 	MaxOutputTokens  int64    `json:"max_output_tokens,omitempty"`
 	ReasoningDefault string   `json:"reasoning_default,omitempty"`
+	ReasoningLevels  []string `json:"reasoning_levels,omitempty"`
 	IsDefault        bool     `json:"is_default,omitempty"`
 }
 

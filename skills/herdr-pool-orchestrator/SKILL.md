@@ -24,30 +24,25 @@ This skill combines the essential operational rules of Herdr's official `hc --sk
 
 ---
 
-## 1. Discover Allowed Profiles, Accounts, Free Models & Quotas First
+## 1. Select Profile & Model (JEV Smart Router vs Manual Sanitized Catalog)
 
-Before spawning any worker in a Space or git worktree, always inspect what the Space policy allows:
+Before spawning any worker in a Space or git worktree, ask `herdr-pool` to select or inspect what is allowed in this Space:
 
 ```sh
-herdr-pool available --cwd /path/to/space-or-worktree
+herdr-pool select --cwd /path/to/space-or-worktree --task "Concise description of the task to delegate"
 ```
 
-Key fields in the JSON output:
-- `policy`: resolved `account_strategy` (`smallest_first` or `largest_first`), `network_mode` (`host`, `isolated`, `offline`), `keep_free_model_accounts` (`true`/`false`), `effective_profile_proxies`, `allowed_profiles`, `allowed_accounts`.
-- `allowed_profiles`: profiles permitted in this Space (`id`, `harness`, `system_prompt`, `default_model`, `reasoning_effort`).
-- `models_by_harness`: **live usable models right now per harness** (`paid` and `free` lists, already filtered by Space policy and live quota pools — including AGY's separate Gemini vs 3P Claude pools and OpenCode Zen Free vs Go). Always pick exact model IDs from here instead of guessing!
-- `accounts_by_harness`: eligible accounts ranked in exact selection order, each with `available_models`, `free_models`, and `free_models_only`:
-  - Paid accounts with remaining quota always rank ahead of `free_models_only` accounts, preferring `active_leases: 0`.
-  - **`free_models_only: true` + `free_models: [...]`**: when `policy.keep_free_model_accounts` is `true` and an account's paid quota is exhausted (e.g. `opencode-1` with `monthly_pct: 0`), `herdr-pool` **keeps** the account eligible if it still exposes free models (e.g. `opencode/big-pickle`, `opencode/deepseek-v4.1-flash-free`).
-  - When `herdr-pool run` selects a `free_models_only` account and you omit `--model`, it automatically picks a free model; you can also explicitly pick any ID from `free_models` via `--model <id>`.
-- Optional cross-harness dry-run filter:
-  ```sh
-  herdr-pool available --cwd /path/to/space --role systems-dev --model claude-opus-5-5-high
-  herdr-pool pick --cwd /path/to/space --role reviewer --model gpt-6.2-sol
-  ```
-- `exhausted_by_harness`: accounts excluded due to low quota (with `reset_time`) or offline status.
-- `earliest_reset_time`: earliest quota reset timestamp across exhausted buckets.
-- `workspace`: canonical `space_key`, `main_repo`, and `worktrees_dir` (`~/.herdr/worktrees/<repo>`).
+- **When `jev_auto_select` is enabled for this Space (default ON)**:
+  - `herdr-pool select` queries **TypeSafe JEV** strictly using the task description and the Space's sanitized catalog (`models_by_harness` + `profiles_by_harness` only — zero configs, zero credentials/proxies).
+  - It returns `{ "mode": "jev", "profile": "<harness>/<name>", "harness": "<h>", "model": "<model-id>", "free": true|false, "effort": "<level>", ... }` (`effort` is included when the model supports selectable reasoning effort levels).
+  - Pass the selected `--profile`, `--model`, and optional `--effort` directly to `herdr-pool run`, **or** use one-step `herdr-pool run --auto --autonomous --cwd /path/to/worktree --task "..."` (which runs JEV selection automatically before launching).
+- **When `jev_auto_select` is disabled for this Space (`mode: "manual"`)** (or when inspecting directly via `herdr-pool available --cwd /path/to/space-or-worktree`):
+  - `herdr-pool available` returns **only** the strictly sanitized catalog for harnesses that currently have both allowed profiles and usable (enabled + quota-healthy or free) accounts:
+    - `jev_auto_select`: whether JEV auto-routing is enabled in this Space (`true`/`false`).
+    - `models_by_harness`: `{ "<harness>": [ { "id": "<model-id>", "free": true|false, "reasoning_levels": ["low", "medium", "high", ...] }, ... ] }` — exact usable model IDs, whether each model is paid or free, and optional supported reasoning effort levels (AGY encodes reasoning effort directly in the model ID; Codex and OpenCode expose `reasoning_levels` when supported).
+    - `profiles_by_harness`: `{ "<harness>": [ { "id": "<harness>/<name>", "name": "...", "system_prompt": "...", "skills": [...], "mcp_servers": [...] }, ... ] }` — each harness's allowed profiles with their system prompt, installed skill names, and MCP server names (no raw configs, no paths, no proxies/credentials).
+    - `earliest_reset_time`: only present when 0 harnesses have available models/accounts, so you can report `blocked` cleanly.
+  - Pick an exact `profile` (`<harness>/<name>`), `model` (`<id>`), and optional `--effort <level>` (from that model's `reasoning_levels`, if present) from the **same** harness in `profiles_by_harness` / `models_by_harness`.
 
 You can also check `hc templates` to see synced `pool-<harness>-<profile>` templates.
 
@@ -58,11 +53,6 @@ You can also check `hc templates` to see synced `pool-<harness>-<profile>` templ
 - `<h>/qa-tester`: Unit/integration/race/sanitizer/PTY/E2E testing and bug reproduction.
 - `<h>/reviewer`: Cross-model code review (e.g. `codex/reviewer` reviewing `agy` work, or vice versa).
 - `<h>/re-cpp`: Large C++ reverse engineering with REA MCP (enable per Space via `pool-side` ⚙ when needed).
-
-To inspect a profile's installed MCP servers and skills:
-```sh
-herdr-pool profile inspect <harness/name>
-```
 
 ---
 
@@ -76,20 +66,16 @@ herdr-pool profile inspect <harness/name>
 | `opencode` | `opencode` | OpenCode Go / Zen API key or BYOK `auth.json`, 5h/weekly/monthly (Go) + Zen Free models | `opencode.json` (`model`) | `--standalone --auto` + `OPENCODE_PERMISSION={"*":"allow"}` |
 | `kimi` | `kimi` | Kimi Code OAuth Device Flow (`device_code`) or `sk-kimi-...`, 5h/weekly + membership tier | `config.toml` (`default_model`) | `--auto` (file-backed OAuth forced inside `bwrap`) |
 
-- By default, `herdr-pool run` uses the profile's configured `default_model` (or auto-selects a free model if the chosen account is `free_models_only`).
-- **Model-driven cross-harness routing (`--role` + `--model`) — recommended**: pass `--role <name>` and `--model <id>` (from `models_by_harness` in `herdr-pool available`) and let `herdr-pool` automatically choose the best allowed harness + account according to Space quota strategy (including AGY's separate Gemini vs 3P Claude quota pools and free-model fallback):
+- **JEV one-step auto-selection (`--auto`) — recommended when `jev_auto_select: true`**:
   ```sh
-  herdr-pool run --role systems-dev --model gpt-6.2-sol --account auto --autonomous --cwd /path --task "..."
-  herdr-pool run --role reviewer --model claude-opus-5-5-high --account auto --autonomous --cwd /path --task "..."
-  herdr-pool run --role systems-dev --model glm-5.4 --account auto --autonomous --cwd /path --task "..."
-  herdr-pool run --role systems-dev --model opencode/big-pickle --account auto --autonomous --cwd /path --task "..."
+  herdr-pool run --auto --account auto --autonomous --cwd /path --task "..."
   ```
-- Or pin an explicit profile with `--profile <harness>/<name>` and optional `--model <model-id>`:
+- **Model-driven cross-harness routing (`--role` + `--model`)** or **explicit `--profile` + `--model` + optional `--effort`** (from `herdr-pool select` or `herdr-pool available`):
   ```sh
-  herdr-pool run --profile agy/systems-dev --account auto --autonomous --model gemini-4-neon-high ...
-  herdr-pool run --profile codex/reviewer --account auto --autonomous --model gpt-6.2-sol ...
-  herdr-pool run --profile zcode/systems-dev --account auto --autonomous --model glm-5.4 ...
-  herdr-pool run --profile opencode/systems-dev --account auto --autonomous --model opencode/big-pickle ...
+  herdr-pool run --profile agy/systems-dev --model gemini-4-neon-high --account auto --autonomous --cwd /path --task "..."
+  herdr-pool run --profile codex/reviewer --model gpt-6.2-sol --effort high --account auto --autonomous --cwd /path --task "..."
+  herdr-pool run --profile zcode/systems-dev --model glm-5.4 --account auto --autonomous --cwd /path --task "..."
+  herdr-pool run --profile opencode/systems-dev --model opencode/deepseek-v4.1-flash-free --effort high --account auto --autonomous --cwd /path --task "..."
   ```
 - Any extra harness-specific flags (e.g. `--effort high`) can be forwarded after `--`.
 
@@ -105,17 +91,17 @@ Use a dedicated git worktree per parallel editing worker (under `workspace.workt
 - Put the first task directly in the launch command (`--task "..."` or template argument) so it is not dropped during startup.
 - For template launches, inspect `first_message.sent` (`hc get <name>`): if `false`, run `hc read <name>` first (e.g. a trust dialog may need `hc keys <name> down enter`), never blindly resend.
 
-### Option A — Model-routed or explicit `herdr-pool run` (recommended for `--role`/`--model`, `--net`, `--exclude-account`, `--resume`)
+### Option A — JEV auto-selected or explicit `herdr-pool run` (recommended)
 ```sh
-# Route automatically to whichever allowed harness/account has the requested model & best quota:
+# One-step JEV auto-routing (when jev_auto_select is enabled for this Space):
 hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
-  herdr-pool run --role systems-dev --model gpt-6.2-sol --account auto --autonomous \
+  herdr-pool run --auto --account auto --autonomous \
   --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Do not touch unrelated files or spawn subagents. Print a concise summary when done."
 
-# Or pin a specific harness profile:
+# Or explicit profile + model (from `herdr-pool select` or manual `herdr-pool available`):
 hc run --bg --name worker-review --cwd /path/to/worktree-1 -- \
-  herdr-pool run --profile opencode/reviewer --account auto --autonomous \
+  herdr-pool run --profile codex/reviewer --model gpt-6.2-sol --account auto --autonomous \
   --cwd /path/to/worktree-1 \
   --task "Review git diff in src/api.go only. Read-only. Print concise findings when done."
 ```
@@ -195,7 +181,7 @@ hc run --bg --name worker-api-3 --cwd /path/to/worktree-1 -- \
 ```
 
 ### Tier 3 — Cross-Harness Failover (`AGY / Codex / ZCode / OpenCode / Kimi` + `handoff`)
-If `herdr-pool available --cwd /path/to/worktree-1` shows **0 eligible accounts** left for the original harness:
-1. Check `allowed_profiles` and `accounts_by_harness` for another harness allowed by this Space policy with remaining quota (or eligible `free_models_only` accounts).
-2. Generate `HANDOFF="$(herdr-pool handoff <run-id> --format markdown)"` and launch an allowed profile of that alternate harness in the **same worktree** with `--autonomous --task "$HANDOFF"`.
-3. If **no** allowed accounts remain across any allowed harness in this Space, stop cleanly and report `blocked` to the user along with `earliest_reset_time` from `herdr-pool available`.
+If `herdr-pool available --cwd /path/to/worktree-1 --exclude-account <exhausted-account-id>` shows no remaining models for the original harness:
+1. Generate `HANDOFF="$(herdr-pool handoff <run-id> --format markdown)"`.
+2. Re-run `herdr-pool select --cwd /path/to/worktree-1 --exclude-account <exhausted-account-id> --task "$HANDOFF"` (or inspect `models_by_harness` & `profiles_by_harness` if `mode == "manual"`) and launch the chosen alternate harness profile + model in the **same worktree** with `--autonomous --exclude-account <exhausted-account-id> --task "$HANDOFF"`.
+3. If `models_by_harness` is empty across all harnesses, stop cleanly and report `blocked` to the user along with `earliest_reset_time`.

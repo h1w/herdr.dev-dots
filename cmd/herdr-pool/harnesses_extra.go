@@ -904,6 +904,15 @@ func extractOpencodeKeysFromFile(path string) (goKey string, zenKey string) {
 	return goKey, zenKey
 }
 
+func formatOpencodeModelWithEffort(model, effort string) string {
+	m := strings.TrimSpace(model)
+	e := strings.TrimSpace(effort)
+	if m == "" || e == "" || strings.Contains(m, "#") {
+		return m
+	}
+	return m + "#" + e
+}
+
 func stageOpencodeConfig(profCfgPath, runCfgPath, modelOverride string, editProfile bool) (string, int64, error) {
 	hash, modNano, err := copyFileWithMode(profCfgPath, runCfgPath, 0o600)
 	if err != nil {
@@ -964,7 +973,8 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// and stage effective model override for TUI & headless runs without mutating the profile.
 	profCfg := filepath.Join(ctx.ProfileDir, "opencode.json")
 	runCfg := filepath.Join(cfgStateDir, "opencode.json")
-	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, ctx.Model, ctx.EditProfile); err == nil && ctx.EditProfile {
+	stagedModel := formatOpencodeModelWithEffort(ctx.Model, ctx.Effort)
+	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, stagedModel, ctx.EditProfile); err == nil && ctx.EditProfile {
 		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
 			SandboxPath: runCfg,
 			TargetPath:  profCfg,
@@ -1334,8 +1344,8 @@ func buildKimiLaunchArgs(opts LaunchOpts) []string {
 	if opts.Autonomous {
 		args = append(args, "--auto")
 	}
-	if strings.TrimSpace(opts.Model) != "" {
-		args = append(args, "--model", strings.TrimSpace(opts.Model))
+	if m := formatOpencodeModelWithEffort(opts.Model, opts.Effort); m != "" {
+		args = append(args, "--model", m)
 	}
 	if opts.Resume {
 		args = append(args, "--continue")
