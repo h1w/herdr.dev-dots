@@ -598,6 +598,7 @@ func cmdRun(p Paths, args []string) {
 	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
 		RealHome:     realHome,
 		ProfileDir:   profInfo.Path,
+		SystemPrompt: profInfo.SystemPrompt,
 		VaultPath:    chosenAcc.VaultPath,
 		SessionDir:   sessionDir,
 		EditProfile:  *editProfileFlag,
@@ -723,13 +724,14 @@ func cmdRun(p Paths, args []string) {
 	extraRO = append(extraRO, profInfo.ExtraROPaths...)
 
 	launchArgv := spec.BuildLaunchArgs(LaunchOpts{
-		BinPath:     layout.LaunchBin,
-		Resume:      *resumeFlag,
-		EditProfile: *editProfileFlag,
-		Autonomous:  *autonomousFlag,
-		Model:       *modelFlag,
-		Task:        *taskFlag,
-		ExtraArgs:   extraArgs,
+		BinPath:      layout.LaunchBin,
+		Resume:       *resumeFlag,
+		EditProfile:  *editProfileFlag,
+		Autonomous:   *autonomousFlag,
+		Model:        *modelFlag,
+		SystemPrompt: profInfo.SystemPrompt,
+		Task:         *taskFlag,
+		ExtraArgs:    extraArgs,
 	})
 
 	bwrapArgs := buildBwrapArgs(realHome, ws, netMode, layout, extraRO, envVars, launchArgv)

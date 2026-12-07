@@ -610,3 +610,210 @@ func TestMonthlyQuotaExclusionAndStrategies(t *testing.T) {
 		t.Fatalf("largest_first should pick higher monthly first: ranked=%+v exhausted=%+v", rankedL, exhaustedL)
 	}
 }
+
+func TestProfileEditRenameAndLegacyMigration(t *testing.T) {
+	tmp := t.TempDir()
+	p := Paths{
+		ConfigDir:    filepath.Join(tmp, "cfg"),
+		LockFile:     filepath.Join(tmp, "cfg", ".lock"),
+		DataDir:      filepath.Join(tmp, "data"),
+		HarnessesDir: filepath.Join(tmp, "cfg", "harnesses"),
+		VaultsDir:    filepath.Join(tmp, "data", "vaults"),
+		SessionsDir:  filepath.Join(tmp, "data", "sessions"),
+	}
+
+	// Create legacy profile.json containing only "description"
+	oldDir := p.ProfileDir("agy", "old-agent")
+	if err := initAgyProfileDir(oldDir); err != nil {
+		t.Fatal(err)
+	}
+	legacyJSON := `{"harness":"agy","name":"old-agent","description":"legacy agent prompt","enabled":true}` + "\n"
+	if err := os.WriteFile(filepath.Join(oldDir, "profile.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := loadProfileInfo(p, "agy", "old-agent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.SystemPrompt != "legacy agent prompt" {
+		t.Fatalf("expected legacy description migrated to system_prompt, got %q", loaded.SystemPrompt)
+	}
+
+	// Create another profile to test collision guard
+	otherDir := p.ProfileDir("agy", "existing")
+	if err := initAgyProfileDir(otherDir); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := defaultRegistry()
+	spKey := "/tmp/my-space"
+	reg.Spaces[spKey] = SpacePolicy{
+		UseDefaultProfiles: false,
+		AllowedProfiles:    []string{"agy/old-agent", "agy/existing"},
+		ProfileProxies: map[string]string{
+			"agy/old-agent": SandboxProxyDirect,
+		},
+		UseDefaultAccounts: true,
+	}
+
+	// Collision rename must fail
+	if _, _, err := updateProfile(p, &reg, "agy", "old-agent", ProfileUpdateOpts{NewName: "existing"}); err == nil {
+		t.Fatalf("expected error when renaming to existing profile")
+	}
+
+	// Rename & update system prompt
+	updated, regChanged, err := updateProfile(p, &reg, "agy", "old-agent", ProfileUpdateOpts{
+		NewName:         "new-agent",
+		SystemPromptSet: true,
+		SystemPrompt:    "You are a strict Go code reviewer.\nAlways check error handling.",
+	})
+	if err != nil {
+		t.Fatalf("updateProfile failed: %v", err)
+	}
+	if !regChanged {
+		t.Fatalf("expected regChanged=true on space policy migration")
+	}
+	if updated.ID != "agy/new-agent" || updated.Name != "new-agent" || !strings.Contains(updated.SystemPrompt, "strict Go code reviewer") {
+		t.Fatalf("unexpected updated profile: %+v", updated)
+	}
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("expected old profile dir removed after rename")
+	}
+	newMetaRaw, err := os.ReadFile(filepath.Join(p.ProfileDir("agy", "new-agent"), "profile.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(newMetaRaw), `"description"`) {
+		t.Fatalf("expected legacy description field to be removed from profile.json, got: %s", string(newMetaRaw))
+	}
+	if !strings.Contains(string(newMetaRaw), `"system_prompt"`) {
+		t.Fatalf("expected system_prompt in profile.json, got: %s", string(newMetaRaw))
+	}
+
+	sp := reg.Spaces[spKey]
+	if len(sp.AllowedProfiles) != 2 || sp.AllowedProfiles[0] != "agy/new-agent" || sp.AllowedProfiles[1] != "agy/existing" {
+		t.Fatalf("expected AllowedProfiles migrated, got: %+v", sp.AllowedProfiles)
+	}
+	if sp.ProfileProxies["agy/new-agent"] != SandboxProxyDirect || sp.ProfileProxies["agy/old-agent"] != "" {
+		t.Fatalf("expected ProfileProxies migrated, got: %+v", sp.ProfileProxies)
+	}
+}
+
+func TestSystemPromptInjectionAllHarnesses(t *testing.T) {
+	tmp := t.TempDir()
+	realHome := filepath.Join(tmp, "home")
+	p := Paths{
+		ConfigDir:    filepath.Join(tmp, "cfg"),
+		LockFile:     filepath.Join(tmp, "cfg", ".lock"),
+		DataDir:      filepath.Join(tmp, "data"),
+		HarnessesDir: filepath.Join(tmp, "cfg", "harnesses"),
+		VaultsDir:    filepath.Join(tmp, "data", "vaults"),
+		SessionsDir:  filepath.Join(tmp, "data", "sessions"),
+	}
+	prompt := "You are a specialized \"backend\" agent.\nFollow strict TDD."
+
+	// 1. AGY: mounted RO at $HOME/.gemini/GEMINI.md without polluting profile/config
+	agyProf := p.ProfileDir("agy", "be")
+	if err := initAgyProfileDir(agyProf); err != nil {
+		t.Fatal(err)
+	}
+	agyLayout, err := buildAgySandboxLayout(SandboxBuildCtx{
+		RealHome:     realHome,
+		ProfileDir:   agyProf,
+		SystemPrompt: prompt,
+		VaultPath:    filepath.Join(tmp, "vault-agy"),
+		SessionDir:   filepath.Join(p.SessionsDir, "run-agy-sp"),
+		EditProfile:  false,
+		BinPath:      "/bin/true",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAgyDst := filepath.Join(realHome, ".gemini", "GEMINI.md")
+	foundAgyMount := false
+	for _, m := range agyLayout.Mounts {
+		if m.Dst == wantAgyDst && m.ReadOnly {
+			raw, rerr := os.ReadFile(m.Src)
+			if rerr != nil || strings.TrimSpace(string(raw)) != prompt {
+				t.Fatalf("unexpected agy staged prompt content: err=%v raw=%q", rerr, string(raw))
+			}
+			foundAgyMount = true
+		}
+	}
+	if !foundAgyMount {
+		t.Fatalf("expected RO mount at %s for AGY system prompt", wantAgyDst)
+	}
+
+	// 2. Codex: passed via -c developer_instructions=<toml-basic-string>
+	codexArgs := buildCodexLaunchArgs(LaunchOpts{
+		BinPath:      "/usr/bin/codex",
+		Resume:       true,
+		SystemPrompt: prompt,
+		Task:         "continue",
+	})
+	joinedCodex := strings.Join(codexArgs, "\x00")
+	wantCodexArg := `developer_instructions="You are a specialized \"backend\" agent.\nFollow strict TDD."`
+	if !strings.Contains(joinedCodex, wantCodexArg) {
+		t.Fatalf("expected codex args to contain %q, got: %#v", wantCodexArg, codexArgs)
+	}
+
+	// 3. ZCode, OpenCode, Kimi: staged into AGENTS.md and stripped on --edit-profile sync-back
+	for _, tc := range []struct {
+		name      string
+		initFn    func(string) error
+		buildFn   func(SandboxBuildCtx) (*SandboxLayout, error)
+		agentsRel string
+	}{
+		{"zcode", initZcodeProfileDir, buildZcodeSandboxLayout, filepath.Join("state", "zcode", "AGENTS.md")},
+		{"opencode", initOpencodeProfileDir, buildOpencodeSandboxLayout, filepath.Join("state", "opencode-cfg", "AGENTS.md")},
+		{"kimi", initKimiProfileDir, buildKimiSandboxLayout, filepath.Join("state", "kimi-code", "AGENTS.md")},
+	} {
+		profDir := p.ProfileDir(tc.name, "sp-test")
+		if err := tc.initFn(profDir); err != nil {
+			t.Fatalf("%s init: %v", tc.name, err)
+		}
+		// Pre-existing custom AGENTS.md inside profile
+		profAgents := filepath.Join(profDir, "AGENTS.md")
+		if err := os.WriteFile(profAgents, []byte("Custom profile rule\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sessDir := filepath.Join(p.SessionsDir, "run-"+tc.name+"-sp")
+		layout, err := tc.buildFn(SandboxBuildCtx{
+			RealHome:     realHome,
+			ProfileDir:   profDir,
+			SystemPrompt: prompt,
+			VaultPath:    filepath.Join(tmp, "vault-"+tc.name),
+			SessionDir:   sessDir,
+			EditProfile:  true,
+			BinPath:      "/bin/true",
+		})
+		if err != nil {
+			t.Fatalf("%s build: %v", tc.name, err)
+		}
+		stagedAgents := filepath.Join(sessDir, tc.agentsRel)
+		raw, err := os.ReadFile(stagedAgents)
+		if err != nil {
+			t.Fatalf("%s read staged AGENTS.md: %v", tc.name, err)
+		}
+		if !strings.Contains(string(raw), prompt) || !strings.Contains(string(raw), "Custom profile rule") {
+			t.Fatalf("%s staged AGENTS.md missing prompt or custom rule: %s", tc.name, string(raw))
+		}
+		// Simulate user editing AGENTS.md during --edit-profile; injected prompt must NOT leak back
+		edited := string(raw) + "\nAdded during edit\n"
+		if err := os.WriteFile(stagedAgents, []byte(edited), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		syncSandboxFiles(p, layout.SyncFiles)
+		synced, err := os.ReadFile(profAgents)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(synced), injectedPromptStartMarker) || strings.Contains(string(synced), "Follow strict TDD.") {
+			t.Fatalf("%s: injected system prompt leaked back into profile AGENTS.md: %s", tc.name, string(synced))
+		}
+		if !strings.Contains(string(synced), "Custom profile rule") || !strings.Contains(string(synced), "Added during edit") {
+			t.Fatalf("%s: user edits lost during sync-back: %s", tc.name, string(synced))
+		}
+	}
+}

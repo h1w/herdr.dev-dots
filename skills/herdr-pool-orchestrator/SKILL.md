@@ -32,7 +32,7 @@ Key fields in the JSON output:
 - `allowed_profiles`: profiles permitted in this Space. Each entry includes:
   - `id` (e.g. `agy/task-agent`, `codex/reviewer`, `zcode/glm`, `opencode/dev`, `kimi/coder`)
   - `harness` (`agy`, `codex`, `zcode`, `opencode`, `kimi`)
-  - `description` — use this to match the right profile (skills, MCP, role) to the subtask
+  - `system_prompt` — the profile's system prompt (automatically injected inside the harness on launch; also use it to match the right profile to the subtask)
   - `default_model` & `reasoning_effort` — the model configured inside the profile (if set)
 - `accounts_by_harness`: eligible accounts already ranked in exact selection order (preferring free accounts with `active_leases: 0` and live quota from Podman `usage-streamer` containers).
 - `earliest_reset_time`: earliest quota reset timestamp if a harness is exhausted.

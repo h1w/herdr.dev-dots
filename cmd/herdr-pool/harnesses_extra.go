@@ -381,25 +381,13 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		})
 	}
 
-	// Optional AGENTS.md
+	// Optional AGENTS.md + profile system prompt injection
 	profAgents := filepath.Join(ctx.ProfileDir, "AGENTS.md")
 	runAgents := filepath.Join(stateDir, "AGENTS.md")
-	if _, err := os.Stat(profAgents); err == nil {
-		if hash, modNano, cerr := copyFileWithMode(profAgents, runAgents, 0o600); cerr == nil && ctx.EditProfile {
-			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-				SandboxPath: runAgents,
-				TargetPath:  profAgents,
-				Mode:        0o600,
-				OrigHash:    hash,
-				OrigModNano: modNano,
-			})
-		}
-	} else if ctx.EditProfile {
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runAgents,
-			TargetPath:  profAgents,
-			Mode:        0o600,
-		})
+	if sf, err := stageAgentsPromptFile(profAgents, runAgents, ctx.SystemPrompt, ctx.EditProfile); err != nil {
+		return nil, fmt.Errorf("stage zcode system prompt: %w", err)
+	} else if sf != nil {
+		layout.SyncFiles = append(layout.SyncFiles, *sf)
 	}
 
 	layout.Mounts = append(layout.Mounts,
@@ -609,25 +597,13 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		})
 	}
 
-	// Optional AGENTS.md
+	// Optional AGENTS.md + profile system prompt injection
 	profAgents := filepath.Join(ctx.ProfileDir, "AGENTS.md")
 	runAgents := filepath.Join(cfgStateDir, "AGENTS.md")
-	if _, err := os.Stat(profAgents); err == nil {
-		if hash, modNano, cerr := copyFileWithMode(profAgents, runAgents, 0o600); cerr == nil && ctx.EditProfile {
-			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-				SandboxPath: runAgents,
-				TargetPath:  profAgents,
-				Mode:        0o600,
-				OrigHash:    hash,
-				OrigModNano: modNano,
-			})
-		}
-	} else if ctx.EditProfile {
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runAgents,
-			TargetPath:  profAgents,
-			Mode:        0o600,
-		})
+	if sf, err := stageAgentsPromptFile(profAgents, runAgents, ctx.SystemPrompt, ctx.EditProfile); err != nil {
+		return nil, fmt.Errorf("stage opencode system prompt: %w", err)
+	} else if sf != nil {
+		layout.SyncFiles = append(layout.SyncFiles, *sf)
 	}
 
 	// Stage single account auth.json into writable dataStateDir + vault sync-back
@@ -927,25 +903,13 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		})
 	}
 
-	// Optional AGENTS.md
+	// Optional AGENTS.md + profile system prompt injection
 	profAgents := filepath.Join(ctx.ProfileDir, "AGENTS.md")
 	runAgents := filepath.Join(stateDir, "AGENTS.md")
-	if _, err := os.Stat(profAgents); err == nil {
-		if hash, modNano, cerr := copyFileWithMode(profAgents, runAgents, 0o600); cerr == nil && ctx.EditProfile {
-			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-				SandboxPath: runAgents,
-				TargetPath:  profAgents,
-				Mode:        0o600,
-				OrigHash:    hash,
-				OrigModNano: modNano,
-			})
-		}
-	} else if ctx.EditProfile {
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runAgents,
-			TargetPath:  profAgents,
-			Mode:        0o600,
-		})
+	if sf, err := stageAgentsPromptFile(profAgents, runAgents, ctx.SystemPrompt, ctx.EditProfile); err != nil {
+		return nil, fmt.Errorf("stage kimi system prompt: %w", err)
+	} else if sf != nil {
+		layout.SyncFiles = append(layout.SyncFiles, *sf)
 	}
 
 	layout.Mounts = append(layout.Mounts,

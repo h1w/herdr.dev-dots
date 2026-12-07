@@ -66,6 +66,10 @@ function sandboxProxyLabel(v, proxies) {
   return v;
 }
 
+function promptPreview(text) {
+  return String(text || "").replace(/\s+/g, " ").trim();
+}
+
 function poolBin() {
   return `${home()}/.local/bin/herdr-pool`;
 }
@@ -531,10 +535,11 @@ export default class UsageBar extends View {
       });
 
       this.addingProfileHarness = null;
+      this.editingProfile = null;
       this.profileNameValue = "";
-      this.profileDescValue = "";
+      this.profilePromptValue = "";
       this.profileNameFocused = false;
-      this.profileDescFocused = false;
+      this.profilePromptFocused = false;
       this.profileError = "";
       this.profileAccountChoice = {};
       this.profileAccPickerId = null;
@@ -546,7 +551,7 @@ export default class UsageBar extends View {
         this.profileNameValue = this.profileNameInput.value();
         cx.notify();
       });
-      this.profileNameInput.on("submit", (_e, cx) => this.submitAddProfile(cx));
+      this.profileNameInput.on("submit", (_e, cx) => this.submitProfileForm(cx));
       this.profileNameInput.on("focus", (_e, cx) => {
         this.profileNameFocused = true;
         cx.notify();
@@ -555,20 +560,20 @@ export default class UsageBar extends View {
         this.profileNameFocused = false;
         cx.notify();
       });
-      this.profileDescInput = InputState.new({
-        placeholder: "Short description for orchestrator (optional)",
+      this.profilePromptInput = TextareaState.new({
+        placeholder: "System prompt applied inside the harness (optional)…",
+        rows: 4,
       });
-      this.profileDescInput.on("change", (_e, cx) => {
-        this.profileDescValue = this.profileDescInput.value();
+      this.profilePromptInput.on("change", (_e, cx) => {
+        this.profilePromptValue = this.profilePromptInput.value();
         cx.notify();
       });
-      this.profileDescInput.on("submit", (_e, cx) => this.submitAddProfile(cx));
-      this.profileDescInput.on("focus", (_e, cx) => {
-        this.profileDescFocused = true;
+      this.profilePromptInput.on("focus", (_e, cx) => {
+        this.profilePromptFocused = true;
         cx.notify();
       });
-      this.profileDescInput.on("blur", (_e, cx) => {
-        this.profileDescFocused = false;
+      this.profilePromptInput.on("blur", (_e, cx) => {
+        this.profilePromptFocused = false;
         cx.notify();
       });
 
@@ -581,7 +586,8 @@ export default class UsageBar extends View {
             this.proxyPickerAccountId ||
             this.profileAccPickerId ||
             this.profileProxyPickerId ||
-            this.addingProfileHarness
+            this.addingProfileHarness ||
+            this.editingProfile
           ) {
             return;
           }
@@ -711,9 +717,9 @@ export default class UsageBar extends View {
         this.profileNameInput.release();
       } catch (_e) {}
     }
-    if (this.profileDescInput) {
+    if (this.profilePromptInput) {
       try {
-        this.profileDescInput.release();
+        this.profilePromptInput.release();
       } catch (_e) {}
     }
     if (
@@ -1002,27 +1008,54 @@ export default class UsageBar extends View {
 
   startAddProfile(cx, harness) {
     this.addingProfileHarness = harness;
+    this.editingProfile = null;
     this.profileNameValue = "";
-    this.profileDescValue = "";
+    this.profilePromptValue = "";
     this.profileError = "";
     this.confirmDeleteProfileId = null;
     this.profileAccPickerId = null;
+    this.profileProxyPickerId = null;
     this.profileNameInput?.set_value("");
-    this.profileDescInput?.set_value("");
+    this.profilePromptInput?.set_value("");
     cx.notify();
     cx.timer.after(30, () => this.profileNameInput?.focus());
   }
 
-  cancelAddProfile(cx) {
+  startEditProfile(cx, profile) {
+    if (!profile) return;
+    this.editingProfile = profile;
     this.addingProfileHarness = null;
+    this.profileNameValue = profile.name || "";
+    this.profilePromptValue = profile.system_prompt || "";
+    this.profileError = "";
+    this.confirmDeleteProfileId = null;
+    this.profileAccPickerId = null;
+    this.profileProxyPickerId = null;
+    this.profileNameInput?.set_value(this.profileNameValue);
+    this.profilePromptInput?.set_value(this.profilePromptValue);
+    cx.notify();
+    cx.timer.after(30, () => this.profilePromptInput?.focus());
+  }
+
+  cancelProfileForm(cx) {
+    this.addingProfileHarness = null;
+    this.editingProfile = null;
     this.profileError = "";
     cx.notify();
+  }
+
+  submitProfileForm(cx) {
+    if (this.editingProfile) {
+      this.submitEditProfile(cx);
+    } else if (this.addingProfileHarness) {
+      this.submitAddProfile(cx);
+    }
   }
 
   submitAddProfile(cx) {
     if (this.busy || !this.addingProfileHarness) return;
     const name = (this.profileNameInput?.value() ?? this.profileNameValue ?? "").trim();
-    const desc = (this.profileDescInput?.value() ?? this.profileDescValue ?? "").trim();
+    const systemPrompt = (this.profilePromptInput?.value() ?? this.profilePromptValue ?? "").trim();
     if (!name) {
       this.profileError = "Enter a profile name (lowercase letters, digits, - or _).";
       this.profileNameInput?.focus();
@@ -1039,17 +1072,60 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const args = ["profile", "add", harness, name];
-        if (desc) args.push(`--description=${desc}`);
+        if (systemPrompt) args.push(`--system-prompt=${systemPrompt}`);
         const res = await runPool(args);
         if (Array.isArray(res.profiles)) this.profiles = res.profiles;
         if (res.defaults) this.defaults = res.defaults;
         this.addingProfileHarness = null;
         this.profileNameValue = "";
-        this.profileDescValue = "";
+        this.profilePromptValue = "";
         run("usage-bar.sync");
         notify({
           title: `Profile ${harness}/${name} created`,
-          body: "Click Open in tab to configure skills & MCP interactively.",
+          body: "Click Open tab to configure skills & MCP interactively.",
+          level: "info",
+        });
+      } catch (err) {
+        this.profileError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  submitEditProfile(cx) {
+    if (this.busy || !this.editingProfile) return;
+    const target = this.editingProfile;
+    const name = (this.profileNameInput?.value() ?? this.profileNameValue ?? "").trim();
+    const systemPrompt = (this.profilePromptInput?.value() ?? this.profilePromptValue ?? "").trim();
+    if (!name) {
+      this.profileError = "Enter a profile name (lowercase letters, digits, - or _).";
+      this.profileNameInput?.focus();
+      cx.notify();
+      return;
+    }
+
+    this.busy = true;
+    this.busyLabel = `Saving ${target.id}…`;
+    this.profileError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const args = ["profile", "set", target.id, `--name=${name}`, `--system-prompt=${systemPrompt}`];
+        const res = await runPool(args);
+        if (Array.isArray(res.profiles)) this.profiles = res.profiles;
+        if (res.defaults) this.defaults = res.defaults;
+        if (res.spaces) publishSpaceOverrides(res.spaces);
+        this.editingProfile = null;
+        this.profileNameValue = "";
+        this.profilePromptValue = "";
+        run("usage-bar.sync");
+        notify({
+          title: `Profile ${res.profile?.id || `${target.harness}/${name}`} saved`,
+          body: systemPrompt ? "System prompt will be applied inside the harness on launch." : "Profile updated.",
           level: "info",
         });
       } catch (err) {
@@ -1101,6 +1177,9 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const st = await runPool(["profile", "remove", profile.id]);
+        if (this.editingProfile?.id === profile.id) {
+          this.editingProfile = null;
+        }
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
         if (st.spaces) publishSpaceOverrides(st.spaces);
         run("usage-bar.sync");
@@ -2860,12 +2939,14 @@ export default class UsageBar extends View {
 
     const renderProfileRow = (pr) => {
       const isConfirming = this.confirmDeleteProfileId === pr.id;
+      const isEditing = this.editingProfile?.id === pr.id;
       const matchingAccs = this.accounts.filter((a) => a.harness === pr.harness);
       const isAccOpen = this.profileAccPickerId === pr.id;
       const isProxyOpen = this.profileProxyPickerId === pr.id;
       const prProxy = pr.sandbox_proxy || "same_as_account";
       const prProxyEntry = (this.proxies ?? []).find((x) => x.id === prProxy);
       const prProxyDot = prProxyEntry ? proxyIndicator(prProxyEntry, this.checkingProxyIds.has(prProxyEntry.id)).color : null;
+      const preview = promptPreview(pr.system_prompt);
 
       const profileProxyPopover = Popover.new(`prof-proxy-pop-${pr.id}`)
         .open(isProxyOpen)
@@ -3085,7 +3166,7 @@ export default class UsageBar extends View {
         .rounded(7)
         .bg(t.surface)
         .border_1()
-        .border_color(t.border)
+        .border_color(isEditing ? t.accent : t.border)
         .child(
           this.renderCheckbox(
             t,
@@ -3126,9 +3207,10 @@ export default class UsageBar extends View {
             .child(
               div()
                 .text_size(10.5)
-                .text_color(t.muted)
+                .text_color(preview ? t.muted : t.dim)
                 .truncate()
-                .child(pr.description || pr.path)
+                .when(Boolean(pr.system_prompt), (el) => el.tooltip(pr.system_prompt))
+                .child(preview || pr.path)
             )
         )
         .child(
@@ -3138,6 +3220,25 @@ export default class UsageBar extends View {
             .flex_none()
             .child(profileProxyPopover)
             .child(openSplitBtn)
+            .child(
+              h_flex()
+                .id(`prof-edit-${pr.id}`)
+                .h(24)
+                .px(7)
+                .items_center()
+                .flex_none()
+                .rounded(5)
+                .border_1()
+                .border_color(isEditing ? t.accent : t.border)
+                .bg(isEditing ? t.selected : t.raised)
+                .text_color(isEditing ? t.foreground : t.muted)
+                .text_size(10.5)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip(`Edit name & system prompt for ${pr.name}`)
+                .on_click((_e, cx) => (isEditing ? this.cancelProfileForm(cx) : this.startEditProfile(cx, pr)))
+                .child("Edit")
+            )
             .child(
               h_flex()
                 .id(`prof-dir-${pr.id}`)
@@ -3181,7 +3282,9 @@ export default class UsageBar extends View {
         );
     };
 
-    const addForm = this.addingProfileHarness
+    const isEditForm = Boolean(this.editingProfile);
+    const formHarness = this.editingProfile?.harness || this.addingProfileHarness;
+    const profileForm = formHarness
       ? v_flex()
           .w_full()
           .overflow_hidden()
@@ -3196,7 +3299,11 @@ export default class UsageBar extends View {
               .text_size(11.5)
               .font_semibold()
               .text_color(t.foreground)
-              .child(`New ${harnessBadgeLabel(this.addingProfileHarness)} Profile`)
+              .child(
+                isEditForm
+                  ? `Edit ${harnessBadgeLabel(formHarness)} Profile · ${this.editingProfile.name}`
+                  : `New ${harnessBadgeLabel(formHarness)} Profile`
+              )
           )
           .child(
             h_flex()
@@ -3216,21 +3323,39 @@ export default class UsageBar extends View {
                   .text_color(t.foreground)
                   .text_size(11.5)
               )
-              .child(actionBtn("prof-create-ok", "Create", true, this.busy, (_e, cx) => this.submitAddProfile(cx)))
-              .child(actionBtn("prof-create-cancel", "Cancel", false, false, (_e, cx) => this.cancelAddProfile(cx)))
+              .child(
+                actionBtn(
+                  "prof-form-ok",
+                  isEditForm ? "Save" : "Create",
+                  true,
+                  this.busy,
+                  (_e, cx) => this.submitProfileForm(cx)
+                )
+              )
+              .child(actionBtn("prof-form-cancel", "Cancel", false, false, (_e, cx) => this.cancelProfileForm(cx)))
           )
           .child(
-            Input.new(this.profileDescInput)
+            v_flex()
               .w_full()
-              .min_w(0)
-              .h(28)
-              .px(9)
-              .rounded(6)
-              .border_1()
-              .border_color(this.profileDescFocused ? t.accent : t.input)
-              .bg(t.background)
-              .text_color(t.foreground)
-              .text_size(11.5)
+              .gap(4)
+              .child(
+                div()
+                  .text_size(10.5)
+                  .text_color(t.muted)
+                  .child("System prompt (applied inside the harness)")
+              )
+              .child(
+                Textarea.new(this.profilePromptInput)
+                  .w_full()
+                  .h(96)
+                  .p(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.profilePromptFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_color(t.foreground)
+                  .text_size(11.5)
+              )
           )
       : null;
 
@@ -3265,7 +3390,7 @@ export default class UsageBar extends View {
             el.child(div().text_size(11).text_color(t.accent).child(this.busyLabel || "Working…"))
           )
       )
-      .when(Boolean(addForm), (el) => el.child(addForm))
+      .when(Boolean(profileForm), (el) => el.child(profileForm))
       .when(Boolean(this.profileError), (el) =>
         el.child(
           div()
@@ -3701,7 +3826,7 @@ export default class UsageBar extends View {
                                 `sp-chk-prof-${pr.id}`,
                                 allowedProfSet.has(pr.id),
                                 `${harnessBadgeLabel(pr.harness)} / ${pr.name}`,
-                                pr.description || pr.path,
+                                promptPreview(pr.system_prompt) || pr.path,
                                 this.spBusy,
                                 (_e, cx) => toggleProfileAllowed(cx, pr.id)
                               )
@@ -3713,7 +3838,7 @@ export default class UsageBar extends View {
                                 .text_size(10.5)
                                 .text_color(t.dim)
                                 .truncate()
-                                .child(pr.description || "")
+                                .child(promptPreview(pr.system_prompt))
                             )
                             .child(renderSpaceProfileProxy(pr))
                         )

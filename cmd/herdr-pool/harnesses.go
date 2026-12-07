@@ -44,6 +44,7 @@ type SandboxLayout struct {
 type SandboxBuildCtx struct {
 	RealHome     string
 	ProfileDir   string
+	SystemPrompt string
 	VaultPath    string
 	SessionDir   string
 	EditProfile  bool
@@ -53,13 +54,14 @@ type SandboxBuildCtx struct {
 }
 
 type LaunchOpts struct {
-	BinPath     string
-	Resume      bool
-	EditProfile bool
-	Autonomous  bool
-	Model       string
-	Task        string
-	ExtraArgs   []string
+	BinPath      string
+	Resume       bool
+	EditProfile  bool
+	Autonomous   bool
+	Model        string
+	SystemPrompt string
+	Task         string
+	ExtraArgs    []string
 }
 
 type HarnessSpec struct {
@@ -525,6 +527,108 @@ func fileSHA256AndMod(path string) (string, int64, bool) {
 	return hex.EncodeToString(sum[:]), info.ModTime().UnixNano(), true
 }
 
+const (
+	injectedPromptStartMarker = "<!-- herdr-pool:profile-system-prompt:start -->"
+	injectedPromptEndMarker   = "<!-- herdr-pool:profile-system-prompt:end -->"
+)
+
+func buildInjectedPromptBlock(prompt string) string {
+	p := strings.TrimSpace(prompt)
+	if p == "" {
+		return ""
+	}
+	return injectedPromptStartMarker + "\n" + p + "\n" + injectedPromptEndMarker
+}
+
+func stripInjectedProfilePrompt(raw []byte) ([]byte, error) {
+	s := string(raw)
+	for {
+		start := strings.Index(s, injectedPromptStartMarker)
+		if start < 0 {
+			break
+		}
+		end := strings.Index(s[start:], injectedPromptEndMarker)
+		if end < 0 {
+			s = s[:start]
+			break
+		}
+		endIdx := start + end + len(injectedPromptEndMarker)
+		s = strings.TrimSpace(s[:start]) + "\n\n" + strings.TrimSpace(s[endIdx:])
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return []byte{}, nil
+	}
+	return []byte(s + "\n"), nil
+}
+
+func stageAgentsPromptFile(profAgents, runAgents, systemPrompt string, editProfile bool) (*SyncFileSpec, error) {
+	prompt := strings.TrimSpace(systemPrompt)
+	origRaw, origErr := os.ReadFile(profAgents)
+	hasProf := origErr == nil
+
+	if prompt == "" {
+		if hasProf {
+			if hash, modNano, cerr := copyFileWithMode(profAgents, runAgents, 0o600); cerr == nil && editProfile {
+				return &SyncFileSpec{
+					SandboxPath: runAgents,
+					TargetPath:  profAgents,
+					Mode:        0o600,
+					OrigHash:    hash,
+					OrigModNano: modNano,
+				}, nil
+			}
+		} else if editProfile {
+			return &SyncFileSpec{
+				SandboxPath: runAgents,
+				TargetPath:  profAgents,
+				Mode:        0o600,
+			}, nil
+		}
+		return nil, nil
+	}
+
+	var existingBody string
+	if hasProf {
+		if cleaned, err := stripInjectedProfilePrompt(origRaw); err == nil {
+			existingBody = strings.TrimSpace(string(cleaned))
+		}
+	}
+	block := buildInjectedPromptBlock(prompt)
+	var content string
+	if existingBody != "" {
+		content = block + "\n\n" + existingBody + "\n"
+	} else {
+		content = block + "\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(runAgents), 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(runAgents, []byte(content), 0o600); err != nil {
+		return nil, err
+	}
+	if editProfile {
+		hash, modNano, _ := fileSHA256AndMod(runAgents)
+		return &SyncFileSpec{
+			SandboxPath:         runAgents,
+			TargetPath:          profAgents,
+			Mode:                0o600,
+			OrigHash:            hash,
+			OrigModNano:         modNano,
+			TransformBeforeSync: stripInjectedProfilePrompt,
+		}, nil
+	}
+	return nil, nil
+}
+
+func encodeTOMLBasicString(s string) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s)
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
 func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initAgyProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
@@ -602,6 +706,19 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		Dst:      filepath.Join(ctx.RealHome, ".gemini", "config"),
 		ReadOnly: !ctx.EditProfile,
 	})
+
+	// Inject profile system prompt as standalone always-on global rule ($HOME/.gemini/GEMINI.md)
+	if prompt := strings.TrimSpace(ctx.SystemPrompt); prompt != "" {
+		promptPath := filepath.Join(ctx.SessionDir, "state", "agy-profile-prompt.md")
+		if err := os.WriteFile(promptPath, []byte(prompt+"\n"), 0o600); err != nil {
+			return nil, fmt.Errorf("stage agy system prompt: %w", err)
+		}
+		layout.Mounts = append(layout.Mounts, SandboxMount{
+			Src:      promptPath,
+			Dst:      filepath.Join(ctx.RealHome, ".gemini", "GEMINI.md"),
+			ReadOnly: true,
+		})
+	}
 
 	// Ensure host agy binary is mounted RO at its path
 	if ctx.BinPath != "" {
@@ -744,6 +861,9 @@ func buildCodexLaunchArgs(opts LaunchOpts) []string {
 		opts.BinPath,
 		"--no-daemon",
 		"-c", `cli_auth_credentials_store="file"`,
+	}
+	if prompt := strings.TrimSpace(opts.SystemPrompt); prompt != "" {
+		args = append(args, "-c", "developer_instructions="+encodeTOMLBasicString(prompt))
 	}
 	if opts.Autonomous && !opts.EditProfile {
 		args = append(args, "--dangerously-bypass-approvals-and-sandbox")

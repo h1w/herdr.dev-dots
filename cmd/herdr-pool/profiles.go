@@ -19,7 +19,7 @@ var reProfileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 type ProfileMeta struct {
 	Harness      string   `json:"harness"`
 	Name         string   `json:"name"`
-	Description  string   `json:"description,omitempty"`
+	SystemPrompt string   `json:"system_prompt,omitempty"`
 	Enabled      bool     `json:"enabled"`
 	SandboxProxy string   `json:"sandbox_proxy,omitempty"` // "same_as_account" (default) | "direct" | "<proxy-id>"
 	ExtraROPaths []string `json:"extra_ro_paths,omitempty"`
@@ -30,7 +30,7 @@ type ProfileInfo struct {
 	ID              string   `json:"id"`
 	Harness         string   `json:"harness"`
 	Name            string   `json:"name"`
-	Description     string   `json:"description,omitempty"`
+	SystemPrompt    string   `json:"system_prompt,omitempty"`
 	DefaultModel    string   `json:"default_model,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 	Enabled         bool     `json:"enabled"`
@@ -38,6 +38,17 @@ type ProfileInfo struct {
 	ExtraROPaths    []string `json:"extra_ro_paths,omitempty"`
 	Path            string   `json:"path"`
 	CreatedAt       string   `json:"created_at,omitempty"`
+}
+
+type ProfileUpdateOpts struct {
+	NewName         string
+	SystemPromptSet bool
+	SystemPrompt    string
+	EnabledSet      bool
+	Enabled         bool
+	SandboxProxy    string
+	ExtraROSet      bool
+	ExtraROPaths    []string
 }
 
 func validateProfileName(name string) (string, error) {
@@ -82,9 +93,15 @@ func loadProfileInfo(p Paths, harness, name string) (ProfileInfo, error) {
 	}
 	metaFile := filepath.Join(dir, "profile.json")
 	if raw, rerr := os.ReadFile(metaFile); rerr == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		var disk ProfileMeta
+		var disk struct {
+			ProfileMeta
+			LegacyDescription string `json:"description,omitempty"`
+		}
 		if jerr := json.Unmarshal(raw, &disk); jerr == nil {
-			meta = disk
+			meta = disk.ProfileMeta
+			if strings.TrimSpace(meta.SystemPrompt) == "" && strings.TrimSpace(disk.LegacyDescription) != "" {
+				meta.SystemPrompt = strings.TrimSpace(disk.LegacyDescription)
+			}
 			meta.Harness = harness
 			meta.Name = name
 		}
@@ -103,7 +120,7 @@ func loadProfileInfo(p Paths, harness, name string) (ProfileInfo, error) {
 		ID:              harness + "/" + name,
 		Harness:         harness,
 		Name:            name,
-		Description:     strings.TrimSpace(meta.Description),
+		SystemPrompt:    strings.TrimSpace(meta.SystemPrompt),
 		DefaultModel:    defModel,
 		ReasoningEffort: defEffort,
 		Enabled:         meta.Enabled,
@@ -250,7 +267,7 @@ func cmdProfileAdd(p Paths, args []string) {
 	}
 
 	fs := flag.NewFlagSet("profile add", flag.ExitOnError)
-	descFlag := fs.String("description", "", "profile description for orchestrator")
+	promptFlag := fs.String("system-prompt", "", "system prompt applied inside the harness")
 	enabledFlag := fs.Bool("enabled", true, "globally enabled for orchestration")
 	proxyFlag := fs.String("sandbox-proxy", SandboxProxySameAsAccount, "sandbox internet proxy: same_as_account, direct, or <proxy-id>")
 	extraROFlag := fs.String("extra-ro", "", "comma-separated extra read-only host paths")
@@ -258,7 +275,7 @@ func cmdProfileAdd(p Paths, args []string) {
 	pos = append(pos, fs.Args()...)
 
 	if len(pos) < 2 {
-		fatal("usage: herdr-pool profile add <%s> <name> [--description \"...\"] [--enabled=true] [--sandbox-proxy=same_as_account|direct|<proxy-id>]", supportedHarnessPipe())
+		fatal("usage: herdr-pool profile add <%s> <name> [--system-prompt \"...\"] [--enabled=true] [--sandbox-proxy=same_as_account|direct|<proxy-id>]", supportedHarnessPipe())
 	}
 	spec, _, ok := findHarnessSpec(pos[0])
 	if !ok {
@@ -291,7 +308,7 @@ func cmdProfileAdd(p Paths, args []string) {
 		meta := ProfileMeta{
 			Harness:      spec.Meta.ID,
 			Name:         name,
-			Description:  strings.TrimSpace(*descFlag),
+			SystemPrompt: strings.TrimSpace(*promptFlag),
 			Enabled:      *enabledFlag,
 			SandboxProxy: normProxy,
 			ExtraROPaths: cleanPathList(splitCSV(*extraROFlag)),
@@ -323,9 +340,122 @@ func cmdProfileAdd(p Paths, args []string) {
 	})
 }
 
+func updateProfile(p Paths, reg *Registry, harness, name string, opts ProfileUpdateOpts) (ProfileInfo, bool, error) {
+	cur, err := loadProfileInfo(p, harness, name)
+	if err != nil {
+		return ProfileInfo{}, false, err
+	}
+
+	targetName := cur.Name
+	targetDir := cur.Path
+	renamed := false
+	oldID := cur.ID
+	if strings.TrimSpace(opts.NewName) != "" {
+		validNew, err := validateProfileName(opts.NewName)
+		if err != nil {
+			return ProfileInfo{}, false, err
+		}
+		if validNew != cur.Name {
+			newDir := p.ProfileDir(harness, validNew)
+			if !strings.HasPrefix(cur.Path, p.HarnessesDir+string(os.PathSeparator)) ||
+				!strings.HasPrefix(newDir, p.HarnessesDir+string(os.PathSeparator)) {
+				return ProfileInfo{}, false, errors.New("refusing to rename profile outside harnesses directory")
+			}
+			if _, err := os.Stat(newDir); err == nil {
+				return ProfileInfo{}, false, fmt.Errorf("profile %s/%s already exists", harness, validNew)
+			}
+			if err := os.Rename(cur.Path, newDir); err != nil {
+				return ProfileInfo{}, false, fmt.Errorf("rename profile dir: %w", err)
+			}
+			targetName = validNew
+			targetDir = newDir
+			renamed = true
+		}
+	}
+
+	meta := ProfileMeta{
+		Harness:      cur.Harness,
+		Name:         targetName,
+		SystemPrompt: cur.SystemPrompt,
+		Enabled:      cur.Enabled,
+		SandboxProxy: cur.SandboxProxy,
+		ExtraROPaths: cur.ExtraROPaths,
+		CreatedAt:    cur.CreatedAt,
+	}
+	if opts.SystemPromptSet {
+		meta.SystemPrompt = strings.TrimSpace(opts.SystemPrompt)
+	}
+	if opts.EnabledSet {
+		meta.Enabled = opts.Enabled
+	}
+	if opts.SandboxProxy != "" {
+		v, err := normalizeSandboxProxy(opts.SandboxProxy, reg.Proxies, false)
+		if err != nil {
+			if renamed {
+				_ = os.Rename(targetDir, cur.Path)
+			}
+			return ProfileInfo{}, false, err
+		}
+		meta.SandboxProxy = v
+	}
+	if opts.ExtraROSet {
+		meta.ExtraROPaths = cleanPathList(opts.ExtraROPaths)
+	}
+	if err := saveProfileMeta(targetDir, meta); err != nil {
+		if renamed {
+			_ = os.Rename(targetDir, cur.Path)
+		}
+		return ProfileInfo{}, false, err
+	}
+
+	regChanged := false
+	if renamed {
+		newID := harness + "/" + targetName
+		for k, sp := range reg.Spaces {
+			spaceChanged := false
+			if len(sp.AllowedProfiles) > 0 {
+				seen := map[string]bool{}
+				updatedAllowed := make([]string, 0, len(sp.AllowedProfiles))
+				for _, pid := range sp.AllowedProfiles {
+					if pid == oldID {
+						pid = newID
+						spaceChanged = true
+					}
+					if !seen[pid] {
+						seen[pid] = true
+						updatedAllowed = append(updatedAllowed, pid)
+					}
+				}
+				sp.AllowedProfiles = updatedAllowed
+			}
+			if sp.ProfileProxies != nil {
+				if val, ok := sp.ProfileProxies[oldID]; ok {
+					delete(sp.ProfileProxies, oldID)
+					sp.ProfileProxies[newID] = val
+					spaceChanged = true
+				}
+			}
+			if spaceChanged {
+				reg.Spaces[k] = sp
+				regChanged = true
+			}
+		}
+		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+			oldTpl := filepath.Join(home, ".config", "herdr-core", "templates", fmt.Sprintf("pool-%s-%s.md", harness, cur.Name))
+			_ = os.Remove(oldTpl)
+		}
+	}
+
+	updated, err := loadProfileInfo(p, harness, targetName)
+	if err != nil {
+		return ProfileInfo{}, regChanged, err
+	}
+	return updated, regChanged, nil
+}
+
 func cmdProfileSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool profile set <harness/name> [--description \"...\"] [--enabled=true|false] [--extra-ro=/a,/b]")
+		fatal("usage: herdr-pool profile set <harness/name> [--name <new-name>] [--system-prompt \"...\"] [--enabled=true|false] [--sandbox-proxy=...] [--extra-ro=/a,/b]")
 	}
 	profileID := strings.TrimSpace(args[0])
 	harness, name, err := parseProfileID(profileID)
@@ -334,23 +464,48 @@ func cmdProfileSet(p Paths, args []string) {
 	}
 
 	fs := flag.NewFlagSet("profile set", flag.ExitOnError)
-	descFlag := fs.String("description", "", "new description")
+	nameFlag := fs.String("name", "", "new profile name")
+	promptFlag := fs.String("system-prompt", "", "new system prompt applied inside the harness")
 	enabledStr := fs.String("enabled", "", "true or false")
 	proxyStr := fs.String("sandbox-proxy", "", "same_as_account, direct, or <proxy-id>")
 	extraROStr := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none' to clear)")
 	_ = fs.Parse(args[1:])
 
-	// Detect whether --description or --extra-ro was explicitly passed
-	descSet := false
+	// Detect whether --system-prompt or --extra-ro was explicitly passed
+	promptSet := false
 	extraROSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "description" {
-			descSet = true
+		if f.Name == "system-prompt" {
+			promptSet = true
 		}
 		if f.Name == "extra-ro" {
 			extraROSet = true
 		}
 	})
+
+	opts := ProfileUpdateOpts{
+		NewName:         strings.TrimSpace(*nameFlag),
+		SystemPromptSet: promptSet,
+		SystemPrompt:    *promptFlag,
+		SandboxProxy:    strings.TrimSpace(*proxyStr),
+		ExtraROSet:      extraROSet,
+	}
+	if *enabledStr != "" {
+		v, err := strconv.ParseBool(*enabledStr)
+		if err != nil {
+			fatal("invalid --enabled: %v", err)
+		}
+		opts.EnabledSet = true
+		opts.Enabled = v
+	}
+	if extraROSet {
+		raw := strings.TrimSpace(*extraROStr)
+		if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
+			opts.ExtraROPaths = []string{}
+		} else {
+			opts.ExtraROPaths = cleanPathList(splitCSV(raw))
+		}
+	}
 
 	var updated ProfileInfo
 	var st PoolStatus
@@ -359,50 +514,15 @@ func cmdProfileSet(p Paths, args []string) {
 		if err != nil {
 			return err
 		}
-		cur, err := loadProfileInfo(p, harness, name)
+		var regChanged bool
+		updated, regChanged, err = updateProfile(p, &reg, harness, name, opts)
 		if err != nil {
 			return err
 		}
-		meta := ProfileMeta{
-			Harness:      cur.Harness,
-			Name:         cur.Name,
-			Description:  cur.Description,
-			Enabled:      cur.Enabled,
-			SandboxProxy: cur.SandboxProxy,
-			ExtraROPaths: cur.ExtraROPaths,
-			CreatedAt:    cur.CreatedAt,
-		}
-		if descSet {
-			meta.Description = strings.TrimSpace(*descFlag)
-		}
-		if *enabledStr != "" {
-			v, err := strconv.ParseBool(*enabledStr)
-			if err != nil {
-				return fmt.Errorf("invalid --enabled: %w", err)
-			}
-			meta.Enabled = v
-		}
-		if *proxyStr != "" {
-			v, err := normalizeSandboxProxy(*proxyStr, reg.Proxies, false)
-			if err != nil {
+		if regChanged {
+			if err := saveRegistry(p, reg); err != nil {
 				return err
 			}
-			meta.SandboxProxy = v
-		}
-		if extraROSet {
-			raw := strings.TrimSpace(*extraROStr)
-			if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
-				meta.ExtraROPaths = []string{}
-			} else {
-				meta.ExtraROPaths = cleanPathList(splitCSV(raw))
-			}
-		}
-		if err := saveProfileMeta(cur.Path, meta); err != nil {
-			return err
-		}
-		updated, err = loadProfileInfo(p, harness, name)
-		if err != nil {
-			return err
 		}
 		st, err = computeCurrentStatus(p, reg)
 		return err

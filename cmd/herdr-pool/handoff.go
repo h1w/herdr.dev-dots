@@ -189,7 +189,10 @@ func cmdSyncTemplates(p Paths, _ []string) {
 		tplName := fmt.Sprintf("pool-%s-%s", pr.Harness, pr.Name)
 		fileName := tplName + ".md"
 		wanted[fileName] = true
-		desc := pr.Description
+		desc := strings.Join(strings.Fields(pr.SystemPrompt), " ")
+		if len([]rune(desc)) > 140 {
+			desc = string([]rune(desc)[:139]) + "…"
+		}
 		if desc == "" {
 			desc = fmt.Sprintf("Sandboxed %s profile %q via herdr-pool", strings.ToUpper(pr.Harness), pr.Name)
 		}

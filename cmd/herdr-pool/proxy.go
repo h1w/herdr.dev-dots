@@ -620,7 +620,7 @@ func cmdProxyRemove(p Paths, args []string) {
 				meta := ProfileMeta{
 					Harness:      pr.Harness,
 					Name:         pr.Name,
-					Description:  pr.Description,
+					SystemPrompt: pr.SystemPrompt,
 					Enabled:      pr.Enabled,
 					SandboxProxy: SandboxProxySameAsAccount,
 					ExtraROPaths: pr.ExtraROPaths,
