@@ -110,7 +110,7 @@ type codexRPCClient struct {
 	closed    bool
 }
 
-func startCodexAppServer(parent context.Context, binPath string, home string) (*codexRPCClient, error) {
+func startCodexAppServer(parent context.Context, binPath string, home string, proxyURL string) (*codexRPCClient, error) {
 	ctx, cancel := context.WithCancel(parent)
 	codexHome := filepath.Join(home, ".codex")
 	_ = os.MkdirAll(codexHome, 0o700)
@@ -121,7 +121,7 @@ func startCodexAppServer(parent context.Context, binPath string, home string) (*
 		"-c", `cli_auth_credentials_store="file"`,
 	)
 	cmd.Dir = home
-	cmd.Env = slotEnv(home, "CODEX_HOME="+codexHome)
+	cmd.Env = slotEnv(home, proxyURL, "CODEX_HOME="+codexHome)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -308,8 +308,17 @@ func NewCodexDriver(slot SlotConfig, execTimeout time.Duration) *CodexDriver {
 		Timeout:   10 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	proxyFn := http.ProxyFromEnvironment
+	if rawProxy := strings.TrimSpace(slot.ProxyURL); rawProxy != "" {
+		if parsed, err := url.Parse(rawProxy); err == nil && parsed.Host != "" {
+			if strings.EqualFold(parsed.Scheme, "socks5h") {
+				parsed.Scheme = "socks5"
+			}
+			proxyFn = http.ProxyURL(parsed)
+		}
+	}
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy: proxyFn,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			// Prefer IPv4 inside rootless podman containers where IPv6 routes often fail.
 			if network == "tcp" {
@@ -438,7 +447,7 @@ func (d *CodexDriver) refreshTokenViaCodex(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
 
-	client, err := startCodexAppServer(ctx, d.binPath, d.slot.Home)
+	client, err := startCodexAppServer(ctx, d.binPath, d.slot.Home, d.slot.ProxyURL)
 	if err != nil {
 		return err
 	}
@@ -622,7 +631,7 @@ func (d *CodexDriver) FetchUsage(parent context.Context) UsageSnapshot {
 			Provider:    d.ProviderName(),
 			Email:       email,
 			Status:      "error",
-			Error:       truncate("wham/usage request failed: "+err.Error(), 200),
+			Error:       truncate("wham/usage request failed: "+err.Error(), 400),
 			UpdatedAt:   now,
 		}
 	}
@@ -668,7 +677,7 @@ func (d *CodexDriver) FetchUsage(parent context.Context) UsageSnapshot {
 			Provider:    d.ProviderName(),
 			Email:       email,
 			Status:      "error",
-			Error:       truncate(errMsg, 200),
+			Error:       truncate(errMsg, 400),
 			UpdatedAt:   now,
 		}
 	}
@@ -921,7 +930,7 @@ func (d *CodexDriver) StartAuth(reqCtx context.Context) (AuthStartResult, error)
 	_ = os.MkdirAll(d.slot.Home, 0o700)
 
 	sessCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	client, err := startCodexAppServer(sessCtx, d.binPath, d.slot.Home)
+	client, err := startCodexAppServer(sessCtx, d.binPath, d.slot.Home, d.slot.ProxyURL)
 	if err != nil {
 		cancel()
 		return AuthStartResult{}, err

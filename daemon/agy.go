@@ -220,7 +220,7 @@ func (d *AgyDriver) ProviderName() string {
 }
 
 func (d *AgyDriver) env() []string {
-	return slotEnv(d.slot.Home)
+	return slotEnv(d.slot.Home, d.slot.ProxyURL)
 }
 
 func (d *AgyDriver) authFileExists() bool {
@@ -314,7 +314,7 @@ func (d *AgyDriver) FetchUsage(parent context.Context) UsageSnapshot {
 			snap.Error = "timeout running agy usage"
 		case isTransientNetworkText(lower):
 			snap.Status = "error"
-			snap.Error = truncate(firstLine(combined), 200)
+			snap.Error = truncate(firstLine(combined), 400)
 		case !d.authFileExists() ||
 			strings.Contains(lower, "please sign in") ||
 			strings.Contains(lower, "not logged in") ||
@@ -325,7 +325,7 @@ func (d *AgyDriver) FetchUsage(parent context.Context) UsageSnapshot {
 		default:
 			snap.Status = "error"
 			if combined != "" {
-				snap.Error = truncate(firstLine(combined), 200)
+				snap.Error = truncate(firstLine(combined), 400)
 			} else {
 				snap.Error = err.Error()
 			}

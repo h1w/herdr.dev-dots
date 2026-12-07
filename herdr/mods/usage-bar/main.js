@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, Popover } from "gpui-base";
 import {
   checking,
   closeOverlay,
@@ -101,6 +101,50 @@ function miniBar(fraction, width, height, color, trackColor) {
   const bar = div().w(width).h(height).rounded(height / 2).bg(trackColor).flex_none();
   if (fill <= 0) return bar;
   return bar.child(div().w(fill).h(height).rounded(height / 2).bg(color));
+}
+
+const PROXY_COLORS = {
+  gray: "#71717a",
+  green: "#22c55e",
+  yellow: "#eab308",
+  red: "#ef4444",
+};
+
+function proxyIndicator(proxy, isChecking) {
+  if (isChecking || !proxy || proxy.status === "unchecked" || proxy.status === "checking") {
+    return {
+      color: PROXY_COLORS.gray,
+      key: "gray",
+      badgeText: isChecking ? "checking…" : "unchecked",
+      tooltip: isChecking ? "Checking exit IP & ping…" : "Not checked yet",
+    };
+  }
+  if (proxy.status === "ok") {
+    const ping = proxy.ping_ms ? `${proxy.ping_ms} ms` : "ok";
+    const ipPart = proxy.exit_ip ? `IP ${proxy.exit_ip}${proxy.country ? ` (${proxy.country})` : ""}` : "reachable";
+    return {
+      color: PROXY_COLORS.green,
+      key: "green",
+      badgeText: ping,
+      tooltip: `Healthy · ${ipPart} · ${ping}`,
+    };
+  }
+  if (proxy.status === "slow") {
+    const ping = proxy.ping_ms ? `${proxy.ping_ms} ms` : "slow";
+    const ipPart = proxy.exit_ip ? `IP ${proxy.exit_ip}${proxy.country ? ` (${proxy.country})` : ""}` : "reachable";
+    return {
+      color: PROXY_COLORS.yellow,
+      key: "yellow",
+      badgeText: ping,
+      tooltip: `Slow proxy · ${ipPart} · ${ping}`,
+    };
+  }
+  return {
+    color: PROXY_COLORS.red,
+    key: "red",
+    badgeText: "failed",
+    tooltip: `Failed: ${proxy.last_error || "unreachable"}`,
+  };
 }
 
 function harnessBadgeLabel(harness) {
@@ -300,16 +344,42 @@ export default class UsageBar extends View {
       this.handle = cx.focus_handle();
       this.accounts = Array.isArray(p.accounts) ? p.accounts : [];
       this.containers = Array.isArray(p.containers) ? p.containers : [];
+      this.proxies = Array.isArray(p.proxies) ? p.proxies : [];
       this.snapshots = p.snapshots ?? {};
       this.busy = false;
       this.busyLabel = "";
       this.settingsError = "";
       this.confirmDeleteId = null;
+      this.copiedErrorId = null;
+
+      this.checkingProxyIds = new Set();
+      this.proxyPickerAccountId = null;
+      this.proxyPoolCollapsed = false;
+      this.proxyInputValue = "";
+      this.proxyInputFocused = false;
+      this.proxyError = "";
+      this.addingProxy = false;
+      this.proxyInput = InputState.new({
+        placeholder: "socks5://[user:pass@]host:port  or  host:port[:user:pass]",
+      });
+      this.proxyInput.on("change", (_e, cx) => {
+        this.proxyInputValue = this.proxyInput.value();
+        cx.notify();
+      });
+      this.proxyInput.on("submit", (_e, cx) => this.addProxy(cx));
+      this.proxyInput.on("focus", (_e, cx) => {
+        this.proxyInputFocused = true;
+        cx.notify();
+      });
+      this.proxyInput.on("blur", (_e, cx) => {
+        this.proxyInputFocused = false;
+        cx.notify();
+      });
 
       if (!checking()) {
         this.reloadSettings(cx, false);
         cx.timer.every(5000, (cx) => {
-          if (window()?.visible === false || this.busy) return;
+          if (window()?.visible === false || this.busy || this.proxyPickerAccountId) return;
           this.reloadSettings(cx, false);
         });
       }
@@ -340,6 +410,7 @@ export default class UsageBar extends View {
     this.pollMs = Number(p.pollMs) >= 3000 ? Number(p.pollMs) : 10000;
     this.accounts = [];
     this.containers = [];
+    this.proxies = [];
     this.snapshots = {};
     this.poolError = "";
     this.loadedPool = false;
@@ -388,6 +459,11 @@ export default class UsageBar extends View {
         this.jsonInput.release();
       } catch (_e) {}
     }
+    if (this.proxyInput) {
+      try {
+        this.proxyInput.release();
+      } catch (_e) {}
+    }
     if (
       this.view === "auth" &&
       (this.authPhase === "starting" || this.authPhase === "awaiting_input") &&
@@ -411,12 +487,13 @@ export default class UsageBar extends View {
       mod: "usage-bar",
       kind: "dialog",
       modal: true,
-      width: 600,
-      height: 480,
+      width: 720,
+      height: 600,
       props: {
         view: "settings",
         accounts: this.accounts,
         containers: this.containers,
+        proxies: this.proxies,
         snapshots: this.snapshots,
       },
     });
@@ -467,6 +544,7 @@ export default class UsageBar extends View {
           const st = await runPool([doReconcile ? "reconcile" : "status"]);
           this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
           this.containers = Array.isArray(st.containers) ? st.containers : [];
+          this.proxies = Array.isArray(st.proxies) ? st.proxies : [];
           this.poolError = "";
           this.loadedPool = true;
         } catch (err) {
@@ -496,11 +574,197 @@ export default class UsageBar extends View {
         const st = await runPool([doReconcile ? "reconcile" : "status"]);
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
+        if (Array.isArray(st.proxies)) {
+          this.proxies = st.proxies;
+        }
         this.settingsError = "";
         this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
         cx.notify();
       } catch (err) {
         this.settingsError = String(err?.message || err);
+        cx.notify();
+      }
+    });
+  }
+
+  addProxy(cx) {
+    if (this.addingProxy) return;
+    const raw = (this.proxyInput?.value() ?? this.proxyInputValue ?? "").trim();
+    if (!raw) {
+      this.proxyError = "Enter a SOCKS5 proxy (e.g. socks5://user:pass@1.2.3.4:1080 or 1.2.3.4:1080).";
+      this.proxyInput?.focus();
+      cx.notify();
+      return;
+    }
+
+    this.addingProxy = true;
+    this.proxyError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      let addedId = null;
+      try {
+        const res = await runPool(["proxy", "add", raw, "--no-check"]);
+        if (Array.isArray(res.proxies)) this.proxies = res.proxies;
+        if (Array.isArray(res.accounts)) this.accounts = res.accounts;
+        if (Array.isArray(res.containers)) this.containers = res.containers;
+        this.proxyInputValue = "";
+        this.proxyInput?.set_value("");
+        addedId = res.added?.id || null;
+        if (addedId) {
+          this.checkingProxyIds.add(addedId);
+        }
+        run("usage-bar.sync");
+      } catch (err) {
+        this.proxyError = String(err?.message || err);
+      } finally {
+        this.addingProxy = false;
+        cx.notify();
+      }
+
+      if (addedId) {
+        this.checkProxy(cx, addedId);
+      }
+    });
+  }
+
+  checkProxy(cx, proxyId) {
+    if (!proxyId) return;
+    this.checkingProxyIds.add(proxyId);
+    this.proxyError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["proxy", "check", proxyId]);
+        if (Array.isArray(res.proxies)) this.proxies = res.proxies;
+        if (Array.isArray(res.accounts)) this.accounts = res.accounts;
+        if (Array.isArray(res.containers)) this.containers = res.containers;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.proxyError = String(err?.message || err);
+      } finally {
+        this.checkingProxyIds.delete(proxyId);
+        cx.notify();
+      }
+    });
+  }
+
+  checkAllProxies(cx) {
+    if (!this.proxies || this.proxies.length === 0) return;
+    const ids = this.proxies.map((p) => p.id);
+    for (const id of ids) {
+      this.checkingProxyIds.add(id);
+    }
+    this.proxyError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["proxy", "check", "--all"]);
+        if (Array.isArray(res.proxies)) this.proxies = res.proxies;
+        if (Array.isArray(res.accounts)) this.accounts = res.accounts;
+        if (Array.isArray(res.containers)) this.containers = res.containers;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.proxyError = String(err?.message || err);
+      } finally {
+        for (const id of ids) {
+          this.checkingProxyIds.delete(id);
+        }
+        cx.notify();
+      }
+    });
+  }
+
+  removeProxy(cx, proxy) {
+    if (this.busy || !proxy) return;
+    this.busy = true;
+    this.busyLabel = `Removing ${proxy.host}:${proxy.port}…`;
+    this.proxyError = "";
+    this.proxyPickerAccountId = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["proxy", "remove", proxy.id]);
+        this.proxies = Array.isArray(st.proxies) ? st.proxies : [];
+        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+        this.containers = Array.isArray(st.containers) ? st.containers : [];
+        this.checkingProxyIds.delete(proxy.id);
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.proxyError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  copyErrorText(cx, accId, text) {
+    if (!text) return;
+    try {
+      cx.write_to_clipboard(text);
+      this.copiedErrorId = accId;
+      cx.notify();
+      cx.timer.after(2000, (cx) => {
+        if (this.copiedErrorId === accId) {
+          this.copiedErrorId = null;
+          cx.notify();
+        }
+      });
+    } catch (_e) {
+      cx.spawn(async (cx) => {
+        try {
+          await exec("wl-copy", [text]);
+          this.copiedErrorId = accId;
+          cx.notify();
+          cx.timer.after(2000, (cx) => {
+            if (this.copiedErrorId === accId) {
+              this.copiedErrorId = null;
+              cx.notify();
+            }
+          });
+        } catch (_err) {}
+      });
+    }
+  }
+
+  assignAccountProxy(cx, account, proxyId) {
+    this.proxyPickerAccountId = null;
+    const nextId = proxyId || "";
+    const curId = account.proxy_id || "";
+    if (nextId === curId) {
+      cx.notify();
+      return;
+    }
+    if (this.busy) {
+      cx.notify();
+      return;
+    }
+
+    this.busy = true;
+    this.busyLabel = `Updating proxy for ${account.label}…`;
+    this.settingsError = "";
+    this.confirmDeleteId = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["set", account.id, `--proxy=${nextId || "none"}`]);
+        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+        this.containers = Array.isArray(st.containers) ? st.containers : [];
+        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
         cx.notify();
       }
     });
@@ -519,6 +783,7 @@ export default class UsageBar extends View {
         const res = await runPool(["add", harness]);
         this.accounts = Array.isArray(res.accounts) ? res.accounts : [];
         this.containers = Array.isArray(res.containers) ? res.containers : [];
+        if (Array.isArray(res.proxies)) this.proxies = res.proxies;
         this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
         run("usage-bar.sync");
         const added = res.added;
@@ -558,6 +823,7 @@ export default class UsageBar extends View {
         const st = await runPool(["set", account.id, flagArg]);
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
+        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
         this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
         run("usage-bar.sync");
       } catch (err) {
@@ -589,6 +855,7 @@ export default class UsageBar extends View {
         const st = await runPool(["remove", account.id]);
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
+        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
         this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
         run("usage-bar.sync");
         notify({
@@ -918,8 +1185,11 @@ export default class UsageBar extends View {
         ? ` | Claude/GPT: 5h ${tp.five_hour?.remaining_percent ?? "-"}% · W ${tp.weekly?.remaining_percent ?? "-"}%`
         : "";
       const herdrTag = account.allow_herdr ? " · Herdr ON" : " · Herdr OFF";
+      const proxyTag = account.proxy_id
+        ? ` · Proxy ${account.proxy_exit_ip || account.proxy_host || account.proxy_id}${account.proxy_ping_ms ? ` (${account.proxy_ping_ms}ms)` : ""}`
+        : "";
       const emailTag = snap.email ? ` (${snap.email})` : "";
-      tooltipText = `${name}${emailTag} · ${grpLabel}: ${[r5, rw].filter(Boolean).join(" · ")}${tpStr} [${account.container}${herdrTag}]`;
+      tooltipText = `${name}${emailTag} · ${grpLabel}: ${[r5, rw].filter(Boolean).join(" · ")}${tpStr} [${account.container}${proxyTag}${herdrTag}]`;
     } else if (status === "unauthenticated") {
       dotColor = t.working;
       tooltipText = `${name}: click to sign in via browser (${account.container || ""})`;
@@ -1145,6 +1415,7 @@ export default class UsageBar extends View {
       .px(6)
       .py(3)
       .items_center()
+      .flex_none()
       .rounded(5)
       .hover((s) => (disabled ? s : s.bg(t.hover)))
       .cursor_pointer()
@@ -1172,6 +1443,640 @@ export default class UsageBar extends View {
           .text_color(checked ? t.foreground : t.dim)
           .child(label)
       );
+  }
+
+  renderProxyPoolsSection(t) {
+    const proxies = Array.isArray(this.proxies) ? this.proxies : [];
+    const okCount = proxies.filter(
+      (p) => !this.checkingProxyIds.has(p.id) && (p.status === "ok" || p.status === "slow")
+    ).length;
+    const anyChecking = this.checkingProxyIds.size > 0;
+    const countBadge =
+      proxies.length === 0
+        ? "0 proxies"
+        : anyChecking
+          ? `${proxies.length} · checking…`
+          : `${okCount}/${proxies.length} online`;
+
+    const usageByProxy = new Map();
+    for (const acc of this.accounts) {
+      if (!acc.proxy_id) continue;
+      if (!usageByProxy.has(acc.proxy_id)) usageByProxy.set(acc.proxy_id, []);
+      usageByProxy.get(acc.proxy_id).push(acc.label);
+    }
+
+    const renderProxyRow = (pr) => {
+      const isChecking = this.checkingProxyIds.has(pr.id);
+      const ind = proxyIndicator(pr, isChecking);
+      const usedBy = usageByProxy.get(pr.id) || [];
+      const hostPort = `${pr.host}:${pr.port}`;
+
+      return h_flex()
+        .id(`proxy-pool-row-${pr.id}`)
+        .px(8)
+        .py(5)
+        .gap(8)
+        .items_center()
+        .rounded(6)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .child(
+          div()
+            .size(8)
+            .rounded_full()
+            .bg(ind.color)
+            .flex_none()
+            .tooltip(ind.tooltip)
+        )
+        .child(
+          h_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(6)
+            .items_center()
+            .overflow_hidden()
+            .child(
+              div()
+                .text_size(11.5)
+                .font_medium()
+                .text_color(t.foreground)
+                .flex_none()
+                .child(pr.label ? `${pr.label} (${hostPort})` : hostPort)
+            )
+            .when(Boolean(pr.has_auth), (el) =>
+              el.child(
+                div()
+                  .px(4)
+                  .py(1)
+                  .rounded(3)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(9)
+                  .text_color(t.dim)
+                  .flex_none()
+                  .tooltip(pr.username ? `Auth user: ${pr.username}` : "Authenticated SOCKS5")
+                  .child("AUTH")
+              )
+            )
+            .when(!isChecking && Boolean(pr.exit_ip), (el) =>
+              el
+                .child(div().text_size(10.5).text_color(t.dim).flex_none().child("→"))
+                .child(
+                  div()
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(t.muted)
+                    .flex_none()
+                    .child(pr.exit_ip)
+                )
+                .when(Boolean(pr.country), (cEl) =>
+                  cEl.child(
+                    div()
+                      .px(4)
+                      .py(1)
+                      .rounded(3)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(9.5)
+                      .font_medium()
+                      .text_color(t.muted)
+                      .flex_none()
+                      .child(pr.country)
+                  )
+                )
+            )
+            .when(!isChecking && pr.status === "error" && Boolean(pr.last_error), (el) =>
+              el.child(
+                div()
+                  .text_size(10.5)
+                  .text_color(PROXY_COLORS.red)
+                  .tooltip(pr.last_error)
+                  .child(pr.last_error)
+              )
+            )
+            .when(isChecking, (el) =>
+              el.child(div().text_size(10.5).text_color(t.dim).child("checking IP & ping…"))
+            )
+        )
+        .when(usedBy.length > 0, (el) =>
+          el.child(
+            div()
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.border)
+              .text_size(9.5)
+              .text_color(t.muted)
+              .flex_none()
+              .tooltip(`Assigned to: ${usedBy.join(", ")}`)
+              .child(`${usedBy.length} acc`)
+          )
+        )
+        .child(
+          div()
+            .px(6)
+            .py(2)
+            .rounded(4)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .text_size(10.5)
+            .font_medium()
+            .text_color(ind.color)
+            .flex_none()
+            .tooltip(ind.tooltip)
+            .child(ind.badgeText)
+        )
+        .child(
+          h_flex()
+            .id(`proxy-check-${pr.id}`)
+            .h(22)
+            .px(6)
+            .items_center()
+            .justify_center()
+            .rounded(4)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.raised)
+            .text_size(11)
+            .text_color(isChecking ? t.dim : t.muted)
+            .flex_none()
+            .when(isChecking, (el) => el.opacity(0.5))
+            .when(!isChecking, (el) =>
+              el
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => this.checkProxy(cx, pr.id))
+            )
+            .tooltip("Re-check exit IP and ping")
+            .child(isChecking ? "…" : "↻")
+        )
+        .child(
+          h_flex()
+            .id(`proxy-del-${pr.id}`)
+            .h(22)
+            .px(6)
+            .items_center()
+            .justify_center()
+            .rounded(4)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.raised)
+            .text_size(11)
+            .text_color(t.dim)
+            .flex_none()
+            .when(this.busy, (el) => el.opacity(0.5))
+            .when(!this.busy, (el) =>
+              el
+                .cursor_pointer()
+                .hover((s) => s.border_color(PROXY_COLORS.red).text_color(PROXY_COLORS.red))
+                .on_click((_e, cx) => this.removeProxy(cx, pr))
+            )
+            .tooltip(
+              usedBy.length > 0
+                ? `Remove proxy (${usedBy.join(", ")} will switch to Direct)`
+                : "Remove proxy from pool"
+            )
+            .child("×")
+        );
+    };
+
+    return v_flex()
+      .p(10)
+      .gap(8)
+      .rounded(8)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .child(
+            h_flex()
+              .id("proxy-pools-toggle")
+              .gap(6)
+              .items_center()
+              .cursor_pointer()
+              .on_click((_e, cx) => {
+                this.proxyPoolCollapsed = !this.proxyPoolCollapsed;
+                cx.notify();
+              })
+              .child(
+                div()
+                  .text_size(11)
+                  .text_color(t.dim)
+                  .child(this.proxyPoolCollapsed ? "▸" : "▾")
+              )
+              .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("Proxy Pools"))
+              .child(
+                div()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.background)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(9.5)
+                  .text_color(t.dim)
+                  .child("SOCKS5")
+              )
+              .child(
+                div()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.background)
+                  .text_size(9.5)
+                  .text_color(t.muted)
+                  .child(countBadge)
+              )
+          )
+          .when(proxies.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .id("proxy-check-all-btn")
+                .h(22)
+                .px(8)
+                .gap(4)
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.raised)
+                .text_size(10.5)
+                .text_color(anyChecking ? t.dim : t.muted)
+                .when(anyChecking, (bEl) => bEl.opacity(0.6))
+                .when(!anyChecking, (bEl) =>
+                  bEl
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.checkAllProxies(cx))
+                )
+                .tooltip("Check IP & ping for all SOCKS5 proxies")
+                .child(anyChecking ? "Checking…" : "↻ Check all")
+            )
+          )
+      )
+      .when(!this.proxyPoolCollapsed, (el) =>
+        el
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(
+                Input.new(this.proxyInput)
+                  .flex_1()
+                  .h(28)
+                  .px(9)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.proxyInputFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_size(11.5)
+                  .text_color(t.foreground)
+              )
+              .child(
+                h_flex()
+                  .id("proxy-add-btn")
+                  .h(28)
+                  .px(10)
+                  .items_center()
+                  .rounded(6)
+                  .border_1()
+                  .border_color(t.solid)
+                  .bg(t.solid)
+                  .text_color(t.solid_foreground)
+                  .text_size(11.5)
+                  .font_medium()
+                  .flex_none()
+                  .when(this.addingProxy, (bEl) => bEl.opacity(0.5))
+                  .when(!this.addingProxy, (bEl) =>
+                    bEl
+                      .cursor_pointer()
+                      .hover((s) => s.opacity(0.88))
+                      .on_click((_e, cx) => this.addProxy(cx))
+                  )
+                  .child(this.addingProxy ? "Adding…" : "+ Add SOCKS5")
+              )
+          )
+          .when(Boolean(this.proxyError), (errEl) =>
+            errEl.child(
+              div()
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(t.background)
+                .border_1()
+                .border_color(PROXY_COLORS.red)
+                .text_size(10.5)
+                .text_color(PROXY_COLORS.red)
+                .child(this.proxyError)
+            )
+          )
+          .when(proxies.length === 0, (emptyEl) =>
+            emptyEl.child(
+              div()
+                .py(4)
+                .text_size(11)
+                .text_color(t.dim)
+                .child("No SOCKS5 proxies added yet. Paste a proxy above to test its exit IP & ping.")
+            )
+          )
+          .when(proxies.length > 0, (listEl) =>
+            listEl.child(
+              v_flex()
+                .id("settings-proxy-list")
+                .gap(4)
+                .max_h(146)
+                .overflow_y_scroll()
+                .children(proxies.map(renderProxyRow))
+            )
+          )
+      );
+  }
+
+  renderAccountProxyPicker(t, acc) {
+    const proxies = Array.isArray(this.proxies) ? this.proxies : [];
+    const assigned = acc.proxy_id ? proxies.find((p) => p.id === acc.proxy_id) : null;
+    const isOpen = this.proxyPickerAccountId === acc.id;
+    const assignedChecking = assigned ? this.checkingProxyIds.has(assigned.id) : false;
+    const assignedInd = assigned ? proxyIndicator(assigned, assignedChecking) : null;
+
+    let triggerLabel = "Direct";
+    let triggerTooltip = "Direct connection (click to select a SOCKS5 proxy)";
+    if (assigned) {
+      if (assigned.exit_ip) {
+        triggerLabel = assigned.country ? `${assigned.country} ${assigned.exit_ip}` : assigned.exit_ip;
+      } else {
+        triggerLabel = `${assigned.host}:${assigned.port}`;
+      }
+      triggerTooltip = `Proxy: ${assigned.host}:${assigned.port} · ${assignedInd.tooltip}`;
+    }
+
+    const triggerBtn = h_flex()
+      .h(24)
+      .px(7)
+      .gap(5)
+      .items_center()
+      .rounded(5)
+      .border_1()
+      .border_color(isOpen ? t.accent : assigned ? t.input : t.border)
+      .bg(isOpen ? t.selected : t.raised)
+      .hover((s) => (this.busy ? s : s.bg(t.hover)))
+      .cursor_pointer()
+      .flex_none()
+      .tooltip(triggerTooltip)
+      .when(Boolean(assignedInd), (el) =>
+        el.child(div().size(7).rounded_full().bg(assignedInd.color).flex_none())
+      )
+      .when(!assignedInd, (el) =>
+        el.child(
+          div()
+            .size(7)
+            .rounded_full()
+            .border_1()
+            .border_color(t.dim)
+            .flex_none()
+        )
+      )
+      .child(
+        div()
+          .text_size(10.5)
+          .font_medium()
+          .text_color(assigned ? t.foreground : t.muted)
+          .max_w(122)
+          .overflow_hidden()
+          .child(triggerLabel)
+      )
+      .child(div().text_size(9.5).text_color(t.dim).child("▾"));
+
+    const anyChecking = this.checkingProxyIds.size > 0;
+    const isDirectSelected = !acc.proxy_id;
+
+    const directOption = h_flex()
+      .id(`proxy-opt-${acc.id}-direct`)
+      .px(9)
+      .py(7)
+      .gap(8)
+      .items_center()
+      .rounded(6)
+      .border_1()
+      .border_color(isDirectSelected ? t.accent : t.border)
+      .bg(isDirectSelected ? t.selected : t.surface)
+      .hover((s) => s.bg(isDirectSelected ? t.selected : t.hover))
+      .cursor_pointer()
+      .on_click((_e, cx) => this.assignAccountProxy(cx, acc, ""))
+      .child(
+        div()
+          .size(8)
+          .rounded_full()
+          .border_1()
+          .border_color(isDirectSelected ? t.accent : t.dim)
+          .flex_none()
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .gap(1)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Direct (no proxy)"))
+          .child(div().text_size(10).text_color(t.dim).child("Use host network directly"))
+      )
+      .when(isDirectSelected, (el) =>
+        el.child(div().text_size(12).font_semibold().text_color(t.accent).child("✓"))
+      );
+
+    const renderProxyOption = (pr) => {
+      const isSelected = acc.proxy_id === pr.id;
+      const isChecking = this.checkingProxyIds.has(pr.id);
+      const ind = proxyIndicator(pr, isChecking);
+      const hostPort = `${pr.host}:${pr.port}`;
+      const others = this.accounts
+        .filter((a) => a.proxy_id === pr.id && a.id !== acc.id)
+        .map((a) => a.label);
+      const primaryTitle = pr.exit_ip || hostPort;
+      const subParts = [];
+      if (pr.exit_ip) subParts.push(hostPort);
+      if (pr.label) subParts.push(pr.label);
+      if (!isChecking && pr.status === "error" && pr.last_error) subParts.push(pr.last_error);
+      if (others.length > 0) subParts.push(`used by ${others.join(", ")}`);
+      const subtitle = subParts.join(" · ") || "SOCKS5 proxy";
+
+      return h_flex()
+        .id(`proxy-opt-${acc.id}-${pr.id}`)
+        .px(9)
+        .py(7)
+        .gap(8)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(isSelected ? t.accent : t.border)
+        .bg(isSelected ? t.selected : t.surface)
+        .hover((s) => s.bg(isSelected ? t.selected : t.hover))
+        .cursor_pointer()
+        .tooltip(ind.tooltip)
+        .on_click((_e, cx) => this.assignAccountProxy(cx, acc, pr.id))
+        .child(div().size(8).rounded_full().bg(ind.color).flex_none())
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .gap(2)
+            .overflow_hidden()
+            .child(
+              h_flex()
+                .gap(5)
+                .items_center()
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .child(primaryTitle)
+                )
+                .when(Boolean(pr.country), (el) =>
+                  el.child(
+                    div()
+                      .px(4)
+                      .py(1)
+                      .rounded(3)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(9.5)
+                      .font_medium()
+                      .text_color(t.muted)
+                      .child(pr.country)
+                  )
+                )
+                .when(Boolean(pr.has_auth), (el) =>
+                  el.child(
+                    div()
+                      .px(4)
+                      .py(1)
+                      .rounded(3)
+                      .bg(t.background)
+                      .text_size(9)
+                      .text_color(t.dim)
+                      .child("AUTH")
+                  )
+                )
+            )
+            .child(
+              div()
+                .text_size(10)
+                .text_color(pr.status === "error" && !isChecking ? PROXY_COLORS.red : t.dim)
+                .child(subtitle)
+            )
+        )
+        .child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .flex_none()
+            .child(
+              div()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.border)
+                .text_size(10)
+                .font_medium()
+                .text_color(ind.color)
+                .child(ind.badgeText)
+            )
+            .when(isSelected, (el) =>
+              el.child(div().text_size(12).font_semibold().text_color(t.accent).child("✓"))
+            )
+        );
+    };
+
+    const popoverContent = v_flex()
+      .w(360)
+      .p(8)
+      .gap(6)
+      .rounded(8)
+      .bg(t.popover)
+      .border_1()
+      .border_color(t.border)
+      .shadow_lg()
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .px(2)
+          .child(
+            div()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(`Proxy · ${acc.label}`)
+          )
+          .when(proxies.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .id(`proxy-picker-recheck-${acc.id}`)
+                .px(6)
+                .py(2)
+                .rounded(4)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(10)
+                .text_color(anyChecking ? t.dim : t.muted)
+                .when(!anyChecking, (bEl) =>
+                  bEl
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.checkAllProxies(cx))
+                )
+                .child(anyChecking ? "Checking…" : "↻ Check all")
+            )
+          )
+      )
+      .child(directOption)
+      .when(proxies.length === 0, (el) =>
+        el.child(
+          div()
+            .px(8)
+            .py(10)
+            .rounded(6)
+            .bg(t.surface)
+            .text_size(10.5)
+            .text_color(t.dim)
+            .child("No SOCKS5 proxies in pool yet. Add one in Proxy Pools above.")
+        )
+      )
+      .when(proxies.length > 0, (el) =>
+        el.child(
+          v_flex()
+            .id(`proxy-picker-list-${acc.id}`)
+            .gap(4)
+            .max_h(240)
+            .overflow_y_scroll()
+            .children(proxies.map(renderProxyOption))
+        )
+      );
+
+    return Popover.new(`proxy-popover-${acc.id}`)
+      .anchor("top_right")
+      .open(isOpen)
+      .overlay_closable(true)
+      .on_open_change((open, cx) => {
+        if (this.busy && open) return;
+        this.proxyPickerAccountId = open ? acc.id : null;
+        cx.notify();
+      })
+      .trigger(triggerBtn)
+      .content(popoverContent);
   }
 
   renderSettingsDialog(cx) {
@@ -1204,6 +2109,7 @@ export default class UsageBar extends View {
 
       let dotColor = t.dim;
       let statusText = "loading…";
+      let errorDetail = "";
       if (status === "ok" && limits) {
         const p5 = limits.five_hour?.remaining_percent;
         const pw = limits.weekly?.remaining_percent;
@@ -1221,30 +2127,27 @@ export default class UsageBar extends View {
         dotColor = t.dim;
         statusText = "paused (no container)";
       } else if (status === "offline" || status === "error") {
-        dotColor = t.blocked;
-        statusText = snap?.error || status;
+        dotColor = PROXY_COLORS.red;
+        errorDetail = snap?.error || status;
+        statusText = snap?.email ? `${snap.email} · ${status}` : status;
       }
 
-      return h_flex()
-        .id(`settings-row-${acc.id}`)
-        .px(10)
-        .py(8)
+      const mainRow = h_flex()
         .gap(8)
         .items_center()
-        .rounded(7)
-        .bg(t.surface)
-        .border_1()
-        .border_color(t.border)
+        .w_full()
         .child(div().size(7).rounded_full().bg(dotColor).flex_none())
         .child(
           v_flex()
             .flex_1()
+            .min_w(0)
+            .overflow_hidden()
             .gap(2)
             .child(
               h_flex()
                 .gap(6)
                 .items_center()
-                .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(acc.label))
+                .child(div().text_size(12.5).font_semibold().text_color(t.foreground).flex_none().child(acc.label))
                 .child(
                   div()
                     .px(5)
@@ -1255,6 +2158,7 @@ export default class UsageBar extends View {
                     .border_color(t.border)
                     .text_size(9.5)
                     .text_color(t.dim)
+                    .flex_none()
                     .child(harnessBadgeLabel(acc.harness))
                 )
                 .when(Boolean(acc.container), (el) =>
@@ -1266,96 +2170,167 @@ export default class UsageBar extends View {
                       .bg(t.background)
                       .text_size(9.5)
                       .text_color(t.dim)
+                      .flex_none()
                       .child(acc.container)
                   )
                 )
             )
-            .child(div().text_size(10.5).text_color(t.muted).child(statusText))
-        )
-        .child(
-          this.renderCheckbox(
-            t,
-            `chk-usage-${acc.id}`,
-            Boolean(acc.show_usage),
-            "Usage",
-            "Show live limits in the footer bar",
-            this.busy,
-            (_e, cx) => this.toggleAccountFlag(cx, acc, "show_usage", !acc.show_usage)
-          )
-        )
-        .child(
-          this.renderCheckbox(
-            t,
-            `chk-herdr-${acc.id}`,
-            Boolean(acc.allow_herdr),
-            "Herdr",
-            "Allow Herdr orchestrator to use this account",
-            this.busy,
-            (_e, cx) => this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
-          )
-        )
-        .when(acc.active && status === "unauthenticated", (el) =>
-          el
             .child(
-              h_flex()
-                .id(`settings-signin-${acc.id}`)
-                .h(24)
-                .px(8)
-                .items_center()
-                .rounded(5)
-                .bg(t.solid)
-                .text_color(t.solid_foreground)
-                .text_size(11)
-                .font_medium()
-                .cursor_pointer()
-                .hover((s) => s.opacity(0.88))
-                .on_click(() => this.openAuthDialog(acc))
-                .child("Sign in")
-            )
-            .child(
-              h_flex()
-                .id(`settings-import-${acc.id}`)
-                .h(24)
-                .px(7)
-                .items_center()
-                .rounded(5)
-                .border_1()
-                .border_color(t.border)
-                .bg(t.raised)
-                .text_color(t.muted)
-                .text_size(11)
-                .font_medium()
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip("Import prepared OAuth file or JSON into this account")
-                .on_click(() => this.openImportDialog({ targetAccount: acc }))
-                .child("File")
+              div()
+                .text_size(10.5)
+                .text_color(errorDetail ? PROXY_COLORS.red : t.muted)
+                .overflow_hidden()
+                .child(statusText)
             )
         )
         .child(
           h_flex()
-            .id(`settings-del-${acc.id}`)
-            .h(24)
-            .px(8)
+            .gap(4)
             .items_center()
-            .rounded(5)
-            .border_1()
-            .border_color(isConfirming ? t.blocked : t.border)
-            .bg(isConfirming ? t.blocked : t.raised)
-            .text_color(isConfirming ? t.solid_foreground : t.dim)
-            .text_size(11)
-            .font_medium()
-            .cursor_pointer()
-            .hover((s) =>
-              isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+            .flex_none()
+            .child(this.renderAccountProxyPicker(t, acc))
+            .child(
+              this.renderCheckbox(
+                t,
+                `chk-usage-${acc.id}`,
+                Boolean(acc.show_usage),
+                "Usage",
+                "Show live limits in the footer bar",
+                this.busy,
+                (_e, cx) => this.toggleAccountFlag(cx, acc, "show_usage", !acc.show_usage)
+              )
             )
-            .tooltip(
-              isConfirming
-                ? "Click again to permanently delete account and its OAuth tokens"
-                : "Delete account and OAuth session"
+            .child(
+              this.renderCheckbox(
+                t,
+                `chk-herdr-${acc.id}`,
+                Boolean(acc.allow_herdr),
+                "Herdr",
+                "Allow Herdr orchestrator to use this account",
+                this.busy,
+                (_e, cx) => this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
+              )
             )
-            .on_click((_e, cx) => this.deleteAccount(cx, acc))
-            .child(isConfirming ? "Confirm?" : "×")
+            .when(acc.active && status === "unauthenticated", (el) =>
+              el
+                .child(
+                  h_flex()
+                    .id(`settings-signin-${acc.id}`)
+                    .h(24)
+                    .px(8)
+                    .items_center()
+                    .flex_none()
+                    .rounded(5)
+                    .bg(t.solid)
+                    .text_color(t.solid_foreground)
+                    .text_size(11)
+                    .font_medium()
+                    .cursor_pointer()
+                    .hover((s) => s.opacity(0.88))
+                    .on_click(() => this.openAuthDialog(acc))
+                    .child("Sign in")
+                )
+                .child(
+                  h_flex()
+                    .id(`settings-import-${acc.id}`)
+                    .h(24)
+                    .px(7)
+                    .items_center()
+                    .flex_none()
+                    .rounded(5)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.raised)
+                    .text_color(t.muted)
+                    .text_size(11)
+                    .font_medium()
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .tooltip("Import prepared OAuth file or JSON into this account")
+                    .on_click(() => this.openImportDialog({ targetAccount: acc }))
+                    .child("File")
+                )
+            )
+            .child(
+              h_flex()
+                .id(`settings-del-${acc.id}`)
+                .h(24)
+                .px(8)
+                .items_center()
+                .flex_none()
+                .rounded(5)
+                .border_1()
+                .border_color(isConfirming ? t.blocked : t.border)
+                .bg(isConfirming ? t.blocked : t.raised)
+                .text_color(isConfirming ? t.solid_foreground : t.dim)
+                .text_size(11)
+                .font_medium()
+                .cursor_pointer()
+                .hover((s) =>
+                  isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+                )
+                .tooltip(
+                  isConfirming
+                    ? "Click again to permanently delete account and its OAuth tokens"
+                    : "Delete account and OAuth session"
+                )
+                .on_click((_e, cx) => this.deleteAccount(cx, acc))
+                .child(isConfirming ? "Confirm?" : "×")
+            )
+        );
+
+      return v_flex()
+        .id(`settings-row-${acc.id}`)
+        .px(10)
+        .py(8)
+        .gap(6)
+        .rounded(7)
+        .bg(t.surface)
+        .border_1()
+        .border_color(errorDetail ? PROXY_COLORS.red : t.border)
+        .child(mainRow)
+        .when(Boolean(errorDetail), (el) =>
+          el.child(
+            h_flex()
+              .gap(6)
+              .items_start()
+              .px(8)
+              .py(5)
+              .rounded(5)
+              .bg(t.background)
+              .border_1()
+              .border_color(t.border)
+              .child(
+                div()
+                  .id(`settings-err-scroll-${acc.id}`)
+                  .flex_1()
+                  .min_w(0)
+                  .max_h(64)
+                  .overflow_y_scroll()
+                  .text_size(10.5)
+                  .text_color(PROXY_COLORS.red)
+                  .tooltip(errorDetail)
+                  .child(errorDetail)
+              )
+              .child(
+                h_flex()
+                  .id(`settings-err-copy-${acc.id}`)
+                  .px(6)
+                  .py(2)
+                  .rounded(4)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(9.5)
+                  .text_color(this.copiedErrorId === acc.id ? PROXY_COLORS.green : t.muted)
+                  .flex_none()
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .tooltip("Copy full error text")
+                  .on_click((_e, cx) => this.copyErrorText(cx, acc.id, errorDetail))
+                  .child(this.copiedErrorId === acc.id ? "Copied" : "Copy")
+              )
+          )
         );
     };
 
@@ -1364,8 +2339,12 @@ export default class UsageBar extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.confirmDeleteId) {
+          if (this.proxyPickerAccountId) {
+            this.proxyPickerAccountId = null;
+            cx.notify();
+          } else if (this.confirmDeleteId) {
             this.confirmDeleteId = null;
+      this.copiedErrorId = null;
             cx.notify();
           } else if (this.overlayId) {
             closeOverlay(this.overlayId);
@@ -1402,6 +2381,7 @@ export default class UsageBar extends View {
           )
           .child(div().text_size(11).text_color(t.dim).child("Esc"))
       )
+      .child(this.renderProxyPoolsSection(t))
       .child(
         h_flex()
           .gap(8)
@@ -2106,7 +3086,15 @@ export default class UsageBar extends View {
                 .child(status === "loading" ? "Loading limits…" : `Status: ${status}`)
             )
             .when(Boolean(snap.error), (eEl) =>
-              eEl.child(div().text_size(11).text_color(t.muted).child(snap.error))
+              eEl.child(
+                div()
+                  .id("usage-popup-error-scroll")
+                  .max_h(100)
+                  .overflow_y_scroll()
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .child(snap.error)
+              )
             )
         )
       )
@@ -2125,6 +3113,9 @@ export default class UsageBar extends View {
               .child(
                 [
                   containerName,
+                  this.account?.proxy_id
+                    ? `Proxy ${this.account.proxy_exit_ip || this.account.proxy_host || this.account.proxy_id}${this.account.proxy_ping_ms ? ` (${this.account.proxy_ping_ms}ms)` : ""}`
+                    : "",
                   this.account?.allow_herdr ? "Herdr ON" : "Herdr OFF",
                   snap.updated_at ? formatClock(snap.updated_at) : "",
                 ]

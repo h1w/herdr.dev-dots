@@ -58,6 +58,7 @@ type Account struct {
 	Label      string `json:"label"`
 	ShowUsage  bool   `json:"show_usage"`
 	AllowHerdr bool   `json:"allow_herdr"`
+	ProxyID    string `json:"proxy_id,omitempty"`
 	CreatedAt  string `json:"created_at"`
 }
 
@@ -66,29 +67,32 @@ func (a Account) IsActive() bool {
 }
 
 type Registry struct {
-	Version      int       `json:"version"`
-	Image        string    `json:"image"`
-	BasePort     int       `json:"base_port"`
-	PollInterval string    `json:"poll_interval"`
-	AgyBin       string    `json:"agy_bin"`
-	Accounts     []Account `json:"accounts"`
+	Version      int          `json:"version"`
+	Image        string       `json:"image"`
+	BasePort     int          `json:"base_port"`
+	PollInterval string       `json:"poll_interval"`
+	AgyBin       string       `json:"agy_bin"`
+	Proxies      []ProxyEntry `json:"proxies,omitempty"`
+	Accounts     []Account    `json:"accounts"`
 }
 
 type SlotSpec struct {
-	ID      string `json:"id"`
-	Harness string `json:"harness"`
-	Label   string `json:"label"`
-	Home    string `json:"home"`
+	ID       string `json:"id"`
+	Harness  string `json:"harness"`
+	Label    string `json:"label"`
+	Home     string `json:"home"`
+	ProxyURL string `json:"proxy_url,omitempty"`
 }
 
 type ContainerPlan struct {
-	Name      string
-	Index     int
-	Port      int
-	Slots     []SlotSpec
-	VaultMaps map[string]string // containerPath -> hostVaultPath
-	SlotsJSON string
-	SpecHash  string
+	Name              string
+	Index             int
+	Port              int
+	Slots             []SlotSpec
+	VaultMaps         map[string]string // containerPath -> hostVaultPath
+	SlotsJSON         string
+	NeedsHostLoopback bool
+	SpecHash          string
 }
 
 type ContainerStatus struct {
@@ -101,24 +105,32 @@ type ContainerStatus struct {
 }
 
 type AccountStatus struct {
-	ID         string `json:"id"`
-	Harness    string `json:"harness"`
-	Number     int    `json:"number"`
-	Label      string `json:"label"`
-	ShowUsage  bool   `json:"show_usage"`
-	AllowHerdr bool   `json:"allow_herdr"`
-	Active     bool   `json:"active"`
-	VaultPath  string `json:"vault_path"`
-	Container  string `json:"container,omitempty"`
-	Port       int    `json:"port,omitempty"`
-	BaseURL    string `json:"base_url,omitempty"`
-	UsageURL   string `json:"usage_url,omitempty"`
+	ID           string `json:"id"`
+	Harness      string `json:"harness"`
+	Number       int    `json:"number"`
+	Label        string `json:"label"`
+	ShowUsage    bool   `json:"show_usage"`
+	AllowHerdr   bool   `json:"allow_herdr"`
+	Active       bool   `json:"active"`
+	VaultPath    string `json:"vault_path"`
+	Container    string `json:"container,omitempty"`
+	Port         int    `json:"port,omitempty"`
+	BaseURL      string `json:"base_url,omitempty"`
+	UsageURL     string `json:"usage_url,omitempty"`
+	ProxyID      string `json:"proxy_id,omitempty"`
+	ProxyLabel   string `json:"proxy_label,omitempty"`
+	ProxyHost    string `json:"proxy_host,omitempty"`
+	ProxyStatus  string `json:"proxy_status,omitempty"`
+	ProxyExitIP  string `json:"proxy_exit_ip,omitempty"`
+	ProxyCountry string `json:"proxy_country,omitempty"`
+	ProxyPingMs  int    `json:"proxy_ping_ms,omitempty"`
 }
 
 type PoolStatus struct {
 	Harnesses  []HarnessMeta     `json:"harnesses"`
 	Containers []ContainerStatus `json:"containers"`
 	Accounts   []AccountStatus   `json:"accounts"`
+	Proxies    []ProxyEntry      `json:"proxies"`
 }
 
 type Paths struct {
@@ -187,6 +199,7 @@ func defaultRegistry() Registry {
 		BasePort:     18701,
 		PollInterval: "10s",
 		AgyBin:       agyBin,
+		Proxies:      []ProxyEntry{},
 		Accounts:     []Account{},
 	}
 }
@@ -220,6 +233,12 @@ func loadRegistry(p Paths) (Registry, error) {
 	}
 	if reg.AgyBin == "" {
 		reg.AgyBin = defaultRegistry().AgyBin
+	}
+	if reg.Proxies == nil {
+		reg.Proxies = []ProxyEntry{}
+	}
+	if reg.Accounts == nil {
+		reg.Accounts = []Account{}
 	}
 	sortAccounts(reg.Accounts)
 	return reg, nil
@@ -312,11 +331,17 @@ func computePlans(p Paths, reg Registry, imageID string) ([]ContainerPlan, map[s
 	plans := make([]ContainerPlan, 0, maxContainers)
 	byAccount := make(map[string]ContainerPlan)
 
+	proxyByID := make(map[string]ProxyEntry, len(reg.Proxies))
+	for _, pr := range reg.Proxies {
+		proxyByID[pr.ID] = pr
+	}
+
 	for i := 1; i <= maxContainers; i++ {
 		name := fmt.Sprintf("usage-streamer-%d", i)
 		port := reg.BasePort + i - 1
 		var slots []SlotSpec
 		vaultMaps := map[string]string{}
+		needsHostLoopback := false
 
 		for _, h := range harnessKeys {
 			list := activeByHarness[h]
@@ -325,28 +350,40 @@ func computePlans(p Paths, reg Registry, imageID string) ([]ContainerPlan, map[s
 			}
 			acc := list[i-1]
 			containerHome := "/vaults/" + acc.Harness
+			proxyURL := ""
+			if acc.ProxyID != "" {
+				if pr, ok := proxyByID[acc.ProxyID]; ok {
+					var isLoopback bool
+					proxyURL, isLoopback = containerProxyURL(pr.URL)
+					if isLoopback {
+						needsHostLoopback = true
+					}
+				}
+			}
 			slots = append(slots, SlotSpec{
-				ID:      acc.ID,
-				Harness: acc.Harness,
-				Label:   acc.Label,
-				Home:    containerHome,
+				ID:       acc.ID,
+				Harness:  acc.Harness,
+				Label:    acc.Label,
+				Home:     containerHome,
+				ProxyURL: proxyURL,
 			})
 			vaultMaps[containerHome] = p.VaultPath(acc.ID)
 		}
 
 		slotsBytes, _ := json.Marshal(slots)
-		hashInput := fmt.Sprintf("img=%s|id=%s|port=%d|poll=%s|agy=%s|slots=%s|vaults=%v",
-			reg.Image, imageID, port, reg.PollInterval, reg.AgyBin, string(slotsBytes), vaultMaps)
+		hashInput := fmt.Sprintf("img=%s|id=%s|port=%d|poll=%s|agy=%s|loopback=%t|slots=%s|vaults=%v",
+			reg.Image, imageID, port, reg.PollInterval, reg.AgyBin, needsHostLoopback, string(slotsBytes), vaultMaps)
 		sum := sha256.Sum256([]byte(hashInput))
 
 		plan := ContainerPlan{
-			Name:      name,
-			Index:     i,
-			Port:      port,
-			Slots:     slots,
-			VaultMaps: vaultMaps,
-			SlotsJSON: string(slotsBytes),
-			SpecHash:  hex.EncodeToString(sum[:12]),
+			Name:              name,
+			Index:             i,
+			Port:              port,
+			Slots:             slots,
+			VaultMaps:         vaultMaps,
+			SlotsJSON:         string(slotsBytes),
+			NeedsHostLoopback: needsHostLoopback,
+			SpecHash:          hex.EncodeToString(sum[:12]),
 		}
 		plans = append(plans, plan)
 		for _, s := range slots {
@@ -463,6 +500,9 @@ func reconcile(p Paths, reg Registry) (PoolStatus, error) {
 			"-e", "UNAUTH_POLL_INTERVAL=" + reg.PollInterval,
 			"-e", "SLOTS_JSON=" + pl.SlotsJSON,
 		}
+		if pl.NeedsHostLoopback {
+			args = append(args, "--network", "pasta:--map-host-loopback,169.254.1.2")
+		}
 
 		if reg.AgyBin != "" {
 			if _, stErr := os.Stat(reg.AgyBin); stErr == nil {
@@ -518,6 +558,11 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 		})
 	}
 
+	proxyByID := make(map[string]ProxyEntry, len(reg.Proxies))
+	for _, pr := range reg.Proxies {
+		proxyByID[pr.ID] = pr
+	}
+
 	sorted := append([]Account(nil), reg.Accounts...)
 	sortAccounts(sorted)
 	accounts := make([]AccountStatus, 0, len(sorted))
@@ -532,6 +577,17 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 			Active:     a.IsActive(),
 			VaultPath:  p.VaultPath(a.ID),
 		}
+		if a.ProxyID != "" {
+			if pr, ok := proxyByID[a.ProxyID]; ok {
+				as.ProxyID = pr.ID
+				as.ProxyLabel = pr.Label
+				as.ProxyHost = fmt.Sprintf("%s:%d", pr.Host, pr.Port)
+				as.ProxyStatus = pr.Status
+				as.ProxyExitIP = pr.ExitIP
+				as.ProxyCountry = pr.Country
+				as.ProxyPingMs = pr.PingMs
+			}
+		}
 		if pl, ok := byAccount[a.ID]; ok {
 			as.Container = pl.Name
 			as.Port = pl.Port
@@ -541,10 +597,14 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 		accounts = append(accounts, as)
 	}
 
+	proxies := make([]ProxyEntry, len(reg.Proxies))
+	copy(proxies, reg.Proxies)
+
 	return PoolStatus{
 		Harnesses:  supportedHarnesses,
 		Containers: containers,
 		Accounts:   accounts,
+		Proxies:    proxies,
 	}, nil
 }
 
@@ -684,6 +744,7 @@ func cmdAdd(p Paths, args []string) {
 		"harnesses":  st.Harnesses,
 		"containers": st.Containers,
 		"accounts":   st.Accounts,
+		"proxies":    st.Proxies,
 	})
 }
 
@@ -739,13 +800,14 @@ func cmdRemove(p Paths, args []string) {
 
 func cmdSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME]")
+		fatal("usage: herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]")
 	}
 	targetID := strings.TrimSpace(args[0])
 	fs := flag.NewFlagSet("set", flag.ExitOnError)
 	showUsageStr := fs.String("show-usage", "", "true or false")
 	allowHerdrStr := fs.String("allow-herdr", "", "true or false")
 	labelStr := fs.String("label", "", "new label")
+	proxyStr := fs.String("proxy", "", "proxy ID from pool, or none/direct to clear")
 	_ = fs.Parse(args[1:])
 
 	var st PoolStatus
@@ -780,6 +842,18 @@ func cmdSet(p Paths, args []string) {
 		}
 		if strings.TrimSpace(*labelStr) != "" {
 			reg.Accounts[idx].Label = strings.TrimSpace(*labelStr)
+		}
+		if *proxyStr != "" {
+			pv := strings.TrimSpace(*proxyStr)
+			lower := strings.ToLower(pv)
+			if lower == "none" || lower == "direct" || lower == "-" {
+				reg.Accounts[idx].ProxyID = ""
+			} else {
+				if _, _, ok := findProxyByID(reg.Proxies, pv); !ok {
+					return fmt.Errorf("proxy %q not found in pool", pv)
+				}
+				reg.Accounts[idx].ProxyID = pv
+			}
 		}
 		if err := saveRegistry(p, reg); err != nil {
 			return err
@@ -871,7 +945,7 @@ func cmdPick(p Paths, args []string) {
 	if best == nil {
 		fatal("no authenticated allow_herdr account available for harness %q", harness)
 	}
-	printJSON(map[string]any{
+	out := map[string]any{
 		"account_id":    best.acc.ID,
 		"label":         best.acc.Label,
 		"harness":       best.acc.Harness,
@@ -879,7 +953,14 @@ func cmdPick(p Paths, args []string) {
 		"five_hour_pct": best.fivePct,
 		"weekly_pct":    best.weekPct,
 		"plan_type":     best.planType,
-	})
+	}
+	if best.acc.ProxyID != "" {
+		if pr, _, ok := findProxyByID(reg.Proxies, best.acc.ProxyID); ok {
+			out["proxy_id"] = pr.ID
+			out["proxy_url"] = pr.URL
+		}
+	}
+	printJSON(out)
 }
 
 func copyDirRecursive(src, dst string) error {
@@ -1280,6 +1361,7 @@ func cmdImport(p Paths, args []string) {
 		"harnesses":  st.Harnesses,
 		"containers": st.Containers,
 		"accounts":   st.Accounts,
+		"proxies":    st.Proxies,
 	})
 }
 
@@ -1364,6 +1446,7 @@ func cmdSetAuth(p Paths, args []string) {
 		"harnesses":  st.Harnesses,
 		"containers": st.Containers,
 		"accounts":   st.Accounts,
+		"proxies":    st.Proxies,
 	})
 }
 
@@ -1377,7 +1460,11 @@ Usage:
   herdr-pool import <agy|codex> (--file <path> | --stdin) [--label NAME] [--show-usage=true] [--allow-herdr=true]
   herdr-pool set-auth <account-id> (--file <path> | --stdin)
   herdr-pool remove <account-id>
-  herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME]
+  herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
+  herdr-pool proxy list
+  herdr-pool proxy add <socks5://[user:pass@]host:port> [--label NAME] [--no-check]
+  herdr-pool proxy remove <proxy-id>
+  herdr-pool proxy check [<proxy-id> | --all]
   herdr-pool pick <agy|codex>
   herdr-pool migrate-volume <podman-volume> <agy|codex> [--label NAME]`)
 }
@@ -1406,6 +1493,8 @@ func main() {
 		cmdRemove(p, os.Args[2:])
 	case "set":
 		cmdSet(p, os.Args[2:])
+	case "proxy":
+		cmdProxy(p, os.Args[2:])
 	case "pick":
 		cmdPick(p, os.Args[2:])
 	case "migrate-volume":

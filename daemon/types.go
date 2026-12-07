@@ -8,10 +8,11 @@ import (
 )
 
 type SlotConfig struct {
-	ID      string `json:"id"`
-	Harness string `json:"harness"` // "agy" | "codex"
-	Label   string `json:"label"`
-	Home    string `json:"home"` // e.g. "/vaults/agy" or "/vaults/codex"
+	ID       string `json:"id"`
+	Harness  string `json:"harness"` // "agy" | "codex"
+	Label    string `json:"label"`
+	Home     string `json:"home"` // e.g. "/vaults/agy" or "/vaults/codex"
+	ProxyURL string `json:"proxy_url,omitempty"`
 }
 
 type LimitBucket struct {
@@ -121,7 +122,7 @@ func truncate(s string, max int) string {
 	return s[:max] + "..."
 }
 
-func slotEnv(home string, extra ...string) []string {
+func slotEnv(home string, proxyURL string, extra ...string) []string {
 	base := []string{
 		"PATH=" + envOr("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
 		"TERM=" + envOr("TERM", "xterm-256color"),
@@ -130,6 +131,18 @@ func slotEnv(home string, extra ...string) []string {
 		"XDG_DATA_HOME=" + home + "/.local/share",
 		"XDG_CACHE_HOME=" + home + "/.cache",
 		"SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22",
+	}
+	if p := strings.TrimSpace(proxyURL); p != "" {
+		base = append(base,
+			"ALL_PROXY="+p,
+			"all_proxy="+p,
+			"HTTPS_PROXY="+p,
+			"https_proxy="+p,
+			"HTTP_PROXY="+p,
+			"http_proxy="+p,
+			"NO_PROXY=127.0.0.1,localhost",
+			"no_proxy=127.0.0.1,localhost",
+		)
 	}
 	return append(base, extra...)
 }

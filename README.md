@@ -17,7 +17,9 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
     - **AGY:** opens Google OAuth URL → paste authorization code.
     - **Codex:** opens ChatGPT OAuth URL → paste `http://localhost:1455/auth/callback?...` redirect URL.
 - **Herdr Mod & Layout** (`herdr/mods/usage-bar/`, `herdr/layouts/main-usage.json`):
-  - Leftmost `⚙` Settings button opens account management: `+ Add AGY`, `+ Add Codex`, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
+  - Leftmost `⚙` Settings button opens account & proxy management:
+    - **Proxy Pools (SOCKS5)** at the top: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
+    - **Accounts**: `+ Add AGY`, `+ Add Codex`, `↑ Import OAuth`, per-account **Proxy picker popover**, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
   - Adaptive footer pills ordered `AGY 1, AGY 2, ..., CODEX 1, CODEX 2, ...` showing live 5h & weekly limits.
 
 ## Quick Setup
@@ -39,7 +41,10 @@ herdr-pool reconcile
 herdr-pool status
 herdr-pool add agy
 herdr-pool add codex
-herdr-pool set agy-1 --show-usage=true --allow-herdr=true
+herdr-pool set agy-1 --show-usage=true --allow-herdr=true --proxy=proxy-1
+herdr-pool proxy add socks5://user:pass@1.2.3.4:1080
+herdr-pool proxy check --all
+herdr-pool proxy remove proxy-1
 herdr-pool remove codex-1
 herdr-pool reconcile
 herdr-pool pick agy      # returns highest-quota allow_herdr account + vault_path
