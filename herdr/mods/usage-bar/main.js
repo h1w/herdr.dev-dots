@@ -218,17 +218,84 @@ function formatPoolModelId(harness, m) {
   return id;
 }
 
+function modelTierBadge(harness, m) {
+  const h = String(harness || "").toLowerCase();
+  const isFree = m?.is_free === true;
+  if (h === "opencode") {
+    const grp = String(m?.group || "").trim().toLowerCase();
+    const fid = String(m?._fid || m?.id || "").trim().toLowerCase();
+    const isGo = grp === "opencode go" || fid.startsWith("opencode-go/");
+    if (isGo) {
+      return isFree
+        ? { key: "go_free", label: "GO FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
+        : { key: "go", label: "GO", bg: "#3b82f622", border: "#3b82f666", fg: "#60a5fa" };
+    }
+    return isFree
+      ? { key: "zen_free", label: "ZEN FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
+      : { key: "zen", label: "ZEN", bg: "#a855f722", border: "#a855f766", fg: "#c084fc" };
+  }
+  if (isFree) {
+    return { key: "free", label: "FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" };
+  }
+  return null;
+}
+
+function renderTierBadgeEl(badge) {
+  if (!badge) return null;
+  return div()
+    .px(5)
+    .py(1)
+    .rounded(4)
+    .bg(badge.bg)
+    .border_1()
+    .border_color(badge.border)
+    .text_size(9)
+    .font_semibold()
+    .text_color(badge.fg)
+    .flex_none()
+    .child(badge.label);
+}
+
+function modelFilterOptions(harness, models) {
+  const list = Array.isArray(models) ? models : [];
+  const h = String(harness || "").toLowerCase();
+  if (h === "opencode") {
+    const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0 };
+    for (const m of list) {
+      const b = modelTierBadge(h, m);
+      if (b && counts[b.key] !== undefined) counts[b.key]++;
+    }
+    const opts = [{ key: "all", label: `All (${list.length})` }];
+    if (counts.go > 0) opts.push({ key: "go", label: `Go (${counts.go})` });
+    if (counts.go_free > 0) opts.push({ key: "go_free", label: `Go Free (${counts.go_free})` });
+    if (counts.zen > 0) opts.push({ key: "zen", label: `Zen (${counts.zen})` });
+    if (counts.zen_free > 0) opts.push({ key: "zen_free", label: `Zen Free (${counts.zen_free})` });
+    return opts.length > 2 ? opts : [];
+  }
+  const freeCount = list.filter((m) => m?.is_free === true).length;
+  if (freeCount > 0 && freeCount < list.length) {
+    return [
+      { key: "all", label: `All (${list.length})` },
+      { key: "free", label: `Free (${freeCount})` },
+    ];
+  }
+  return [];
+}
+
+function filterModelsByKey(harness, models, filterKey) {
+  const list = Array.isArray(models) ? models : [];
+  if (!filterKey || filterKey === "all") return list;
+  if (filterKey === "free") return list.filter((m) => m?.is_free === true);
+  return list.filter((m) => modelTierBadge(harness, m)?.key === filterKey);
+}
+
 function catalogModelsForAccount(acc, snap) {
   const list = Array.isArray(snap?.models) ? snap.models : [];
   const harness = String(acc?.harness || snap?.harness || "").toLowerCase();
-  const plan = String(snap?.plan_type || "").trim().toLowerCase();
   const seen = new Set();
   const out = [];
   for (const m of list) {
     if (!m || !m.id || isDecisionModel(m)) continue;
-    if (harness === "opencode" && plan === "go" && m.is_free !== true && String(m.group || "").trim().toLowerCase() === "opencode zen") {
-      continue;
-    }
     const fid = formatPoolModelId(harness, m);
     if (!fid) continue;
     const key = fid.toLowerCase();
@@ -532,6 +599,8 @@ export default class UsageBar extends View {
     const p = props() ?? {};
     this.view = p.view ?? "bar";
     this.overlayId = p.overlay ?? null;
+    this.modelsScrollHandle = null;
+    this.proxyListScrollHandle = null;
 
     if (this.view === "auth") {
       this.account = p.account ?? null;
@@ -724,6 +793,8 @@ export default class UsageBar extends View {
       this.spError = "";
       this.spProfileProxyPickerId = null;
       this.spExpandedAccountModelsId = null;
+      this.spModelsFilter = "all";
+      this.modelsScrollHandle = ScrollHandle.new();
 
       if (!checking()) {
         this.loadSpacePolicy(cx);
@@ -800,6 +871,9 @@ export default class UsageBar extends View {
       });
 
       this.checkingProxyIds = new Set();
+      this.settingsModelsFilter = "all";
+      this.modelsScrollHandle = ScrollHandle.new();
+      this.proxyListScrollHandle = ScrollHandle.new();
       this.proxyPickerAccountId = null;
       this.proxyPoolCollapsed = false;
       this.proxyInputValue = "";
@@ -820,6 +894,46 @@ export default class UsageBar extends View {
       });
       this.proxyInput.on("blur", (_e, cx) => {
         this.proxyInputFocused = false;
+        cx.notify();
+      });
+
+      this.editingProxyId = null;
+      this.savingProxyEdit = false;
+      this.proxyEditUrlValue = "";
+      this.proxyEditLabelValue = "";
+      this.proxyEditUrlFocused = false;
+      this.proxyEditLabelFocused = false;
+      this.proxyEditNotice = "";
+      this.proxyEditUrlInput = InputState.new({
+        placeholder: "socks5://[user:pass@]host:port  or  host:port[:user:pass]",
+      });
+      this.proxyEditUrlInput.on("change", (_e, cx) => {
+        this.proxyEditUrlValue = this.proxyEditUrlInput.value();
+        cx.notify();
+      });
+      this.proxyEditUrlInput.on("submit", (_e, cx) => this.saveEditProxy(cx));
+      this.proxyEditUrlInput.on("focus", (_e, cx) => {
+        this.proxyEditUrlFocused = true;
+        cx.notify();
+      });
+      this.proxyEditUrlInput.on("blur", (_e, cx) => {
+        this.proxyEditUrlFocused = false;
+        cx.notify();
+      });
+      this.proxyEditLabelInput = InputState.new({
+        placeholder: "Optional label (e.g. NL Fast)",
+      });
+      this.proxyEditLabelInput.on("change", (_e, cx) => {
+        this.proxyEditLabelValue = this.proxyEditLabelInput.value();
+        cx.notify();
+      });
+      this.proxyEditLabelInput.on("submit", (_e, cx) => this.saveEditProxy(cx));
+      this.proxyEditLabelInput.on("focus", (_e, cx) => {
+        this.proxyEditLabelFocused = true;
+        cx.notify();
+      });
+      this.proxyEditLabelInput.on("blur", (_e, cx) => {
+        this.proxyEditLabelFocused = false;
         cx.notify();
       });
 
@@ -912,6 +1026,8 @@ export default class UsageBar extends View {
             this.jevTypesafeKeyFocused ||
             this.jevOpencodeKeyFocused ||
             this.proxyPickerAccountId ||
+            this.editingProxyId ||
+            this.savingProxyEdit ||
             this.profileAccPickerId ||
             this.profileProxyPickerId ||
             this.orProxyPickerId ||
@@ -947,11 +1063,18 @@ export default class UsageBar extends View {
       this.snapshots = p.snapshots ?? {};
       this.limitsRefreshing = false;
       this.limitsError = "";
+      this.limitsExpandedAccountModelsId = null;
+      this.limitsModelsFilter = "all";
+      this.modelsScrollHandle = ScrollHandle.new();
+      this.copiedModelId = null;
+      this.busy = false;
+      this.busyLabel = "";
+      this.settingsError = "";
 
       if (!checking()) {
         this.reloadLimits(cx, false);
         cx.timer.every(10000, (cx) => {
-          if (window()?.visible === false || this.limitsRefreshing) return;
+          if (window()?.visible === false || this.limitsRefreshing || this.busy) return;
           this.reloadLimits(cx, false);
         });
       }
@@ -1040,6 +1163,16 @@ export default class UsageBar extends View {
         this.barScrollHandle.release();
       } catch (_e) {}
     }
+    if (this.modelsScrollHandle) {
+      try {
+        this.modelsScrollHandle.release();
+      } catch (_e) {}
+    }
+    if (this.proxyListScrollHandle) {
+      try {
+        this.proxyListScrollHandle.release();
+      } catch (_e) {}
+    }
     if (this.input) {
       try {
         this.input.release();
@@ -1058,6 +1191,16 @@ export default class UsageBar extends View {
     if (this.proxyInput) {
       try {
         this.proxyInput.release();
+      } catch (_e) {}
+    }
+    if (this.proxyEditUrlInput) {
+      try {
+        this.proxyEditUrlInput.release();
+      } catch (_e) {}
+    }
+    if (this.proxyEditLabelInput) {
+      try {
+        this.proxyEditLabelInput.release();
       } catch (_e) {}
     }
     if (this.profileNameInput) {
@@ -1121,7 +1264,6 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      modal: true,
       width: 760,
       height: 620,
       props: {
@@ -1168,7 +1310,6 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      modal: true,
       width: 780,
       height: 660,
       props: {
@@ -1474,6 +1615,7 @@ export default class UsageBar extends View {
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
+        if (this.view === "limits") this.limitsError = this.settingsError;
       } finally {
         this.busy = false;
         this.busyLabel = "";
@@ -1500,6 +1642,7 @@ export default class UsageBar extends View {
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
+        if (this.view === "limits") this.limitsError = this.settingsError;
       } finally {
         this.busy = false;
         this.busyLabel = "";
@@ -1544,6 +1687,7 @@ export default class UsageBar extends View {
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
+        if (this.view === "limits") this.limitsError = this.settingsError;
       } finally {
         this.busy = false;
         this.busyLabel = "";
@@ -2616,6 +2760,27 @@ export default class UsageBar extends View {
     });
   }
 
+  nestedScrollBox(id, maxH, content, handle = null) {
+    let scrollEl = div().id(id).w_full().max_h(maxH).overflow_y_scroll().child(content);
+    if (handle) {
+      scrollEl = scrollEl.track_scroll(handle);
+    }
+    return div()
+      .w_full()
+      .on_scroll_wheel((_e, cx) => {
+        if (handle) {
+          const ch = handle.content_size?.()?.height ?? 0;
+          const vh = handle.viewport_size?.()?.height ?? 0;
+          if (ch === 0 || ch > vh + 1) {
+            cx.stop_propagation();
+          }
+        } else {
+          cx.stop_propagation();
+        }
+      })
+      .child(scrollEl);
+  }
+
   addProxy(cx) {
     if (this.addingProxy) return;
     const raw = (this.proxyInput?.value() ?? this.proxyInputValue ?? "").trim();
@@ -2706,8 +2871,95 @@ export default class UsageBar extends View {
     });
   }
 
+  startEditProxy(cx, proxy) {
+    if (!proxy || this.savingProxyEdit) return;
+    this.editingProxyId = proxy.id;
+    this.proxyError = "";
+    this.proxyEditNotice = "";
+    const curUrl = proxy.url || `${proxy.host}:${proxy.port}`;
+    const curLabel = proxy.label || "";
+    this.proxyEditUrlValue = curUrl;
+    this.proxyEditLabelValue = curLabel;
+    this.proxyEditUrlInput?.set_value(curUrl);
+    this.proxyEditLabelInput?.set_value(curLabel);
+    this.proxyEditUrlInput?.focus();
+    cx.notify();
+  }
+
+  cancelEditProxy(cx) {
+    this.editingProxyId = null;
+    this.proxyError = "";
+    cx.notify();
+  }
+
+  saveEditProxy(cx) {
+    if (this.savingProxyEdit || !this.editingProxyId) return;
+    const targetId = this.editingProxyId;
+    const rawUrl = (this.proxyEditUrlInput?.value() ?? this.proxyEditUrlValue ?? "").trim();
+    const rawLabel = (this.proxyEditLabelInput?.value() ?? this.proxyEditLabelValue ?? "").trim();
+    if (!rawUrl) {
+      this.proxyError = "Proxy address cannot be empty.";
+      this.proxyEditUrlInput?.focus();
+      cx.notify();
+      return;
+    }
+
+    this.savingProxyEdit = true;
+    this.busy = true;
+    this.busyLabel = "Updating proxy & applying to accounts…";
+    this.proxyError = "";
+    this.proxyEditNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      let shouldCheck = false;
+      try {
+        const res = await runPool([
+          "proxy",
+          "edit",
+          targetId,
+          rawUrl,
+          `--label=${rawLabel}`,
+          "--no-check",
+        ]);
+        if (Array.isArray(res.proxies)) this.proxies = res.proxies;
+        if (Array.isArray(res.accounts)) this.accounts = res.accounts;
+        if (Array.isArray(res.containers)) this.containers = res.containers;
+        this.editingProxyId = null;
+        shouldCheck = Boolean(res.url_changed);
+        if (shouldCheck) {
+          this.checkingProxyIds.add(targetId);
+        }
+        const parts = [];
+        if (res.affected_accounts > 0) parts.push(`${res.affected_accounts} account${res.affected_accounts === 1 ? "" : "s"}`);
+        if (res.affected_profiles > 0) parts.push(`${res.affected_profiles} profile${res.affected_profiles === 1 ? "" : "s"}`);
+        this.proxyEditNotice = parts.length > 0
+          ? `Updated proxy and applied to ${parts.join(" & ")}${res.reconciled ? " (containers reconciled)" : ""}.`
+          : "Updated proxy.";
+        if (res.reconciled) {
+          this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        }
+        run("usage-bar.sync");
+      } catch (err) {
+        this.proxyError = String(err?.message || err);
+      } finally {
+        this.savingProxyEdit = false;
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+
+      if (shouldCheck) {
+        this.checkProxy(cx, targetId);
+      }
+    });
+  }
+
   removeProxy(cx, proxy) {
     if (this.busy || !proxy) return;
+    if (this.editingProxyId === proxy.id) {
+      this.editingProxyId = null;
+    }
     this.busy = true;
     this.busyLabel = `Removing ${proxy.host}:${proxy.port}…`;
     this.proxyError = "";
@@ -3624,75 +3876,65 @@ export default class UsageBar extends View {
       if (!usageByProxy.has(acc.proxy_id)) usageByProxy.set(acc.proxy_id, []);
       usageByProxy.get(acc.proxy_id).push(acc.label);
     }
+    const profilesByProxy = new Map();
+    for (const prof of this.profiles ?? []) {
+      if (!prof?.sandbox_proxy) continue;
+      if (!profilesByProxy.has(prof.sandbox_proxy)) profilesByProxy.set(prof.sandbox_proxy, []);
+      profilesByProxy.get(prof.sandbox_proxy).push(prof.id || `${prof.harness}/${prof.name}`);
+    }
 
     const renderProxyRow = (pr) => {
       const isChecking = this.checkingProxyIds.has(pr.id);
+      const isEditing = this.editingProxyId === pr.id;
       const ind = proxyIndicator(pr, isChecking);
       const usedBy = usageByProxy.get(pr.id) || [];
+      const usedByProfiles = profilesByProxy.get(pr.id) || [];
       const hostPort = `${pr.host}:${pr.port}`;
+      const usageParts = [];
+      if (usedBy.length > 0) usageParts.push(`${usedBy.length} acc`);
+      if (usedByProfiles.length > 0) usageParts.push(`${usedByProfiles.length} prof`);
+      const usageTipParts = [];
+      if (usedBy.length > 0) usageTipParts.push(`Accounts: ${usedBy.join(", ")}`);
+      if (usedByProfiles.length > 0) usageTipParts.push(`Profiles: ${usedByProfiles.join(", ")}`);
 
-      return h_flex()
+      return v_flex()
         .id(`proxy-pool-row-${pr.id}`)
         .px(8)
         .py(5)
-        .gap(8)
-        .items_center()
+        .gap(6)
         .rounded(6)
         .bg(t.background)
         .border_1()
-        .border_color(t.border)
-        .child(
-          div()
-            .size(8)
-            .rounded_full()
-            .bg(ind.color)
-            .flex_none()
-            .tooltip(ind.tooltip)
-        )
+        .border_color(isEditing ? t.accent : t.border)
         .child(
           h_flex()
-            .flex_1()
-            .min_w(0)
-            .gap(6)
+            .gap(8)
             .items_center()
-            .overflow_hidden()
             .child(
               div()
-                .text_size(11.5)
-                .font_medium()
-                .text_color(t.foreground)
+                .size(8)
+                .rounded_full()
+                .bg(ind.color)
                 .flex_none()
-                .child(pr.label ? `${pr.label} (${hostPort})` : hostPort)
+                .tooltip(ind.tooltip)
             )
-            .when(Boolean(pr.has_auth), (el) =>
-              el.child(
-                div()
-                  .px(4)
-                  .py(1)
-                  .rounded(3)
-                  .bg(t.surface)
-                  .border_1()
-                  .border_color(t.border)
-                  .text_size(9)
-                  .text_color(t.dim)
-                  .flex_none()
-                  .tooltip(pr.username ? `Auth user: ${pr.username}` : "Authenticated SOCKS5")
-                  .child("AUTH")
-              )
-            )
-            .when(!isChecking && Boolean(pr.exit_ip), (el) =>
-              el
-                .child(div().text_size(10.5).text_color(t.dim).flex_none().child("→"))
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .gap(6)
+                .items_center()
+                .overflow_hidden()
                 .child(
                   div()
-                    .text_size(11)
+                    .text_size(11.5)
                     .font_medium()
-                    .text_color(t.muted)
+                    .text_color(t.foreground)
                     .flex_none()
-                    .child(pr.exit_ip)
+                    .child(pr.label ? `${pr.label} (${hostPort})` : hostPort)
                 )
-                .when(Boolean(pr.country), (cEl) =>
-                  cEl.child(
+                .when(Boolean(pr.has_auth), (el) =>
+                  el.child(
                     div()
                       .px(4)
                       .py(1)
@@ -3700,109 +3942,263 @@ export default class UsageBar extends View {
                       .bg(t.surface)
                       .border_1()
                       .border_color(t.border)
-                      .text_size(9.5)
-                      .font_medium()
-                      .text_color(t.muted)
+                      .text_size(9)
+                      .text_color(t.dim)
                       .flex_none()
-                      .child(pr.country)
+                      .tooltip(pr.username ? `Auth user: ${pr.username}` : "Authenticated SOCKS5")
+                      .child("AUTH")
                   )
                 )
+                .when(!isChecking && Boolean(pr.exit_ip), (el) =>
+                  el
+                    .child(div().text_size(10.5).text_color(t.dim).flex_none().child("→"))
+                    .child(
+                      div()
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(t.muted)
+                        .flex_none()
+                        .child(pr.exit_ip)
+                    )
+                    .when(Boolean(pr.country), (cEl) =>
+                      cEl.child(
+                        div()
+                          .px(4)
+                          .py(1)
+                          .rounded(3)
+                          .bg(t.surface)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(9.5)
+                          .font_medium()
+                          .text_color(t.muted)
+                          .flex_none()
+                          .child(pr.country)
+                      )
+                    )
+                )
+                .when(!isChecking && pr.status === "error" && Boolean(pr.last_error), (el) =>
+                  el.child(
+                    div()
+                      .text_size(10.5)
+                      .text_color(PROXY_COLORS.red)
+                      .tooltip(pr.last_error)
+                      .child(pr.last_error)
+                  )
+                )
+                .when(isChecking, (el) =>
+                  el.child(div().text_size(10.5).text_color(t.dim).child("checking IP & ping…"))
+                )
             )
-            .when(!isChecking && pr.status === "error" && Boolean(pr.last_error), (el) =>
+            .when(usageParts.length > 0, (el) =>
               el.child(
                 div()
-                  .text_size(10.5)
-                  .text_color(PROXY_COLORS.red)
-                  .tooltip(pr.last_error)
-                  .child(pr.last_error)
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(9.5)
+                  .text_color(t.muted)
+                  .flex_none()
+                  .tooltip(usageTipParts.join(" · "))
+                  .child(usageParts.join(" · "))
               )
             )
-            .when(isChecking, (el) =>
-              el.child(div().text_size(10.5).text_color(t.dim).child("checking IP & ping…"))
+            .child(
+              div()
+                .px(6)
+                .py(2)
+                .rounded(4)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(10.5)
+                .font_medium()
+                .text_color(ind.color)
+                .flex_none()
+                .tooltip(ind.tooltip)
+                .child(ind.badgeText)
+            )
+            .child(
+              h_flex()
+                .id(`proxy-edit-${pr.id}`)
+                .h(22)
+                .px(7)
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .border_1()
+                .border_color(isEditing ? t.accent : t.border)
+                .bg(isEditing ? t.selected : t.raised)
+                .text_size(10)
+                .text_color(isEditing ? t.foreground : t.muted)
+                .flex_none()
+                .when(this.savingProxyEdit || this.busy, (el) => el.opacity(0.5))
+                .when(!this.savingProxyEdit && !this.busy, (el) =>
+                  el
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => (isEditing ? this.cancelEditProxy(cx) : this.startEditProxy(cx, pr)))
+                )
+                .tooltip("Edit proxy address/credentials or label (applies to all linked accounts & profiles)")
+                .child(isEditing ? "Cancel" : "Edit")
+            )
+            .child(
+              h_flex()
+                .id(`proxy-check-${pr.id}`)
+                .h(22)
+                .px(6)
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.raised)
+                .text_size(11)
+                .text_color(isChecking ? t.dim : t.muted)
+                .flex_none()
+                .when(isChecking, (el) => el.opacity(0.5))
+                .when(!isChecking, (el) =>
+                  el
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.checkProxy(cx, pr.id))
+                )
+                .tooltip("Re-check exit IP and ping")
+                .child(isChecking ? "…" : "↻")
+            )
+            .child(
+              h_flex()
+                .id(`proxy-del-${pr.id}`)
+                .h(22)
+                .px(6)
+                .items_center()
+                .justify_center()
+                .rounded(4)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.raised)
+                .text_size(11)
+                .text_color(t.dim)
+                .flex_none()
+                .when(this.busy, (el) => el.opacity(0.5))
+                .when(!this.busy, (el) =>
+                  el
+                    .cursor_pointer()
+                    .hover((s) => s.border_color(PROXY_COLORS.red).text_color(PROXY_COLORS.red))
+                    .on_click((_e, cx) => this.removeProxy(cx, pr))
+                )
+                .tooltip(
+                  usedBy.length > 0
+                    ? `Remove proxy (${usedBy.join(", ")} will switch to Direct)`
+                    : "Remove proxy from pool"
+                )
+                .child("×")
             )
         )
-        .when(usedBy.length > 0, (el) =>
+        .when(isEditing, (el) =>
           el.child(
-            div()
-              .px(5)
-              .py(1)
-              .rounded(4)
-              .bg(t.surface)
-              .border_1()
+            v_flex()
+              .pt(6)
+              .gap(6)
+              .border_t(1)
               .border_color(t.border)
-              .text_size(9.5)
-              .text_color(t.muted)
-              .flex_none()
-              .tooltip(`Assigned to: ${usedBy.join(", ")}`)
-              .child(`${usedBy.length} acc`)
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(
+                    Input.new(this.proxyEditUrlInput)
+                      .flex_1()
+                      .h(27)
+                      .px(8)
+                      .rounded(5)
+                      .border_1()
+                      .border_color(this.proxyEditUrlFocused ? t.accent : t.input)
+                      .bg(t.surface)
+                      .text_size(11)
+                      .text_color(t.foreground)
+                  )
+                  .child(
+                    Input.new(this.proxyEditLabelInput)
+                      .w(150)
+                      .flex_none()
+                      .h(27)
+                      .px(8)
+                      .rounded(5)
+                      .border_1()
+                      .border_color(this.proxyEditLabelFocused ? t.accent : t.input)
+                      .bg(t.surface)
+                      .text_size(11)
+                      .text_color(t.foreground)
+                  )
+              )
+              .child(
+                h_flex()
+                  .items_center()
+                  .justify_between()
+                  .gap(8)
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .text_size(10)
+                      .text_color(t.dim)
+                      .child(
+                        usageTipParts.length > 0
+                          ? `Applies automatically to linked ${usageTipParts.join(" · ")} and reconciles containers.`
+                          : "Edit SOCKS5 URL (socks5://[user:pass@]host:port or host:port[:user:pass]) and optional label."
+                      )
+                  )
+                  .child(
+                    h_flex()
+                      .gap(6)
+                      .items_center()
+                      .flex_none()
+                      .child(
+                        h_flex()
+                          .id(`proxy-edit-cancel-${pr.id}`)
+                          .h(24)
+                          .px(9)
+                          .items_center()
+                          .rounded(5)
+                          .border_1()
+                          .border_color(t.border)
+                          .bg(t.surface)
+                          .text_size(10.5)
+                          .text_color(t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click((_e, cx) => this.cancelEditProxy(cx))
+                          .child("Cancel")
+                      )
+                      .child(
+                        h_flex()
+                          .id(`proxy-edit-save-${pr.id}`)
+                          .h(24)
+                          .px(10)
+                          .items_center()
+                          .rounded(5)
+                          .border_1()
+                          .border_color(t.solid)
+                          .bg(t.solid)
+                          .text_size(10.5)
+                          .font_medium()
+                          .text_color(t.solid_foreground)
+                          .when(this.savingProxyEdit, (bEl) => bEl.opacity(0.5))
+                          .when(!this.savingProxyEdit, (bEl) =>
+                            bEl
+                              .cursor_pointer()
+                              .hover((s) => s.opacity(0.88))
+                              .on_click((_e, cx) => this.saveEditProxy(cx))
+                          )
+                          .child(this.savingProxyEdit ? "Saving…" : "Save & Apply")
+                      )
+                  )
+              )
           )
-        )
-        .child(
-          div()
-            .px(6)
-            .py(2)
-            .rounded(4)
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.border)
-            .text_size(10.5)
-            .font_medium()
-            .text_color(ind.color)
-            .flex_none()
-            .tooltip(ind.tooltip)
-            .child(ind.badgeText)
-        )
-        .child(
-          h_flex()
-            .id(`proxy-check-${pr.id}`)
-            .h(22)
-            .px(6)
-            .items_center()
-            .justify_center()
-            .rounded(4)
-            .border_1()
-            .border_color(t.border)
-            .bg(t.raised)
-            .text_size(11)
-            .text_color(isChecking ? t.dim : t.muted)
-            .flex_none()
-            .when(isChecking, (el) => el.opacity(0.5))
-            .when(!isChecking, (el) =>
-              el
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .on_click((_e, cx) => this.checkProxy(cx, pr.id))
-            )
-            .tooltip("Re-check exit IP and ping")
-            .child(isChecking ? "…" : "↻")
-        )
-        .child(
-          h_flex()
-            .id(`proxy-del-${pr.id}`)
-            .h(22)
-            .px(6)
-            .items_center()
-            .justify_center()
-            .rounded(4)
-            .border_1()
-            .border_color(t.border)
-            .bg(t.raised)
-            .text_size(11)
-            .text_color(t.dim)
-            .flex_none()
-            .when(this.busy, (el) => el.opacity(0.5))
-            .when(!this.busy, (el) =>
-              el
-                .cursor_pointer()
-                .hover((s) => s.border_color(PROXY_COLORS.red).text_color(PROXY_COLORS.red))
-                .on_click((_e, cx) => this.removeProxy(cx, pr))
-            )
-            .tooltip(
-              usedBy.length > 0
-                ? `Remove proxy (${usedBy.join(", ")} will switch to Direct)`
-                : "Remove proxy from pool"
-            )
-            .child("×")
         );
     };
 
@@ -3939,6 +4335,20 @@ export default class UsageBar extends View {
                 .child(this.proxyError)
             )
           )
+          .when(Boolean(this.proxyEditNotice), (noteEl) =>
+            noteEl.child(
+              div()
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(t.background)
+                .border_1()
+                .border_color(t.accent)
+                .text_size(10.5)
+                .text_color(t.accent)
+                .child(this.proxyEditNotice)
+            )
+          )
           .when(proxies.length === 0, (emptyEl) =>
             emptyEl.child(
               div()
@@ -3950,12 +4360,12 @@ export default class UsageBar extends View {
           )
           .when(proxies.length > 0, (listEl) =>
             listEl.child(
-              v_flex()
-                .id("settings-proxy-list")
-                .gap(4)
-                .max_h(146)
-                .overflow_y_scroll()
-                .children(proxies.map(renderProxyRow))
+              this.nestedScrollBox(
+                "settings-proxy-list",
+                320,
+                v_flex().w_full().gap(4).children(proxies.map(renderProxyRow)),
+                this.proxyListScrollHandle
+              )
             )
           )
       );
@@ -7295,6 +7705,7 @@ export default class UsageBar extends View {
                                       .tooltip("Enable or disable specific models on this account for this Space")
                                       .on_click((_e, cx) => {
                                         this.spExpandedAccountModelsId = isModelsOpen ? null : acc.id;
+                                        this.spModelsFilter = "all";
                                         cx.notify();
                                       })
                                       .child(`Models ${enabledCount}/${accModels.length}${hasModelOv ? " *" : ""}`)
@@ -7302,8 +7713,13 @@ export default class UsageBar extends View {
                                   )
                                 )
                             )
-                            .when(isModelsOpen && accModels.length > 0, (el) =>
-                              el.child(
+                            .when(isModelsOpen && accModels.length > 0, (el) => {
+                              const spFilterOpts = modelFilterOptions(acc.harness, accModels);
+                              const spActiveFilter = spFilterOpts.some((o) => o.key === this.spModelsFilter)
+                                ? this.spModelsFilter
+                                : "all";
+                              const spVisibleModels = filterModelsByKey(acc.harness, accModels, spActiveFilter);
+                              return el.child(
                                 v_flex()
                                   .p(7)
                                   .gap(5)
@@ -7330,24 +7746,54 @@ export default class UsageBar extends View {
                                         )
                                       )
                                   )
+                                  .when(spFilterOpts.length > 0, (fEl) =>
+                                    fEl.child(
+                                      h_flex()
+                                        .gap(4)
+                                        .items_center()
+                                        .flex_wrap()
+                                        .children(
+                                          spFilterOpts.map((opt) =>
+                                            h_flex()
+                                              .id(`sp-mod-filter-${acc.id}-${opt.key}`)
+                                              .h(20)
+                                              .px(6)
+                                              .items_center()
+                                              .rounded(4)
+                                              .border_1()
+                                              .border_color(spActiveFilter === opt.key ? t.accent : t.border)
+                                              .bg(spActiveFilter === opt.key ? t.selected : t.background)
+                                              .text_size(9.5)
+                                              .text_color(spActiveFilter === opt.key ? t.foreground : t.muted)
+                                              .cursor_pointer()
+                                              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                              .on_click((_e, cx) => {
+                                                this.spModelsFilter = opt.key;
+                                                cx.notify();
+                                              })
+                                              .child(opt.label)
+                                          )
+                                        )
+                                    )
+                                  )
                                   .child(
-                                    div()
-                                      .id(`sp-acc-mod-scroll-${acc.id}`)
-                                      .max_h(190)
-                                      .overflow_y_scroll()
-                                      .child(
-                                        v_flex()
-                                          .gap(3)
-                                          .children(
-                                            accModels.map((m, mIdx) => {
+                                    this.nestedScrollBox(
+                                      `sp-acc-mod-scroll-${acc.id}`,
+                                      220,
+                                      v_flex()
+                                        .w_full()
+                                        .gap(3)
+                                        .children(
+                                          spVisibleModels.map((m, mIdx) => {
                                               const effEnabled = !isModelDisabledInSet(effDisSet, acc.harness, m, m._fid);
                                               const globEnabled = !isModelDisabledInSet(globDisSet, acc.harness, m, m._fid);
                                               const differsFromGlobal = effEnabled !== globEnabled;
                                               const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
                                               const effDisLvls = getDisabledEffortsForModel(effDisEffortsMap, acc.harness, m, m._fid);
                                               const globDisLvls = getDisabledEffortsForModel(globDisEffortsMap, acc.harness, m, m._fid);
+                                              const tierBadge = modelTierBadge(acc.harness, m);
                                               return v_flex()
-                                                .id(`sp-acc-mod-${acc.id}-${mIdx}`)
+                                                .id(`sp-acc-mod-${acc.id}-${m._fid}-${mIdx}`)
                                                 .px(6)
                                                 .py(4)
                                                 .gap(4)
@@ -7374,19 +7820,7 @@ export default class UsageBar extends View {
                                                       )
                                                     )
                                                     .child(div().flex_1())
-                                                    .when(m.is_free === true, (e3) =>
-                                                      e3.child(
-                                                        div()
-                                                          .px(4)
-                                                          .py(1)
-                                                          .rounded(3)
-                                                          .bg("#16a34a22")
-                                                          .text_size(9)
-                                                          .font_semibold()
-                                                          .text_color("#22c55e")
-                                                          .child("FREE")
-                                                      )
-                                                    )
+                                                    .when(Boolean(tierBadge), (e3) => e3.child(renderTierBadgeEl(tierBadge)))
                                                     .when(differsFromGlobal, (e3) =>
                                                       e3.child(
                                                         div()
@@ -7423,12 +7857,13 @@ export default class UsageBar extends View {
                                                       )
                                                   )
                                                 );
-                                            })
-                                          )
-                                      )
+                                            }),
+                                          ),
+                                      this.modelsScrollHandle
+                                    )
                                   )
-                              )
-                            );
+                              );
+                            });
                         })
                       )
                   )
@@ -7602,6 +8037,7 @@ export default class UsageBar extends View {
                   .tooltip(`Global enabled models for ${acc.label} (${enabledModelCount}/${accModels.length})`)
                   .on_click((_e, cx) => {
                     this.expandedAccountModelsId = isModelsOpen ? null : acc.id;
+                    this.settingsModelsFilter = "all";
                     cx.notify();
                   })
                   .child(`Models ${enabledModelCount}/${accModels.length}`)
@@ -7753,8 +8189,13 @@ export default class UsageBar extends View {
         .border_1()
         .border_color(errorDetail ? PROXY_COLORS.red : t.border)
         .child(mainRow)
-        .when(isModelsOpen && accModels.length > 0, (el) =>
-          el.child(
+        .when(isModelsOpen && accModels.length > 0, (el) => {
+          const stFilterOpts = modelFilterOptions(acc.harness, accModels);
+          const stActiveFilter = stFilterOpts.some((o) => o.key === this.settingsModelsFilter)
+            ? this.settingsModelsFilter
+            : "all";
+          const stVisibleModels = filterModelsByKey(acc.harness, accModels, stActiveFilter);
+          return el.child(
             v_flex()
               .p(8)
               .gap(5)
@@ -7819,21 +8260,51 @@ export default class UsageBar extends View {
                       )
                   )
               )
+              .when(stFilterOpts.length > 0, (fEl) =>
+                fEl.child(
+                  h_flex()
+                    .gap(4)
+                    .items_center()
+                    .flex_wrap()
+                    .children(
+                      stFilterOpts.map((opt) =>
+                        h_flex()
+                          .id(`settings-mod-filter-${acc.id}-${opt.key}`)
+                          .h(20)
+                          .px(6)
+                          .items_center()
+                          .rounded(4)
+                          .border_1()
+                          .border_color(stActiveFilter === opt.key ? t.accent : t.border)
+                          .bg(stActiveFilter === opt.key ? t.selected : t.surface)
+                          .text_size(9.5)
+                          .text_color(stActiveFilter === opt.key ? t.foreground : t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click((_e, cx) => {
+                            this.settingsModelsFilter = opt.key;
+                            cx.notify();
+                          })
+                          .child(opt.label)
+                      )
+                    )
+                )
+              )
               .child(
-                div()
-                  .id(`settings-acc-mod-scroll-${acc.id}`)
-                  .max_h(190)
-                  .overflow_y_scroll()
-                  .child(
-                    v_flex()
-                      .gap(3)
-                      .children(
-                        accModels.map((m, mIdx) => {
+                this.nestedScrollBox(
+                  `settings-acc-mod-scroll-${acc.id}`,
+                  220,
+                  v_flex()
+                    .w_full()
+                    .gap(3)
+                    .children(
+                      stVisibleModels.map((m, mIdx) => {
                           const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
                           const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
                           const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
+                          const tierBadge = modelTierBadge(acc.harness, m);
                           return v_flex()
-                            .id(`settings-acc-mod-${acc.id}-${mIdx}`)
+                            .id(`settings-acc-mod-${acc.id}-${m._fid}-${mIdx}`)
                             .px(6)
                             .py(4)
                             .gap(4)
@@ -7857,19 +8328,7 @@ export default class UsageBar extends View {
                                   )
                                 )
                                 .child(div().flex_1())
-                                .when(m.is_free === true, (e3) =>
-                                  e3.child(
-                                    div()
-                                      .px(4)
-                                      .py(1)
-                                      .rounded(3)
-                                      .bg("#16a34a22")
-                                      .text_size(9)
-                                      .font_semibold()
-                                      .text_color("#22c55e")
-                                      .child("FREE")
-                                  )
-                                )
+                                .when(Boolean(tierBadge), (e3) => e3.child(renderTierBadgeEl(tierBadge)))
                             )
                             .when(lvls.length > 0 && enabled, (e3) =>
                               e3.child(
@@ -7891,12 +8350,13 @@ export default class UsageBar extends View {
                                   )
                               )
                             );
-                        })
-                      )
-                  )
+                        }),
+                      ),
+                  this.modelsScrollHandle
+                )
               )
-          )
-        )
+          );
+        })
         .when(Boolean(errorDetail), (el) =>
           el.child(
             h_flex()
@@ -7910,15 +8370,19 @@ export default class UsageBar extends View {
               .border_color(t.border)
               .child(
                 div()
-                  .id(`settings-err-scroll-${acc.id}`)
                   .flex_1()
                   .min_w(0)
-                  .max_h(64)
-                  .overflow_y_scroll()
-                  .text_size(10.5)
-                  .text_color(PROXY_COLORS.red)
-                  .tooltip(errorDetail)
-                  .child(errorDetail)
+                  .child(
+                    this.nestedScrollBox(
+                      `settings-err-scroll-${acc.id}`,
+                      64,
+                      div()
+                        .text_size(10.5)
+                        .text_color(PROXY_COLORS.red)
+                        .tooltip(errorDetail)
+                        .child(errorDetail)
+                    )
+                  )
               )
               .child(
                 h_flex()
@@ -8080,6 +8544,8 @@ export default class UsageBar extends View {
             this.profileProxyPickerId = null;
             this.orProxyPickerId = null;
             cx.notify();
+          } else if (this.editingProxyId) {
+            this.cancelEditProxy(cx);
           } else if (this.addingProfileHarness) {
             this.addingProfileHarness = null;
             cx.notify();
@@ -8687,6 +9153,7 @@ export default class UsageBar extends View {
     const name = String(m?.name || id);
     const showId = Boolean(id) && id.toLowerCase() !== name.toLowerCase();
     const isFree = m?.is_free === true;
+    const tierBadge = modelTierBadge(harness, m);
     const costShort = !isFree ? formatModelCostShort(m) : "";
     const ctxShort = m?.context_window > 0 ? formatContextTokens(m.context_window) : "";
     const lvls = !decisionOnly && Array.isArray(m?.reasoning_levels) ? m.reasoning_levels : [];
@@ -8797,21 +9264,7 @@ export default class UsageBar extends View {
                 .child("ROUTER")
             )
           )
-          .when(isFree, (el) =>
-            el.child(
-              div()
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg("#16a34a22")
-                .border_1()
-                .border_color("#22c55e66")
-                .text_size(9.5)
-                .font_semibold()
-                .text_color("#22c55e")
-                .child("FREE")
-            )
-          )
+          .when(Boolean(tierBadge), (el) => el.child(renderTierBadgeEl(tierBadge)))
           .when(!isFree && Boolean(costShort), (el) =>
             el.child(
               div()
@@ -8858,13 +9311,13 @@ export default class UsageBar extends View {
   }
 
   renderPopupModels(t, snap) {
-    const allModels = Array.isArray(snap?.models) ? snap.models : [];
+    const harness = String(this.account?.harness || snap?.harness || "");
+    const allModels = catalogModelsForAccount(this.account, snap);
     const disabledSet = makeDisabledModelSet(this.account?.disabled_models);
-    const disabledCount = disabledSet.size;
-    const freeCount = allModels.filter((m) => m?.is_free === true).length;
-    const hasFreeToggle = freeCount > 0 && freeCount < allModels.length;
-    const filter = hasFreeToggle ? this.popupModelsFilter : "all";
-    const visible = filter === "free" ? allModels.filter((m) => m?.is_free === true) : allModels;
+    const disabledCount = allModels.filter((m) => isModelDisabledInSet(disabledSet, harness, m, m._fid)).length;
+    const filterOpts = modelFilterOptions(harness, allModels);
+    const filter = filterOpts.some((o) => o.key === this.popupModelsFilter) ? this.popupModelsFilter : "all";
+    const visible = filterModelsByKey(harness, allModels, filter);
 
     if (allModels.length === 0) {
       return v_flex()
@@ -8944,13 +9397,14 @@ export default class UsageBar extends View {
       .flex_1()
       .min_h(0)
       .gap(6)
-      .when(hasFreeToggle || disabledCount > 0, (el) =>
+      .when(filterOpts.length > 0 || disabledCount > 0, (el) =>
         el.child(
           h_flex()
-            .gap(6)
+            .gap(4)
             .items_center()
-            .when(hasFreeToggle, (e2) =>
-              e2.child(filterPill("all", `All (${allModels.length})`)).child(filterPill("free", `Free (${freeCount})`))
+            .flex_wrap()
+            .when(filterOpts.length > 0, (e2) =>
+              e2.children(filterOpts.map((opt) => filterPill(opt.key, opt.label)))
             )
             .child(div().flex_1())
             .when(disabledCount > 0, (e2) =>
@@ -9016,7 +9470,7 @@ export default class UsageBar extends View {
     const containerName = this.account?.container || "";
 
     const groups = extractSnapshotGroups(snap, this.account?.harness);
-    const modelsCount = Array.isArray(snap.models) ? snap.models.length : 0;
+    const modelsCount = catalogModelsForAccount(this.account, snap).length;
     const activeTab = status === "ok" ? (this.popupTab || "limits") : "limits";
 
     const popupTabBtn = (id, label) => {
@@ -9348,6 +9802,15 @@ export default class UsageBar extends View {
       }
 
       const groups = status === "ok" ? extractSnapshotGroups(snap, acc.harness) : [];
+      const accModels = catalogModelsForAccount(acc, snap);
+      const disSet = makeDisabledModelSet(acc.disabled_models);
+      const enabledModelCount = accModels.filter((m) => !isModelDisabledInSet(disSet, acc.harness, m, m._fid)).length;
+      const isModelsOpen = this.limitsExpandedAccountModelsId === acc.id;
+      const limitsFilterOpts = modelFilterOptions(acc.harness, accModels);
+      const activeFilter = limitsFilterOpts.some((o) => o.key === this.limitsModelsFilter)
+        ? this.limitsModelsFilter
+        : "all";
+      const visibleModels = filterModelsByKey(acc.harness, accModels, activeFilter);
 
       return v_flex()
         .id(`limits-acc-${acc.id}`)
@@ -9413,6 +9876,34 @@ export default class UsageBar extends View {
                       .text_size(10)
                       .text_color(t.muted)
                       .child(`Proxy: ${acc.proxy_label || acc.proxy_host || acc.proxy_id}`)
+                  )
+                )
+                .when(accModels.length > 0, (el) =>
+                  el.child(
+                    h_flex()
+                      .id(`limits-acc-models-btn-${acc.id}`)
+                      .h(22)
+                      .px(7)
+                      .gap(4)
+                      .items_center()
+                      .flex_none()
+                      .rounded(5)
+                      .border_1()
+                      .border_color(isModelsOpen ? t.accent : t.border)
+                      .bg(isModelsOpen ? t.selected : t.background)
+                      .text_size(10)
+                      .font_medium()
+                      .text_color(isModelsOpen || enabledModelCount < accModels.length ? t.foreground : t.muted)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .tooltip("View and configure available models & reasoning efforts for this account")
+                      .on_click((_e, cx) => {
+                        this.limitsExpandedAccountModelsId = isModelsOpen ? null : acc.id;
+                        this.limitsModelsFilter = "all";
+                        cx.notify();
+                      })
+                      .child(`Models ${enabledModelCount}/${accModels.length}`)
+                      .child(div().text_size(8.5).text_color(t.dim).child(isModelsOpen ? "▴" : "▾"))
                   )
                 )
                 .child(
@@ -9540,6 +10031,235 @@ export default class UsageBar extends View {
                   : status === "idle"
                     ? "Paused (both Bar and Herdr disabled)"
                     : `${status}: ${snap.error || "unavailable"}`
+              )
+          )
+        )
+        .when(isModelsOpen && accModels.length > 0, (el) =>
+          el.child(
+            v_flex()
+              .w_full()
+              .p(8)
+              .gap(6)
+              .rounded(6)
+              .bg(t.background)
+              .border_1()
+              .border_color(t.border)
+              .child(
+                h_flex()
+                  .w_full()
+                  .items_center()
+                  .justify_between()
+                  .gap(6)
+                  .child(
+                    h_flex()
+                      .items_center()
+                      .gap(6)
+                      .child(
+                        div()
+                          .text_size(10.5)
+                          .font_semibold()
+                          .text_color(t.muted)
+                          .child(`Models (${enabledModelCount}/${accModels.length} enabled)`)
+                      )
+                      .when(limitsFilterOpts.length > 0, (fEl) =>
+                        fEl.child(
+                          h_flex()
+                            .gap(4)
+                            .items_center()
+                            .flex_wrap()
+                            .children(
+                              limitsFilterOpts.map((opt) =>
+                                h_flex()
+                                  .id(`limits-mod-filter-${acc.id}-${opt.key}`)
+                                  .h(20)
+                                  .px(6)
+                                  .items_center()
+                                  .rounded(4)
+                                  .border_1()
+                                  .border_color(activeFilter === opt.key ? t.accent : t.border)
+                                  .bg(activeFilter === opt.key ? t.selected : t.surface)
+                                  .text_size(9.5)
+                                  .text_color(activeFilter === opt.key ? t.foreground : t.muted)
+                                  .cursor_pointer()
+                                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                  .on_click((_e, cx) => {
+                                    this.limitsModelsFilter = opt.key;
+                                    cx.notify();
+                                  })
+                                  .child(opt.label)
+                              )
+                            )
+                        )
+                      )
+                  )
+                  .child(
+                    h_flex()
+                      .gap(5)
+                      .items_center()
+                      .child(
+                        h_flex()
+                          .id(`limits-acc-mod-allon-${acc.id}`)
+                          .h(20)
+                          .px(6)
+                          .items_center()
+                          .rounded(4)
+                          .border_1()
+                          .border_color(t.border)
+                          .bg(t.surface)
+                          .text_size(9.5)
+                          .text_color(t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click((_e, cx) => this.setAccountAllModelsGlobal(cx, acc, true, []))
+                          .child("All on")
+                      )
+                      .child(
+                        h_flex()
+                          .id(`limits-acc-mod-alloff-${acc.id}`)
+                          .h(20)
+                          .px(6)
+                          .items_center()
+                          .rounded(4)
+                          .border_1()
+                          .border_color(t.border)
+                          .bg(t.surface)
+                          .text_size(9.5)
+                          .text_color(t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click((_e, cx) =>
+                            this.setAccountAllModelsGlobal(
+                              cx,
+                              acc,
+                              false,
+                              accModels.map((m) => m._fid)
+                            )
+                          )
+                          .child("All off")
+                      )
+                  )
+              )
+              .child(
+                this.nestedScrollBox(
+                  `limits-acc-mod-scroll-${acc.id}`,
+                  240,
+                  v_flex()
+                    .w_full()
+                    .gap(3)
+                    .children(
+                      visibleModels.map((m, mIdx) => {
+                        const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
+                        const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
+                        const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
+                        const tierBadge = modelTierBadge(acc.harness, m);
+                        const id = m.id || m._fid;
+                        const copied = this.copiedModelId === id;
+                        const costShort = m.is_free !== true ? formatModelCostShort(m) : "";
+                        const ctxShort =
+                          m.context_window > 0
+                            ? m.context_window >= 1000000
+                              ? `${(m.context_window / 1000000).toFixed(m.context_window % 1000000 === 0 ? 0 : 1)}M`
+                              : `${Math.round(m.context_window / 1000)}k`
+                            : "";
+                        return v_flex()
+                          .id(`limits-acc-mod-${acc.id}-${mIdx}`)
+                          .px(7)
+                          .py(5)
+                          .gap(4)
+                          .rounded(5)
+                          .bg(t.surface)
+                          .border_1()
+                          .border_color(copied ? t.accent : t.border)
+                          .when(!enabled, (mEl) => mEl.opacity(0.6))
+                          .child(
+                            h_flex()
+                              .gap(6)
+                              .items_center()
+                              .child(
+                                this.renderCheckbox(
+                                  t,
+                                  `limits-chk-mod-${acc.id}-${mIdx}`,
+                                  enabled,
+                                  copied ? `Copied: ${id}` : m._fid,
+                                  enabled
+                                    ? "Enabled globally on this account"
+                                    : "Disabled globally on this account",
+                                  this.busy,
+                                  (_e, cx) => this.toggleAccountModelGlobal(cx, acc, m._fid, !enabled)
+                                )
+                              )
+                              .child(div().flex_1())
+                              .when(Boolean(tierBadge), (e3) => e3.child(renderTierBadgeEl(tierBadge)))
+                              .when(m.is_free !== true && Boolean(costShort), (e3) =>
+                                e3.child(
+                                  div()
+                                    .px(4)
+                                    .py(1)
+                                    .rounded(3)
+                                    .bg(t.background)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(9)
+                                    .text_color(t.muted)
+                                    .child(costShort)
+                                )
+                              )
+                              .when(Boolean(ctxShort), (e3) =>
+                                e3.child(
+                                  div()
+                                    .px(4)
+                                    .py(1)
+                                    .rounded(3)
+                                    .bg(t.background)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(9)
+                                    .text_color(t.dim)
+                                    .child(ctxShort)
+                                )
+                              )
+                              .child(
+                                h_flex()
+                                  .id(`limits-mod-copy-${acc.id}-${mIdx}`)
+                                  .px(5)
+                                  .py(1)
+                                  .rounded(3)
+                                  .bg(t.background)
+                                  .border_1()
+                                  .border_color(t.border)
+                                  .text_size(9)
+                                  .text_color(copied ? t.accent : t.dim)
+                                  .cursor_pointer()
+                                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                  .tooltip(`Copy model ID: ${id}`)
+                                  .on_click((_e, cx) => this.copyModelId(cx, id))
+                                  .child(copied ? "Copied" : "Copy")
+                              )
+                          )
+                          .when(lvls.length > 0 && enabled, (e3) =>
+                            e3.child(
+                              h_flex()
+                                .pl(24)
+                                .gap(5)
+                                .items_center()
+                                .child(div().text_size(9).text_color(t.dim).child("Effort:"))
+                                .child(
+                                  this.renderEffortChips(
+                                    t,
+                                    `limits-eff-${acc.id}-${mIdx}`,
+                                    lvls,
+                                    disLvls,
+                                    null,
+                                    this.busy,
+                                    (cx, lv, nextOn) => this.toggleAccountEffortGlobal(cx, acc, m._fid, lv, nextOn)
+                                  )
+                                )
+                            )
+                          );
+                      })
+                    ),
+                  this.modelsScrollHandle
+                )
               )
           )
         );

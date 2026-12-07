@@ -297,3 +297,104 @@ func TestCheckSocks5ProxyGreenYellowRed(t *testing.T) {
 		t.Fatalf("expected red error result on bad auth, got %+v", resBadAuth)
 	}
 }
+
+func TestApplyProxyEditUpdatesReferencesAndContainerPlans(t *testing.T) {
+	tmp := t.TempDir()
+	p := Paths{
+		ConfigDir:    tmp,
+		DataDir:      tmp,
+		HarnessesDir: tmp + "/harnesses",
+	}
+	profDir := p.ProfileDir("agy", "custom")
+	if err := saveProfileMeta(profDir, ProfileMeta{
+		Harness:      "agy",
+		Name:         "Custom",
+		SandboxProxy: "proxy-1",
+	}); err != nil {
+		t.Fatalf("saveProfileMeta: %v", err)
+	}
+
+	reg := Registry{
+		Image:    "localhost/usage-streamer:latest",
+		BasePort: 18080,
+		Proxies: []ProxyEntry{
+			{
+				ID:      "proxy-1",
+				Label:   "NL Old",
+				URL:     "socks5://olduser:oldpass@127.0.0.1:1092",
+				Host:    "127.0.0.1",
+				Port:    1092,
+				HasAuth: true,
+				Status:  "ok",
+				ExitIP:  "212.34.130.54",
+				Country: "NL",
+				PingMs:  95,
+			},
+			{
+				ID:   "proxy-2",
+				URL:  "socks5://10.0.0.2:1080",
+				Host: "10.0.0.2",
+				Port: 1080,
+			},
+		},
+		Accounts: []Account{
+			{ID: "agy-1", Harness: "agy", Number: 1, Label: "AGY 1", ShowUsage: true, AllowHerdr: true, ProxyID: "proxy-1"},
+			{ID: "codex-1", Harness: "codex", Number: 1, Label: "CODEX 1", ShowUsage: true, AllowHerdr: true, ProxyID: "proxy-1"},
+		},
+	}
+
+	plansBefore, _ := computePlans(p, reg, "img123")
+	if len(plansBefore) != 1 || !plansBefore[0].NeedsHostLoopback {
+		t.Fatalf("expected 1 plan with NeedsHostLoopback=true, got %+v", plansBefore)
+	}
+
+	// Duplicate URL of another proxy must fail.
+	if _, err := applyProxyEdit(p, &reg, "proxy-1", "10.0.0.2:1080", false, ""); err == nil {
+		t.Fatalf("expected duplicate URL error")
+	}
+
+	// Edit proxy-1 URL and label -> preserves ID, clears stale probe state, updates container plan spec hash.
+	res, err := applyProxyEdit(p, &reg, "proxy-1", "newuser:newpass@185.22.14.9:10808", true, "DE Fast")
+	if err != nil {
+		t.Fatalf("applyProxyEdit: %v", err)
+	}
+	if !res.URLChanged {
+		t.Fatalf("expected URLChanged=true")
+	}
+	if res.AffectedAccounts != 2 || res.AffectedProfiles != 1 {
+		t.Fatalf("expected affected accounts=2 profiles=1, got accounts=%d profiles=%d", res.AffectedAccounts, res.AffectedProfiles)
+	}
+	if res.Updated.ID != "proxy-1" || res.Updated.Label != "DE Fast" || res.Updated.URL != "socks5://newuser:newpass@185.22.14.9:10808" {
+		t.Fatalf("unexpected updated entry: %+v", res.Updated)
+	}
+	if res.Updated.Status != "unchecked" || res.Updated.ExitIP != "" || res.Updated.PingMs != 0 {
+		t.Fatalf("expected stale check fields cleared, got %+v", res.Updated)
+	}
+
+	plansAfter, _ := computePlans(p, reg, "img123")
+	if len(plansAfter) != 1 {
+		t.Fatalf("expected 1 plan after edit, got %+v", plansAfter)
+	}
+	if plansAfter[0].SpecHash == plansBefore[0].SpecHash {
+		t.Fatalf("expected SpecHash to change when proxy URL changed")
+	}
+	if plansAfter[0].NeedsHostLoopback {
+		t.Fatalf("expected NeedsHostLoopback=false after switching from 127.0.0.1 to public IP")
+	}
+	for _, s := range plansAfter[0].Slots {
+		if s.ProxyURL != "socks5://newuser:newpass@185.22.14.9:10808" {
+			t.Fatalf("expected slot %s to inherit edited proxy URL, got %q", s.ID, s.ProxyURL)
+		}
+	}
+
+	// Label-only edit must NOT mark URLChanged or wipe probe state.
+	reg.Proxies[0].Status = "ok"
+	reg.Proxies[0].ExitIP = "185.22.14.9"
+	resLabel, err := applyProxyEdit(p, &reg, "proxy-1", "", true, "DE Renamed")
+	if err != nil {
+		t.Fatalf("label-only edit failed: %v", err)
+	}
+	if resLabel.URLChanged || resLabel.Updated.Status != "ok" || resLabel.Updated.Label != "DE Renamed" {
+		t.Fatalf("unexpected label-only result: %+v", resLabel)
+	}
+}

@@ -442,19 +442,21 @@ func checkSocks5Proxy(parent context.Context, entry ProxyEntry) ProxyEntry {
 
 func cmdProxy(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool proxy <list|add|remove|check> ...")
+		fatal("usage: herdr-pool proxy <list|add|edit|remove|check> ...")
 	}
 	switch args[0] {
 	case "list", "ls":
 		cmdProxyList(p)
 	case "add":
 		cmdProxyAdd(p, args[1:])
+	case "edit", "update", "set":
+		cmdProxyEdit(p, args[1:])
 	case "remove", "rm", "delete":
 		cmdProxyRemove(p, args[1:])
 	case "check":
 		cmdProxyCheck(p, args[1:])
 	default:
-		fatal("unknown proxy subcommand %q (expected: list, add, remove, check)", args[0])
+		fatal("unknown proxy subcommand %q (expected: list, add, edit, remove, check)", args[0])
 	}
 }
 
@@ -563,6 +565,200 @@ func cmdProxyAdd(p Paths, args []string) {
 		"containers": st.Containers,
 		"accounts":   st.Accounts,
 		"proxies":    st.Proxies,
+	})
+}
+
+type proxyEditResult struct {
+	Updated          ProxyEntry
+	URLChanged       bool
+	AffectedAccounts int
+	AffectedProfiles int
+}
+
+func applyProxyEdit(p Paths, reg *Registry, targetID, rawSpec string, setLabel bool, newLabel string) (proxyEditResult, error) {
+	targetID = strings.TrimSpace(targetID)
+	rawSpec = strings.TrimSpace(rawSpec)
+	if targetID == "" {
+		return proxyEditResult{}, errors.New("proxy id is required")
+	}
+	if rawSpec == "" && !setLabel {
+		return proxyEditResult{}, errors.New("nothing to update: pass a new proxy address and/or --label")
+	}
+
+	_, idx, ok := findProxyByID(reg.Proxies, targetID)
+	if !ok {
+		return proxyEditResult{}, fmt.Errorf("proxy %q not found", targetID)
+	}
+
+	cur := reg.Proxies[idx]
+	urlChanged := false
+	if rawSpec != "" {
+		parsed, err := parseSocks5Proxy(rawSpec)
+		if err != nil {
+			return proxyEditResult{}, err
+		}
+		for i, existing := range reg.Proxies {
+			if i == idx {
+				continue
+			}
+			if existing.URL == parsed.URL {
+				return proxyEditResult{}, fmt.Errorf("proxy %s:%d is already in the pool (%s)", parsed.Host, parsed.Port, existing.ID)
+			}
+		}
+		if cur.URL != parsed.URL {
+			urlChanged = true
+			cur.URL = parsed.URL
+			cur.Host = parsed.Host
+			cur.Port = parsed.Port
+			cur.Username = parsed.Username
+			cur.HasAuth = parsed.HasAuth
+			cur.Status = "unchecked"
+			cur.ExitIP = ""
+			cur.Country = ""
+			cur.PingMs = 0
+			cur.LastError = ""
+			cur.CheckedAt = ""
+		}
+	}
+	if setLabel {
+		cur.Label = strings.TrimSpace(newLabel)
+	}
+	reg.Proxies[idx] = cur
+
+	affectedAccounts := 0
+	for _, a := range reg.Accounts {
+		if a.ProxyID == targetID {
+			affectedAccounts++
+		}
+	}
+	affectedProfiles := 0
+	for _, pr := range listProfiles(p) {
+		if pr.SandboxProxy == targetID {
+			affectedProfiles++
+		}
+	}
+
+	return proxyEditResult{
+		Updated:          cur,
+		URLChanged:       urlChanged,
+		AffectedAccounts: affectedAccounts,
+		AffectedProfiles: affectedProfiles,
+	}, nil
+}
+
+func cmdProxyEdit(p Paths, args []string) {
+	// Accept positional args before or after flags:
+	//   herdr-pool proxy edit <proxy-id> [socks5://...] [--url=...] [--label=NAME] [--no-check]
+	var positional []string
+	var flagArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--label" || a == "-label" || a == "--url" || a == "-url" {
+			flagArgs = append(flagArgs, a)
+			if i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+		} else {
+			positional = append(positional, a)
+		}
+	}
+
+	fs := flag.NewFlagSet("proxy edit", flag.ExitOnError)
+	urlFlag := fs.String("url", "", "new SOCKS5 proxy address")
+	labelFlag := fs.String("label", "", "new label for the proxy (empty string clears label)")
+	noCheck := fs.Bool("no-check", false, "skip IP and ping re-check after updating URL")
+	_ = fs.Parse(flagArgs)
+
+	setLabel := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "label" {
+			setLabel = true
+		}
+	})
+
+	targetID := ""
+	rawSpec := strings.TrimSpace(*urlFlag)
+	if len(positional) >= 1 {
+		targetID = strings.TrimSpace(positional[0])
+	}
+	if rawSpec == "" && len(positional) >= 2 {
+		rawSpec = strings.TrimSpace(positional[1])
+	}
+	if targetID == "" || (rawSpec == "" && !setLabel) {
+		fatal("usage: herdr-pool proxy edit <proxy-id> <socks5://[user:pass@]host:port> [--label NAME] [--no-check]")
+	}
+
+	var editRes proxyEditResult
+	var reconciled bool
+	var st PoolStatus
+	err := p.withLock(func() error {
+		reg, err := loadRegistry(p)
+		if err != nil {
+			return err
+		}
+		res, err := applyProxyEdit(p, &reg, targetID, rawSpec, setLabel, *labelFlag)
+		if err != nil {
+			return err
+		}
+		editRes = res
+		if err := saveRegistry(p, reg); err != nil {
+			return err
+		}
+		if res.URLChanged && res.AffectedAccounts > 0 {
+			st, err = reconcile(p, reg)
+			reconciled = err == nil
+		} else {
+			st, err = computeCurrentStatus(p, reg)
+		}
+		return err
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+
+	updated := editRes.Updated
+	if editRes.URLChanged && !*noCheck {
+		checked := checkSocks5Proxy(context.Background(), updated)
+		err = p.withLock(func() error {
+			reg, err := loadRegistry(p)
+			if err != nil {
+				return err
+			}
+			if _, idx, ok := findProxyByID(reg.Proxies, checked.ID); ok {
+				reg.Proxies[idx].Status = checked.Status
+				reg.Proxies[idx].ExitIP = checked.ExitIP
+				reg.Proxies[idx].Country = checked.Country
+				reg.Proxies[idx].PingMs = checked.PingMs
+				reg.Proxies[idx].LastError = checked.LastError
+				reg.Proxies[idx].CheckedAt = checked.CheckedAt
+				updated = reg.Proxies[idx]
+				if err := saveRegistry(p, reg); err != nil {
+					return err
+				}
+			}
+			st, err = computeCurrentStatus(p, reg)
+			return err
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+	}
+
+	printJSON(map[string]any{
+		"updated":           updated,
+		"url_changed":       editRes.URLChanged,
+		"affected_accounts": editRes.AffectedAccounts,
+		"affected_profiles": editRes.AffectedProfiles,
+		"reconciled":        reconciled,
+		"harnesses":         st.Harnesses,
+		"containers":        st.Containers,
+		"accounts":          st.Accounts,
+		"proxies":           st.Proxies,
 	})
 }
 

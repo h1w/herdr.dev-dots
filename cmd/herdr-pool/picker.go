@@ -368,13 +368,6 @@ func skipModelInCatalog(harness string, snap AccountQuotaSnap, m ModelInfoSnap) 
 	if isDecisionOnlyModel(m) {
 		return true
 	}
-	// For OpenCode Go accounts, omit paid OpenCode Zen pay-per-token models from the concise catalog
-	// (they remain explicitly matchable via --model opencode/<id> if desired).
-	if strings.EqualFold(harness, "opencode") && strings.EqualFold(strings.TrimSpace(snap.PlanType), "go") {
-		if !isModelFree(m) && strings.EqualFold(strings.TrimSpace(m.Group), "OpenCode Zen") {
-			return true
-		}
-	}
 	return false
 }
 

@@ -539,7 +539,6 @@ export class SpaceList {
       openOverlay({
         mod: "usage-bar",
         kind: "dialog",
-        modal: true,
         width: 680,
         height: 580,
         props: {
