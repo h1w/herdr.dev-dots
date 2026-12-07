@@ -1,0 +1,782 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type SessionMeta struct {
+	RunID        string `json:"run_id"`
+	Harness      string `json:"harness"`
+	Profile      string `json:"profile"`
+	AccountID    string `json:"account_id"`
+	SpaceKey     string `json:"space_key"`
+	Cwd          string `json:"cwd"`
+	Task         string `json:"task,omitempty"`
+	NetworkMode  string `json:"network_mode"`
+	SandboxProxy string `json:"sandbox_proxy"`
+	EditProfile  bool   `json:"edit_profile,omitempty"`
+	StartedAt    string `json:"started_at"`
+	EndedAt      string `json:"ended_at,omitempty"`
+	ExitCode     *int   `json:"exit_code,omitempty"`
+}
+
+func (p Paths) SessionDir(runID string) string {
+	return filepath.Join(p.SessionsDir, runID)
+}
+
+func generateRunID() string {
+	b := make([]byte, 3)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("run-%s-%s", time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(b))
+}
+
+func saveSessionMeta(dir string, meta SessionMeta) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	dst := filepath.Join(dir, "meta.json")
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+func loadSessionMeta(dir string) (SessionMeta, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "meta.json"))
+	if err != nil {
+		return SessionMeta{}, err
+	}
+	var meta SessionMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return SessionMeta{}, err
+	}
+	return meta, nil
+}
+
+func resolveHarnessBinary(reg Registry, spec HarnessSpec) (string, error) {
+	switch spec.Meta.ID {
+	case "agy":
+		if reg.AgyBin != "" {
+			if _, err := os.Stat(reg.AgyBin); err == nil {
+				return reg.AgyBin, nil
+			}
+		}
+	case "codex":
+		if reg.CodexBin != "" {
+			if _, err := os.Stat(reg.CodexBin); err == nil {
+				return reg.CodexBin, nil
+			}
+		}
+	}
+	if resolved, err := exec.LookPath(spec.DefaultBin); err == nil && resolved != "" {
+		return resolved, nil
+	}
+	home, _ := os.UserHomeDir()
+	cand := filepath.Join(home, ".local", "bin", spec.DefaultBin)
+	if _, err := os.Stat(cand); err == nil {
+		return cand, nil
+	}
+	return "", fmt.Errorf("binary for harness %q (%s) not found on host", spec.Meta.ID, spec.DefaultBin)
+}
+
+func syncSandboxFiles(p Paths, specs []SyncFileSpec) {
+	for i := range specs {
+		sf := &specs[i]
+		curHash, curMod, ok := fileSHA256AndMod(sf.SandboxPath)
+		if !ok {
+			continue
+		}
+		if curHash == sf.OrigHash && curMod == sf.OrigModNano {
+			continue
+		}
+		raw, err := os.ReadFile(sf.SandboxPath)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		if sf.IsOAuth {
+			if _, _, err := normalizeAndValidateOAuth(sf.Harness, raw); err != nil {
+				continue
+			}
+			_ = p.withLock(func() error {
+				// Guard against overwriting an even newer vault file
+				if _, targetMod, exists := fileSHA256AndMod(sf.TargetPath); exists && targetMod > curMod {
+					return nil
+				}
+				if err := os.MkdirAll(filepath.Dir(sf.TargetPath), 0o700); err != nil {
+					return err
+				}
+				tmp := sf.TargetPath + ".tmp"
+				if err := os.WriteFile(tmp, raw, sf.Mode); err != nil {
+					return err
+				}
+				_ = os.Chmod(tmp, sf.Mode)
+				return os.Rename(tmp, sf.TargetPath)
+			})
+		} else {
+			if err := os.MkdirAll(filepath.Dir(sf.TargetPath), 0o700); err == nil {
+				tmp := sf.TargetPath + ".tmp"
+				if err := os.WriteFile(tmp, raw, sf.Mode); err == nil {
+					_ = os.Chmod(tmp, sf.Mode)
+					_ = os.Rename(tmp, sf.TargetPath)
+				}
+			}
+		}
+		sf.OrigHash = curHash
+		sf.OrigModNano = curMod
+	}
+}
+
+func rewriteLoopbackForPasta(rawURL string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return ""
+	}
+	u, err := parseProxyURLForRewrite(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	return u
+}
+
+func parseProxyURLForRewrite(rawURL string) (string, error) {
+	parsed, err := parseSocks5Proxy(rawURL)
+	if err != nil {
+		return rawURL, err
+	}
+	if isLoopbackHost(parsed.Host) {
+		replaced := strings.Replace(parsed.URL, "@"+parsed.Host+":", "@169.254.1.2:", 1)
+		if replaced == parsed.URL {
+			replaced = strings.Replace(parsed.URL, "://"+parsed.Host+":", "://169.254.1.2:", 1)
+		}
+		return replaced, nil
+	}
+	return parsed.URL, nil
+}
+
+func buildBwrapArgs(
+	realHome string,
+	ws WorkspaceResolution,
+	netMode string,
+	layout *SandboxLayout,
+	extraRO []string,
+	envVars []string,
+	launchArgv []string,
+) []string {
+	args := []string{
+		"--die-with-parent",
+		"--unshare-pid",
+		"--dev", "/dev",
+		"--proc", "/proc",
+		"--tmpfs", "/tmp",
+	}
+
+	if netMode == NetModeHost {
+		args = append(args, "--share-net")
+	} else {
+		// isolated (wrapped by pasta) or offline (no pasta)
+		if netMode == NetModeOffline {
+			args = append(args, "--unshare-net")
+		}
+		// In isolated mode, pasta already created the isolated network namespace!
+	}
+
+	// Read-only host OS roots
+	for _, sysDir := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/opt"} {
+		if _, err := os.Lstat(sysDir); err == nil {
+			args = append(args, "--ro-bind-try", sysDir, sysDir)
+		}
+	}
+
+	// Essential /etc entries (read-only)
+	etcEntries := []string{
+		"/etc/ssl",
+		"/etc/ca-certificates",
+		"/etc/pki",
+		"/etc/resolv.conf",
+		"/etc/hosts",
+		"/etc/nsswitch.conf",
+		"/etc/passwd",
+		"/etc/group",
+		"/etc/localtime",
+		"/etc/timezone",
+		"/etc/alternatives",
+		"/etc/ld.so.cache",
+		"/etc/ld.so.conf",
+		"/etc/ld.so.conf.d",
+		"/etc/profile",
+		"/etc/bash.bashrc",
+		"/etc/gitconfig",
+		"/etc/mime.types",
+		"/etc/protocols",
+		"/etc/services",
+	}
+	for _, e := range etcEntries {
+		args = append(args, "--ro-bind-try", e, e)
+	}
+
+	// Hide real host $HOME behind tmpfs
+	args = append(args, "--tmpfs", realHome)
+
+	// Safe host user toolchains (read-only)
+	userToolDirs := []string{
+		filepath.Join(realHome, ".local", "bin"),
+		filepath.Join(realHome, ".cargo", "bin"),
+		filepath.Join(realHome, "go", "bin"),
+		filepath.Join(realHome, ".nvm"),
+		filepath.Join(realHome, ".local", "share", "mise"),
+		filepath.Join(realHome, ".local", "share", "uv"),
+		filepath.Join(realHome, ".pyenv"),
+		filepath.Join(realHome, ".bun"),
+		filepath.Join(realHome, ".gitconfig"),
+		filepath.Join(realHome, ".config", "git"),
+	}
+	for _, d := range userToolDirs {
+		args = append(args, "--ro-bind-try", d, d)
+	}
+	// Mask herdr-pool binary inside sandbox so workers cannot invoke pool management
+	poolExe := filepath.Join(realHome, ".local", "bin", "herdr-pool")
+	if _, err := os.Stat(poolExe); err == nil {
+		args = append(args, "--ro-bind", "/dev/null", poolExe)
+	}
+
+	// Extra read-only host paths (from global defaults, space policy, profile)
+	for _, ro := range cleanPathList(extraRO) {
+		args = append(args, "--ro-bind-try", ro, ro)
+	}
+
+	// Workspace mounts (rw): entire Space dir + Herdr worktrees dir for this repo
+	boundRW := map[string]bool{}
+	addRW := func(dir string) {
+		dir = filepath.Clean(strings.TrimSpace(dir))
+		if dir == "" || dir == "/" || dir == realHome || boundRW[dir] {
+			return
+		}
+		if _, err := os.Stat(dir); err == nil {
+			boundRW[dir] = true
+			args = append(args, "--bind", dir, dir)
+		}
+	}
+	if ws.MainRepo != "" {
+		addRW(ws.MainRepo)
+	} else {
+		addRW(ws.SpaceKey)
+	}
+	if ws.WorktreesDir != "" {
+		// Ensure repo worktrees dir exists if Herdr worktrees root exists or cwd is inside it
+		if _, err := os.Stat(ws.WorktreesDir); err != nil && ws.IsGit {
+			parent := filepath.Dir(ws.WorktreesDir)
+			if _, perr := os.Stat(parent); perr == nil || strings.HasPrefix(ws.Cwd, ws.WorktreesDir) {
+				_ = os.MkdirAll(ws.WorktreesDir, 0o755)
+			}
+		}
+		addRW(ws.WorktreesDir)
+	}
+	addRW(ws.Cwd)
+
+	// Harness profile, runtime state & binary mounts
+	for _, m := range layout.Mounts {
+		flagName := "--bind"
+		if m.ReadOnly && m.Try {
+			flagName = "--ro-bind-try"
+		} else if m.ReadOnly {
+			flagName = "--ro-bind"
+		} else if m.Try {
+			flagName = "--bind-try"
+		}
+		args = append(args, flagName, m.Src, m.Dst)
+	}
+
+	// Sanitized environment
+	args = append(args, "--clearenv")
+	for _, kv := range envVars {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		args = append(args, "--setenv", kv[:idx], kv[idx+1:])
+	}
+
+	args = append(args, "--chdir", ws.Cwd, "--")
+	args = append(args, launchArgv...)
+	return args
+}
+
+func cmdRun(p Paths, args []string) {
+	// Split args before and after "--"
+	var flagArgs []string
+	var extraArgs []string
+	for i, a := range args {
+		if a == "--" {
+			flagArgs = args[:i]
+			extraArgs = args[i+1:]
+			break
+		}
+	}
+	if flagArgs == nil && extraArgs == nil {
+		flagArgs = args
+	}
+
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>)")
+	accountFlag := fs.String("account", "auto", "account ID or 'auto'")
+	excludeFlag := fs.String("exclude-account", "", "comma-separated account IDs to exclude")
+	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
+	spaceFlag := fs.String("space", "", "explicit space folder path")
+	sessionIDFlag := fs.String("session-id", "", "reuse an existing session ID (for --resume)")
+	resumeFlag := fs.Bool("resume", false, "resume the most recent session in this session-id")
+	editProfileFlag := fs.Bool("edit-profile", false, "mount profile config dirs rw for interactive setup")
+	netFlag := fs.String("net", "", "override network mode (cannot weaken Space policy): host, isolated, offline")
+	sandboxProxyFlag := fs.String("sandbox-proxy", "", "override sandbox proxy: same_as_account, direct, or <proxy-id>")
+	taskFlag := fs.String("task", "", "initial interactive task prompt")
+	_ = fs.Parse(flagArgs)
+
+	if strings.TrimSpace(*profileFlag) == "" {
+		fatal("usage: herdr-pool run --profile <agy|codex>/<name> [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task \"...\"]")
+	}
+	harness, profName, err := parseProfileID(*profileFlag)
+	if err != nil {
+		fatal("%v", err)
+	}
+	spec, _, ok := findHarnessSpec(harness)
+	if !ok {
+		fatal("unsupported harness %q", harness)
+	}
+
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		fatal("bwrap (bubblewrap) not found in PATH: %v", err)
+	}
+
+	ws, err := resolveWorkspace(*cwdFlag, *spaceFlag)
+	if err != nil {
+		fatal("%v", err)
+	}
+
+	realHome, err := os.UserHomeDir()
+	if err != nil {
+		fatal("resolve home dir: %v", err)
+	}
+
+	runID := strings.TrimSpace(*sessionIDFlag)
+	if runID == "" {
+		runID = generateRunID()
+	}
+
+	exclude := map[string]bool{}
+	for _, id := range splitCSV(*excludeFlag) {
+		exclude[id] = true
+	}
+
+	var (
+		reg          Registry
+		profInfo     ProfileInfo
+		policy       ResolvedSpacePolicy
+		chosenAcc    AccountStatus
+		chosenProxy  string
+		netMode      string
+		sandboxProxy string
+		binPath      string
+	)
+
+	// Atomically validate policy, pick account, and acquire lease under flock
+	err = p.withLock(func() error {
+		var lerr error
+		reg, lerr = loadRegistry(p)
+		if lerr != nil {
+			return lerr
+		}
+		profInfo, lerr = loadProfileInfo(p, harness, profName)
+		if lerr != nil {
+			return lerr
+		}
+		st, lerr := computeCurrentStatus(p, reg)
+		if lerr != nil {
+			return lerr
+		}
+		policy = resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+
+		// Enforce profile policy in normal agent mode (allow editing any profile in --edit-profile)
+		if !*editProfileFlag {
+			allowed := false
+			for _, pid := range policy.AllowedProfiles {
+				if pid == profInfo.ID {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return fmt.Errorf("profile %q is not allowed by Space policy for %s", profInfo.ID, ws.SpaceKey)
+			}
+		}
+
+		// Resolve network mode with monotonicity check (CLI cannot weaken Space policy)
+		netMode = policy.NetworkMode
+		if *netFlag != "" {
+			reqNet, nerr := normalizeNetworkMode(*netFlag, false)
+			if nerr != nil {
+				return nerr
+			}
+			if !*editProfileFlag && networkModeRank(reqNet) < networkModeRank(policy.NetworkMode) {
+				return fmt.Errorf("cannot weaken Space network policy %q to %q", policy.NetworkMode, reqNet)
+			}
+			netMode = reqNet
+		}
+
+		// Resolve sandbox proxy: CLI -> Space per-profile override -> Profile global setting -> same_as_account
+		sandboxProxy = SandboxProxySameAsAccount
+		if v, ok := policy.EffectiveProfileProxies[profInfo.ID]; ok && v != "" {
+			sandboxProxy = v
+		} else if profInfo.SandboxProxy != "" {
+			sandboxProxy = profInfo.SandboxProxy
+		}
+		if *sandboxProxyFlag != "" {
+			reqProxy, perr := normalizeSandboxProxy(*sandboxProxyFlag, reg.Proxies, false)
+			if perr != nil {
+				return perr
+			}
+			sandboxProxy = reqProxy
+		}
+
+		// Resolve harness binary
+		binPath, lerr = resolveHarnessBinary(reg, spec)
+		if lerr != nil {
+			return lerr
+		}
+
+		// Pick or validate account
+		accReq := strings.TrimSpace(*accountFlag)
+		if accReq == "" || strings.EqualFold(accReq, "auto") {
+			snaps := fetchAllQuotaSnapshots(st)
+			leases := pruneAndListLeases(p)
+			leaseCounts := countLeasesByAccount(leases)
+			ranked, _, earliestReset := rankAccountsForHarness(reg, st, snaps, policy, harness, exclude, leaseCounts)
+			if len(ranked) == 0 {
+				if *editProfileFlag {
+					// In --edit-profile, fall back to first existing account of this harness
+					for _, a := range st.Accounts {
+						if a.Harness == harness && !exclude[a.ID] {
+							chosenAcc = a
+							break
+						}
+					}
+					if chosenAcc.ID == "" {
+						return fmt.Errorf("no %s account exists yet; add and sign in an account first", harness)
+					}
+				} else {
+					if earliestReset != "" {
+						return fmt.Errorf("no eligible %s account available (earliest reset: %s)", harness, earliestReset)
+					}
+					return fmt.Errorf("no eligible %s account available for Space %s", harness, ws.SpaceKey)
+				}
+			} else {
+				bestID := ranked[0].AccountID
+				for _, a := range st.Accounts {
+					if a.ID == bestID {
+						chosenAcc = a
+						break
+					}
+				}
+			}
+		} else {
+			found := false
+			for _, a := range st.Accounts {
+				if a.ID == accReq {
+					if a.Harness != harness {
+						return fmt.Errorf("account %q is harness %q, expected %q", a.ID, a.Harness, harness)
+					}
+					chosenAcc = a
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("account %q not found", accReq)
+			}
+			if !*editProfileFlag {
+				allowed := false
+				for _, aid := range policy.AllowedAccounts {
+					if aid == chosenAcc.ID {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
+				}
+			}
+		}
+
+		if chosenAcc.ProxyID != "" {
+			if pr, _, ok := findProxyByID(reg.Proxies, chosenAcc.ProxyID); ok {
+				chosenProxy = pr.URL
+			}
+		}
+
+		// Record active lease (for normal agent runs)
+		if !*editProfileFlag {
+			_ = writeLease(p, LeaseEntry{
+				RunID:     runID,
+				PID:       os.Getpid(),
+				AccountID: chosenAcc.ID,
+				Harness:   harness,
+				Profile:   profInfo.ID,
+				SpaceKey:  ws.SpaceKey,
+				Cwd:       ws.Cwd,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	defer removeLease(p, runID)
+
+	// Prepare session directory & metadata
+	sessionDir := p.SessionDir(runID)
+	meta := SessionMeta{
+		RunID:        runID,
+		Harness:      harness,
+		Profile:      profInfo.ID,
+		AccountID:    chosenAcc.ID,
+		SpaceKey:     ws.SpaceKey,
+		Cwd:          ws.Cwd,
+		Task:         strings.TrimSpace(*taskFlag),
+		NetworkMode:  netMode,
+		SandboxProxy: sandboxProxy,
+		EditProfile:  *editProfileFlag,
+		StartedAt:    time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := saveSessionMeta(sessionDir, meta); err != nil {
+		fatal("save session meta: %v", err)
+	}
+
+	// Build harness-specific sandbox layout (copies OAuth & editable config files to avoid EBUSY)
+	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
+		RealHome:    realHome,
+		ProfileDir:  profInfo.Path,
+		VaultPath:   chosenAcc.VaultPath,
+		SessionDir:  sessionDir,
+		EditProfile: *editProfileFlag,
+		BinPath:     binPath,
+	})
+	if err != nil {
+		fatal("prepare sandbox layout: %v", err)
+	}
+
+	// Resolve proxy env & optional in-process split-proxy router
+	var router *SplitProxyRouter
+	var proxyEnv []string
+
+	if netMode != NetModeOffline {
+		sandboxUpstream := ""
+		needSplitRouter := false
+
+		if sandboxProxy == SandboxProxySameAsAccount {
+			sandboxUpstream = chosenProxy
+		} else if sandboxProxy == SandboxProxyDirect {
+			sandboxUpstream = ""
+			if chosenProxy != "" {
+				needSplitRouter = true
+			}
+		} else {
+			// Explicit proxy ID for general sandbox traffic
+			if pr, _, ok := findProxyByID(reg.Proxies, sandboxProxy); ok {
+				sandboxUpstream = pr.URL
+			}
+			if sandboxUpstream != chosenProxy {
+				needSplitRouter = true
+			}
+		}
+
+		if needSplitRouter {
+			router, err = startSplitProxyRouter(spec.APIDomains, chosenProxy, sandboxUpstream)
+			if err != nil {
+				fatal("%v", err)
+			}
+			defer router.Close()
+
+			routerHost := "127.0.0.1"
+			if netMode == NetModeIsolated {
+				routerHost = "169.254.1.2"
+			}
+			httpURL := fmt.Sprintf("http://%s:%d", routerHost, router.Port())
+			socksURL := fmt.Sprintf("socks5h://%s:%d", routerHost, router.Port())
+			proxyEnv = []string{
+				"HTTP_PROXY=" + httpURL,
+				"http_proxy=" + httpURL,
+				"HTTPS_PROXY=" + httpURL,
+				"https_proxy=" + httpURL,
+				"ALL_PROXY=" + socksURL,
+				"all_proxy=" + socksURL,
+				"NO_PROXY=127.0.0.1,localhost,169.254.1.2",
+				"no_proxy=127.0.0.1,localhost,169.254.1.2",
+			}
+		} else if sandboxUpstream != "" {
+			effURL := sandboxUpstream
+			if netMode == NetModeIsolated {
+				effURL = rewriteLoopbackForPasta(sandboxUpstream)
+			}
+			proxyEnv = []string{
+				"HTTP_PROXY=" + effURL,
+				"http_proxy=" + effURL,
+				"HTTPS_PROXY=" + effURL,
+				"https_proxy=" + effURL,
+				"ALL_PROXY=" + effURL,
+				"all_proxy=" + effURL,
+				"NO_PROXY=127.0.0.1,localhost,169.254.1.2",
+				"no_proxy=127.0.0.1,localhost,169.254.1.2",
+			}
+		}
+	}
+
+	// Build clean environment for sandbox
+	pathEnv := os.Getenv("PATH")
+	if pathEnv == "" {
+		pathEnv = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	}
+	userName := os.Getenv("USER")
+	if userName == "" {
+		userName = filepath.Base(realHome)
+	}
+	termEnv := envOrDefault("TERM", "xterm-256color")
+	langEnv := envOrDefault("LANG", "C.UTF-8")
+
+	envVars := []string{
+		"HOME=" + realHome,
+		"USER=" + userName,
+		"LOGNAME=" + userName,
+		"SHELL=/bin/bash",
+		"PATH=" + pathEnv,
+		"TERM=" + termEnv,
+		"LANG=" + langEnv,
+		"XDG_CONFIG_HOME=" + filepath.Join(realHome, ".config"),
+		"XDG_DATA_HOME=" + filepath.Join(realHome, ".local", "share"),
+		"XDG_CACHE_HOME=" + filepath.Join(realHome, ".cache"),
+		"HERDR_SANDBOX=1",
+		"HERDR_POOL_RUN_ID=" + runID,
+		"HERDR_POOL_PROFILE=" + profInfo.ID,
+		"HERDR_POOL_ACCOUNT=" + chosenAcc.ID,
+		"HERDR_POOL_SPACE=" + ws.SpaceKey,
+	}
+	if ct := os.Getenv("COLORTERM"); ct != "" {
+		envVars = append(envVars, "COLORTERM="+ct)
+	}
+	if lc := os.Getenv("LC_ALL"); lc != "" {
+		envVars = append(envVars, "LC_ALL="+lc)
+	}
+	envVars = append(envVars, layout.ExtraEnv...)
+	envVars = append(envVars, proxyEnv...)
+
+	extraRO := append([]string(nil), policy.ExtraROPaths...)
+	extraRO = append(extraRO, profInfo.ExtraROPaths...)
+
+	launchArgv := spec.BuildLaunchArgs(LaunchOpts{
+		BinPath:     layout.LaunchBin,
+		Resume:      *resumeFlag,
+		EditProfile: *editProfileFlag,
+		Task:        *taskFlag,
+		ExtraArgs:   extraArgs,
+	})
+
+	bwrapArgs := buildBwrapArgs(realHome, ws, netMode, layout, extraRO, envVars, launchArgv)
+
+	var cmd *exec.Cmd
+	if netMode == NetModeIsolated {
+		pastaPath, perr := exec.LookPath("pasta")
+		if perr != nil {
+			fatal("isolated network mode requires 'pasta' in PATH: %v", perr)
+		}
+		pastaArgs := append([]string{
+			"--quiet",
+			"--config-net",
+			"--no-map-gw",
+			"--map-host-loopback", "169.254.1.2",
+			"--",
+			"bwrap",
+		}, bwrapArgs...)
+		cmd = exec.Command(pastaPath, pastaArgs...)
+	} else {
+		cmd = exec.Command("bwrap", bwrapArgs...)
+	}
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if err := cmd.Start(); err != nil {
+		fatal("start sandbox: %v", err)
+	}
+
+	// Forward termination and resize signals to sandbox child
+	sigCh := make(chan os.Signal, 4)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	stopSync := make(chan struct{})
+
+	go func() {
+		ticker := time.NewTicker(3 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopSync:
+				return
+			case sig := <-sigCh:
+				if cmd.Process != nil {
+					_ = cmd.Process.Signal(sig)
+				}
+			case <-ticker.C:
+				syncSandboxFiles(p, layout.SyncFiles)
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	close(stopSync)
+	signal.Stop(sigCh)
+
+	// Final sync-back of OAuth and --edit-profile files
+	syncSandboxFiles(p, layout.SyncFiles)
+
+	exitCode := 0
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+	meta.EndedAt = time.Now().UTC().Format(time.RFC3339)
+	meta.ExitCode = &exitCode
+	_ = saveSessionMeta(sessionDir, meta)
+
+	removeLease(p, runID)
+	if router != nil {
+		router.Close()
+	}
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}

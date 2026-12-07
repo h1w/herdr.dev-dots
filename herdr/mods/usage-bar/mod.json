@@ -12,6 +12,11 @@
       "words": "usage accounts settings agy codex podman containers oauth"
     },
     {
+      "title": "Manage harness profiles & sandbox defaults",
+      "command": "usage-bar.profiles",
+      "words": "profiles harnesses bwrap sandbox agy codex strategy network proxy"
+    },
+    {
       "title": "Import OAuth account",
       "command": "usage-bar.import",
       "words": "import oauth token file json agy codex account"

@@ -16,16 +16,24 @@ if ! podman image exists localhost/usage-streamer:latest; then
 fi
 
 ln -sfn "$REPO_DIR/herdr/mods/usage-bar" "$HERDR_HOME/mods/usage-bar"
+ln -sfn "$REPO_DIR/herdr/mods/pool-side" "$HERDR_HOME/mods/pool-side"
 ln -sfn "$REPO_DIR/herdr/layouts/main-usage.json" "$HERDR_HOME/layouts/main-usage.json"
+
+SKILL_DST="${HOME}/.config/herdr-pool/SKILL.md"
+mkdir -p "$(dirname "$SKILL_DST")"
+ln -sfn "$REPO_DIR/skills/herdr-pool-orchestrator/SKILL.md" "$SKILL_DST"
 
 echo "Installed symlinks into $HERDR_HOME:"
 echo "  mods/usage-bar -> $REPO_DIR/herdr/mods/usage-bar"
+echo "  mods/pool-side -> $REPO_DIR/herdr/mods/pool-side"
 echo "  layouts/main-usage.json -> $REPO_DIR/herdr/layouts/main-usage.json"
+echo "  skill -> $SKILL_DST"
 
 if command -v herdr-app >/dev/null 2>&1; then
   echo ""
-  echo "Checking mod with herdr-app check..."
+  echo "Checking mods with herdr-app check..."
   herdr-app check "$HERDR_HOME/mods/usage-bar"
+  herdr-app check "$HERDR_HOME/mods/pool-side"
 
   echo "Switching Herdr to layout 'main-usage'..."
   herdr-app do layout.switch '{"name":"main-usage"}' || true

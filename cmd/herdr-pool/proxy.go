@@ -601,6 +601,34 @@ func cmdProxyRemove(p Paths, args []string) {
 				affectedAccounts = true
 			}
 		}
+		if reg.Defaults.SandboxProxy == targetID {
+			reg.Defaults.SandboxProxy = SandboxProxySameAsAccount
+		}
+		for k, sp := range reg.Spaces {
+			if sp.SandboxProxy == targetID {
+				sp.SandboxProxy = "inherit"
+			}
+			for pid, pv := range sp.ProfileProxies {
+				if pv == targetID {
+					delete(sp.ProfileProxies, pid)
+				}
+			}
+			reg.Spaces[k] = sp
+		}
+		for _, pr := range listProfiles(p) {
+			if pr.SandboxProxy == targetID {
+				meta := ProfileMeta{
+					Harness:      pr.Harness,
+					Name:         pr.Name,
+					Description:  pr.Description,
+					Enabled:      pr.Enabled,
+					SandboxProxy: SandboxProxySameAsAccount,
+					ExtraROPaths: pr.ExtraROPaths,
+					CreatedAt:    pr.CreatedAt,
+				}
+				_ = saveProfileMeta(pr.Path, meta)
+			}
+		}
 		if err := saveRegistry(p, reg); err != nil {
 			return err
 		}

@@ -8,14 +8,63 @@ import {
   nextCommand,
   notify,
   openOverlay,
+  panes,
   pickFiles,
   props,
   run,
+  setShared,
   settings,
+  spaces,
   theme,
   window,
   writeTextFile,
 } from "herdr";
+
+function activeSpaceFolder() {
+  try {
+    const sp = spaces() ?? [];
+    const active = sp.find((s) => s.active) || sp[0];
+    if (!active) return home();
+    const ps = panes() ?? [];
+    const tabIds = new Set((active.tabs ?? []).map((tb) => tb.id));
+    const live = ps.find((p) => tabIds.has(p.tab) && p.cwd)?.cwd;
+    return live || active.folder || home();
+  } catch (_e) {
+    return home();
+  }
+}
+
+function publishSpaceOverrides(spacesMap) {
+  try {
+    const out = {};
+    for (const [k, v] of Object.entries(spacesMap ?? {})) {
+      if (v && v.has_overrides) out[k] = true;
+    }
+    setShared("herdrPool.spaceOverrides", out);
+  } catch (_e) {}
+}
+
+function strategyLabel(v) {
+  if (v === "largest_first") return "Largest first";
+  if (v === "smallest_first") return "Smallest first";
+  return "Default";
+}
+
+function networkModeLabel(v) {
+  if (v === "isolated") return "Isolated (pasta)";
+  if (v === "offline") return "Offline";
+  if (v === "host") return "Host";
+  return "Default";
+}
+
+function sandboxProxyLabel(v, proxies) {
+  if (!v || v === "same_as_account") return "Same as account";
+  if (v === "direct") return "Direct";
+  if (v === "inherit") return "Default";
+  const pr = (proxies ?? []).find((x) => x.id === v);
+  if (pr) return pr.label || `${pr.host}:${pr.port}`;
+  return v;
+}
 
 function poolBin() {
   return `${home()}/.local/bin/herdr-pool`;
@@ -340,16 +389,52 @@ export default class UsageBar extends View {
       return;
     }
 
+    if (this.view === "space-policy") {
+      this.handle = cx.focus_handle();
+      this.spaceInfo = p.space ?? { id: "", name: "Space", folder: activeSpaceFolder() };
+      this.workspace = null;
+      this.policy = null;
+      this.defaults = { account_strategy: "smallest_first", network_mode: "host", sandbox_proxy: "same_as_account" };
+      this.profiles = [];
+      this.accounts = [];
+      this.proxies = [];
+      this.containers = [];
+      this.snapshots = {};
+      this.spBusy = false;
+      this.spLoading = true;
+      this.spError = "";
+      this.spProfileProxyPickerId = null;
+
+      if (!checking()) {
+        this.loadSpacePolicy(cx);
+      }
+      return;
+    }
+
     if (this.view === "settings") {
       this.handle = cx.focus_handle();
+      this.settingsTab = p.tab || "accounts"; // "accounts" | "proxies" | "profiles"
+      this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0
+        ? p.harnesses
+        : [
+            { id: "agy", label: "AGY" },
+            { id: "codex", label: "CODEX" },
+          ];
       this.accounts = Array.isArray(p.accounts) ? p.accounts : [];
       this.containers = Array.isArray(p.containers) ? p.containers : [];
       this.proxies = Array.isArray(p.proxies) ? p.proxies : [];
+      this.profiles = Array.isArray(p.profiles) ? p.profiles : [];
+      this.defaults = p.defaults ?? {
+        account_strategy: "smallest_first",
+        network_mode: "host",
+        sandbox_proxy: "same_as_account",
+      };
       this.snapshots = p.snapshots ?? {};
       this.busy = false;
       this.busyLabel = "";
       this.settingsError = "";
       this.confirmDeleteId = null;
+      this.confirmDeleteProfileId = null;
       this.copiedErrorId = null;
 
       this.checkingProxyIds = new Set();
@@ -376,10 +461,61 @@ export default class UsageBar extends View {
         cx.notify();
       });
 
+      this.addingProfileHarness = null;
+      this.profileNameValue = "";
+      this.profileDescValue = "";
+      this.profileNameFocused = false;
+      this.profileDescFocused = false;
+      this.profileError = "";
+      this.profileAccountChoice = {};
+      this.profileAccPickerId = null;
+      this.profileProxyPickerId = null;
+      this.profileNameInput = InputState.new({
+        placeholder: "Profile name (e.g. backend, reverse, reviewer)",
+      });
+      this.profileNameInput.on("change", (_e, cx) => {
+        this.profileNameValue = this.profileNameInput.value();
+        cx.notify();
+      });
+      this.profileNameInput.on("submit", (_e, cx) => this.submitAddProfile(cx));
+      this.profileNameInput.on("focus", (_e, cx) => {
+        this.profileNameFocused = true;
+        cx.notify();
+      });
+      this.profileNameInput.on("blur", (_e, cx) => {
+        this.profileNameFocused = false;
+        cx.notify();
+      });
+      this.profileDescInput = InputState.new({
+        placeholder: "Short description for orchestrator (optional)",
+      });
+      this.profileDescInput.on("change", (_e, cx) => {
+        this.profileDescValue = this.profileDescInput.value();
+        cx.notify();
+      });
+      this.profileDescInput.on("submit", (_e, cx) => this.submitAddProfile(cx));
+      this.profileDescInput.on("focus", (_e, cx) => {
+        this.profileDescFocused = true;
+        cx.notify();
+      });
+      this.profileDescInput.on("blur", (_e, cx) => {
+        this.profileDescFocused = false;
+        cx.notify();
+      });
+
       if (!checking()) {
         this.reloadSettings(cx, false);
         cx.timer.every(5000, (cx) => {
-          if (window()?.visible === false || this.busy || this.proxyPickerAccountId) return;
+          if (
+            window()?.visible === false ||
+            this.busy ||
+            this.proxyPickerAccountId ||
+            this.profileAccPickerId ||
+            this.profileProxyPickerId ||
+            this.addingProfileHarness
+          ) {
+            return;
+          }
           this.reloadSettings(cx, false);
         });
       }
@@ -408,9 +544,19 @@ export default class UsageBar extends View {
 
     // Main footer bar
     this.pollMs = Number(p.pollMs) >= 3000 ? Number(p.pollMs) : 10000;
+    this.harnesses = [
+      { id: "agy", label: "AGY" },
+      { id: "codex", label: "CODEX" },
+    ];
     this.accounts = [];
     this.containers = [];
     this.proxies = [];
+    this.profiles = [];
+    this.defaults = {
+      account_strategy: "smallest_first",
+      network_mode: "host",
+      sandbox_proxy: "same_as_account",
+    };
     this.snapshots = {};
     this.poolError = "";
     this.loadedPool = false;
@@ -435,7 +581,9 @@ export default class UsageBar extends View {
         } else if (cmd === "refresh") {
           await this.doRefreshAll(cx, true, true, true);
         } else if (cmd === "settings") {
-          this.openSettingsDialog();
+          this.openSettingsDialog("accounts");
+        } else if (cmd === "profiles") {
+          this.openSettingsDialog("profiles");
         } else if (cmd === "import") {
           this.openImportDialog({ harness: "agy" });
         }
@@ -464,6 +612,16 @@ export default class UsageBar extends View {
         this.proxyInput.release();
       } catch (_e) {}
     }
+    if (this.profileNameInput) {
+      try {
+        this.profileNameInput.release();
+      } catch (_e) {}
+    }
+    if (this.profileDescInput) {
+      try {
+        this.profileDescInput.release();
+      } catch (_e) {}
+    }
     if (
       this.view === "auth" &&
       (this.authPhase === "starting" || this.authPhase === "awaiting_input") &&
@@ -482,7 +640,7 @@ export default class UsageBar extends View {
     }
   }
 
-  openSettingsDialog() {
+  openSettingsDialog(tab = "accounts") {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
@@ -491,9 +649,13 @@ export default class UsageBar extends View {
       height: 600,
       props: {
         view: "settings",
+        tab,
+        harnesses: this.harnesses,
         accounts: this.accounts,
         containers: this.containers,
         proxies: this.proxies,
+        profiles: this.profiles,
+        defaults: this.defaults,
         snapshots: this.snapshots,
       },
     });
@@ -542,9 +704,13 @@ export default class UsageBar extends View {
       if (reloadTopology || !this.loadedPool) {
         try {
           const st = await runPool([doReconcile ? "reconcile" : "status"]);
+          if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
           this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
           this.containers = Array.isArray(st.containers) ? st.containers : [];
           this.proxies = Array.isArray(st.proxies) ? st.proxies : [];
+          this.profiles = Array.isArray(st.profiles) ? st.profiles : [];
+          if (st.defaults) this.defaults = st.defaults;
+          if (st.spaces) publishSpaceOverrides(st.spaces);
           this.poolError = "";
           this.loadedPool = true;
         } catch (err) {
@@ -572,16 +738,384 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const st = await runPool([doReconcile ? "reconcile" : "status"]);
+        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         if (Array.isArray(st.proxies)) {
           this.proxies = st.proxies;
+        }
+        if (Array.isArray(st.profiles)) {
+          this.profiles = st.profiles;
+        }
+        if (st.defaults) {
+          this.defaults = st.defaults;
+        }
+        if (st.spaces) {
+          publishSpaceOverrides(st.spaces);
         }
         this.settingsError = "";
         this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
         cx.notify();
       } catch (err) {
         this.settingsError = String(err?.message || err);
+        cx.notify();
+      }
+    });
+  }
+
+  reconcileContainers(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    this.busyLabel = "Repairing containers…";
+    this.settingsError = "";
+    this.confirmDeleteId = null;
+    this.proxyPickerAccountId = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["reconcile"]);
+        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
+        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+        this.containers = Array.isArray(st.containers) ? st.containers : [];
+        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
+        if (Array.isArray(st.profiles)) this.profiles = st.profiles;
+        if (st.defaults) this.defaults = st.defaults;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, true);
+        run("usage-bar.sync");
+        notify({
+          title: "Containers reconciled",
+          body: `${this.containers.length} usage-streamer container${this.containers.length === 1 ? "" : "s"} synced and running.`,
+          level: "info",
+        });
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  // --- Profile & Global Defaults actions ---
+
+  updateGlobalDefault(cx, flagName, value) {
+    if (this.busy) return;
+    this.profileProxyPickerId = null;
+    this.busy = true;
+    this.busyLabel = "Saving defaults…";
+    this.profileError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["config", "set", `--${flagName}=${value}`]);
+        if (st.defaults) this.defaults = st.defaults;
+        if (Array.isArray(st.profiles)) this.profiles = st.profiles;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.profileError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  assignProfileProxy(cx, profile, proxyVal) {
+    this.profileProxyPickerId = null;
+    if (this.busy || !profile) {
+      cx.notify();
+      return;
+    }
+    const cur = profile.sandbox_proxy || "same_as_account";
+    if (cur === proxyVal) {
+      cx.notify();
+      return;
+    }
+    this.busy = true;
+    this.busyLabel = `Updating proxy for ${profile.name}…`;
+    this.profileError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["profile", "set", profile.id, `--sandbox-proxy=${proxyVal}`]);
+        if (Array.isArray(res.profiles)) this.profiles = res.profiles;
+        if (res.spaces) publishSpaceOverrides(res.spaces);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.profileError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  startAddProfile(cx, harness) {
+    this.addingProfileHarness = harness;
+    this.profileNameValue = "";
+    this.profileDescValue = "";
+    this.profileError = "";
+    this.confirmDeleteProfileId = null;
+    this.profileAccPickerId = null;
+    this.profileNameInput?.set_value("");
+    this.profileDescInput?.set_value("");
+    cx.notify();
+    cx.timer.after(30, () => this.profileNameInput?.focus());
+  }
+
+  cancelAddProfile(cx) {
+    this.addingProfileHarness = null;
+    this.profileError = "";
+    cx.notify();
+  }
+
+  submitAddProfile(cx) {
+    if (this.busy || !this.addingProfileHarness) return;
+    const name = (this.profileNameInput?.value() ?? this.profileNameValue ?? "").trim();
+    const desc = (this.profileDescInput?.value() ?? this.profileDescValue ?? "").trim();
+    if (!name) {
+      this.profileError = "Enter a profile name (lowercase letters, digits, - or _).";
+      this.profileNameInput?.focus();
+      cx.notify();
+      return;
+    }
+
+    const harness = this.addingProfileHarness;
+    this.busy = true;
+    this.busyLabel = `Creating ${harness}/${name}…`;
+    this.profileError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const args = ["profile", "add", harness, name];
+        if (desc) args.push(`--description=${desc}`);
+        const res = await runPool(args);
+        if (Array.isArray(res.profiles)) this.profiles = res.profiles;
+        if (res.defaults) this.defaults = res.defaults;
+        this.addingProfileHarness = null;
+        this.profileNameValue = "";
+        this.profileDescValue = "";
+        run("usage-bar.sync");
+        notify({
+          title: `Profile ${harness}/${name} created`,
+          body: "Click Open in tab to configure skills & MCP interactively.",
+          level: "info",
+        });
+      } catch (err) {
+        this.profileError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  toggleProfileEnabled(cx, profile) {
+    if (this.busy || !profile) return;
+    this.busy = true;
+    this.busyLabel = `Updating ${profile.id}…`;
+    this.profileError = "";
+    this.confirmDeleteProfileId = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["profile", "set", profile.id, `--enabled=${!profile.enabled}`]);
+        if (Array.isArray(res.profiles)) this.profiles = res.profiles;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.profileError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  deleteProfile(cx, profile) {
+    if (this.busy || !profile) return;
+    if (this.confirmDeleteProfileId !== profile.id) {
+      this.confirmDeleteProfileId = profile.id;
+      cx.notify();
+      return;
+    }
+    this.confirmDeleteProfileId = null;
+    this.busy = true;
+    this.busyLabel = `Deleting ${profile.id}…`;
+    this.profileError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["profile", "remove", profile.id]);
+        if (Array.isArray(st.profiles)) this.profiles = st.profiles;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.profileError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  selectedAccountForProfile(profile) {
+    const chosen = this.profileAccountChoice?.[profile.id];
+    const matching = this.accounts.filter((a) => a.harness === profile.harness);
+    if (chosen && matching.some((a) => a.id === chosen)) return chosen;
+    const authed = matching.find((a) => this.snapshots[a.id]?.status === "ok");
+    return authed?.id || matching[0]?.id || "auto";
+  }
+
+  openProfileInTab(profile, explicitAccId = "auto") {
+    if (!profile) return;
+    const accId = explicitAccId || "auto";
+    const folder = activeSpaceFolder();
+    const argv = [
+      poolBin(),
+      "run",
+      "--edit-profile",
+      "--profile",
+      profile.id,
+      "--account",
+      accId,
+      "--cwd",
+      folder,
+    ];
+    run("tab.new", {
+      name: `${harnessBadgeLabel(profile.harness)} · ${profile.name}`,
+      folder,
+      argv,
+      focus: true,
+    });
+    if (this.overlayId) closeOverlay(this.overlayId);
+  }
+
+  openProfileFolder(cx, profile) {
+    if (!profile?.path) return;
+    cx.spawn(async () => {
+      try {
+        await exec("xdg-open", [profile.path], { timeout: 10000 });
+      } catch (_e) {
+        run("tab.new", {
+          name: `dir: ${profile.name}`,
+          folder: profile.path,
+          focus: true,
+        });
+      }
+    });
+  }
+
+  syncHcTemplates(cx) {
+    if (this.busy) return;
+    this.busy = true;
+    this.busyLabel = "Syncing hc templates…";
+    this.profileError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["sync-templates"]);
+        const count = Array.isArray(res.synced) ? res.synced.length : 0;
+        notify({
+          title: "hc templates synced",
+          body: `${count} profile template${count === 1 ? "" : "s"} written to ~/.config/herdr-core/templates`,
+          level: "info",
+        });
+      } catch (err) {
+        this.profileError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  // --- Space Policy actions ---
+
+  loadSpacePolicy(cx) {
+    const folder = this.spaceInfo?.folder || activeSpaceFolder();
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["space", "get", folder]);
+        this.workspace = res.workspace ?? { space_key: folder, cwd: folder };
+        this.policy = res.policy ?? null;
+        if (res.defaults) this.defaults = res.defaults;
+        this.profiles = Array.isArray(res.profiles) ? res.profiles : [];
+        this.accounts = Array.isArray(res.accounts) ? res.accounts : [];
+        this.proxies = Array.isArray(res.proxies) ? res.proxies : [];
+        this.containers = Array.isArray(res.containers) ? res.containers : [];
+        this.spError = "";
+        this.spLoading = false;
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        cx.notify();
+      } catch (err) {
+        this.spError = String(err?.message || err);
+        this.spLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  saveSpacePolicy(cx, extraFlags) {
+    if (this.spBusy || !this.workspace?.space_key) return;
+    this.spProfileProxyPickerId = null;
+    this.spBusy = true;
+    this.spError = "";
+    cx.notify();
+
+    const key = this.workspace.space_key;
+    const args = ["space", "set", key];
+    if (this.spaceInfo?.name) args.push(`--label=${this.spaceInfo.name}`);
+    args.push(...extraFlags);
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(args);
+        if (res.policy) this.policy = res.policy;
+        if (res.defaults) this.defaults = res.defaults;
+        if (res.spaces) publishSpaceOverrides(res.spaces);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.spError = String(err?.message || err);
+      } finally {
+        this.spBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  resetSpacePolicy(cx) {
+    if (this.spBusy || !this.workspace?.space_key) return;
+    this.spProfileProxyPickerId = null;
+    this.spBusy = true;
+    this.spError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["space", "reset", this.workspace.space_key]);
+        if (res.policy) this.policy = res.policy;
+        if (res.defaults) this.defaults = res.defaults;
+        if (res.spaces) publishSpaceOverrides(res.spaces);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.spError = String(err?.message || err);
+      } finally {
+        this.spBusy = false;
         cx.notify();
       }
     });
@@ -2079,6 +2613,1060 @@ export default class UsageBar extends View {
       .content(popoverContent);
   }
 
+  renderProfilesTab(t, actionBtn) {
+    const segBtn = (id, label, active, onClick) =>
+      h_flex()
+        .id(id)
+        .h(24)
+        .px(9)
+        .items_center()
+        .rounded(5)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? t.selected : t.background)
+        .text_size(11)
+        .text_color(active ? t.foreground : t.muted)
+        .when(!this.busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick))
+        .child(label);
+
+    const curStrategy = this.defaults?.account_strategy || "smallest_first";
+    const curNet = this.defaults?.network_mode || "host";
+
+    const defaultsCard = v_flex()
+      .w_full()
+      .overflow_hidden()
+      .p(10)
+      .gap(7)
+      .rounded(7)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        div()
+          .text_size(11)
+          .font_semibold()
+          .text_color(t.muted)
+          .child("Global Sandbox Defaults (inherited by Spaces unless overridden)")
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .flex_wrap()
+          .child(div().w(125).flex_none().text_size(11).text_color(t.dim).child("Account strategy:"))
+          .child(
+            segBtn("g-strat-small", "Smallest first", curStrategy === "smallest_first", (_e, cx) =>
+              this.updateGlobalDefault(cx, "account-strategy", "smallest_first")
+            )
+          )
+          .child(
+            segBtn("g-strat-large", "Largest first", curStrategy === "largest_first", (_e, cx) =>
+              this.updateGlobalDefault(cx, "account-strategy", "largest_first")
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .flex_wrap()
+          .child(div().w(125).flex_none().text_size(11).text_color(t.dim).child("Sandbox network:"))
+          .child(
+            segBtn("g-net-host", "Host", curNet === "host", (_e, cx) =>
+              this.updateGlobalDefault(cx, "network-mode", "host")
+            )
+          )
+          .child(
+            segBtn("g-net-iso", "Isolated (pasta)", curNet === "isolated", (_e, cx) =>
+              this.updateGlobalDefault(cx, "network-mode", "isolated")
+            )
+          )
+          .child(
+            segBtn("g-net-off", "Offline", curNet === "offline", (_e, cx) =>
+              this.updateGlobalDefault(cx, "network-mode", "offline")
+            )
+          )
+      );
+
+    const renderProfileRow = (pr) => {
+      const isConfirming = this.confirmDeleteProfileId === pr.id;
+      const matchingAccs = this.accounts.filter((a) => a.harness === pr.harness);
+      const isAccOpen = this.profileAccPickerId === pr.id;
+      const isProxyOpen = this.profileProxyPickerId === pr.id;
+      const prProxy = pr.sandbox_proxy || "same_as_account";
+      const prProxyEntry = (this.proxies ?? []).find((x) => x.id === prProxy);
+      const prProxyDot = prProxyEntry ? proxyIndicator(prProxyEntry, this.checkingProxyIds.has(prProxyEntry.id)).color : null;
+
+      const profileProxyPopover = Popover.new(`prof-proxy-pop-${pr.id}`)
+        .open(isProxyOpen)
+        .on_open_change((open, cx) => {
+          this.profileProxyPickerId = open ? pr.id : null;
+          if (open) this.profileAccPickerId = null;
+          cx.notify();
+        })
+        .anchor("bottom_right")
+        .trigger(
+          h_flex()
+            .id(`prof-proxy-btn-${pr.id}`)
+            .h(24)
+            .px(7)
+            .gap(4)
+            .items_center()
+            .flex_none()
+            .rounded(5)
+            .border_1()
+            .border_color(isProxyOpen ? t.accent : t.border)
+            .bg(t.background)
+            .text_size(10.5)
+            .text_color(prProxy === "same_as_account" ? t.muted : t.foreground)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(`Sandbox internet proxy for ${pr.name}: ${sandboxProxyLabel(prProxy, this.proxies)}`)
+            .when(Boolean(prProxyDot), (el) => el.child(div().size(6).rounded_full().bg(prProxyDot).flex_none()))
+            .child(div().max_w(108).truncate().child(sandboxProxyLabel(prProxy, this.proxies)))
+            .child(div().text_size(9).text_color(t.dim).child("▾"))
+        )
+        .content(
+          v_flex()
+            .w(230)
+            .p(6)
+            .gap(2)
+            .rounded(7)
+            .bg(t.popover)
+            .border_1()
+            .border_color(t.border)
+            .child(
+              div()
+                .px(8)
+                .py(3)
+                .text_size(10)
+                .font_semibold()
+                .text_color(t.dim)
+                .child("Sandbox proxy (global for profile)")
+            )
+            .child(
+              h_flex()
+                .id(`prof-px-same-${pr.id}`)
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(prProxy === "same_as_account" ? t.selected : t.popover)
+                .text_size(11)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.assignProfileProxy(cx, pr, "same_as_account"))
+                .child("Same as account (default)")
+            )
+            .child(
+              h_flex()
+                .id(`prof-px-direct-${pr.id}`)
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(prProxy === "direct" ? t.selected : t.popover)
+                .text_size(11)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.assignProfileProxy(cx, pr, "direct"))
+                .child("Direct (split harness proxy)")
+            )
+            .children(
+              (this.proxies ?? []).map((px) => {
+                const ind = proxyIndicator(px, this.checkingProxyIds.has(px.id));
+                return h_flex()
+                  .id(`prof-px-${pr.id}-${px.id}`)
+                  .px(8)
+                  .py(5)
+                  .gap(6)
+                  .items_center()
+                  .rounded(5)
+                  .bg(prProxy === px.id ? t.selected : t.popover)
+                  .text_size(11)
+                  .text_color(t.foreground)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => this.assignProfileProxy(cx, pr, px.id))
+                  .child(div().size(6).rounded_full().bg(ind.color).flex_none())
+                  .child(div().flex_1().truncate().child(px.label || `${px.host}:${px.port}`));
+              })
+            )
+        );
+
+      const openAsPopover = Popover.new(`prof-acc-pop-${pr.id}`)
+        .open(isAccOpen)
+        .on_open_change((open, cx) => {
+          this.profileAccPickerId = open ? pr.id : null;
+          cx.notify();
+        })
+        .anchor("bottom_right")
+        .trigger(
+          h_flex()
+            .id(`prof-acc-btn-${pr.id}`)
+            .h(24)
+            .px(6)
+            .items_center()
+            .justify_center()
+            .rounded_r(5)
+            .border_l(1)
+            .border_color(t.background)
+            .bg(t.solid)
+            .text_color(t.solid_foreground)
+            .text_size(9.5)
+            .cursor_pointer()
+            .hover((s) => s.opacity(0.88))
+            .tooltip("Open tab using a specific account")
+            .child("▾")
+        )
+        .content(
+          v_flex()
+            .w(195)
+            .p(6)
+            .gap(2)
+            .rounded(7)
+            .bg(t.popover)
+            .border_1()
+            .border_color(t.border)
+            .child(
+              div()
+                .px(8)
+                .py(3)
+                .text_size(10)
+                .font_semibold()
+                .text_color(t.dim)
+                .child("Open setup tab as…")
+            )
+            .child(
+              h_flex()
+                .id(`prof-acc-auto-${pr.id}`)
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(t.popover)
+                .text_size(11)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => {
+                  this.profileAccPickerId = null;
+                  cx.notify();
+                  this.openProfileInTab(pr, "auto");
+                })
+                .child("Auto (by strategy)")
+            )
+            .when(matchingAccs.length === 0, (el) =>
+              el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No accounts yet"))
+            )
+            .children(
+              matchingAccs.map((a) =>
+                h_flex()
+                  .id(`prof-acc-opt-${pr.id}-${a.id}`)
+                  .px(8)
+                  .py(5)
+                  .rounded(5)
+                  .bg(t.popover)
+                  .text_size(11)
+                  .text_color(t.foreground)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => {
+                    this.profileAccPickerId = null;
+                    cx.notify();
+                    this.openProfileInTab(pr, a.id);
+                  })
+                  .child(a.label)
+              )
+            )
+        );
+
+      const openSplitBtn = h_flex()
+        .items_center()
+        .flex_none()
+        .child(
+          h_flex()
+            .id(`prof-open-${pr.id}`)
+            .h(24)
+            .px(8)
+            .items_center()
+            .flex_none()
+            .rounded_l(5)
+            .bg(t.solid)
+            .text_color(t.solid_foreground)
+            .text_size(10.5)
+            .font_medium()
+            .cursor_pointer()
+            .hover((s) => s.opacity(0.88))
+            .tooltip("Open this profile in a new Herdr sandbox tab using Auto strategy (--edit-profile)")
+            .on_click(() => this.openProfileInTab(pr, "auto"))
+            .child("Open tab")
+        )
+        .child(openAsPopover);
+
+      return h_flex()
+        .id(`profile-row-${pr.id}`)
+        .w_full()
+        .min_w(0)
+        .overflow_hidden()
+        .px(10)
+        .py(8)
+        .gap(8)
+        .items_center()
+        .rounded(7)
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.border)
+        .child(
+          this.renderCheckbox(
+            t,
+            `chk-prof-${pr.id}`,
+            Boolean(pr.enabled),
+            "",
+            "Enable this profile globally for Spaces using defaults",
+            this.busy,
+            (_e, cx) => this.toggleProfileEnabled(cx, pr)
+          )
+        )
+        .child(
+          v_flex()
+            .flex_1()
+            .min_w(0)
+            .overflow_hidden()
+            .gap(2)
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .min_w(0)
+                .child(div().text_size(12.5).font_semibold().text_color(t.foreground).truncate().child(pr.name))
+                .child(
+                  div()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(9.5)
+                    .text_color(t.dim)
+                    .flex_none()
+                    .child(harnessBadgeLabel(pr.harness))
+                )
+            )
+            .child(
+              div()
+                .text_size(10.5)
+                .text_color(t.muted)
+                .truncate()
+                .child(pr.description || pr.path)
+            )
+        )
+        .child(
+          h_flex()
+            .gap(4)
+            .items_center()
+            .flex_none()
+            .child(profileProxyPopover)
+            .child(openSplitBtn)
+            .child(
+              h_flex()
+                .id(`prof-dir-${pr.id}`)
+                .h(24)
+                .px(7)
+                .items_center()
+                .flex_none()
+                .rounded(5)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.raised)
+                .text_color(t.muted)
+                .text_size(10.5)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip(`Open folder: ${pr.path}`)
+                .on_click((_e, cx) => this.openProfileFolder(cx, pr))
+                .child("Dir")
+            )
+            .child(
+              h_flex()
+                .id(`prof-del-${pr.id}`)
+                .h(24)
+                .px(8)
+                .items_center()
+                .flex_none()
+                .rounded(5)
+                .border_1()
+                .border_color(isConfirming ? t.blocked : t.border)
+                .bg(isConfirming ? t.blocked : t.raised)
+                .text_color(isConfirming ? t.solid_foreground : t.dim)
+                .text_size(11)
+                .font_medium()
+                .cursor_pointer()
+                .hover((s) =>
+                  isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+                )
+                .on_click((_e, cx) => this.deleteProfile(cx, pr))
+                .child(isConfirming ? "Confirm?" : "×")
+            )
+        );
+    };
+
+    const addForm = this.addingProfileHarness
+      ? v_flex()
+          .w_full()
+          .overflow_hidden()
+          .p(10)
+          .gap(7)
+          .rounded(7)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.accent)
+          .child(
+            div()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(t.foreground)
+              .child(`New ${harnessBadgeLabel(this.addingProfileHarness)} Profile`)
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .gap(6)
+              .items_center()
+              .child(
+                Input.new(this.profileNameInput)
+                  .flex_1()
+                  .min_w(0)
+                  .h(28)
+                  .px(9)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.profileNameFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_color(t.foreground)
+                  .text_size(11.5)
+              )
+              .child(actionBtn("prof-create-ok", "Create", true, this.busy, (_e, cx) => this.submitAddProfile(cx)))
+              .child(actionBtn("prof-create-cancel", "Cancel", false, false, (_e, cx) => this.cancelAddProfile(cx)))
+          )
+          .child(
+            Input.new(this.profileDescInput)
+              .w_full()
+              .min_w(0)
+              .h(28)
+              .px(9)
+              .rounded(6)
+              .border_1()
+              .border_color(this.profileDescFocused ? t.accent : t.input)
+              .bg(t.background)
+              .text_color(t.foreground)
+              .text_size(11.5)
+          )
+      : null;
+
+    return v_flex()
+      .w_full()
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .overflow_hidden()
+      .gap(10)
+      .child(defaultsCard)
+      .child(
+        h_flex()
+          .w_full()
+          .gap(6)
+          .items_center()
+          .flex_wrap()
+          .children(
+            this.harnesses.map((h) =>
+              actionBtn(`add-prof-${h.id}`, `+ Add ${h.label} profile`, true, this.busy, (_e, cx) =>
+                this.startAddProfile(cx, h.id)
+              )
+            )
+          )
+          .child(
+            actionBtn("sync-hc-tpl-btn", "Sync hc templates", false, this.busy, (_e, cx) =>
+              this.syncHcTemplates(cx)
+            )
+          )
+          .child(div().flex_1())
+          .when(this.busy, (el) =>
+            el.child(div().text_size(11).text_color(t.accent).child(this.busyLabel || "Working…"))
+          )
+      )
+      .when(Boolean(addForm), (el) => el.child(addForm))
+      .when(Boolean(this.profileError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.profileError)
+        )
+      )
+      .child(
+        v_flex()
+          .id("settings-profiles-list")
+          .flex_1()
+          .gap(6)
+          .overflow_y_scroll()
+          .when(this.profiles.length === 0, (el) =>
+            el.child(
+              v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(4)
+                .py(24)
+                .child(div().text_size(12.5).text_color(t.muted).child("No harness profiles yet"))
+                .child(
+                  div()
+                    .text_size(11)
+                    .text_color(t.dim)
+                    .child("Create a profile above, then click Open in tab to configure its skills & MCP.")
+                )
+            )
+          )
+          .when(this.profiles.length > 0, (el) => el.children(this.profiles.map(renderProfileRow)))
+      );
+  }
+
+  renderSpacePolicyDialog(cx) {
+    const t = theme();
+    const raw = this.policy?.raw_policy ?? {
+      account_strategy: "inherit",
+      network_mode: "inherit",
+      sandbox_proxy: "inherit",
+      use_default_profiles: true,
+      allowed_profiles: [],
+      use_default_accounts: true,
+      allowed_accounts: [],
+    };
+    const defs = this.defaults ?? {};
+
+    const segBtn = (id, label, active, onClick) =>
+      h_flex()
+        .id(id)
+        .h(24)
+        .px(9)
+        .items_center()
+        .rounded(5)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? t.selected : t.background)
+        .text_size(11)
+        .text_color(active ? t.foreground : t.muted)
+        .when(!this.spBusy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick))
+        .child(label);
+
+    const allowedProfSet = new Set(this.policy?.allowed_profiles ?? []);
+    const allowedAccSet = new Set(this.policy?.allowed_accounts ?? []);
+    const rawProfileProxies = raw.profile_proxies ?? {};
+
+    const renderSpaceProfileProxy = (pr) => {
+      const globalProxy = pr.sandbox_proxy || "same_as_account";
+      const overrideVal = rawProfileProxies[pr.id] || "inherit";
+      const isOpen = this.spProfileProxyPickerId === pr.id;
+      const effVal = overrideVal === "inherit" ? globalProxy : overrideVal;
+      const pxEntry = (this.proxies ?? []).find((x) => x.id === effVal);
+      const dotColor = pxEntry ? proxyIndicator(pxEntry, false).color : null;
+      const btnText =
+        overrideVal === "inherit"
+          ? `Default (${sandboxProxyLabel(globalProxy, this.proxies)})`
+          : sandboxProxyLabel(overrideVal, this.proxies);
+
+      return Popover.new(`sp-prof-px-pop-${pr.id}`)
+        .open(isOpen)
+        .on_open_change((open, cx) => {
+          this.spProfileProxyPickerId = open ? pr.id : null;
+          cx.notify();
+        })
+        .anchor("bottom_right")
+        .trigger(
+          h_flex()
+            .id(`sp-prof-px-btn-${pr.id}`)
+            .h(22)
+            .px(7)
+            .gap(4)
+            .items_center()
+            .flex_none()
+            .rounded(5)
+            .border_1()
+            .border_color(isOpen ? t.accent : overrideVal !== "inherit" ? t.accent : t.border)
+            .bg(t.surface)
+            .text_size(10)
+            .text_color(overrideVal !== "inherit" ? t.foreground : t.muted)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(
+              overrideVal === "inherit"
+                ? `Using profile's global proxy: ${sandboxProxyLabel(globalProxy, this.proxies)}`
+                : `Space override proxy for ${pr.name}: ${sandboxProxyLabel(overrideVal, this.proxies)}`
+            )
+            .when(Boolean(dotColor), (el) => el.child(div().size(6).rounded_full().bg(dotColor).flex_none()))
+            .child(div().max_w(145).truncate().child(btnText))
+            .child(div().text_size(8.5).text_color(t.dim).child("▾"))
+        )
+        .content(
+          v_flex()
+            .w(235)
+            .p(6)
+            .gap(2)
+            .rounded(7)
+            .bg(t.popover)
+            .border_1()
+            .border_color(t.border)
+            .child(
+              h_flex()
+                .id(`sppx-inh-${pr.id}`)
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(overrideVal === "inherit" ? t.selected : t.popover)
+                .text_size(11)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.saveSpacePolicy(cx, [`--profile-proxy=${pr.id}=inherit`]))
+                .child(`Default (${sandboxProxyLabel(globalProxy, this.proxies)})`)
+            )
+            .child(
+              h_flex()
+                .id(`sppx-same-${pr.id}`)
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(overrideVal === "same_as_account" ? t.selected : t.popover)
+                .text_size(11)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.saveSpacePolicy(cx, [`--profile-proxy=${pr.id}=same_as_account`]))
+                .child("Same as account")
+            )
+            .child(
+              h_flex()
+                .id(`sppx-direct-${pr.id}`)
+                .px(8)
+                .py(5)
+                .rounded(5)
+                .bg(overrideVal === "direct" ? t.selected : t.popover)
+                .text_size(11)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.saveSpacePolicy(cx, [`--profile-proxy=${pr.id}=direct`]))
+                .child("Direct (split harness proxy)")
+            )
+            .children(
+              (this.proxies ?? []).map((px) => {
+                const ind = proxyIndicator(px, false);
+                return h_flex()
+                  .id(`sppx-${pr.id}-${px.id}`)
+                  .px(8)
+                  .py(5)
+                  .gap(6)
+                  .items_center()
+                  .rounded(5)
+                  .bg(overrideVal === px.id ? t.selected : t.popover)
+                  .text_size(11)
+                  .text_color(t.foreground)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover))
+                  .on_click((_e, cx) => this.saveSpacePolicy(cx, [`--profile-proxy=${pr.id}=${px.id}`]))
+                  .child(div().size(6).rounded_full().bg(ind.color).flex_none())
+                  .child(div().flex_1().truncate().child(px.label || `${px.host}:${px.port}`));
+              })
+            )
+        );
+    };
+
+    const toggleProfileAllowed = (cx, profId) => {
+      const next = new Set(allowedProfSet);
+      if (next.has(profId)) next.delete(profId);
+      else next.add(profId);
+      const val = next.size > 0 ? [...next].join(",") : "none";
+      this.saveSpacePolicy(cx, ["--use-default-profiles=false", `--allowed-profiles=${val}`]);
+    };
+
+    const toggleAccountAllowed = (cx, accId) => {
+      const next = new Set(allowedAccSet);
+      if (next.has(accId)) next.delete(accId);
+      else next.add(accId);
+      const val = next.size > 0 ? [...next].join(",") : "none";
+      this.saveSpacePolicy(cx, ["--use-default-accounts=false", `--allowed-accounts=${val}`]);
+    };
+
+    return v_flex()
+      .id("space-policy-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.spProfileProxyPickerId) {
+            this.spProfileProxyPickerId = null;
+            cx.notify();
+          } else if (this.overlayId) {
+            closeOverlay(this.overlayId);
+          }
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .overflow_hidden()
+      .p(16)
+      .gap(10)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w(0)
+              .overflow_hidden()
+              .gap(2)
+              .child(
+                div()
+                  .text_size(14.5)
+                  .font_semibold()
+                  .truncate()
+                  .child(`Space Policy · ${this.spaceInfo?.name || "Space"}`)
+              )
+              .child(
+                div()
+                  .text_size(10.5)
+                  .text_color(t.dim)
+                  .truncate()
+                  .child(this.workspace?.space_key || this.spaceInfo?.folder || "")
+              )
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .when(Boolean(this.policy?.has_overrides), (el) =>
+                el.child(
+                  h_flex()
+                    .id("sp-reset-btn")
+                    .h(24)
+                    .px(8)
+                    .items_center()
+                    .rounded(5)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.raised)
+                    .text_size(11)
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.resetSpacePolicy(cx))
+                    .child("Reset to defaults")
+                )
+              )
+              .child(div().text_size(11).text_color(t.dim).child("Esc"))
+          )
+      )
+      .when(Boolean(this.spError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.spError)
+        )
+      )
+      .when(this.spLoading, (el) =>
+        el.child(
+          v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .child(div().text_size(12).text_color(t.dim).child("Loading space policy…"))
+        )
+      )
+      .when(!this.spLoading, (el) =>
+        el.child(
+          v_flex()
+            .id("space-policy-scroll")
+            .flex_1()
+            .gap(10)
+            .overflow_y_scroll()
+            .child(
+              v_flex()
+                .w_full()
+                .overflow_hidden()
+                .p(10)
+                .gap(8)
+                .rounded(7)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                  h_flex()
+                    .gap(5)
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().w(118).flex_none().text_size(11).text_color(t.muted).child("Account strategy:"))
+                    .child(
+                      segBtn(
+                        "sp-strat-inh",
+                        "Default",
+                        (raw.account_strategy || "inherit") === "inherit",
+                        (_e, cx) => this.saveSpacePolicy(cx, ["--account-strategy=inherit"])
+                      ).tooltip(`Inherit global default: ${strategyLabel(defs.account_strategy)}`)
+                    )
+                    .child(
+                      segBtn("sp-strat-sm", "Smallest first", raw.account_strategy === "smallest_first", (_e, cx) =>
+                        this.saveSpacePolicy(cx, ["--account-strategy=smallest_first"])
+                      )
+                    )
+                    .child(
+                      segBtn("sp-strat-lg", "Largest first", raw.account_strategy === "largest_first", (_e, cx) =>
+                        this.saveSpacePolicy(cx, ["--account-strategy=largest_first"])
+                      )
+                    )
+                )
+                .child(
+                  h_flex()
+                    .gap(5)
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().w(118).flex_none().text_size(11).text_color(t.muted).child("Sandbox network:"))
+                    .child(
+                      segBtn(
+                        "sp-net-inh",
+                        "Default",
+                        (raw.network_mode || "inherit") === "inherit",
+                        (_e, cx) => this.saveSpacePolicy(cx, ["--network-mode=inherit"])
+                      ).tooltip(`Inherit global default: ${networkModeLabel(defs.network_mode)}`)
+                    )
+                    .child(
+                      segBtn("sp-net-host", "Host", raw.network_mode === "host", (_e, cx) =>
+                        this.saveSpacePolicy(cx, ["--network-mode=host"])
+                      )
+                    )
+                    .child(
+                      segBtn("sp-net-iso", "Isolated", raw.network_mode === "isolated", (_e, cx) =>
+                        this.saveSpacePolicy(cx, ["--network-mode=isolated"])
+                      )
+                    )
+                    .child(
+                      segBtn("sp-net-off", "Offline", raw.network_mode === "offline", (_e, cx) =>
+                        this.saveSpacePolicy(cx, ["--network-mode=offline"])
+                      )
+                    )
+                )
+            )
+            .child(
+              v_flex()
+                .p(10)
+                .gap(8)
+                .rounded(7)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                  h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(12).font_semibold().child("Allowed Profiles"))
+                    .child(
+                      this.renderCheckbox(
+                        t,
+                        "sp-def-profs",
+                        Boolean(raw.use_default_profiles),
+                        "Use global defaults",
+                        "Allow all globally enabled profiles",
+                        this.spBusy,
+                        (_e, cx) => {
+                          const next = !raw.use_default_profiles;
+                          if (next) {
+                            this.saveSpacePolicy(cx, ["--use-default-profiles=true"]);
+                          } else {
+                            const cur = this.policy?.allowed_profiles ?? [];
+                            this.saveSpacePolicy(cx, [
+                              "--use-default-profiles=false",
+                              `--allowed-profiles=${cur.length ? cur.join(",") : "none"}`,
+                            ]);
+                          }
+                        }
+                      )
+                    )
+                )
+                .when(this.profiles.length === 0, (el) =>
+                  el.child(div().text_size(11).text_color(t.dim).child("No profiles created yet (open Settings → Profiles)."))
+                )
+                .when(this.profiles.length > 0, (el) =>
+                  el.child(
+                    v_flex()
+                      .gap(5)
+                      .children(
+                        this.profiles.map((pr) =>
+                          h_flex()
+                            .id(`sp-prof-${pr.id}`)
+                            .px(8)
+                            .py(5)
+                            .gap(8)
+                            .items_center()
+                            .rounded(5)
+                            .bg(t.background)
+                            .child(
+                              this.renderCheckbox(
+                                t,
+                                `sp-chk-prof-${pr.id}`,
+                                allowedProfSet.has(pr.id),
+                                `${harnessBadgeLabel(pr.harness)} / ${pr.name}`,
+                                pr.description || pr.path,
+                                this.spBusy,
+                                (_e, cx) => toggleProfileAllowed(cx, pr.id)
+                              )
+                            )
+                            .child(
+                              div()
+                                .flex_1()
+                                .min_w(0)
+                                .text_size(10.5)
+                                .text_color(t.dim)
+                                .truncate()
+                                .child(pr.description || "")
+                            )
+                            .child(renderSpaceProfileProxy(pr))
+                        )
+                      )
+                  )
+                )
+            )
+            .child(
+              v_flex()
+                .p(10)
+                .gap(8)
+                .rounded(7)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                  h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(12).font_semibold().child("Allowed Accounts"))
+                    .child(
+                      this.renderCheckbox(
+                        t,
+                        "sp-def-accs",
+                        Boolean(raw.use_default_accounts),
+                        "Use global defaults",
+                        "Allow all accounts with Herdr enabled",
+                        this.spBusy,
+                        (_e, cx) => {
+                          const next = !raw.use_default_accounts;
+                          if (next) {
+                            this.saveSpacePolicy(cx, ["--use-default-accounts=true"]);
+                          } else {
+                            const cur = this.policy?.allowed_accounts ?? [];
+                            this.saveSpacePolicy(cx, [
+                              "--use-default-accounts=false",
+                              `--allowed-accounts=${cur.length ? cur.join(",") : "none"}`,
+                            ]);
+                          }
+                        }
+                      )
+                    )
+                )
+                .when(this.accounts.length === 0, (el) =>
+                  el.child(div().text_size(11).text_color(t.dim).child("No accounts added yet."))
+                )
+                .when(this.accounts.length > 0, (el) =>
+                  el.child(
+                    v_flex()
+                      .gap(5)
+                      .children(
+                        this.accounts.map((acc) => {
+                          const snap = this.snapshots[acc.id];
+                          const lim = primaryLimits(snap);
+                          const qParts = [];
+                          if (lim?.five_hour) qParts.push(`5h ${lim.five_hour.remaining_percent}%`);
+                          if (lim?.weekly) qParts.push(`W ${lim.weekly.remaining_percent}%`);
+                          if (snap?.plan_type) qParts.push(snap.plan_type);
+                          const detail = qParts.join(" · ") || snap?.status || "";
+                          return h_flex()
+                            .id(`sp-acc-${acc.id}`)
+                            .px(8)
+                            .py(5)
+                            .gap(8)
+                            .items_center()
+                            .rounded(5)
+                            .bg(t.background)
+                            .child(
+                              this.renderCheckbox(
+                                t,
+                                `sp-chk-acc-${acc.id}`,
+                                allowedAccSet.has(acc.id),
+                                acc.label,
+                                detail,
+                                this.spBusy,
+                                (_e, cx) => toggleAccountAllowed(cx, acc.id)
+                              )
+                            )
+                            .child(
+                              div()
+                                .flex_1()
+                                .text_size(10.5)
+                                .text_color(t.dim)
+                                .truncate()
+                                .child(detail)
+                            );
+                        })
+                      )
+                  )
+                )
+            )
+        )
+      )
+      .child(
+        h_flex()
+          .pt(8)
+          .border_t(1)
+          .border_color(t.border)
+          .items_center()
+          .justify_between()
+          .child(div().text_size(10.5).text_color(t.dim).child("Worktrees automatically inherit their parent Space policy"))
+          .child(
+            h_flex()
+              .id("sp-done-btn")
+              .h(28)
+              .px(12)
+              .items_center()
+              .rounded(6)
+              .border_1()
+              .border_color(t.input)
+              .bg(t.raised)
+              .text_size(11.5)
+              .font_medium()
+              .cursor_pointer()
+              .hover((s) => s.opacity(0.88))
+              .on_click(() => {
+                if (this.overlayId) closeOverlay(this.overlayId);
+              })
+              .child("Done")
+          )
+      );
+  }
+
   renderSettingsDialog(cx) {
     const t = theme();
     const cCount = this.containers.length;
@@ -2334,63 +3922,73 @@ export default class UsageBar extends View {
         );
     };
 
-    return v_flex()
-      .id("usage-settings-dialog")
-      .track_focus(this.handle)
-      .on_key_down((e, cx) => {
-        if (e.key === "escape") {
-          if (this.proxyPickerAccountId) {
-            this.proxyPickerAccountId = null;
-            cx.notify();
-          } else if (this.confirmDeleteId) {
-            this.confirmDeleteId = null;
-      this.copiedErrorId = null;
-            cx.notify();
-          } else if (this.overlayId) {
-            closeOverlay(this.overlayId);
-          }
-          cx.stop_propagation();
-        }
-      })
-      .size_full()
-      .p(16)
-      .gap(12)
-      .bg(t.popover)
-      .text_color(t.foreground)
+    const tabBtn = (tabKey, title, count) => {
+      const active = this.settingsTab === tabKey;
+      return h_flex()
+        .id(`settings-tab-${tabKey}`)
+        .h(28)
+        .px(11)
+        .gap(6)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? t.selected : t.surface)
+        .text_size(11.5)
+        .font_medium()
+        .text_color(active ? t.foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          this.settingsTab = tabKey;
+          this.proxyPickerAccountId = null;
+          this.profileAccPickerId = null;
+          this.profileProxyPickerId = null;
+          cx.notify();
+        })
+        .child(title)
+        .child(
+          div()
+            .px(5)
+            .py(1)
+            .rounded(4)
+            .bg(t.background)
+            .text_size(9.5)
+            .text_color(t.dim)
+            .child(String(count))
+        );
+    };
+
+    const accountsTabBody = v_flex()
+      .w_full()
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .overflow_hidden()
+      .gap(10)
       .child(
         h_flex()
+          .w_full()
+          .gap(6)
           .items_center()
-          .justify_between()
-          .child(
-            h_flex()
-              .gap(8)
-              .items_center()
-              .child(div().text_size(14.5).font_semibold().child("Usage & Accounts"))
-              .child(
-                div()
-                  .px(6)
-                  .py(1)
-                  .rounded(4)
-                  .bg(t.surface)
-                  .border_1()
-                  .border_color(t.border)
-                  .text_size(10)
-                  .text_color(t.dim)
-                  .child(cBadge)
+          .flex_wrap()
+          .children(
+            this.harnesses.map((h) =>
+              actionBtn(`add-${h.id}-btn`, `+ Add ${h.label}`, true, this.busy, (_e, cx) =>
+                this.addAccount(cx, h.id)
               )
+            )
           )
-          .child(div().text_size(11).text_color(t.dim).child("Esc"))
-      )
-      .child(this.renderProxyPoolsSection(t))
-      .child(
-        h_flex()
-          .gap(8)
-          .items_center()
-          .child(actionBtn("add-agy-btn", "+ Add AGY", true, this.busy, (_e, cx) => this.addAccount(cx, "agy")))
-          .child(actionBtn("add-codex-btn", "+ Add Codex", true, this.busy, (_e, cx) => this.addAccount(cx, "codex")))
           .child(
             actionBtn("import-oauth-btn", "↑ Import OAuth", false, this.busy, () =>
               this.openImportDialog({ harness: "agy" })
+            )
+          )
+          .child(
+            actionBtn("reconcile-containers-btn", "↻ Repair containers", false, this.busy, (_e, cx) =>
+              this.reconcileContainers(cx)
+            ).tooltip(
+              "Run herdr-pool reconcile: restart/recreate stopped, missing or broken Podman usage-streamer containers and refresh limits"
             )
           )
           .child(div().flex_1())
@@ -2436,7 +4034,86 @@ export default class UsageBar extends View {
             )
           )
           .when(this.accounts.length > 0, (el) => el.children(this.accounts.map(renderRow)))
+      );
+
+    const proxiesTabBody = v_flex()
+      .flex_1()
+      .min_h(0)
+      .overflow_y_scroll()
+      .child(this.renderProxyPoolsSection(t));
+
+    return v_flex()
+      .id("usage-settings-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId) {
+            this.proxyPickerAccountId = null;
+            this.profileAccPickerId = null;
+            this.profileProxyPickerId = null;
+            cx.notify();
+          } else if (this.addingProfileHarness) {
+            this.addingProfileHarness = null;
+            cx.notify();
+          } else if (this.confirmDeleteId || this.confirmDeleteProfileId) {
+            this.confirmDeleteId = null;
+            this.confirmDeleteProfileId = null;
+            this.copiedErrorId = null;
+            cx.notify();
+          } else if (this.overlayId) {
+            closeOverlay(this.overlayId);
+          }
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .overflow_hidden()
+      .p(16)
+      .gap(10)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        v_flex()
+          .w_full()
+          .gap(8)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(div().text_size(14.5).font_semibold().child("Herdr Pool"))
+                  .child(
+                    div()
+                      .px(6)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(10)
+                      .text_color(t.dim)
+                      .child(cBadge)
+                  )
+              )
+              .child(div().text_size(11).text_color(t.dim).child("Esc"))
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .gap(6)
+              .items_center()
+              .child(tabBtn("accounts", "Accounts", this.accounts.length))
+              .child(tabBtn("proxies", "Proxy Pools", this.proxies.length))
+              .child(tabBtn("profiles", "Profiles", this.profiles.length))
+          )
       )
+      .when(this.settingsTab === "accounts", (el) => el.child(accountsTabBody))
+      .when(this.settingsTab === "proxies", (el) => el.child(proxiesTabBody))
+      .when(this.settingsTab === "profiles", (el) => el.child(this.renderProfilesTab(t, actionBtn)))
       .child(
         h_flex()
           .pt(8)
@@ -2448,7 +4125,13 @@ export default class UsageBar extends View {
             div()
               .text_size(10.5)
               .text_color(t.dim)
-              .child("Max 1 account per harness per container · Delete wipes OAuth")
+              .child(
+                this.settingsTab === "profiles"
+                  ? "Profiles live in ~/.config/herdr-pool/harnesses/ · OAuth never leaks into profiles"
+                  : this.settingsTab === "proxies"
+                  ? "SOCKS5 proxies for accounts & split-routed sandboxes"
+                  : "Max 1 account per harness per container · Delete wipes OAuth"
+              )
           )
           .child(
             actionBtn("settings-done-btn", "Done", false, false, () => {
@@ -3145,6 +4828,7 @@ export default class UsageBar extends View {
   render(cx) {
     if (this.view === "auth") return this.renderAuthDialog(cx);
     if (this.view === "import") return this.renderImportDialog(cx);
+    if (this.view === "space-policy") return this.renderSpacePolicyDialog(cx);
     if (this.view === "settings") return this.renderSettingsDialog(cx);
     if (this.view === "popup") return this.renderPopup(cx);
     return this.renderBar(cx);

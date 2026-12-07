@@ -28,23 +28,16 @@ type HarnessMeta struct {
 	InputKind string `json:"input_kind"` // "code" | "callback_url"
 }
 
-var supportedHarnesses = []HarnessMeta{
-	{ID: "agy", Label: "AGY", Prefix: "AGY", InputKind: "code"},
-	{ID: "codex", Label: "CODEX", Prefix: "CODEX", InputKind: "callback_url"},
-}
-
 func findHarness(id string) (HarnessMeta, int, bool) {
-	id = strings.ToLower(strings.TrimSpace(id))
-	for i, h := range supportedHarnesses {
-		if h.ID == id {
-			return h, i, true
-		}
+	spec, idx, ok := findHarnessSpec(id)
+	if ok {
+		return spec.Meta, idx, true
 	}
 	return HarnessMeta{}, 999, false
 }
 
 func harnessRank(id string) int {
-	_, idx, ok := findHarness(id)
+	_, idx, ok := findHarnessSpec(id)
 	if ok {
 		return idx
 	}
@@ -67,13 +60,16 @@ func (a Account) IsActive() bool {
 }
 
 type Registry struct {
-	Version      int          `json:"version"`
-	Image        string       `json:"image"`
-	BasePort     int          `json:"base_port"`
-	PollInterval string       `json:"poll_interval"`
-	AgyBin       string       `json:"agy_bin"`
-	Proxies      []ProxyEntry `json:"proxies,omitempty"`
-	Accounts     []Account    `json:"accounts"`
+	Version      int                    `json:"version"`
+	Image        string                 `json:"image"`
+	BasePort     int                    `json:"base_port"`
+	PollInterval string                 `json:"poll_interval"`
+	AgyBin       string                 `json:"agy_bin"`
+	CodexBin     string                 `json:"codex_bin,omitempty"`
+	Defaults     GlobalDefaults         `json:"defaults"`
+	Proxies      []ProxyEntry           `json:"proxies,omitempty"`
+	Accounts     []Account              `json:"accounts"`
+	Spaces       map[string]SpacePolicy `json:"spaces,omitempty"`
 }
 
 type SlotSpec struct {
@@ -127,18 +123,25 @@ type AccountStatus struct {
 }
 
 type PoolStatus struct {
-	Harnesses  []HarnessMeta     `json:"harnesses"`
-	Containers []ContainerStatus `json:"containers"`
-	Accounts   []AccountStatus   `json:"accounts"`
-	Proxies    []ProxyEntry      `json:"proxies"`
+	Harnesses    []HarnessMeta                  `json:"harnesses"`
+	Defaults     GlobalDefaults                 `json:"defaults"`
+	Containers   []ContainerStatus              `json:"containers"`
+	Accounts     []AccountStatus                `json:"accounts"`
+	Proxies      []ProxyEntry                   `json:"proxies"`
+	Profiles     []ProfileInfo                  `json:"profiles"`
+	Spaces       map[string]ResolvedSpacePolicy `json:"spaces"`
+	ActiveLeases []LeaseEntry                   `json:"active_leases"`
 }
 
 type Paths struct {
 	ConfigDir    string
 	RegistryFile string
 	LockFile     string
+	HarnessesDir string
 	DataDir      string
 	VaultsDir    string
+	LeasesDir    string
+	SessionsDir  string
 }
 
 func resolvePaths() (Paths, error) {
@@ -158,14 +161,16 @@ func resolvePaths() (Paths, error) {
 		ConfigDir:    cfgDir,
 		RegistryFile: filepath.Join(cfgDir, "accounts.json"),
 		LockFile:     filepath.Join(cfgDir, ".lock"),
+		HarnessesDir: filepath.Join(cfgDir, "harnesses"),
 		DataDir:      dataDir,
 		VaultsDir:    filepath.Join(dataDir, "vaults"),
+		LeasesDir:    filepath.Join(dataDir, "leases"),
+		SessionsDir:  filepath.Join(dataDir, "sessions"),
 	}
-	if err := os.MkdirAll(p.ConfigDir, 0o700); err != nil {
-		return Paths{}, err
-	}
-	if err := os.MkdirAll(p.VaultsDir, 0o700); err != nil {
-		return Paths{}, err
+	for _, d := range []string{p.ConfigDir, p.HarnessesDir, p.VaultsDir, p.LeasesDir, p.SessionsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return Paths{}, err
+		}
 	}
 	return p, nil
 }
@@ -193,14 +198,21 @@ func defaultRegistry() Registry {
 	if resolved, err := exec.LookPath("agy"); err == nil && resolved != "" {
 		agyBin = resolved
 	}
+	codexBin := ""
+	if resolved, err := exec.LookPath("codex"); err == nil && resolved != "" {
+		codexBin = resolved
+	}
 	return Registry{
-		Version:      1,
+		Version:      2,
 		Image:        "localhost/usage-streamer:latest",
 		BasePort:     18701,
 		PollInterval: "10s",
 		AgyBin:       agyBin,
+		CodexBin:     codexBin,
+		Defaults:     defaultGlobalDefaults(),
 		Proxies:      []ProxyEntry{},
 		Accounts:     []Account{},
+		Spaces:       map[string]SpacePolicy{},
 	}
 }
 
@@ -219,8 +231,8 @@ func loadRegistry(p Paths) (Registry, error) {
 	if err := json.Unmarshal(raw, &reg); err != nil {
 		return reg, fmt.Errorf("parse %s: %w", p.RegistryFile, err)
 	}
-	if reg.Version == 0 {
-		reg.Version = 1
+	if reg.Version < 2 {
+		reg.Version = 2
 	}
 	if reg.Image == "" {
 		reg.Image = "localhost/usage-streamer:latest"
@@ -234,12 +246,19 @@ func loadRegistry(p Paths) (Registry, error) {
 	if reg.AgyBin == "" {
 		reg.AgyBin = defaultRegistry().AgyBin
 	}
+	if reg.CodexBin == "" {
+		reg.CodexBin = defaultRegistry().CodexBin
+	}
 	if reg.Proxies == nil {
 		reg.Proxies = []ProxyEntry{}
 	}
 	if reg.Accounts == nil {
 		reg.Accounts = []Account{}
 	}
+	if reg.Spaces == nil {
+		reg.Spaces = map[string]SpacePolicy{}
+	}
+	reg.Defaults = normalizeGlobalDefaults(reg.Defaults, reg.Proxies)
 	sortAccounts(reg.Accounts)
 	return reg, nil
 }
@@ -600,11 +619,25 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 	proxies := make([]ProxyEntry, len(reg.Proxies))
 	copy(proxies, reg.Proxies)
 
+	profiles := listProfiles(p)
+	if profiles == nil {
+		profiles = []ProfileInfo{}
+	}
+	resolvedSpaces := make(map[string]ResolvedSpacePolicy, len(reg.Spaces))
+	for k := range reg.Spaces {
+		resolvedSpaces[k] = resolveSpacePolicy(reg, profiles, k)
+	}
+	activeLeases := pruneAndListLeases(p)
+
 	return PoolStatus{
-		Harnesses:  supportedHarnesses,
-		Containers: containers,
-		Accounts:   accounts,
-		Proxies:    proxies,
+		Harnesses:    allHarnessMetas(),
+		Defaults:     normalizeGlobalDefaults(reg.Defaults, reg.Proxies),
+		Containers:   containers,
+		Accounts:     accounts,
+		Proxies:      proxies,
+		Profiles:     profiles,
+		Spaces:       resolvedSpaces,
+		ActiveLeases: activeLeases,
 	}, nil
 }
 
@@ -675,17 +708,26 @@ func cmdReconcile(p Paths, _ []string) {
 }
 
 func cmdAdd(p Paths, args []string) {
+	harnessArg := ""
+	flagArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		harnessArg = strings.ToLower(strings.TrimSpace(args[0]))
+		flagArgs = args[1:]
+	}
+
 	fs := flag.NewFlagSet("add", flag.ExitOnError)
 	labelFlag := fs.String("label", "", "custom account label")
 	showUsage := fs.Bool("show-usage", true, "show account in Herdr usage footer")
 	allowHerdr := fs.Bool("allow-herdr", true, "allow Herdr orchestrator to use account")
 	noReconcile := fs.Bool("no-reconcile", false, "skip reconciling containers")
-	_ = fs.Parse(args)
+	_ = fs.Parse(flagArgs)
 
-	if fs.NArg() < 1 {
+	if harnessArg == "" && fs.NArg() > 0 {
+		harnessArg = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+	}
+	if harnessArg == "" {
 		fatal("usage: herdr-pool add <agy|codex> [--label NAME] [--show-usage=true] [--allow-herdr=true]")
 	}
-	harnessArg := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	meta, _, ok := findHarness(harnessArg)
 	if !ok {
 		fatal("unsupported harness %q (supported: agy, codex)", harnessArg)
@@ -775,6 +817,17 @@ func cmdRemove(p Paths, args []string) {
 			return fmt.Errorf("account %q not found", targetID)
 		}
 		reg.Accounts = next
+		// Clean up space policy references to the deleted account
+		for k, sp := range reg.Spaces {
+			var kept []string
+			for _, aid := range sp.AllowedAccounts {
+				if aid != targetID {
+					kept = append(kept, aid)
+				}
+			}
+			sp.AllowedAccounts = kept
+			reg.Spaces[k] = sp
+		}
 		if err := saveRegistry(p, reg); err != nil {
 			return err
 		}
@@ -865,102 +918,6 @@ func cmdSet(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	printJSON(st)
-}
-
-func cmdPick(p Paths, args []string) {
-	if len(args) < 1 {
-		fatal("usage: herdr-pool pick <agy|codex>")
-	}
-	harness := strings.ToLower(strings.TrimSpace(args[0]))
-	if _, _, ok := findHarness(harness); !ok {
-		fatal("unsupported harness %q", harness)
-	}
-
-	reg, err := loadRegistry(p)
-	if err != nil {
-		fatal("%v", err)
-	}
-	st, err := computeCurrentStatus(p, reg)
-	if err != nil {
-		fatal("%v", err)
-	}
-
-	type candidate struct {
-		acc      AccountStatus
-		fivePct  int
-		weekPct  int
-		minPct   int
-		planType string
-	}
-	client := &http.Client{Timeout: 3 * time.Second}
-	var best *candidate
-
-	for _, a := range st.Accounts {
-		if a.Harness != harness || !a.AllowHerdr || a.UsageURL == "" {
-			continue
-		}
-		resp, err := client.Get(a.UsageURL)
-		if err != nil {
-			continue
-		}
-		var snap struct {
-			Status   string `json:"status"`
-			PlanType string `json:"plan_type"`
-			Limits   struct {
-				Primary *struct {
-					FiveHour *struct {
-						RemainingPercent int `json:"remaining_percent"`
-					} `json:"five_hour"`
-					Weekly *struct {
-						RemainingPercent int `json:"remaining_percent"`
-					} `json:"weekly"`
-				} `json:"primary"`
-			} `json:"limits"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&snap)
-		_ = resp.Body.Close()
-		if snap.Status != "ok" || snap.Limits.Primary == nil {
-			continue
-		}
-		p5, pw := 100, 100
-		if snap.Limits.Primary.FiveHour != nil {
-			p5 = snap.Limits.Primary.FiveHour.RemainingPercent
-		}
-		if snap.Limits.Primary.Weekly != nil {
-			pw = snap.Limits.Primary.Weekly.RemainingPercent
-		}
-		minP := p5
-		if pw < minP {
-			minP = pw
-		}
-		cand := &candidate{acc: a, fivePct: p5, weekPct: pw, minPct: minP, planType: snap.PlanType}
-		if best == nil ||
-			cand.minPct > best.minPct ||
-			(cand.minPct == best.minPct && cand.fivePct > best.fivePct) ||
-			(cand.minPct == best.minPct && cand.fivePct == best.fivePct && cand.weekPct > best.weekPct) {
-			best = cand
-		}
-	}
-
-	if best == nil {
-		fatal("no authenticated allow_herdr account available for harness %q", harness)
-	}
-	out := map[string]any{
-		"account_id":    best.acc.ID,
-		"label":         best.acc.Label,
-		"harness":       best.acc.Harness,
-		"vault_path":    best.acc.VaultPath,
-		"five_hour_pct": best.fivePct,
-		"weekly_pct":    best.weekPct,
-		"plan_type":     best.planType,
-	}
-	if best.acc.ProxyID != "" {
-		if pr, _, ok := findProxyByID(reg.Proxies, best.acc.ProxyID); ok {
-			out["proxy_id"] = pr.ID
-			out["proxy_url"] = pr.URL
-		}
-	}
-	printJSON(out)
 }
 
 func copyDirRecursive(src, dst string) error {
@@ -1129,111 +1086,19 @@ func extractEmailFromJWT(jwt string) string {
 }
 
 func normalizeAndValidateOAuth(harness string, raw []byte) ([]byte, string, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return nil, "", errors.New("OAuth content is empty")
-	}
-	var obj map[string]any
-	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return nil, "", errors.New("OAuth content must be a valid JSON object")
-	}
-
-	switch harness {
-	case "agy":
-		email := ""
-		if v, ok := obj["id_token_email"].(string); ok {
-			email = strings.TrimSpace(v)
-		} else if v, ok := obj["email"].(string); ok {
-			email = strings.TrimSpace(v)
-		}
-		if tok, ok := obj["token"]; ok && tok != nil {
-			switch tv := tok.(type) {
-			case map[string]any:
-				if len(tv) == 0 {
-					return nil, "", errors.New("AGY OAuth JSON has an empty \"token\" object")
-				}
-			case string:
-				if strings.TrimSpace(tv) == "" {
-					return nil, "", errors.New("AGY OAuth JSON has an empty \"token\" string")
-				}
-			default:
-				return nil, "", errors.New("AGY OAuth JSON has an invalid \"token\" field")
-			}
-			return append(trimmed, '\n'), email, nil
-		}
-		// Allow raw Google OAuth token JSON and wrap into antigravity-oauth-token structure.
-		_, hasAccess := obj["access_token"]
-		_, hasRefresh := obj["refresh_token"]
-		if hasAccess || hasRefresh {
-			wrapped := map[string]any{
-				"token":       obj,
-				"auth_method": "oauth",
-			}
-			if email != "" {
-				wrapped["id_token_email"] = email
-			}
-			out, err := json.MarshalIndent(wrapped, "", "  ")
-			if err != nil {
-				return nil, "", err
-			}
-			return append(out, '\n'), email, nil
-		}
-		return nil, "", errors.New("invalid AGY OAuth JSON: expected antigravity-oauth-token format (with \"token\" or \"access_token\"/\"refresh_token\")")
-
-	case "codex":
-		email := ""
-		if v, ok := obj["email"].(string); ok {
-			email = strings.TrimSpace(v)
-		}
-		if toks, ok := obj["tokens"].(map[string]any); ok && len(toks) > 0 {
-			if email == "" {
-				if idt, ok := toks["id_token"].(string); ok {
-					email = extractEmailFromJWT(idt)
-				}
-			}
-			return append(trimmed, '\n'), email, nil
-		}
-		if apiKey, ok := obj["OPENAI_API_KEY"].(string); ok && strings.TrimSpace(apiKey) != "" {
-			return append(trimmed, '\n'), email, nil
-		}
-		// Allow raw Codex tokens object and wrap into auth.json structure.
-		_, hasAccess := obj["access_token"]
-		_, hasRefresh := obj["refresh_token"]
-		_, hasID := obj["id_token"]
-		if hasAccess || hasRefresh || hasID {
-			if email == "" {
-				if idt, ok := obj["id_token"].(string); ok {
-					email = extractEmailFromJWT(idt)
-				}
-			}
-			wrapped := map[string]any{
-				"auth_mode":      "chatgpt",
-				"OPENAI_API_KEY": nil,
-				"tokens":         obj,
-			}
-			out, err := json.MarshalIndent(wrapped, "", "  ")
-			if err != nil {
-				return nil, "", err
-			}
-			return append(out, '\n'), email, nil
-		}
-		return nil, "", errors.New("invalid Codex OAuth JSON: expected auth.json format (with \"tokens\" or \"OPENAI_API_KEY\")")
-
-	default:
+	spec, _, ok := findHarnessSpec(harness)
+	if !ok || spec.NormalizeOAuth == nil {
 		return nil, "", fmt.Errorf("OAuth import is not implemented for harness %q", harness)
 	}
+	return spec.NormalizeOAuth(raw)
 }
 
 func writeVaultOAuth(vaultPath, harness string, data []byte) error {
-	var dst string
-	switch harness {
-	case "agy":
-		dst = filepath.Join(vaultPath, ".gemini", "antigravity-cli", "antigravity-oauth-token")
-	case "codex":
-		dst = filepath.Join(vaultPath, ".codex", "auth.json")
-	default:
+	spec, _, ok := findHarnessSpec(harness)
+	if !ok || spec.VaultAuthRelPath == "" {
 		return fmt.Errorf("unsupported harness %q", harness)
 	}
+	dst := filepath.Join(vaultPath, spec.VaultAuthRelPath)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return fmt.Errorf("mkdir oauth dir: %w", err)
 	}
@@ -1451,7 +1316,7 @@ func cmdSetAuth(p Paths, args []string) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `herdr-pool - dynamic usage-streamer & account vault manager
+	fmt.Fprintln(os.Stderr, `herdr-pool - dynamic usage-streamer, account vault & sandbox orchestrator
 
 Usage:
   herdr-pool status [--reconcile]
@@ -1461,11 +1326,16 @@ Usage:
   herdr-pool set-auth <account-id> (--file <path> | --stdin)
   herdr-pool remove <account-id>
   herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
-  herdr-pool proxy list
-  herdr-pool proxy add <socks5://[user:pass@]host:port> [--label NAME] [--no-check]
-  herdr-pool proxy remove <proxy-id>
-  herdr-pool proxy check [<proxy-id> | --all]
-  herdr-pool pick <agy|codex>
+  herdr-pool proxy <list|add|remove|check> ...
+  herdr-pool profile <list|add|set|remove|path> ...
+  herdr-pool config <get|set> ...
+  herdr-pool space <list|get|set|reset> ...
+  herdr-pool available [--cwd <path>] [--space <path>] [--harness <agy|codex>]
+  herdr-pool pick <agy|codex> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
+  herdr-pool run --profile <harness/name> [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task "..."]
+  herdr-pool sessions [--active]
+  herdr-pool handoff <run-id> [--format json|markdown]
+  herdr-pool sync-templates
   herdr-pool migrate-volume <podman-volume> <agy|codex> [--label NAME]`)
 }
 
@@ -1495,8 +1365,24 @@ func main() {
 		cmdSet(p, os.Args[2:])
 	case "proxy":
 		cmdProxy(p, os.Args[2:])
+	case "profile", "profiles":
+		cmdProfile(p, os.Args[2:])
+	case "config":
+		cmdConfig(p, os.Args[2:])
+	case "space", "spaces":
+		cmdSpace(p, os.Args[2:])
+	case "available":
+		cmdAvailable(p, os.Args[2:])
 	case "pick":
 		cmdPick(p, os.Args[2:])
+	case "run":
+		cmdRun(p, os.Args[2:])
+	case "sessions":
+		cmdSessions(p, os.Args[2:])
+	case "handoff":
+		cmdHandoff(p, os.Args[2:])
+	case "sync-templates":
+		cmdSyncTemplates(p, os.Args[2:])
 	case "migrate-volume":
 		cmdMigrateVolume(p, os.Args[2:])
 	case "-h", "--help", "help":

@@ -16,11 +16,17 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Supports browser OAuth from Herdr:
     - **AGY:** opens Google OAuth URL → paste authorization code.
     - **Codex:** opens ChatGPT OAuth URL → paste `http://localhost:1455/auth/callback?...` redirect URL.
-- **Herdr Mod & Layout** (`herdr/mods/usage-bar/`, `herdr/layouts/main-usage.json`):
-  - Leftmost `⚙` Settings button opens account & proxy management:
-    - **Proxy Pools (SOCKS5)** at the top: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
+- **Herdr Mods & Layout** (`herdr/mods/usage-bar/`, `herdr/mods/pool-side/`, `herdr/layouts/main-usage.json`):
+  - Leftmost `⚙` Settings button opens the **3-tab Herdr Pool dialog** (`Accounts` | `Proxy Pools` | `Profiles`):
     - **Accounts**: `+ Add AGY`, `+ Add Codex`, `↑ Import OAuth`, per-account **Proxy picker popover**, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
+    - **Proxy Pools (SOCKS5)**: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
+    - **Profiles**: manage harness profiles in `~/.config/herdr-pool/harnesses/<harness>/<name>/`, global orchestration defaults (`Smallest first` / `Largest first`, `Host` / `Isolated (pasta)` / `Offline`, `Sandbox internet proxy`), `Open in tab` (`--edit-profile` interactive sandbox), `Folder`, `Delete`, and `Sync hc templates`.
+  - **Per-Space Policy (`⚙` in `pool-side` sidebar)**: appears on every main Space (`!tree`, never nested worktrees) to override account strategy, network mode, sandbox proxy, allowed profiles, and allowed accounts per repo. Worktrees inherit their parent Space policy automatically.
   - Adaptive footer pills ordered `AGY 1, AGY 2, ..., CODEX 1, CODEX 2, ...` showing live 5h & weekly limits.
+- **Sandboxed Orchestration (`bwrap` + Split-Proxy + Handoff)**:
+  - Launches isolated per-agent Bubblewrap (`bwrap`) sandboxes with read-only host tools, auto-mounted Space + Herdr worktrees (`~/.herdr/worktrees/<repo>`), copy-in/sync-back OAuth (no `EBUSY`), PID lease tracking, pure-Go HTTP CONNECT + SOCKS5h split-proxy router, and 3-tier failover/handoff (`--resume` + `herdr-pool handoff`).
+  - Orchestrator skill: [skills/herdr-pool-orchestrator/SKILL.md](skills/herdr-pool-orchestrator/SKILL.md).
+  - Architecture & extensibility docs: [docs/SANDBOX_ORCHESTRATION_SPEC.md](docs/SANDBOX_ORCHESTRATION_SPEC.md) and [docs/ADDING_NEW_HARNESS.md](docs/ADDING_NEW_HARNESS.md).
 
 ## Quick Setup
 

@@ -1,0 +1,232 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+type SessionSummary struct {
+	SessionMeta
+	Active bool `json:"active"`
+}
+
+type HandoffPacket struct {
+	RunID             string `json:"run_id"`
+	Harness           string `json:"harness"`
+	Profile           string `json:"profile"`
+	AccountID         string `json:"account_id"`
+	SpaceKey          string `json:"space_key"`
+	Cwd               string `json:"cwd"`
+	OriginalTask      string `json:"original_task,omitempty"`
+	TranscriptSummary string `json:"transcript_summary,omitempty"`
+	GitStatus         string `json:"git_status,omitempty"`
+	GitDiffStat       string `json:"git_diff_stat,omitempty"`
+	Markdown          string `json:"markdown"`
+}
+
+func cmdSessions(p Paths, args []string) {
+	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
+	activeOnly := fs.Bool("active", false, "show only currently active sessions")
+	limitFlag := fs.Int("limit", 30, "maximum sessions to list")
+	_ = fs.Parse(args)
+
+	leases := pruneAndListLeases(p)
+	activeMap := make(map[string]bool, len(leases))
+	for _, le := range leases {
+		activeMap[le.RunID] = true
+	}
+
+	entries, err := os.ReadDir(p.SessionsDir)
+	if err != nil {
+		printJSON(map[string]any{
+			"sessions": []SessionSummary{},
+			"leases":   leases,
+		})
+		return
+	}
+
+	var list []SessionSummary
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		meta, merr := loadSessionMeta(filepath.Join(p.SessionsDir, e.Name()))
+		if merr != nil {
+			continue
+		}
+		isAct := activeMap[meta.RunID]
+		if *activeOnly && !isAct {
+			continue
+		}
+		list = append(list, SessionSummary{
+			SessionMeta: meta,
+			Active:      isAct,
+		})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].StartedAt > list[j].StartedAt
+	})
+	if *limitFlag > 0 && len(list) > *limitFlag {
+		list = list[:*limitFlag]
+	}
+	if list == nil {
+		list = []SessionSummary{}
+	}
+	printJSON(map[string]any{
+		"sessions": list,
+		"leases":   leases,
+	})
+}
+
+func cmdHandoff(p Paths, args []string) {
+	runID := ""
+	flagArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		runID = strings.TrimSpace(args[0])
+		flagArgs = args[1:]
+	}
+
+	fs := flag.NewFlagSet("handoff", flag.ExitOnError)
+	formatFlag := fs.String("format", "json", "output format: json or markdown")
+	maxCharsFlag := fs.Int("max-chars", 8000, "maximum characters for transcript summary")
+	_ = fs.Parse(flagArgs)
+
+	if runID == "" && fs.NArg() > 0 {
+		runID = strings.TrimSpace(fs.Arg(0))
+	}
+	if runID == "" {
+		fatal("usage: herdr-pool handoff <run-id> [--format json|markdown] [--max-chars 8000]")
+	}
+
+	sessDir := p.SessionDir(runID)
+	meta, err := loadSessionMeta(sessDir)
+	if err != nil {
+		fatal("load session %q: %v", runID, err)
+	}
+
+	var transcript string
+	if spec, _, ok := findHarnessSpec(meta.Harness); ok && spec.ExtractHandoffSummary != nil {
+		transcript, _ = spec.ExtractHandoffSummary(filepath.Join(sessDir, "state"), *maxCharsFlag)
+	}
+
+	gitStatus := ""
+	gitDiffStat := ""
+	if meta.Cwd != "" {
+		if out, gerr := exec.Command("git", "-C", meta.Cwd, "status", "--short").Output(); gerr == nil {
+			gitStatus = strings.TrimSpace(string(out))
+		}
+		if out, gerr := exec.Command("git", "-C", meta.Cwd, "diff", "--stat").Output(); gerr == nil {
+			gitDiffStat = strings.TrimSpace(string(out))
+		}
+	}
+
+	var md strings.Builder
+	fmt.Fprintf(&md, "# Task Handoff from %s (%s / %s)\n\n", meta.RunID, meta.Profile, meta.AccountID)
+	fmt.Fprintf(&md, "- **Working Directory:** `%s`\n", meta.Cwd)
+	fmt.Fprintf(&md, "- **Space:** `%s`\n", meta.SpaceKey)
+	if meta.Task != "" {
+		fmt.Fprintf(&md, "\n## Original Task\n%s\n", meta.Task)
+	}
+	if gitStatus != "" {
+		fmt.Fprintf(&md, "\n## Current Git Status\n```\n%s\n```\n", gitStatus)
+	}
+	if gitDiffStat != "" {
+		fmt.Fprintf(&md, "\n## Git Diff Summary\n```\n%s\n```\n", gitDiffStat)
+	}
+	if transcript != "" {
+		fmt.Fprintf(&md, "\n## Previous Agent Progress\n%s\n", transcript)
+	}
+	md.WriteString("\n## Next Action\nInspect the current workspace state and continue the task from where the previous agent stopped.\n")
+
+	pkt := HandoffPacket{
+		RunID:             meta.RunID,
+		Harness:           meta.Harness,
+		Profile:           meta.Profile,
+		AccountID:         meta.AccountID,
+		SpaceKey:          meta.SpaceKey,
+		Cwd:               meta.Cwd,
+		OriginalTask:      meta.Task,
+		TranscriptSummary: transcript,
+		GitStatus:         gitStatus,
+		GitDiffStat:       gitDiffStat,
+		Markdown:          md.String(),
+	}
+
+	if strings.EqualFold(*formatFlag, "markdown") || strings.EqualFold(*formatFlag, "md") {
+		fmt.Print(pkt.Markdown)
+		return
+	}
+	printJSON(pkt)
+}
+
+func cmdSyncTemplates(p Paths, _ []string) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fatal("resolve home: %v", err)
+	}
+	tplDir := filepath.Join(home, ".config", "herdr-core", "templates")
+	if err := os.MkdirAll(tplDir, 0o755); err != nil {
+		fatal("mkdir templates: %v", err)
+	}
+	poolExe := filepath.Join(home, ".local", "bin", "herdr-pool")
+	if exe, eerr := os.Executable(); eerr == nil && exe != "" {
+		poolExe = exe
+	}
+
+	profiles := listProfiles(p)
+	wanted := map[string]bool{}
+	var synced []string
+
+	for _, pr := range profiles {
+		if !pr.Enabled {
+			continue
+		}
+		tplName := fmt.Sprintf("pool-%s-%s", pr.Harness, pr.Name)
+		fileName := tplName + ".md"
+		wanted[fileName] = true
+		desc := pr.Description
+		if desc == "" {
+			desc = fmt.Sprintf("Sandboxed %s profile %q via herdr-pool", strings.ToUpper(pr.Harness), pr.Name)
+		}
+		content := fmt.Sprintf(`---
+name: %s
+description: %q
+command: %s run --profile %s --account auto
+---
+
+You are running inside a herdr-pool isolated bwrap sandbox using profile %s.
+Stay focused strictly on your assigned scope and report completion or blockers clearly.
+`, tplName, desc, poolExe, pr.ID, pr.ID)
+		dst := filepath.Join(tplDir, fileName)
+		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
+			fatal("write template %s: %v", dst, err)
+		}
+		synced = append(synced, tplName)
+	}
+
+	// Prune stale pool-*.md templates
+	if entries, err := os.ReadDir(tplDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			if strings.HasPrefix(name, "pool-") && strings.HasSuffix(name, ".md") && !wanted[name] {
+				_ = os.Remove(filepath.Join(tplDir, name))
+			}
+		}
+	}
+
+	if synced == nil {
+		synced = []string{}
+	}
+	printJSON(map[string]any{
+		"templates_dir": tplDir,
+		"synced":        synced,
+	})
+}
