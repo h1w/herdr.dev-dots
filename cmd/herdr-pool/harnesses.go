@@ -23,13 +23,14 @@ type SandboxMount struct {
 }
 
 type SyncFileSpec struct {
-	SandboxPath string // Host path inside session state dir
-	TargetPath  string // Vault or profile file path on host
-	Mode        os.FileMode
-	IsOAuth     bool
-	Harness     string
-	OrigHash    string
-	OrigModNano int64
+	SandboxPath         string // Host path inside session state dir
+	TargetPath          string // Vault or profile file path on host
+	Mode                os.FileMode
+	IsOAuth             bool
+	Harness             string
+	OrigHash            string
+	OrigModNano         int64
+	TransformBeforeSync func(raw []byte) ([]byte, error)
 }
 
 type SandboxLayout struct {
@@ -46,6 +47,7 @@ type SandboxBuildCtx struct {
 	VaultPath    string
 	SessionDir   string
 	EditProfile  bool
+	Autonomous   bool
 	BinPath      string
 	TrustedPaths []string
 }
@@ -63,6 +65,7 @@ type LaunchOpts struct {
 type HarnessSpec struct {
 	Meta                       HarnessMeta
 	DefaultBin                 string
+	RequireHTTPProxyBridge     bool
 	APIDomains                 []string
 	UsePlanTierForSorting      bool
 	PlanTierRanks              map[string]int
@@ -85,6 +88,22 @@ var codexPlanTierRanks = map[string]int{
 	"pro":        60,
 	"promax":     65,
 	"enterprise": 70,
+}
+
+var zcodePlanTierRanks = map[string]int{
+	"free": 10,
+	"lite": 20,
+	"pro":  40,
+	"max":  60,
+}
+
+var kimiPlanTierRanks = map[string]int{
+	"free":         10,
+	"basic":        20,
+	"intermediate": 35,
+	"advanced":     50,
+	"pro":          60,
+	"max":          75,
 }
 
 func planTierRank(harness, planType string) int {
@@ -132,6 +151,69 @@ var harnessSpecs = []HarnessSpec{
 		BuildLaunchArgs:            buildCodexLaunchArgs,
 		ExtractHandoffSummary:      extractCodexHandoffSummary,
 	},
+	{
+		Meta:                       HarnessMeta{ID: "zcode", Label: "ZCODE", Prefix: "ZCODE", InputKind: "api_key"},
+		DefaultBin:                 "zcode",
+		RequireHTTPProxyBridge:     true,
+		APIDomains:                 []string{"z.ai", "bigmodel.cn", "zhipuai.cn"},
+		UsePlanTierForSorting:      true,
+		PlanTierRanks:              zcodePlanTierRanks,
+		SupportsCrossAccountResume: false,
+		VaultAuthRelPath:           filepath.Join(".zcode", "cli", "config.json"),
+		NormalizeOAuth:             normalizeZcodeOAuth,
+		InitProfileDir:             initZcodeProfileDir,
+		ReadProfileModel:           readZcodeProfileModel,
+		BuildSandboxLayout:         buildZcodeSandboxLayout,
+		BuildLaunchArgs:            buildZcodeLaunchArgs,
+		ExtractHandoffSummary:      extractZcodeHandoffSummary,
+	},
+	{
+		Meta:                       HarnessMeta{ID: "opencode", Label: "OPENCODE", Prefix: "OPENCODE", InputKind: "api_key"},
+		DefaultBin:                 "opencode",
+		RequireHTTPProxyBridge:     true,
+		APIDomains:                 []string{"opencode.ai", "anthropic.com", "openai.com", "googleapis.com", "openrouter.ai", "z.ai", "kimi.com", "moonshot.ai"},
+		UsePlanTierForSorting:      false,
+		SupportsCrossAccountResume: true,
+		VaultAuthRelPath:           filepath.Join(".local", "share", "opencode", "auth.json"),
+		NormalizeOAuth:             normalizeOpencodeOAuth,
+		InitProfileDir:             initOpencodeProfileDir,
+		ReadProfileModel:           readOpencodeProfileModel,
+		BuildSandboxLayout:         buildOpencodeSandboxLayout,
+		BuildLaunchArgs:            buildOpencodeLaunchArgs,
+		ExtractHandoffSummary:      extractOpencodeHandoffSummary,
+	},
+	{
+		Meta:                       HarnessMeta{ID: "kimi", Label: "KIMI", Prefix: "KIMI", InputKind: "device_code"},
+		DefaultBin:                 "kimi",
+		RequireHTTPProxyBridge:     true,
+		APIDomains:                 []string{"kimi.com", "kimi.ai", "moonshot.ai", "moonshot.cn"},
+		UsePlanTierForSorting:      true,
+		PlanTierRanks:              kimiPlanTierRanks,
+		SupportsCrossAccountResume: true,
+		VaultAuthRelPath:           filepath.Join(".kimi-code", "credentials", "kimi-code.json"),
+		NormalizeOAuth:             normalizeKimiOAuth,
+		InitProfileDir:             initKimiProfileDir,
+		ReadProfileModel:           readKimiProfileModel,
+		BuildSandboxLayout:         buildKimiSandboxLayout,
+		BuildLaunchArgs:            buildKimiLaunchArgs,
+		ExtractHandoffSummary:      extractKimiHandoffSummary,
+	},
+}
+
+func supportedHarnessIDs() string {
+	ids := make([]string, 0, len(harnessSpecs))
+	for _, s := range harnessSpecs {
+		ids = append(ids, s.Meta.ID)
+	}
+	return strings.Join(ids, ", ")
+}
+
+func supportedHarnessPipe() string {
+	ids := make([]string, 0, len(harnessSpecs))
+	for _, s := range harnessSpecs {
+		ids = append(ids, s.Meta.ID)
+	}
+	return strings.Join(ids, "|")
 }
 
 func findHarnessSpec(id string) (HarnessSpec, int, bool) {

@@ -2,9 +2,14 @@
   "place": "none",
   "palette": [
     {
+      "title": "Show all accounts & limits overview",
+      "command": "usage-bar.limits",
+      "words": "limits overview accounts quota agy codex zcode opencode kimi"
+    },
+    {
       "title": "Refresh usage limits",
       "command": "usage-bar.refresh",
-      "words": "usage quota limits antigravity gemini codex streamer"
+      "words": "usage quota limits antigravity gemini codex zcode opencode kimi streamer"
     },
     {
       "title": "Manage usage accounts",

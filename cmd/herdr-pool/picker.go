@@ -19,6 +19,7 @@ type QuotaBucketSnap struct {
 type QuotaGroupSnap struct {
 	FiveHour *QuotaBucketSnap `json:"five_hour,omitempty"`
 	Weekly   *QuotaBucketSnap `json:"weekly,omitempty"`
+	Monthly  *QuotaBucketSnap `json:"monthly,omitempty"`
 }
 
 type AccountQuotaSnap struct {
@@ -43,6 +44,7 @@ type RankedAccount struct {
 	TierRank     int    `json:"tier_rank,omitempty"`
 	FiveHourPct  int    `json:"five_hour_pct"`
 	WeeklyPct    int    `json:"weekly_pct"`
+	MonthlyPct   int    `json:"monthly_pct"`
 	MinPct       int    `json:"min_pct"`
 	ActiveLeases int    `json:"active_leases"`
 	ResetTime    string `json:"reset_time,omitempty"`
@@ -58,6 +60,7 @@ type ExhaustedAccount struct {
 	Reason      string `json:"reason"`
 	FiveHourPct int    `json:"five_hour_pct"`
 	WeeklyPct   int    `json:"weekly_pct"`
+	MonthlyPct  int    `json:"monthly_pct"`
 	ResetTime   string `json:"reset_time,omitempty"`
 }
 
@@ -119,6 +122,26 @@ func earliestResetISO(a, b string) string {
 	}
 }
 
+func latestResetISO(a, b string) string {
+	ta, erra := time.Parse(time.RFC3339, strings.TrimSpace(a))
+	tb, errb := time.Parse(time.RFC3339, strings.TrimSpace(b))
+	validA := erra == nil && !ta.IsZero() && ta.Year() > 1975
+	validB := errb == nil && !tb.IsZero() && tb.Year() > 1975
+	switch {
+	case validA && validB:
+		if ta.After(tb) {
+			return a
+		}
+		return b
+	case validA:
+		return a
+	case validB:
+		return b
+	default:
+		return ""
+	}
+}
+
 func rankAccountsForHarness(
 	reg Registry,
 	st PoolStatus,
@@ -166,8 +189,8 @@ func rankAccountsForHarness(
 			continue
 		}
 
-		p5, pw := 100, 100
-		var r5, rw string
+		p5, pw, pm := 100, 100, 100
+		var r5, rw, rm string
 		if snap.Limits.Primary.FiveHour != nil {
 			p5 = snap.Limits.Primary.FiveHour.RemainingPercent
 			r5 = snap.Limits.Primary.FiveHour.ResetTime
@@ -176,14 +199,35 @@ func rankAccountsForHarness(
 			pw = snap.Limits.Primary.Weekly.RemainingPercent
 			rw = snap.Limits.Primary.Weekly.ResetTime
 		}
+		if snap.Limits.Primary.Monthly != nil {
+			pm = snap.Limits.Primary.Monthly.RemainingPercent
+			rm = snap.Limits.Primary.Monthly.ResetTime
+		}
 		minP := p5
 		if pw < minP {
 			minP = pw
 		}
-		reset := earliestResetISO(r5, rw)
+		if pm < minP {
+			minP = pm
+		}
+		reset := earliestResetISO(earliestResetISO(r5, rw), rm)
 
-		if p5 <= policy.MinQuotaPct || pw <= policy.MinQuotaPct {
-			earliestReset = earliestResetISO(earliestReset, reset)
+		if p5 <= policy.MinQuotaPct || pw <= policy.MinQuotaPct || pm <= policy.MinQuotaPct {
+			// Account unlocks only when all exhausted windows reset (use latest reset among exhausted buckets).
+			unlockReset := ""
+			if p5 <= policy.MinQuotaPct {
+				unlockReset = latestResetISO(unlockReset, r5)
+			}
+			if pw <= policy.MinQuotaPct {
+				unlockReset = latestResetISO(unlockReset, rw)
+			}
+			if pm <= policy.MinQuotaPct {
+				unlockReset = latestResetISO(unlockReset, rm)
+			}
+			if unlockReset == "" {
+				unlockReset = reset
+			}
+			earliestReset = earliestResetISO(earliestReset, unlockReset)
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:   acc.ID,
 				Label:       acc.Label,
@@ -192,7 +236,8 @@ func rankAccountsForHarness(
 				Reason:      "quota below threshold",
 				FiveHourPct: p5,
 				WeeklyPct:   pw,
-				ResetTime:   reset,
+				MonthlyPct:  pm,
+				ResetTime:   unlockReset,
 			})
 			continue
 		}
@@ -207,6 +252,7 @@ func rankAccountsForHarness(
 			TierRank:     planTierRank(acc.Harness, snap.PlanType),
 			FiveHourPct:  p5,
 			WeeklyPct:    pw,
+			MonthlyPct:   pm,
 			MinPct:       minP,
 			ActiveLeases: leaseCounts[acc.ID],
 			ResetTime:    reset,
@@ -247,6 +293,9 @@ func rankAccountsForHarness(
 			if a.WeeklyPct != b.WeeklyPct {
 				return a.WeeklyPct > b.WeeklyPct
 			}
+			if a.MonthlyPct != b.MonthlyPct {
+				return a.MonthlyPct > b.MonthlyPct
+			}
 		} else {
 			// smallest_first:
 			// 2. Lower subscription tier first (0 for AGY -> no tier factor)
@@ -263,6 +312,9 @@ func rankAccountsForHarness(
 			if a.WeeklyPct != b.WeeklyPct {
 				return a.WeeklyPct < b.WeeklyPct
 			}
+			if a.MonthlyPct != b.MonthlyPct {
+				return a.MonthlyPct < b.MonthlyPct
+			}
 		}
 		return accNum[a.AccountID] < accNum[b.AccountID]
 	})
@@ -274,7 +326,7 @@ func cmdAvailable(p Paths, args []string) {
 	fs := flag.NewFlagSet("available", flag.ExitOnError)
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
 	spaceFlag := fs.String("space", "", "explicit space folder path")
-	harnessFlag := fs.String("harness", "", "optional harness filter (agy, codex)")
+	harnessFlag := fs.String("harness", "", "optional harness filter ("+supportedHarnessIDs()+")")
 	excludeFlag := fs.String("exclude-account", "", "comma-separated account IDs to exclude")
 	_ = fs.Parse(args)
 
@@ -375,7 +427,7 @@ func cmdPick(p Paths, args []string) {
 		harnessArg = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
 	if harnessArg == "" {
-		fatal("usage: herdr-pool pick <agy|codex> [--cwd <path>] [--space <path>] [--exclude-account id1,id2] [--strategy smallest_first|largest_first]")
+		fatal("usage: herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2] [--strategy smallest_first|largest_first]", supportedHarnessPipe())
 	}
 	if _, _, ok := findHarnessSpec(harnessArg); !ok {
 		fatal("unsupported harness %q", harnessArg)
@@ -426,6 +478,7 @@ func cmdPick(p Paths, args []string) {
 		"vault_path":    best.VaultPath,
 		"five_hour_pct": best.FiveHourPct,
 		"weekly_pct":    best.WeeklyPct,
+		"monthly_pct":   best.MonthlyPct,
 		"min_pct":       best.MinPct,
 		"plan_type":     best.PlanType,
 		"active_leases": best.ActiveLeases,

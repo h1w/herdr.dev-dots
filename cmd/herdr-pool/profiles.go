@@ -258,7 +258,7 @@ func cmdProfileAdd(p Paths, args []string) {
 	pos = append(pos, fs.Args()...)
 
 	if len(pos) < 2 {
-		fatal("usage: herdr-pool profile add <agy|codex> <name> [--description \"...\"] [--enabled=true] [--sandbox-proxy=same_as_account|direct|<proxy-id>]")
+		fatal("usage: herdr-pool profile add <%s> <name> [--description \"...\"] [--enabled=true] [--sandbox-proxy=same_as_account|direct|<proxy-id>]", supportedHarnessPipe())
 	}
 	spec, _, ok := findHarnessSpec(pos[0])
 	if !ok {

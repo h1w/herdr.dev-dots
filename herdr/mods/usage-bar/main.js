@@ -119,13 +119,13 @@ function formatClock(iso) {
 
 function primaryLimits(snap) {
   const p = snap?.limits?.primary;
-  if (p && (p.five_hour || p.weekly)) return p;
+  if (p && (p.five_hour || p.weekly || p.monthly)) return p;
   const g = snap?.limits?.gemini;
-  if (g && (g.five_hour || g.weekly)) return g;
+  if (g && (g.five_hour || g.weekly || g.monthly)) return g;
   const c = snap?.limits?.codex;
-  if (c && (c.five_hour || c.weekly)) return c;
+  if (c && (c.five_hour || c.weekly || c.monthly)) return c;
   const tp = snap?.limits?.third_party;
-  if (tp && (tp.five_hour || tp.weekly)) return tp;
+  if (tp && (tp.five_hour || tp.weekly || tp.monthly)) return tp;
   return null;
 }
 
@@ -133,6 +133,7 @@ function bucketShortLabel(bucket, fallback = "") {
   const w = String(bucket?.window || "").trim().toLowerCase();
   if (!w) return fallback;
   if (w === "weekly" || w === "7d" || w === "1w") return "W";
+  if (w === "monthly" || w === "30d" || w === "1m") return "M";
   return w;
 }
 
@@ -140,9 +141,47 @@ function bucketLongLabel(bucket, fallback = "") {
   const w = String(bucket?.window || "").trim().toLowerCase();
   if (w === "5h") return "5-hour window";
   if (w === "weekly" || w === "7d" || w === "1w") return "Weekly window";
+  if (w === "monthly" || w === "30d" || w === "1m") return "Monthly allowance";
   const name = String(bucket?.name || "").trim();
   if (name) return name;
   return w || fallback;
+}
+
+function extractSnapshotGroups(snap, harness) {
+  const groups = [];
+  if (!snap) return groups;
+  if (harness === "agy") {
+    if (snap.limits?.gemini) {
+      const b = [snap.limits.gemini.five_hour, snap.limits.gemini.weekly, snap.limits.gemini.monthly].filter(Boolean);
+      if (b.length > 0) groups.push({ title: "Gemini Models", buckets: b });
+    }
+    if (snap.limits?.third_party) {
+      const b = [snap.limits.third_party.five_hour, snap.limits.third_party.weekly, snap.limits.third_party.monthly].filter(Boolean);
+      if (b.length > 0) groups.push({ title: "Claude & GPT Models", buckets: b });
+    }
+    return groups;
+  }
+  if (Array.isArray(snap.groups) && snap.groups.some((g) => Array.isArray(g?.buckets) && g.buckets.length > 0)) {
+    for (const g of snap.groups) {
+      if (!Array.isArray(g?.buckets) || g.buckets.length === 0) continue;
+      const baseTitle = g.name || harnessBadgeLabel(harness);
+      const title = baseTitle === "Codex" && snap.plan_type ? `Codex (${snap.plan_type})` : baseTitle;
+      groups.push({ title, buckets: g.buckets });
+    }
+    return groups;
+  }
+  if (snap.limits?.codex || snap.limits?.primary) {
+    const d = snap.limits.codex || snap.limits.primary;
+    const b = [d.five_hour, d.weekly, d.monthly].filter(Boolean);
+    if (b.length > 0) {
+      const label = harnessBadgeLabel(harness);
+      groups.push({
+        title: snap.plan_type ? `${label} (${snap.plan_type})` : label,
+        buckets: b,
+      });
+    }
+  }
+  return groups;
 }
 
 function miniBar(fraction, width, height, color, trackColor) {
@@ -196,10 +235,37 @@ function proxyIndicator(proxy, isChecking) {
   };
 }
 
+const DEFAULT_HARNESSES = [
+  { id: "agy", label: "AGY", input_kind: "code" },
+  { id: "codex", label: "CODEX", input_kind: "callback_url" },
+  { id: "zcode", label: "ZCODE", input_kind: "api_key" },
+  { id: "opencode", label: "OPENCODE", input_kind: "api_key" },
+  { id: "kimi", label: "KIMI", input_kind: "device_code" },
+];
+
 function harnessBadgeLabel(harness) {
   if (harness === "agy") return "AGY";
   if (harness === "codex") return "CODEX";
+  if (harness === "zcode") return "ZCODE";
+  if (harness === "opencode") return "OPENCODE";
+  if (harness === "kimi") return "KIMI";
   return String(harness || "").toUpperCase();
+}
+
+function harnessDisplayName(harness) {
+  if (harness === "agy") return "AGY (Antigravity)";
+  if (harness === "codex") return "Codex (ChatGPT)";
+  if (harness === "zcode") return "ZCode (Z.AI GLM)";
+  if (harness === "opencode") return "OpenCode";
+  if (harness === "kimi") return "Kimi Code";
+  return harnessBadgeLabel(harness);
+}
+
+function defaultInputKindForHarness(harness) {
+  if (harness === "codex") return "callback_url";
+  if (harness === "zcode" || harness === "opencode") return "api_key";
+  if (harness === "kimi") return "device_code";
+  return "code";
 }
 
 async function fetchAccountSnapshot(account, forceRefresh) {
@@ -310,8 +376,9 @@ export default class UsageBar extends View {
     if (this.view === "auth") {
       this.account = p.account ?? null;
       this.authPhase = "starting"; // "starting" | "awaiting_input" | "submitting" | "done" | "error"
-      this.inputKind = this.account?.harness === "codex" ? "callback_url" : "code";
+      this.inputKind = defaultInputKindForHarness(this.account?.harness);
       this.authUrl = "";
+      this.userCode = "";
       this.authHint = "";
       this.authError = "";
       this.copied = false;
@@ -321,7 +388,11 @@ export default class UsageBar extends View {
       const placeholder =
         this.inputKind === "callback_url"
           ? "Paste http://localhost:1455/auth/callback?code=..."
-          : "Paste authorization code...";
+          : this.inputKind === "api_key"
+            ? "Paste API key (or JSON config)..."
+            : this.inputKind === "device_code"
+              ? "Optional: paste API key (or leave empty after browser approval)"
+              : "Paste authorization code...";
       this.input = InputState.new({ placeholder });
       this.input.on("change", (_e, cx) => {
         this.inputValue = this.input.value();
@@ -345,6 +416,7 @@ export default class UsageBar extends View {
 
     if (this.view === "import") {
       this.targetAccount = p.targetAccount ?? null;
+      this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0 ? p.harnesses : DEFAULT_HARNESSES;
       this.importHarness = this.targetAccount?.harness || p.harness || "agy";
       this.importFilePath = "";
       this.importJson = "";
@@ -416,10 +488,7 @@ export default class UsageBar extends View {
       this.settingsTab = p.tab || "accounts"; // "accounts" | "proxies" | "profiles"
       this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0
         ? p.harnesses
-        : [
-            { id: "agy", label: "AGY" },
-            { id: "codex", label: "CODEX" },
-          ];
+        : DEFAULT_HARNESSES;
       this.accounts = Array.isArray(p.accounts) ? p.accounts : [];
       this.containers = Array.isArray(p.containers) ? p.containers : [];
       this.proxies = Array.isArray(p.proxies) ? p.proxies : [];
@@ -522,6 +591,32 @@ export default class UsageBar extends View {
       return;
     }
 
+    if (this.view === "limits") {
+      this.handle = cx.focus_handle();
+      this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0 ? p.harnesses : DEFAULT_HARNESSES;
+      this.accounts = Array.isArray(p.accounts) ? p.accounts : [];
+      this.containers = Array.isArray(p.containers) ? p.containers : [];
+      this.proxies = Array.isArray(p.proxies) ? p.proxies : [];
+      this.profiles = Array.isArray(p.profiles) ? p.profiles : [];
+      this.defaults = p.defaults ?? {
+        account_strategy: "smallest_first",
+        network_mode: "host",
+        sandbox_proxy: "same_as_account",
+      };
+      this.snapshots = p.snapshots ?? {};
+      this.limitsRefreshing = false;
+      this.limitsError = "";
+
+      if (!checking()) {
+        this.reloadLimits(cx, false);
+        cx.timer.every(10000, (cx) => {
+          if (window()?.visible === false || this.limitsRefreshing) return;
+          this.reloadLimits(cx, false);
+        });
+      }
+      return;
+    }
+
     if (this.view === "popup") {
       this.account = p.account ?? null;
       this.snapshot = p.snapshot ?? {
@@ -544,10 +639,7 @@ export default class UsageBar extends View {
 
     // Main footer bar
     this.pollMs = Number(p.pollMs) >= 3000 ? Number(p.pollMs) : 10000;
-    this.harnesses = [
-      { id: "agy", label: "AGY" },
-      { id: "codex", label: "CODEX" },
-    ];
+    this.harnesses = DEFAULT_HARNESSES;
     this.accounts = [];
     this.containers = [];
     this.proxies = [];
@@ -582,6 +674,8 @@ export default class UsageBar extends View {
           await this.doRefreshAll(cx, true, true, true);
         } else if (cmd === "settings") {
           this.openSettingsDialog("accounts");
+        } else if (cmd === "limits") {
+          this.openLimitsDialog();
         } else if (cmd === "profiles") {
           this.openSettingsDialog("profiles");
         } else if (cmd === "import") {
@@ -640,6 +734,53 @@ export default class UsageBar extends View {
     }
   }
 
+  openLimitsDialog() {
+    openOverlay({
+      mod: "usage-bar",
+      kind: "dialog",
+      modal: true,
+      width: 760,
+      height: 620,
+      props: {
+        view: "limits",
+        harnesses: this.harnesses,
+        accounts: this.accounts,
+        containers: this.containers,
+        proxies: this.proxies,
+        profiles: this.profiles,
+        defaults: this.defaults,
+        snapshots: this.snapshots,
+      },
+    });
+  }
+
+  reloadLimits(cx, forceRefresh = false) {
+    if (this.limitsRefreshing) return;
+    this.limitsRefreshing = true;
+    this.limitsError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["status"]);
+        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
+        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+        this.containers = Array.isArray(st.containers) ? st.containers : [];
+        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
+        if (Array.isArray(st.profiles)) this.profiles = st.profiles;
+        if (st.defaults) this.defaults = st.defaults;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, forceRefresh);
+        if (forceRefresh) run("usage-bar.sync");
+      } catch (err) {
+        this.limitsError = String(err?.message || err);
+      } finally {
+        this.limitsRefreshing = false;
+        cx.notify();
+      }
+    });
+  }
+
   openSettingsDialog(tab = "accounts") {
     openOverlay({
       mod: "usage-bar",
@@ -666,8 +807,8 @@ export default class UsageBar extends View {
       mod: "usage-bar",
       kind: "dialog",
       modal: true,
-      width: 500,
-      height: 335,
+      width: 520,
+      height: 360,
       props: {
         view: "auth",
         account,
@@ -680,10 +821,11 @@ export default class UsageBar extends View {
       mod: "usage-bar",
       kind: "dialog",
       modal: true,
-      width: 560,
-      height: 470,
+      width: 600,
+      height: 500,
       props: {
         view: "import",
+        harnesses: this.harnesses,
         harness: opts.harness || opts.targetAccount?.harness || "agy",
         targetAccount: opts.targetAccount || null,
       },
@@ -1435,19 +1577,23 @@ export default class UsageBar extends View {
           }),
         });
         const data = await res.json();
-        if (!res.ok || !data?.url) {
+        const kind = data?.input_kind || defaultInputKindForHarness(this.account.harness);
+        if (!res.ok || (kind !== "api_key" && !data?.url)) {
           this.authPhase = "error";
           this.authError = data?.error || `HTTP ${res.status}`;
           cx.notify();
           return;
         }
-        this.authUrl = data.url;
-        this.inputKind = data.input_kind || (this.account.harness === "codex" ? "callback_url" : "code");
+        this.authUrl = data.url || "";
+        this.inputKind = kind;
+        this.userCode = data.user_code || "";
         this.authHint = data.hint || "";
         this.authPhase = "awaiting_input";
         cx.notify();
 
-        exec("xdg-open", [data.url]).catch(() => {});
+        if (this.authUrl && kind !== "api_key") {
+          exec("xdg-open", [this.authUrl]).catch(() => {});
+        }
         this.input?.focus();
         cx.timer.after(400, () => this.input?.focus());
       } catch (_err) {
@@ -1461,11 +1607,13 @@ export default class UsageBar extends View {
   submitAuth(cx) {
     if (this.authPhase !== "awaiting_input") return;
     const value = (this.input?.value() ?? this.inputValue ?? "").trim();
-    if (!value) {
+    if (!value && this.inputKind !== "device_code") {
       this.authError =
         this.inputKind === "callback_url"
           ? "Paste the localhost callback URL from your browser address bar first."
-          : "Paste the authorization code from the browser first.";
+          : this.inputKind === "api_key"
+            ? "Paste your API key (or JSON credentials) first."
+            : "Paste the authorization code from the browser first.";
       this.input?.focus();
       cx.notify();
       return;
@@ -1699,20 +1847,24 @@ export default class UsageBar extends View {
     if (status === "ok" && limits) {
       const p5 = limits.five_hour?.remaining_percent ?? 100;
       const pw = limits.weekly?.remaining_percent ?? 100;
-      dotColor = pctColor(Math.min(p5, pw), t);
+      const pm = limits.monthly?.remaining_percent ?? 100;
+      dotColor = pctColor(Math.min(p5, pw, pm), t);
       const grpLabel =
-        account.harness === "codex"
-          ? snap.plan_type
-            ? `Codex (${snap.plan_type})`
-            : "Codex"
-          : snap?.limits?.gemini
+        account.harness === "agy"
+          ? snap?.limits?.gemini
             ? "Gemini"
-            : "3P";
+            : "3P"
+          : snap.plan_type
+            ? `${harnessBadgeLabel(account.harness)} (${snap.plan_type})`
+            : harnessBadgeLabel(account.harness);
       const r5 = limits.five_hour
         ? `${bucketShortLabel(limits.five_hour, "5h")} ${p5}% (${formatReset(limits.five_hour.reset_time)})`
         : "";
       const rw = limits.weekly
         ? `${bucketShortLabel(limits.weekly, "W")} ${pw}% (${formatReset(limits.weekly.reset_time)})`
+        : "";
+      const rm = limits.monthly
+        ? `${bucketShortLabel(limits.monthly, "M")} ${pm}% (${formatReset(limits.monthly.reset_time)})`
         : "";
       const tp = account.harness === "agy" && snap?.limits?.gemini ? snap?.limits?.third_party : null;
       const tpStr = tp
@@ -1723,7 +1875,7 @@ export default class UsageBar extends View {
         ? ` · Proxy ${account.proxy_exit_ip || account.proxy_host || account.proxy_id}${account.proxy_ping_ms ? ` (${account.proxy_ping_ms}ms)` : ""}`
         : "";
       const emailTag = snap.email ? ` (${snap.email})` : "";
-      tooltipText = `${name}${emailTag} · ${grpLabel}: ${[r5, rw].filter(Boolean).join(" · ")}${tpStr} [${account.container}${proxyTag}${herdrTag}]`;
+      tooltipText = `${name}${emailTag} · ${grpLabel}: ${[r5, rw, rm].filter(Boolean).join(" · ")}${tpStr} [${account.container}${proxyTag}${herdrTag}]`;
     } else if (status === "unauthenticated") {
       dotColor = t.working;
       tooltipText = `${name}: click to sign in via browser (${account.container || ""})`;
@@ -1754,19 +1906,21 @@ export default class UsageBar extends View {
           account.harness === "agy" &&
           Boolean(snap?.limits?.gemini) &&
           Boolean(snap?.limits?.third_party);
-        const codexExtraGroups =
-          account.harness === "codex" &&
-          Array.isArray(snap?.groups) &&
-          snap.groups.filter((g) => Array.isArray(g?.buckets) && g.buckets.length > 0).length > 1;
+        const nonAgyGroups = Array.isArray(snap?.groups)
+          ? snap.groups.filter((g) => Array.isArray(g?.buckets) && g.buckets.length > 0)
+          : [];
+        const nonAgyBucketCount = nonAgyGroups.reduce((sum, g) => sum + g.buckets.length, 0);
+        const hasExtraGroups =
+          account.harness !== "agy" && (nonAgyGroups.length > 1 || nonAgyBucketCount > 2);
         const singleBucketOnly =
           !isAgyMulti &&
-          !codexExtraGroups &&
+          !hasExtraGroups &&
           Boolean(limits?.five_hour) !== Boolean(limits?.weekly);
         const zoom = Number(settings()?.zoom) || 1;
         const popupWidth = 376;
         let popupHeight = 210;
         if (status === "ok") {
-          if (isAgyMulti || codexExtraGroups) {
+          if (isAgyMulti || hasExtraGroups) {
             popupHeight = 364;
           } else if (singleBucketOnly) {
             popupHeight = 216;
@@ -1799,14 +1953,17 @@ export default class UsageBar extends View {
       .child(div().text_color(t.foreground).font_medium().text_size(11).flex_none().child(name));
 
     if (status === "ok" && limits) {
-      const five = this.renderBucketMetric(t, bucketShortLabel(limits.five_hour, "5h"), limits.five_hour);
-      const week = this.renderBucketMetric(t, bucketShortLabel(limits.weekly, "W"), limits.weekly);
-      return pill
-        .when(Boolean(five), (el) => el.child(five))
-        .when(Boolean(five) && Boolean(week), (el) =>
-          el.child(div().text_color(t.dim).text_size(10).child("·"))
-        )
-        .when(Boolean(week), (el) => el.child(week));
+      const metrics = [
+        this.renderBucketMetric(t, bucketShortLabel(limits.five_hour, "5h"), limits.five_hour),
+        this.renderBucketMetric(t, bucketShortLabel(limits.weekly, "W"), limits.weekly),
+        this.renderBucketMetric(t, bucketShortLabel(limits.monthly, "M"), limits.monthly),
+      ].filter(Boolean);
+      const items = [];
+      for (let i = 0; i < metrics.length; i++) {
+        if (i > 0) items.push(div().text_color(t.dim).text_size(10).child("·"));
+        items.push(metrics[i]);
+      }
+      return pill.children(items);
     }
 
     if (status === "unauthenticated") {
@@ -1859,16 +2016,29 @@ export default class UsageBar extends View {
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .cursor_pointer()
           .flex_none()
-          .tooltip("Manage accounts (AGY, Codex) & containers")
+          .tooltip("Manage accounts, proxies & profiles")
           .on_click(() => this.openSettingsDialog())
           .child("⚙")
       )
       .child(
-        div()
+        h_flex()
+          .id("usage-limits-overview-btn")
+          .h(20)
+          .px(7)
+          .items_center()
+          .justify_center()
+          .rounded(5)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
           .text_size(10)
           .font_semibold()
-          .text_color(t.dim)
+          .text_color(t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .cursor_pointer()
           .flex_none()
+          .tooltip("Open all accounts & limits overview (grouped alphabetically by service)")
+          .on_click(() => this.openLimitsDialog())
           .child("LIMITS")
       )
       .when(visibleAccounts.length > 0, (el) =>
@@ -4146,6 +4316,8 @@ export default class UsageBar extends View {
     const name = this.account?.label || this.account?.id || "Account";
     const harnessTag = harnessBadgeLabel(this.account?.harness);
     const isCallback = this.inputKind === "callback_url";
+    const isApiKey = this.inputKind === "api_key";
+    const isDeviceCode = this.inputKind === "device_code";
 
     const btn = (btnId, label, primary, onClick) =>
       h_flex()
@@ -4165,9 +4337,29 @@ export default class UsageBar extends View {
         .on_click(onClick)
         .child(label);
 
-    const promptText = isCallback
-      ? "Browser opened. Sign in with ChatGPT. After it redirects to localhost (page won't load), copy the full URL from the address bar and paste it here:"
-      : "Browser opened. Sign in with your Google account, copy the authorization code, and paste it here:";
+    const promptText =
+      this.authHint ||
+      (isCallback
+        ? "Browser opened. Sign in with ChatGPT. After it redirects to localhost (page won't load), copy the full URL from the address bar and paste it here:"
+        : isApiKey
+          ? "Paste your API key below to connect this account and poll live quotas:"
+          : isDeviceCode
+            ? "Browser opened. Approve sign-in in your browser, then click Complete sign-in below (or paste an API key instead):"
+            : "Browser opened. Sign in with your Google account, copy the authorization code, and paste it here:");
+
+    const submitLabel = isApiKey
+      ? "Save API key"
+      : isCallback || isDeviceCode
+        ? "Complete sign-in"
+        : "Confirm code";
+
+    const submittingTitle = isApiKey
+      ? "Verifying API key…"
+      : isDeviceCode
+        ? "Waiting for Kimi browser approval…"
+        : isCallback
+          ? "Completing Codex callback…"
+          : "Verifying authorization code…";
 
     return v_flex()
       .id("usage-auth-dialog")
@@ -4228,6 +4420,21 @@ export default class UsageBar extends View {
             .flex_1()
             .gap(10)
             .child(div().text_size(12).text_color(t.muted).child(promptText))
+            .when(Boolean(this.userCode), (el) =>
+              el.child(
+                h_flex()
+                  .px(10)
+                  .py(6)
+                  .rounded(6)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.accent)
+                  .items_center()
+                  .justify_between()
+                  .child(div().text_size(11).text_color(t.muted).child("Browser verification code:"))
+                  .child(div().text_size(14).font_semibold().text_color(t.foreground).child(this.userCode))
+              )
+            )
             .child(
               Input.new(this.input)
                 .h(36)
@@ -4239,44 +4446,46 @@ export default class UsageBar extends View {
                 .text_size(12.5)
                 .text_color(t.foreground)
             )
-            .child(
-              h_flex()
-                .gap(8)
-                .items_center()
-                .child(
-                  div()
-                    .id("usage-auth-open-browser")
-                    .px(8)
-                    .py(3)
-                    .rounded(5)
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(11)
-                    .text_color(t.muted)
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .cursor_pointer()
-                    .on_click(() => {
-                      if (this.authUrl) exec("xdg-open", [this.authUrl]).catch(() => {});
-                    })
-                    .child("Open link again")
-                )
-                .child(
-                  div()
-                    .id("usage-auth-copy-link")
-                    .px(8)
-                    .py(3)
-                    .rounded(5)
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(11)
-                    .text_color(this.copied ? t.done : t.muted)
-                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .cursor_pointer()
-                    .on_click((_e, cx) => this.copyAuthUrl(cx))
-                    .child(this.copied ? "Copied!" : "Copy link")
-                )
+            .when(Boolean(this.authUrl), (el) =>
+              el.child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(
+                    div()
+                      .id("usage-auth-open-browser")
+                      .px(8)
+                      .py(3)
+                      .rounded(5)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(11)
+                      .text_color(t.muted)
+                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .cursor_pointer()
+                      .on_click(() => {
+                        if (this.authUrl) exec("xdg-open", [this.authUrl]).catch(() => {});
+                      })
+                      .child(isApiKey ? "Open API keys page" : "Open link again")
+                  )
+                  .child(
+                    div()
+                      .id("usage-auth-copy-link")
+                      .px(8)
+                      .py(3)
+                      .rounded(5)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(11)
+                      .text_color(this.copied ? t.done : t.muted)
+                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .cursor_pointer()
+                      .on_click((_e, cx) => this.copyAuthUrl(cx))
+                      .child(this.copied ? "Copied!" : "Copy link")
+                  )
+              )
             )
             .when(Boolean(this.authError), (errEl) =>
               errEl.child(div().text_size(11.5).text_color(t.blocked).child(this.authError))
@@ -4293,7 +4502,7 @@ export default class UsageBar extends View {
               div()
                 .text_size(12.5)
                 .text_color(t.foreground)
-                .child(isCallback ? "Completing Codex callback…" : "Verifying authorization code…")
+                .child(submittingTitle)
             )
             .child(
               div()
@@ -4336,7 +4545,7 @@ export default class UsageBar extends View {
                 el.child(
                   btn(
                     "usage-auth-submit",
-                    isCallback ? "Complete sign-in" : "Confirm code",
+                    submitLabel,
                     true,
                     (_e, cx) => this.submitAuth(cx)
                   )
@@ -4358,7 +4567,13 @@ export default class UsageBar extends View {
     const expectedHint =
       this.importHarness === "codex"
         ? "Codex file: ~/.codex/auth.json (or raw tokens JSON with access_token / refresh_token)"
-        : "AGY file: ~/.gemini/antigravity-cli/antigravity-oauth-token (or raw Google token JSON)";
+        : this.importHarness === "zcode"
+          ? "ZCode (Z.AI GLM): ~/.zcode/cli/config.json, {\"api_key\":\"...\"}, or raw Z.AI API key"
+          : this.importHarness === "opencode"
+            ? "OpenCode: ~/.local/share/opencode/auth.json (Go / Zen / BYOK) or raw OpenCode API key"
+            : this.importHarness === "kimi"
+              ? "Kimi Code: ~/.kimi-code/credentials/kimi-code.json (OAuth tokens) or raw sk-kimi-... API key"
+              : "AGY file: ~/.gemini/antigravity-cli/antigravity-oauth-token (or raw Google token JSON)";
 
     const tabBtn = (harnessId, label) => {
       const selected = this.importHarness === harnessId;
@@ -4445,11 +4660,15 @@ export default class UsageBar extends View {
       .when(!isTarget, (el) =>
         el.child(
           h_flex()
-            .gap(8)
+            .gap(6)
             .items_center()
+            .flex_wrap()
             .child(div().text_size(11.5).text_color(t.muted).child("Harness:"))
-            .child(tabBtn("agy", "AGY (Antigravity)"))
-            .child(tabBtn("codex", "Codex (ChatGPT)"))
+            .children(
+              (this.harnesses ?? DEFAULT_HARNESSES).map((h) =>
+                tabBtn(h.id, harnessDisplayName(h.id))
+              )
+            )
         )
       )
       .child(div().text_size(11).text_color(t.dim).child(expectedHint))
@@ -4600,34 +4819,7 @@ export default class UsageBar extends View {
     const provider = snap.provider || this.account?.harness || "";
     const containerName = this.account?.container || "";
 
-    const groups = [];
-    if (this.account?.harness === "agy") {
-      if (snap.limits?.gemini) {
-        const b = [snap.limits.gemini.five_hour, snap.limits.gemini.weekly].filter(Boolean);
-        if (b.length > 0) groups.push({ title: "Gemini Models", buckets: b });
-      }
-      if (snap.limits?.third_party) {
-        const b = [snap.limits.third_party.five_hour, snap.limits.third_party.weekly].filter(Boolean);
-        if (b.length > 0) groups.push({ title: "Claude & GPT Models", buckets: b });
-      }
-    } else if (Array.isArray(snap.groups) && snap.groups.some((g) => Array.isArray(g?.buckets) && g.buckets.length > 0)) {
-      for (const g of snap.groups) {
-        if (!Array.isArray(g?.buckets) || g.buckets.length === 0) continue;
-        const baseTitle = g.name || "Codex";
-        const title =
-          baseTitle === "Codex" && snap.plan_type ? `Codex (${snap.plan_type})` : baseTitle;
-        groups.push({ title, buckets: g.buckets });
-      }
-    } else if (snap.limits?.codex || snap.limits?.primary) {
-      const d = snap.limits.codex || snap.limits.primary;
-      const b = [d.five_hour, d.weekly].filter(Boolean);
-      if (b.length > 0) {
-        groups.push({
-          title: snap.plan_type ? `Codex (${snap.plan_type})` : "Codex",
-          buckets: b,
-        });
-      }
-    }
+    const groups = extractSnapshotGroups(snap, this.account?.harness);
 
     return v_flex()
       .size_full()
@@ -4825,11 +5017,450 @@ export default class UsageBar extends View {
       );
   }
 
+  renderLimitsDialog(cx) {
+    const t = theme();
+
+    const btn = (btnId, label, primary, disabled, onClick) =>
+      h_flex()
+        .id(btnId)
+        .h(26)
+        .px(10)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(primary ? t.solid : t.input)
+        .bg(primary ? t.solid : t.raised)
+        .text_color(primary ? t.solid_foreground : t.foreground)
+        .text_size(11.5)
+        .font_medium()
+        .flex_none()
+        .when(disabled, (el) => el.opacity(0.5))
+        .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick))
+        .child(label);
+
+    // Collect all known services and any extra harness IDs present in accounts, sorted alphabetically by display name
+    const serviceMap = new Map();
+    for (const h of this.harnesses ?? DEFAULT_HARNESSES) {
+      serviceMap.set(h.id, { id: h.id, label: harnessDisplayName(h.id), badge: harnessBadgeLabel(h.id), accounts: [] });
+    }
+    for (const acc of this.accounts ?? []) {
+      if (!serviceMap.has(acc.harness)) {
+        serviceMap.set(acc.harness, {
+          id: acc.harness,
+          label: harnessDisplayName(acc.harness),
+          badge: harnessBadgeLabel(acc.harness),
+          accounts: [],
+        });
+      }
+      serviceMap.get(acc.harness).accounts.push(acc);
+    }
+    const services = Array.from(serviceMap.values()).sort((a, b) =>
+      a.label.localeCompare(b.label, undefined, { sensitivity: "base" })
+    );
+    for (const svc of services) {
+      svc.accounts.sort((a, b) =>
+        String(a.label || a.id).localeCompare(String(b.label || b.id), undefined, {
+          numeric: true,
+          sensitivity: "base",
+        })
+      );
+    }
+
+    const latestUpdated = (this.accounts ?? [])
+      .map((a) => this.snapshots[a.id]?.updated_at)
+      .filter(Boolean)
+      .sort()
+      .pop();
+
+    const renderAccountCard = (acc) => {
+      const snap = this.snapshots[acc.id] ?? {
+        account_id: acc.id,
+        account_name: acc.label,
+        harness: acc.harness,
+        status: acc.active ? "loading" : "idle",
+      };
+      const status = snap.status || (acc.active ? "loading" : "idle");
+      const limits = primaryLimits(snap);
+      let dotColor = t.dim;
+      if (status === "ok" && limits) {
+        const p5 = limits.five_hour?.remaining_percent ?? 100;
+        const pw = limits.weekly?.remaining_percent ?? 100;
+        const pm = limits.monthly?.remaining_percent ?? 100;
+        dotColor = pctColor(Math.min(p5, pw, pm), t);
+      } else if (status === "ok") {
+        dotColor = t.done;
+      } else if (status === "unauthenticated") {
+        dotColor = t.working;
+      } else if (status === "error" || status === "offline") {
+        dotColor = t.blocked;
+      }
+
+      const groups = status === "ok" ? extractSnapshotGroups(snap, acc.harness) : [];
+
+      return v_flex()
+        .id(`limits-acc-${acc.id}`)
+        .w_full()
+        .p(10)
+        .gap(8)
+        .rounded(7)
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.border)
+        .child(
+          h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8)
+            .child(
+              h_flex()
+                .items_center()
+                .gap(7)
+                .min_w(0)
+                .flex_wrap()
+                .child(div().size(7).rounded_full().bg(dotColor).flex_none())
+                .child(
+                  div()
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .child(acc.label || acc.id)
+                )
+                .when(Boolean(snap.plan_type), (el) =>
+                  el.child(
+                    div()
+                      .px(6)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(10)
+                      .text_color(t.accent)
+                      .child(snap.plan_type)
+                  )
+                )
+                .when(Boolean(snap.email), (el) =>
+                  el.child(div().text_size(11).text_color(t.muted).child(snap.email))
+                )
+            )
+            .child(
+              h_flex()
+                .items_center()
+                .gap(6)
+                .flex_none()
+                .when(Boolean(acc.proxy_id), (el) =>
+                  el.child(
+                    div()
+                      .px(6)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(10)
+                      .text_color(t.muted)
+                      .child(`Proxy: ${acc.proxy_label || acc.proxy_host || acc.proxy_id}`)
+                  )
+                )
+                .child(
+                  div()
+                    .px(6)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(10)
+                    .text_color(acc.show_usage ? t.done : t.dim)
+                    .child(acc.show_usage ? "Bar ON" : "Bar OFF")
+                )
+                .child(
+                  div()
+                    .px(6)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(10)
+                    .text_color(acc.allow_herdr ? t.accent : t.dim)
+                    .child(acc.allow_herdr ? "Herdr ON" : "Herdr OFF")
+                )
+                .when(status === "unauthenticated", (el) =>
+                  el.child(
+                    btn(`limits-signin-${acc.id}`, "Sign in", true, false, () => {
+                      if (this.overlayId) closeOverlay(this.overlayId);
+                      this.openAuthDialog(acc);
+                    })
+                  )
+                )
+            )
+        )
+        .when(status === "ok" && groups.length > 0, (el) =>
+          el.child(
+            v_flex()
+              .w_full()
+              .gap(8)
+              .children(
+                groups.map((grp) =>
+                  v_flex()
+                    .w_full()
+                    .gap(5)
+                    .p(8)
+                    .rounded(6)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                      div()
+                        .text_size(10.5)
+                        .font_semibold()
+                        .text_color(t.muted)
+                        .child(grp.title)
+                    )
+                    .children(
+                      grp.buckets.map((bucket) => {
+                        const pct = Math.round(bucket.remaining_percent ?? clamp01(bucket.remaining_fraction) * 100);
+                        const color = pctColor(pct, t);
+                        const reset = formatReset(bucket.reset_time);
+                        const label = bucketLongLabel(bucket, bucket.window || "Limit");
+                        return h_flex()
+                          .w_full()
+                          .items_center()
+                          .justify_between()
+                          .gap(10)
+                          .child(
+                            h_flex()
+                              .items_center()
+                              .gap(8)
+                              .min_w(0)
+                              .flex_1()
+                              .child(
+                                div()
+                                  .w(130)
+                                  .flex_none()
+                                  .text_size(11)
+                                  .text_color(t.foreground)
+                                  .child(label)
+                              )
+                              .child(miniBar(bucket.remaining_fraction, 190, 5, color, t.border))
+                              .when(Boolean(bucket.description), (dEl) =>
+                                dEl.child(div().text_size(10).text_color(t.dim).child(bucket.description))
+                              )
+                          )
+                          .child(
+                            h_flex()
+                              .items_center()
+                              .gap(10)
+                              .flex_none()
+                              .when(Boolean(reset), (rEl) =>
+                                rEl.child(div().text_size(10.5).text_color(t.dim).child(`resets: ${reset}`))
+                              )
+                              .child(
+                                div()
+                                  .w(38)
+                                  .text_size(11.5)
+                                  .font_semibold()
+                                  .text_color(color)
+                                  .child(`${pct}%`)
+                              )
+                          );
+                      })
+                    )
+                )
+              )
+          )
+        )
+        .when(status === "unauthenticated", (el) =>
+          el.child(div().text_size(11).text_color(t.working).child("Not signed in — click Sign in to connect this account."))
+        )
+        .when(status !== "ok" && status !== "unauthenticated", (el) =>
+          el.child(
+            div()
+              .text_size(11)
+              .text_color(status === "loading" || status === "idle" ? t.dim : t.blocked)
+              .child(
+                status === "loading"
+                  ? "Loading limits…"
+                  : status === "idle"
+                    ? "Paused (both Bar and Herdr disabled)"
+                    : `${status}: ${snap.error || "unavailable"}`
+              )
+          )
+        );
+    };
+
+    return v_flex()
+      .id("usage-limits-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.overlayId) closeOverlay(this.overlayId);
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .p(16)
+      .gap(12)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(8)
+              .child(div().text_size(15).font_semibold().child("All Accounts & Limits"))
+              .child(
+                div()
+                  .px(7)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(10.5)
+                  .text_color(t.dim)
+                  .child(`${this.accounts.length} account${this.accounts.length === 1 ? "" : "s"} · ${services.length} services`)
+              )
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .gap(8)
+              .child(
+                btn(
+                  "limits-refresh-all",
+                  this.limitsRefreshing ? "Refreshing…" : "↻ Refresh all",
+                  false,
+                  this.limitsRefreshing,
+                  (_e, cx) => this.reloadLimits(cx, true)
+                )
+              )
+              .child(
+                btn("limits-open-settings", "⚙ Settings", false, false, () => {
+                  if (this.overlayId) closeOverlay(this.overlayId);
+                  this.openSettingsDialog("accounts");
+                })
+              )
+              .child(div().text_size(11).text_color(t.dim).child("Esc"))
+          )
+      )
+      .when(Boolean(this.limitsError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.limitsError)
+        )
+      )
+      .child(
+        v_flex()
+          .id("limits-services-scroll")
+          .flex_1()
+          .min_h(0)
+          .gap(14)
+          .overflow_y_scroll()
+          .children(
+            services.map((svc) =>
+              v_flex()
+                .id(`limits-svc-${svc.id}`)
+                .w_full()
+                .gap(6)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .pb(3)
+                    .border_b(1)
+                    .border_color(t.border)
+                    .child(
+                      h_flex()
+                        .items_center()
+                        .gap(7)
+                        .child(
+                          div()
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(t.foreground)
+                            .child(svc.label)
+                        )
+                        .child(
+                          div()
+                            .px(5)
+                            .py(1)
+                            .rounded(4)
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(9.5)
+                            .text_color(t.dim)
+                            .child(String(svc.accounts.length))
+                        )
+                    )
+                )
+                .when(svc.accounts.length === 0, (el) =>
+                  el.child(
+                    div()
+                      .px(10)
+                      .py(7)
+                      .rounded(6)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(11)
+                      .text_color(t.dim)
+                      .child("No accounts added yet")
+                  )
+                )
+                .when(svc.accounts.length > 0, (el) =>
+                  el.children(svc.accounts.map((acc) => renderAccountCard(acc)))
+                )
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .pt(8)
+          .border_t(1)
+          .border_color(t.border)
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(
+                latestUpdated
+                  ? `Services sorted alphabetically · Last updated ${formatClock(latestUpdated)}`
+                  : "Services sorted alphabetically"
+              )
+          )
+          .child(
+            btn("limits-done", "Done", false, false, () => {
+              if (this.overlayId) closeOverlay(this.overlayId);
+            })
+          )
+      );
+  }
+
   render(cx) {
     if (this.view === "auth") return this.renderAuthDialog(cx);
     if (this.view === "import") return this.renderImportDialog(cx);
     if (this.view === "space-policy") return this.renderSpacePolicyDialog(cx);
     if (this.view === "settings") return this.renderSettingsDialog(cx);
+    if (this.view === "limits") return this.renderLimitsDialog(cx);
     if (this.view === "popup") return this.renderPopup(cx);
     return this.renderBar(cx);
   }

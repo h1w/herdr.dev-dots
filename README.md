@@ -1,6 +1,6 @@
 # Herdr Usage Pool & Streamers
 
-Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness quota streamers (`AGY` + `Codex`) + adaptive native Herdr App footer bar with built-in Settings and one-click browser OAuth.
+Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness quota streamers (`AGY`, `Codex`, `ZCode / Z.AI GLM`, `OpenCode`, `Kimi Code`) + adaptive native Herdr App footer bar with built-in Settings and one-click OAuth / API-key sign-in.
 
 ## Architecture
 
@@ -8,17 +8,20 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Stores account registry in `~/.config/herdr-pool/accounts.json`.
   - Stores each account's OAuth credentials in its own isolated vault (`~/.local/share/herdr-pool/vaults/<account-id>/`, `0700`).
   - Dynamically spawns, updates, and removes hardened `usage-streamer-<N>` Podman containers (`--read-only`, `--cap-drop ALL`, `no-new-privileges`, `mem=512m`, `pids=128`, loopback-only `127.0.0.1:18701+`).
-  - **Strict packing rule:** each container holds **at most 1 account per harness** (e.g. `1 AGY + 1 CODEX`), so container count is `max(active accounts per harness)`. Empty containers are automatically removed.
+  - **Strict packing rule:** each container holds **at most 1 account per harness** (e.g. `1 AGY + 1 CODEX + 1 ZCODE + 1 OPENCODE + 1 KIMI`), so container count is `max(active accounts per harness)`. Empty containers are automatically removed.
   - Deleting an account stops/updates its container and permanently wipes its OAuth vault directory.
 - **`usage-streamer-daemon`** (`daemon/` inside `localhost/usage-streamer:latest`):
-  - Polls `agy usage --json` (Antigravity) and ChatGPT `wham/usage` directly (OpenAI Codex, 60s default with `Retry-After` backoff and automatic `codex` token refresh on expiry/401).
+  - Polls `agy usage --json` (Antigravity), ChatGPT `wham/usage` (Codex), Z.AI `/api/monitor/usage/quota/limit` (ZCode / GLM Coding Plan), OpenCode `/zen/go/v1/usage` (OpenCode Go + Zen/BYOK fallback), and Kimi Code `/coding/v1/usages` (Moonshot AI with auto OAuth refresh).
   - Exposes `/usage`, `/health`, `/auth/start`, `/auth/submit`, `/auth/cancel` per account slot.
-  - Supports browser OAuth from Herdr:
+  - Supports interactive sign-in from Herdr:
     - **AGY:** opens Google OAuth URL → paste authorization code.
     - **Codex:** opens ChatGPT OAuth URL → paste `http://localhost:1455/auth/callback?...` redirect URL.
+    - **ZCode (Z.AI GLM):** paste GLM Coding Plan API key (or BigModel CN JSON).
+    - **OpenCode:** paste OpenCode Go / Zen API key (or import multi-provider BYOK `auth.json`).
+    - **Kimi Code:** OAuth 2.0 Device Flow (opens browser verification link with user code → click Complete sign-in, or paste `sk-kimi-...` API key).
 - **Herdr Mods & Layout** (`herdr/mods/usage-bar/`, `herdr/mods/pool-side/`, `herdr/layouts/main-usage.json`):
   - Leftmost `⚙` Settings button opens the **3-tab Herdr Pool dialog** (`Accounts` | `Proxy Pools` | `Profiles`):
-    - **Accounts**: `+ Add AGY`, `+ Add Codex`, `↑ Import OAuth`, per-account **Proxy picker popover**, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
+    - **Accounts**: `+ Add AGY / CODEX / ZCODE / OPENCODE / KIMI`, `↑ Import OAuth`, `↻ Repair containers`, per-account **Proxy picker popover**, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
     - **Proxy Pools (SOCKS5)**: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
     - **Profiles**: manage harness profiles in `~/.config/herdr-pool/harnesses/<harness>/<name>/`, global orchestration defaults (`Smallest first` / `Largest first`, `Host` / `Isolated (pasta)` / `Offline`, `Sandbox internet proxy`), `Open in tab` (`--edit-profile` interactive sandbox), `Folder`, `Delete`, and `Sync hc templates`.
   - **Per-Space Policy (`⚙` in `pool-side` sidebar)**: appears on every main Space (`!tree`, never nested worktrees) to override account strategy, network mode, sandbox proxy, allowed profiles, and allowed accounts per repo. Worktrees inherit their parent Space policy automatically.

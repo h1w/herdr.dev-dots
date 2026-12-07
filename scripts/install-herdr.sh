@@ -24,12 +24,15 @@ SKILL_DST="${HOME}/.config/herdr-pool/SKILL.md"
 mkdir -p "$(dirname "$SKILL_DST")"
 ln -sfn "$SKILL_SRC_DIR/SKILL.md" "$SKILL_DST"
 
-# Symlink skill directory into auto-discovery folders for AGY, Codex, Agents, and Claude
+# Symlink skill directory into auto-discovery folders for AGY, Codex, Agents, Claude, OpenCode, Kimi, ZCode
 SKILL_TARGETS=(
   "${HOME}/.gemini/config/skills/herdr-pool-orchestrator"
   "${HOME}/.codex/skills/herdr-pool-orchestrator"
   "${HOME}/.agents/skills/herdr-pool-orchestrator"
   "${HOME}/.claude/skills/herdr-pool-orchestrator"
+  "${HOME}/.config/opencode/skills/herdr-pool-orchestrator"
+  "${HOME}/.kimi-code/skills/herdr-pool-orchestrator"
+  "${HOME}/.zcode/skills/herdr-pool-orchestrator"
 )
 for target in "${SKILL_TARGETS[@]}"; do
   mkdir -p "$(dirname "$target")"

@@ -1,0 +1,1015 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// mountBinaryAndResolvedTarget mounts the harness binary RO and, if it is a symlink
+// (e.g. ~/.local/bin/zcode -> ~/src/ZCode/.../dist/zcode.cjs), also mounts the resolved
+// target and its containing directory (when safe) so Node/Bun/Python wrappers work inside bwrap.
+func mountBinaryAndResolvedTarget(mounts []SandboxMount, binPath, realHome string) []SandboxMount {
+	binPath = strings.TrimSpace(binPath)
+	if binPath == "" {
+		return mounts
+	}
+	mounts = append(mounts, SandboxMount{
+		Src:      binPath,
+		Dst:      binPath,
+		ReadOnly: true,
+	})
+	resolved, err := filepath.EvalSymlinks(binPath)
+	if err != nil || resolved == "" || resolved == binPath {
+		return mounts
+	}
+	// If resolved target already lives under a standard host system root, it's already mounted RO
+	for _, sysRoot := range []string{"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/"} {
+		if strings.HasPrefix(resolved, sysRoot) {
+			return mounts
+		}
+	}
+	dir := filepath.Dir(resolved)
+	cleanHome := filepath.Clean(realHome)
+	// Mount the resolved file's directory (so sibling .cjs/.wasm/node_modules chunks load),
+	// unless it's directly $HOME or /.
+	if dir != "/" && dir != cleanHome && dir != filepath.Join(cleanHome, ".local", "bin") {
+		mounts = append(mounts, SandboxMount{
+			Src:      dir,
+			Dst:      dir,
+			ReadOnly: true,
+			Try:      true,
+		})
+	} else {
+		mounts = append(mounts, SandboxMount{
+			Src:      resolved,
+			Dst:      resolved,
+			ReadOnly: true,
+			Try:      true,
+		})
+	}
+	return mounts
+}
+
+// --- ZCODE (Z.AI GLM Coding Plan native harness) ---
+
+const defaultZcodeAnthropicURL = "https://api.z.ai/api/anthropic"
+
+func extractZcodeKeyFromMap(obj map[string]any) (apiKey string, baseURL string, email string) {
+	if obj == nil {
+		return "", "", ""
+	}
+	if e, ok := obj["email"].(string); ok {
+		email = strings.TrimSpace(e)
+	}
+	if provs, ok := obj["provider"].(map[string]any); ok {
+		for _, pref := range []string{"zai", "glm", "bigmodel"} {
+			if pm, ok := provs[pref].(map[string]any); ok {
+				if opts, ok := pm["options"].(map[string]any); ok {
+					if k, ok := opts["apiKey"].(string); ok && strings.TrimSpace(k) != "" {
+						apiKey = strings.TrimSpace(k)
+					}
+					if u, ok := opts["baseURL"].(string); ok && strings.TrimSpace(u) != "" {
+						baseURL = strings.TrimSpace(u)
+					}
+				}
+				if apiKey != "" {
+					break
+				}
+			}
+		}
+		if apiKey == "" {
+			for _, pv := range provs {
+				pm, ok := pv.(map[string]any)
+				if !ok {
+					continue
+				}
+				if opts, ok := pm["options"].(map[string]any); ok {
+					if k, ok := opts["apiKey"].(string); ok && strings.TrimSpace(k) != "" {
+						apiKey = strings.TrimSpace(k)
+						if u, ok := opts["baseURL"].(string); ok && strings.TrimSpace(u) != "" {
+							baseURL = strings.TrimSpace(u)
+						}
+						break
+					}
+				}
+			}
+		}
+	}
+	if apiKey == "" {
+		for _, k := range []string{"api_key", "apiKey", "ZAI_API_KEY", "GLM_API_KEY", "zcodejwttoken", "access_token", "token"} {
+			if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+				apiKey = strings.TrimSpace(v)
+				break
+			}
+		}
+	}
+	if baseURL == "" {
+		for _, k := range []string{"base_url", "baseURL"} {
+			if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+				baseURL = strings.TrimSpace(v)
+				break
+			}
+		}
+	}
+	return apiKey, baseURL, email
+}
+
+func normalizeZcodeOAuth(raw []byte) ([]byte, string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, "", errors.New("ZCode credentials/API key content is empty")
+	}
+	// Accept raw API key string (not JSON)
+	if trimmed[0] != '{' {
+		key := strings.TrimSpace(string(trimmed))
+		if strings.ContainsAny(key, "\r\n ") {
+			return nil, "", errors.New("invalid Z.AI API key: expected single-line API key or JSON object")
+		}
+		wrapped := map[string]any{
+			"provider": map[string]any{
+				"zai": map[string]any{
+					"name": "Z.AI Coding Plan",
+					"kind": "anthropic",
+					"options": map[string]any{
+						"baseURL": defaultZcodeAnthropicURL,
+						"apiKey":  key,
+					},
+				},
+			},
+		}
+		out, err := json.MarshalIndent(wrapped, "", "  ")
+		if err != nil {
+			return nil, "", err
+		}
+		return append(out, '\n'), "", nil
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return nil, "", errors.New("ZCode content must be a valid JSON object or raw API key")
+	}
+	apiKey, baseURL, email := extractZcodeKeyFromMap(obj)
+	if apiKey == "" {
+		return nil, "", errors.New("invalid ZCode JSON: expected provider.zai.options.apiKey or \"api_key\"")
+	}
+	if _, hasProv := obj["provider"]; hasProv {
+		return append(trimmed, '\n'), email, nil
+	}
+	if baseURL == "" {
+		baseURL = defaultZcodeAnthropicURL
+	}
+	wrapped := map[string]any{
+		"provider": map[string]any{
+			"zai": map[string]any{
+				"name": "Z.AI Coding Plan",
+				"kind": "anthropic",
+				"options": map[string]any{
+					"baseURL": baseURL,
+					"apiKey":  apiKey,
+				},
+			},
+		},
+	}
+	if email != "" {
+		wrapped["email"] = email
+	}
+	out, err := json.MarshalIndent(wrapped, "", "  ")
+	if err != nil {
+		return nil, "", err
+	}
+	return append(out, '\n'), email, nil
+}
+
+func initZcodeProfileDir(profileDir string) error {
+	if err := os.MkdirAll(filepath.Join(profileDir, "skills"), 0o700); err != nil {
+		return err
+	}
+	defaultCfg := "{\n  \"model\": {\n    \"main\": \"zai/GLM-5.3\",\n    \"lite\": \"zai/GLM-5.3-Flash\"\n  }\n}\n"
+	if err := writeIfMissing(filepath.Join(profileDir, "config.json"), []byte(defaultCfg), 0o600); err != nil {
+		return err
+	}
+	return nil
+}
+
+func readZcodeProfileModel(profileDir string) (string, string) {
+	raw, err := os.ReadFile(filepath.Join(profileDir, "config.json"))
+	if err != nil {
+		return "", ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return "", ""
+	}
+	switch mv := obj["model"].(type) {
+	case string:
+		return strings.TrimSpace(mv), ""
+	case map[string]any:
+		if m, ok := mv["main"].(string); ok && strings.TrimSpace(m) != "" {
+			return strings.TrimSpace(m), ""
+		}
+		if m, ok := mv["default"].(string); ok && strings.TrimSpace(m) != "" {
+			return strings.TrimSpace(m), ""
+		}
+	}
+	return "", ""
+}
+
+// stripZcodeSecrets removes any apiKey / token fields before syncing config.json back to a profile.
+func stripZcodeSecrets(raw []byte) ([]byte, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw, err
+	}
+	for _, k := range []string{"api_key", "apiKey", "ZAI_API_KEY", "GLM_API_KEY", "token", "access_token", "zcodejwttoken"} {
+		delete(obj, k)
+	}
+	if provs, ok := obj["provider"].(map[string]any); ok {
+		for _, pv := range provs {
+			if pm, ok := pv.(map[string]any); ok {
+				if opts, ok := pm["options"].(map[string]any); ok {
+					delete(opts, "apiKey")
+					delete(opts, "api_key")
+					delete(opts, "token")
+				}
+			}
+		}
+	}
+	out, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+func mergeZcodeConfigWithVault(profCfgPath, vaultCfgPath, vaultCredsPath, dstCfgPath string) (apiKey string, baseURL string, err error) {
+	merged := map[string]any{}
+	if raw, rerr := os.ReadFile(profCfgPath); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
+		_ = json.Unmarshal(raw, &merged)
+	}
+	if merged == nil {
+		merged = map[string]any{}
+	}
+
+	var vaultObj map[string]any
+	if raw, rerr := os.ReadFile(vaultCfgPath); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
+		_ = json.Unmarshal(raw, &vaultObj)
+	}
+	apiKey, baseURL, _ = extractZcodeKeyFromMap(vaultObj)
+	if apiKey == "" {
+		var credsObj map[string]any
+		if raw, rerr := os.ReadFile(vaultCredsPath); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
+			_ = json.Unmarshal(raw, &credsObj)
+		}
+		apiKey, baseURL, _ = extractZcodeKeyFromMap(credsObj)
+	}
+
+	if apiKey != "" {
+		if baseURL == "" {
+			baseURL = defaultZcodeAnthropicURL
+		}
+		provs, _ := merged["provider"].(map[string]any)
+		if provs == nil {
+			provs = map[string]any{}
+		}
+		zaiProv, _ := provs["zai"].(map[string]any)
+		if zaiProv == nil {
+			zaiProv = map[string]any{
+				"name": "Z.AI Coding Plan",
+				"kind": "anthropic",
+			}
+		}
+		opts, _ := zaiProv["options"].(map[string]any)
+		if opts == nil {
+			opts = map[string]any{}
+		}
+		opts["baseURL"] = baseURL
+		opts["apiKey"] = apiKey
+		zaiProv["options"] = opts
+		provs["zai"] = zaiProv
+		merged["provider"] = provs
+	}
+
+	if err := os.MkdirAll(filepath.Dir(dstCfgPath), 0o700); err != nil {
+		return apiKey, baseURL, err
+	}
+	b, err := json.MarshalIndent(merged, "", "  ")
+	if err != nil {
+		return apiKey, baseURL, err
+	}
+	if err := os.WriteFile(dstCfgPath, append(b, '\n'), 0o600); err != nil {
+		return apiKey, baseURL, err
+	}
+	return apiKey, baseURL, nil
+}
+
+func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
+	if err := initZcodeProfileDir(ctx.ProfileDir); err != nil {
+		return nil, err
+	}
+	stateDir := filepath.Join(ctx.SessionDir, "state", "zcode")
+	if err := os.MkdirAll(filepath.Join(stateDir, "cli"), 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(stateDir, "v2"), 0o700); err != nil {
+		return nil, err
+	}
+	zcodeHome := filepath.Join(ctx.RealHome, ".zcode")
+
+	layout := &SandboxLayout{
+		LaunchBin: ctx.BinPath,
+		StateDir:  stateDir,
+	}
+
+	profCfg := filepath.Join(ctx.ProfileDir, "config.json")
+	vaultCfg := filepath.Join(ctx.VaultPath, ".zcode", "cli", "config.json")
+	vaultCreds := filepath.Join(ctx.VaultPath, ".zcode", "v2", "credentials.json")
+	runCfg := filepath.Join(stateDir, "cli", "config.json")
+
+	apiKey, baseURL, err := mergeZcodeConfigWithVault(profCfg, vaultCfg, vaultCreds, runCfg)
+	if err != nil {
+		return nil, fmt.Errorf("stage zcode config: %w", err)
+	}
+	if apiKey != "" {
+		layout.ExtraEnv = append(layout.ExtraEnv,
+			"ZAI_API_KEY="+apiKey,
+			"GLM_API_KEY="+apiKey,
+		)
+	}
+	if baseURL != "" {
+		layout.ExtraEnv = append(layout.ExtraEnv, "ZAI_BASE_URL="+baseURL)
+	}
+
+	if ctx.EditProfile {
+		if hash, modNano, ok := fileSHA256AndMod(runCfg); ok {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath:         runCfg,
+				TargetPath:          profCfg,
+				Mode:                0o600,
+				OrigHash:            hash,
+				OrigModNano:         modNano,
+				TransformBeforeSync: stripZcodeSecrets,
+			})
+		}
+	}
+
+	// Stage optional v2/credentials.json (for zcode login OAuth sessions) with sync-back to vault
+	runCreds := filepath.Join(stateDir, "v2", "credentials.json")
+	if _, err := os.Stat(vaultCreds); err == nil {
+		if hash, modNano, cerr := copyFileWithMode(vaultCreds, runCreds, 0o600); cerr == nil {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runCreds,
+				TargetPath:  vaultCreds,
+				Mode:        0o600,
+				IsOAuth:     true,
+				Harness:     "zcode",
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		}
+	} else if ctx.EditProfile {
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runCreds,
+			TargetPath:  vaultCreds,
+			Mode:        0o600,
+			IsOAuth:     true,
+			Harness:     "zcode",
+		})
+	}
+
+	// Optional AGENTS.md
+	profAgents := filepath.Join(ctx.ProfileDir, "AGENTS.md")
+	runAgents := filepath.Join(stateDir, "AGENTS.md")
+	if _, err := os.Stat(profAgents); err == nil {
+		if hash, modNano, cerr := copyFileWithMode(profAgents, runAgents, 0o600); cerr == nil && ctx.EditProfile {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runAgents,
+				TargetPath:  profAgents,
+				Mode:        0o600,
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		}
+	} else if ctx.EditProfile {
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runAgents,
+			TargetPath:  profAgents,
+			Mode:        0o600,
+		})
+	}
+
+	layout.Mounts = append(layout.Mounts,
+		SandboxMount{
+			Src:      stateDir,
+			Dst:      zcodeHome,
+			ReadOnly: false,
+		},
+		SandboxMount{
+			Src:      filepath.Join(ctx.ProfileDir, "skills"),
+			Dst:      filepath.Join(zcodeHome, "skills"),
+			ReadOnly: !ctx.EditProfile,
+		},
+	)
+	layout.Mounts = mountBinaryAndResolvedTarget(layout.Mounts, ctx.BinPath, ctx.RealHome)
+	return layout, nil
+}
+
+func buildZcodeLaunchArgs(opts LaunchOpts) []string {
+	args := []string{opts.BinPath}
+	if opts.Autonomous && !opts.EditProfile {
+		args = append(args, "--yolo")
+	}
+	if strings.TrimSpace(opts.Model) != "" {
+		args = append(args, "--model", strings.TrimSpace(opts.Model))
+	}
+	if opts.Resume {
+		args = append(args, "--continue")
+	}
+	args = append(args, opts.ExtraArgs...)
+	if strings.TrimSpace(opts.Task) != "" {
+		args = append(args, opts.Task)
+	}
+	return args
+}
+
+func extractZcodeHandoffSummary(sessionStateDir string, maxChars int) (string, error) {
+	if maxChars <= 0 {
+		maxChars = 4000
+	}
+	root := filepath.Join(sessionStateDir, "zcode")
+	newestPath := findNewestMatchingFile(root, ".jsonl")
+	if newestPath == "" {
+		return "", nil
+	}
+	tail := readJSONLTailSummary(newestPath, 20, maxChars)
+	if tail == "" {
+		return "", nil
+	}
+	return "### Recent ZCode session\n" + tail, nil
+}
+
+// --- OPENCODE (anomalyco/opencode — OpenCode Go / Zen / BYOK) ---
+
+func normalizeOpencodeOAuth(raw []byte) ([]byte, string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, "", errors.New("OpenCode credentials/API key content is empty")
+	}
+	if trimmed[0] != '{' {
+		key := strings.TrimSpace(string(trimmed))
+		if strings.ContainsAny(key, "\r\n ") {
+			return nil, "", errors.New("invalid OpenCode API key: expected single-line API key or auth.json object")
+		}
+		wrapped := map[string]any{
+			"opencode-go": map[string]any{"type": "api", "key": key},
+			"opencode":    map[string]any{"type": "api", "key": key},
+		}
+		out, err := json.MarshalIndent(wrapped, "", "  ")
+		if err != nil {
+			return nil, "", err
+		}
+		return append(out, '\n'), "", nil
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || len(obj) == 0 {
+		return nil, "", errors.New("OpenCode content must be a valid auth.json object or raw API key")
+	}
+	// Accept shorthand {"api_key": "..."}
+	if k, ok := obj["api_key"].(string); ok && strings.TrimSpace(k) != "" && len(obj) <= 2 {
+		wrapped := map[string]any{
+			"opencode-go": map[string]any{"type": "api", "key": strings.TrimSpace(k)},
+			"opencode":    map[string]any{"type": "api", "key": strings.TrimSpace(k)},
+		}
+		out, err := json.MarshalIndent(wrapped, "", "  ")
+		if err != nil {
+			return nil, "", err
+		}
+		return append(out, '\n'), "", nil
+	}
+	// Verify at least one provider entry has a credential
+	valid := false
+	for _, v := range obj {
+		switch tv := v.(type) {
+		case map[string]any:
+			for _, f := range []string{"key", "access", "access_token", "token", "apiKey", "api_key"} {
+				if s, ok := tv[f].(string); ok && strings.TrimSpace(s) != "" {
+					valid = true
+					break
+				}
+			}
+		case string:
+			if strings.TrimSpace(tv) != "" {
+				valid = true
+			}
+		}
+		if valid {
+			break
+		}
+	}
+	if !valid {
+		return nil, "", errors.New("invalid OpenCode auth.json: no provider entry with a non-empty key/token found")
+	}
+	return append(trimmed, '\n'), "", nil
+}
+
+func initOpencodeProfileDir(profileDir string) error {
+	for _, sub := range []string{"skills", "agents", "commands"} {
+		if err := os.MkdirAll(filepath.Join(profileDir, sub), 0o700); err != nil {
+			return err
+		}
+	}
+	defaultCfg := "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"autoupdate\": false\n}\n"
+	if err := writeIfMissing(filepath.Join(profileDir, "opencode.json"), []byte(defaultCfg), 0o600); err != nil {
+		return err
+	}
+	return nil
+}
+
+func readOpencodeProfileModel(profileDir string) (string, string) {
+	raw, err := os.ReadFile(filepath.Join(profileDir, "opencode.json"))
+	if err != nil {
+		return "", ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return "", ""
+	}
+	model, _ := obj["model"].(string)
+	return strings.TrimSpace(model), ""
+}
+
+func extractOpencodeKeysFromFile(path string) (goKey string, zenKey string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return "", ""
+	}
+	readKey := func(name string) string {
+		if m, ok := obj[name].(map[string]any); ok {
+			if k, ok := m["key"].(string); ok {
+				return strings.TrimSpace(k)
+			}
+		}
+		return ""
+	}
+	goKey = readKey("opencode-go")
+	zenKey = readKey("opencode")
+	if zenKey == "" {
+		zenKey = goKey
+	}
+	return goKey, zenKey
+}
+
+func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
+	if err := initOpencodeProfileDir(ctx.ProfileDir); err != nil {
+		return nil, err
+	}
+	dataStateDir := filepath.Join(ctx.SessionDir, "state", "opencode-data")
+	cfgStateDir := filepath.Join(ctx.SessionDir, "state", "opencode-cfg")
+	if err := os.MkdirAll(dataStateDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cfgStateDir, 0o700); err != nil {
+		return nil, err
+	}
+
+	ocConfigDst := filepath.Join(ctx.RealHome, ".config", "opencode")
+	ocDataDst := filepath.Join(ctx.RealHome, ".local", "share", "opencode")
+
+	layout := &SandboxLayout{
+		LaunchBin: ctx.BinPath,
+		StateDir:  dataStateDir,
+		ExtraEnv: []string{
+			"OPENCODE_CONFIG_DIR=" + ocConfigDst,
+			"OPENCODE_DISABLE_AUTOUPDATE=1",
+		},
+	}
+	if ctx.Autonomous && !ctx.EditProfile {
+		layout.ExtraEnv = append(layout.ExtraEnv, `OPENCODE_PERMISSION={"*":"allow"}`)
+	}
+
+	// Copy opencode.json into writable cfgStateDir (avoid EBUSY on atomic rename)
+	profCfg := filepath.Join(ctx.ProfileDir, "opencode.json")
+	runCfg := filepath.Join(cfgStateDir, "opencode.json")
+	if hash, modNano, err := copyFileWithMode(profCfg, runCfg, 0o600); err == nil && ctx.EditProfile {
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runCfg,
+			TargetPath:  profCfg,
+			Mode:        0o600,
+			OrigHash:    hash,
+			OrigModNano: modNano,
+		})
+	}
+
+	// Optional AGENTS.md
+	profAgents := filepath.Join(ctx.ProfileDir, "AGENTS.md")
+	runAgents := filepath.Join(cfgStateDir, "AGENTS.md")
+	if _, err := os.Stat(profAgents); err == nil {
+		if hash, modNano, cerr := copyFileWithMode(profAgents, runAgents, 0o600); cerr == nil && ctx.EditProfile {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runAgents,
+				TargetPath:  profAgents,
+				Mode:        0o600,
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		}
+	} else if ctx.EditProfile {
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runAgents,
+			TargetPath:  profAgents,
+			Mode:        0o600,
+		})
+	}
+
+	// Stage single account auth.json into writable dataStateDir + vault sync-back
+	vaultAuth := filepath.Join(ctx.VaultPath, ".local", "share", "opencode", "auth.json")
+	runAuth := filepath.Join(dataStateDir, "auth.json")
+	if _, err := os.Stat(vaultAuth); err == nil {
+		hash, modNano, err := copyFileWithMode(vaultAuth, runAuth, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("stage opencode auth.json: %w", err)
+		}
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runAuth,
+			TargetPath:  vaultAuth,
+			Mode:        0o600,
+			IsOAuth:     true,
+			Harness:     "opencode",
+			OrigHash:    hash,
+			OrigModNano: modNano,
+		})
+		goKey, zenKey := extractOpencodeKeysFromFile(runAuth)
+		if goKey != "" {
+			layout.ExtraEnv = append(layout.ExtraEnv, "OPENCODE_GO_API_KEY="+goKey)
+		}
+		if zenKey != "" {
+			layout.ExtraEnv = append(layout.ExtraEnv, "OPENCODE_API_KEY="+zenKey)
+		}
+	} else {
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runAuth,
+			TargetPath:  vaultAuth,
+			Mode:        0o600,
+			IsOAuth:     true,
+			Harness:     "opencode",
+		})
+	}
+
+	layout.Mounts = append(layout.Mounts,
+		SandboxMount{Src: dataStateDir, Dst: ocDataDst, ReadOnly: false},
+		SandboxMount{Src: cfgStateDir, Dst: ocConfigDst, ReadOnly: false},
+		SandboxMount{Src: filepath.Join(ctx.ProfileDir, "skills"), Dst: filepath.Join(ocConfigDst, "skills"), ReadOnly: !ctx.EditProfile},
+		SandboxMount{Src: filepath.Join(ctx.ProfileDir, "agents"), Dst: filepath.Join(ocConfigDst, "agents"), ReadOnly: !ctx.EditProfile},
+		SandboxMount{Src: filepath.Join(ctx.ProfileDir, "commands"), Dst: filepath.Join(ocConfigDst, "commands"), ReadOnly: !ctx.EditProfile},
+	)
+	layout.Mounts = mountBinaryAndResolvedTarget(layout.Mounts, ctx.BinPath, ctx.RealHome)
+	return layout, nil
+}
+
+func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
+	args := []string{opts.BinPath}
+	if strings.TrimSpace(opts.Model) != "" {
+		args = append(args, "--model", strings.TrimSpace(opts.Model))
+	}
+	if opts.Resume {
+		args = append(args, "--continue")
+	}
+	if strings.TrimSpace(opts.Task) != "" {
+		args = append(args, "--prompt", opts.Task)
+	}
+	args = append(args, opts.ExtraArgs...)
+	return args
+}
+
+func extractOpencodeHandoffSummary(sessionStateDir string, maxChars int) (string, error) {
+	if maxChars <= 0 {
+		maxChars = 4000
+	}
+	root := filepath.Join(sessionStateDir, "opencode-data")
+	newestPath := findNewestMatchingFile(root, ".jsonl")
+	if newestPath == "" {
+		return "", nil
+	}
+	tail := readJSONLTailSummary(newestPath, 20, maxChars)
+	if tail == "" {
+		return "", nil
+	}
+	return "### Recent OpenCode session\n" + tail, nil
+}
+
+// --- KIMI CODE (Moonshot AI native CLI) ---
+
+func normalizeKimiOAuth(raw []byte) ([]byte, string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, "", errors.New("Kimi Code credentials content is empty")
+	}
+	if trimmed[0] != '{' {
+		key := strings.TrimSpace(string(trimmed))
+		if strings.ContainsAny(key, "\r\n ") {
+			return nil, "", errors.New("invalid Kimi API key: expected single-line API key or kimi-code.json")
+		}
+		wrapped := map[string]any{"api_key": key}
+		out, err := json.MarshalIndent(wrapped, "", "  ")
+		if err != nil {
+			return nil, "", err
+		}
+		return append(out, '\n'), "", nil
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return nil, "", errors.New("Kimi credentials must be a valid JSON object or API key")
+	}
+	email, _ := obj["email"].(string)
+	hasCred := false
+	for _, k := range []string{"access_token", "refresh_token", "api_key", "apiKey"} {
+		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+			hasCred = true
+			break
+		}
+	}
+	if !hasCred {
+		return nil, "", errors.New("invalid Kimi credentials JSON: expected access_token, refresh_token, or api_key")
+	}
+	// Normalize apiKey -> api_key
+	if k, ok := obj["apiKey"].(string); ok && strings.TrimSpace(k) != "" {
+		if _, has := obj["api_key"]; !has {
+			obj["api_key"] = strings.TrimSpace(k)
+			delete(obj, "apiKey")
+			out, err := json.MarshalIndent(obj, "", "  ")
+			if err != nil {
+				return nil, "", err
+			}
+			return append(out, '\n'), strings.TrimSpace(email), nil
+		}
+	}
+	return append(trimmed, '\n'), strings.TrimSpace(email), nil
+}
+
+func initKimiProfileDir(profileDir string) error {
+	if err := os.MkdirAll(filepath.Join(profileDir, "skills"), 0o700); err != nil {
+		return err
+	}
+	if err := writeIfMissing(filepath.Join(profileDir, "config.toml"), []byte("# Kimi Code profile configuration\n"), 0o600); err != nil {
+		return err
+	}
+	if err := writeIfMissing(filepath.Join(profileDir, "mcp.json"), []byte("{\n  \"mcpServers\": {}\n}\n"), 0o600); err != nil {
+		return err
+	}
+	return nil
+}
+
+func readKimiProfileModel(profileDir string) (string, string) {
+	raw, err := os.ReadFile(filepath.Join(profileDir, "config.toml"))
+	if err != nil {
+		return "", ""
+	}
+	inSection := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.HasPrefix(t, "[") {
+			inSection = true
+			continue
+		}
+		if inSection {
+			continue
+		}
+		eq := strings.IndexByte(t, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(t[:eq])
+		val := strings.TrimSpace(t[eq+1:])
+		if idx := strings.Index(val, " #"); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		}
+		val = strings.Trim(val, `"'`)
+		if key == "default_model" || key == "model" {
+			return val, ""
+		}
+	}
+	return "", ""
+}
+
+func ensureKimiFileOAuthConfig(configPath string) {
+	raw, _ := os.ReadFile(configPath)
+	content := string(raw)
+	if strings.Contains(content, "managed:kimi-code") {
+		return
+	}
+	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	content += "\n[providers.\"managed:kimi-code\".oauth]\nstorage = \"file\"\nkey = \"oauth/kimi-code\"\n"
+	_ = os.WriteFile(configPath, []byte(content), 0o600)
+}
+
+func readKimiCredsKind(path string) (isOAuth bool, apiKey string) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return false, ""
+	}
+	if s, ok := obj["access_token"].(string); ok && strings.TrimSpace(s) != "" {
+		return true, ""
+	}
+	if s, ok := obj["refresh_token"].(string); ok && strings.TrimSpace(s) != "" {
+		return true, ""
+	}
+	if s, ok := obj["api_key"].(string); ok && strings.TrimSpace(s) != "" {
+		return false, strings.TrimSpace(s)
+	}
+	return false, ""
+}
+
+func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
+	if err := initKimiProfileDir(ctx.ProfileDir); err != nil {
+		return nil, err
+	}
+	stateDir := filepath.Join(ctx.SessionDir, "state", "kimi-code")
+	if err := os.MkdirAll(filepath.Join(stateDir, "credentials"), 0o700); err != nil {
+		return nil, err
+	}
+	kimiHome := filepath.Join(ctx.RealHome, ".kimi-code")
+	legacyKimiHome := filepath.Join(ctx.RealHome, ".kimi")
+
+	layout := &SandboxLayout{
+		LaunchBin: ctx.BinPath,
+		StateDir:  stateDir,
+		ExtraEnv: []string{
+			"KIMI_CODE_HOME=" + kimiHome,
+			"KIMI_SHARE_DIR=" + kimiHome,
+		},
+	}
+
+	// Stage single account credentials/kimi-code.json
+	vaultAuth := filepath.Join(ctx.VaultPath, ".kimi-code", "credentials", "kimi-code.json")
+	if _, err := os.Stat(vaultAuth); err != nil {
+		legacyVault := filepath.Join(ctx.VaultPath, ".kimi", "credentials", "kimi-code.json")
+		if _, lerr := os.Stat(legacyVault); lerr == nil {
+			vaultAuth = legacyVault
+		}
+	}
+	runAuth := filepath.Join(stateDir, "credentials", "kimi-code.json")
+	isOAuth := false
+	apiKey := ""
+	if _, err := os.Stat(vaultAuth); err == nil {
+		hash, modNano, cerr := copyFileWithMode(vaultAuth, runAuth, 0o600)
+		if cerr != nil {
+			return nil, fmt.Errorf("stage kimi credentials: %w", cerr)
+		}
+		isOAuth, apiKey = readKimiCredsKind(runAuth)
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runAuth,
+			TargetPath:  filepath.Join(ctx.VaultPath, ".kimi-code", "credentials", "kimi-code.json"),
+			Mode:        0o600,
+			IsOAuth:     true,
+			Harness:     "kimi",
+			OrigHash:    hash,
+			OrigModNano: modNano,
+		})
+	} else {
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runAuth,
+			TargetPath:  filepath.Join(ctx.VaultPath, ".kimi-code", "credentials", "kimi-code.json"),
+			Mode:        0o600,
+			IsOAuth:     true,
+			Harness:     "kimi",
+		})
+	}
+	if apiKey != "" {
+		layout.ExtraEnv = append(layout.ExtraEnv, "KIMI_API_KEY="+apiKey)
+	}
+
+	// Copy config.toml & mcp.json into writable stateDir
+	profCfg := filepath.Join(ctx.ProfileDir, "config.toml")
+	runCfg := filepath.Join(stateDir, "config.toml")
+	if hash, modNano, err := copyFileWithMode(profCfg, runCfg, 0o600); err == nil {
+		if ctx.EditProfile {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runCfg,
+				TargetPath:  profCfg,
+				Mode:        0o600,
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		} else if isOAuth {
+			// Force file-backed OAuth inside bwrap (no D-Bus keyring available)
+			ensureKimiFileOAuthConfig(runCfg)
+		}
+	}
+
+	profMCP := filepath.Join(ctx.ProfileDir, "mcp.json")
+	runMCP := filepath.Join(stateDir, "mcp.json")
+	if hash, modNano, err := copyFileWithMode(profMCP, runMCP, 0o600); err == nil && ctx.EditProfile {
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runMCP,
+			TargetPath:  profMCP,
+			Mode:        0o600,
+			OrigHash:    hash,
+			OrigModNano: modNano,
+		})
+	}
+
+	// Optional AGENTS.md
+	profAgents := filepath.Join(ctx.ProfileDir, "AGENTS.md")
+	runAgents := filepath.Join(stateDir, "AGENTS.md")
+	if _, err := os.Stat(profAgents); err == nil {
+		if hash, modNano, cerr := copyFileWithMode(profAgents, runAgents, 0o600); cerr == nil && ctx.EditProfile {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runAgents,
+				TargetPath:  profAgents,
+				Mode:        0o600,
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		}
+	} else if ctx.EditProfile {
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runAgents,
+			TargetPath:  profAgents,
+			Mode:        0o600,
+		})
+	}
+
+	layout.Mounts = append(layout.Mounts,
+		SandboxMount{Src: stateDir, Dst: kimiHome, ReadOnly: false},
+		// Also bind at legacy ~/.kimi so both new and older Kimi CLI builds see identical state
+		SandboxMount{Src: stateDir, Dst: legacyKimiHome, ReadOnly: false},
+		SandboxMount{Src: filepath.Join(ctx.ProfileDir, "skills"), Dst: filepath.Join(kimiHome, "skills"), ReadOnly: !ctx.EditProfile},
+	)
+	layout.Mounts = mountBinaryAndResolvedTarget(layout.Mounts, ctx.BinPath, ctx.RealHome)
+	return layout, nil
+}
+
+func buildKimiLaunchArgs(opts LaunchOpts) []string {
+	args := []string{opts.BinPath}
+	if opts.Autonomous && !opts.EditProfile {
+		args = append(args, "--auto")
+	}
+	if strings.TrimSpace(opts.Model) != "" {
+		args = append(args, "--model", strings.TrimSpace(opts.Model))
+	}
+	if opts.Resume {
+		args = append(args, "--continue")
+	}
+	args = append(args, opts.ExtraArgs...)
+	if strings.TrimSpace(opts.Task) != "" {
+		args = append(args, opts.Task)
+	}
+	return args
+}
+
+func extractKimiHandoffSummary(sessionStateDir string, maxChars int) (string, error) {
+	if maxChars <= 0 {
+		maxChars = 4000
+	}
+	root := filepath.Join(sessionStateDir, "kimi-code")
+	newestPath := findNewestMatchingFile(root, "wire.jsonl")
+	if newestPath == "" {
+		newestPath = findNewestMatchingFile(root, ".jsonl")
+	}
+	if newestPath == "" {
+		return "", nil
+	}
+	tail := readJSONLTailSummary(newestPath, 20, maxChars)
+	if tail == "" {
+		return "", nil
+	}
+	return "### Recent Kimi Code session\n" + tail, nil
+}
+
+func findNewestMatchingFile(root, suffix string) string {
+	var newestPath string
+	var newestMod int64
+	suffix = strings.ToLower(suffix)
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(info.Name()), suffix) {
+			if info.ModTime().UnixNano() > newestMod {
+				newestMod = info.ModTime().UnixNano()
+				newestPath = path
+			}
+		}
+		return nil
+	})
+	return newestPath
+}

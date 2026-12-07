@@ -85,6 +85,24 @@ func resolveHarnessBinary(reg Registry, spec HarnessSpec) (string, error) {
 				return reg.CodexBin, nil
 			}
 		}
+	case "zcode":
+		if reg.ZcodeBin != "" {
+			if _, err := os.Stat(reg.ZcodeBin); err == nil {
+				return reg.ZcodeBin, nil
+			}
+		}
+	case "opencode":
+		if reg.OpencodeBin != "" {
+			if _, err := os.Stat(reg.OpencodeBin); err == nil {
+				return reg.OpencodeBin, nil
+			}
+		}
+	case "kimi":
+		if reg.KimiBin != "" {
+			if _, err := os.Stat(reg.KimiBin); err == nil {
+				return reg.KimiBin, nil
+			}
+		}
 	}
 	if resolved, err := exec.LookPath(spec.DefaultBin); err == nil && resolved != "" {
 		return resolved, nil
@@ -110,6 +128,13 @@ func syncSandboxFiles(p Paths, specs []SyncFileSpec) {
 		raw, err := os.ReadFile(sf.SandboxPath)
 		if err != nil || len(raw) == 0 {
 			continue
+		}
+		if sf.TransformBeforeSync != nil {
+			transformed, terr := sf.TransformBeforeSync(raw)
+			if terr != nil || len(transformed) == 0 {
+				continue
+			}
+			raw = transformed
 		}
 		if sf.IsOAuth {
 			if _, _, err := normalizeAndValidateOAuth(sf.Harness, raw); err != nil {
@@ -351,7 +376,7 @@ func cmdRun(p Paths, args []string) {
 	_ = fs.Parse(flagArgs)
 
 	if strings.TrimSpace(*profileFlag) == "" {
-		fatal("usage: herdr-pool run --profile <agy|codex>/<name> [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task \"...\"]")
+		fatal("usage: herdr-pool run --profile <%s>/<name> [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task \"...\"]", supportedHarnessPipe())
 	}
 	harness, profName, err := parseProfileID(*profileFlag)
 	if err != nil {
@@ -576,6 +601,7 @@ func cmdRun(p Paths, args []string) {
 		VaultPath:    chosenAcc.VaultPath,
 		SessionDir:   sessionDir,
 		EditProfile:  *editProfileFlag,
+		Autonomous:   *autonomousFlag,
 		BinPath:      binPath,
 		TrustedPaths: []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
 	})
@@ -606,6 +632,12 @@ func cmdRun(p Paths, args []string) {
 			if sandboxUpstream != chosenProxy {
 				needSplitRouter = true
 			}
+		}
+
+		// Node.js/Bun/HTTP-only harnesses cannot speak socks5:// directly in HTTPS_PROXY:
+		// always bridge through our local HTTP CONNECT router when a SOCKS5 upstream is active.
+		if !needSplitRouter && spec.RequireHTTPProxyBridge && strings.HasPrefix(strings.ToLower(sandboxUpstream), "socks5") {
+			needSplitRouter = true
 		}
 
 		if needSplitRouter {

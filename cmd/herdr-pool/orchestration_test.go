@@ -399,3 +399,214 @@ func TestProfileModelDetectionAndTrustedPaths(t *testing.T) {
 		t.Fatalf("unexpected codex model info: %+v", codexInfo)
 	}
 }
+
+func TestNewHarnessesZcodeOpencodeKimi(t *testing.T) {
+	tmp := t.TempDir()
+	p := Paths{
+		ConfigDir:    filepath.Join(tmp, "cfg"),
+		LockFile:     filepath.Join(tmp, "cfg", ".lock"),
+		DataDir:      filepath.Join(tmp, "data"),
+		HarnessesDir: filepath.Join(tmp, "cfg", "harnesses"),
+		VaultsDir:    filepath.Join(tmp, "data", "vaults"),
+		SessionsDir:  filepath.Join(tmp, "data", "sessions"),
+	}
+	_ = os.MkdirAll(p.ConfigDir, 0o700)
+	_ = os.MkdirAll(p.VaultsDir, 0o700)
+
+	// 1. Container packing: 1 account per harness across all 5 harnesses fits into 1 single container!
+	reg := defaultRegistry()
+	for _, h := range []string{"agy", "codex", "zcode", "opencode", "kimi"} {
+		reg.Accounts = append(reg.Accounts, Account{
+			ID:         h + "-1",
+			Harness:    h,
+			Number:     1,
+			Label:      strings.ToUpper(h) + " 1",
+			ShowUsage:  true,
+			AllowHerdr: true,
+		})
+	}
+	plans, _ := computePlans(p, reg, "img-test")
+	if len(plans) != 1 || len(plans[0].Slots) != 5 {
+		t.Fatalf("expected 1 container packing all 5 harnesses, got %d containers with %d slots", len(plans), len(plans[0].Slots))
+	}
+
+	// 2. ZCODE: Normalize raw API key, merge into sandbox, strip apiKey on --edit-profile sync-back
+	zNorm, _, err := normalizeZcodeOAuth([]byte("id.supersecret"))
+	if err != nil || !strings.Contains(string(zNorm), "id.supersecret") {
+		t.Fatalf("normalizeZcodeOAuth failed: err=%v out=%s", err, string(zNorm))
+	}
+	zVault := p.VaultPath("zcode-1")
+	if err := writeVaultOAuth(zVault, "zcode", zNorm); err != nil {
+		t.Fatal(err)
+	}
+	zProf := p.ProfileDir("zcode", "glm")
+	if err := initZcodeProfileDir(zProf); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := readZcodeProfileModel(zProf); m != "zai/GLM-5.3" {
+		t.Fatalf("expected default zcode model zai/GLM-5.3, got %q", m)
+	}
+	zLayout, err := buildZcodeSandboxLayout(SandboxBuildCtx{
+		RealHome:    filepath.Join(tmp, "home"),
+		ProfileDir:  zProf,
+		VaultPath:   zVault,
+		SessionDir:  filepath.Join(p.SessionsDir, "run-zcode"),
+		EditProfile: true,
+		BinPath:     "/bin/true",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zStaged := filepath.Join(zLayout.StateDir, "cli", "config.json")
+	rawStaged, _ := os.ReadFile(zStaged)
+	if !strings.Contains(string(rawStaged), "id.supersecret") {
+		t.Fatalf("expected staged zcode config to contain vault apiKey, got: %s", string(rawStaged))
+	}
+	// Simulate user changing model during --edit-profile while apiKey is still in staged config
+	updatedStaged := strings.Replace(string(rawStaged), "zai/GLM-5.3", "zai/GLM-5.4", 1)
+	if err := os.WriteFile(zStaged, []byte(updatedStaged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	syncSandboxFiles(p, zLayout.SyncFiles)
+	gotProfCfg, _ := os.ReadFile(filepath.Join(zProf, "config.json"))
+	if !strings.Contains(string(gotProfCfg), "zai/GLM-5.4") {
+		t.Fatalf("expected updated model synced back to zcode profile, got: %s", string(gotProfCfg))
+	}
+	if strings.Contains(string(gotProfCfg), "id.supersecret") {
+		t.Fatalf("SECURITY: apiKey leaked into zcode profile config.json: %s", string(gotProfCfg))
+	}
+
+	// 3. OPENCODE: Normalize raw key, autonomous OPENCODE_PERMISSION, model reading
+	ocNorm, _, err := normalizeOpencodeOAuth([]byte("oc_go_key_123"))
+	if err != nil || !strings.Contains(string(ocNorm), "opencode-go") {
+		t.Fatalf("normalizeOpencodeOAuth failed: err=%v out=%s", err, string(ocNorm))
+	}
+	ocVault := p.VaultPath("opencode-1")
+	if err := writeVaultOAuth(ocVault, "opencode", ocNorm); err != nil {
+		t.Fatal(err)
+	}
+	ocProf := p.ProfileDir("opencode", "dev")
+	if err := initOpencodeProfileDir(ocProf); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(ocProf, "opencode.json"), []byte(`{"model":"opencode-go/claude-sonnet-4-5"}`+"\n"), 0o600)
+	if m, _ := readOpencodeProfileModel(ocProf); m != "opencode-go/claude-sonnet-4-5" {
+		t.Fatalf("unexpected opencode model: %q", m)
+	}
+	ocLayout, err := buildOpencodeSandboxLayout(SandboxBuildCtx{
+		RealHome:    filepath.Join(tmp, "home"),
+		ProfileDir:  ocProf,
+		VaultPath:   ocVault,
+		SessionDir:  filepath.Join(p.SessionsDir, "run-oc"),
+		EditProfile: false,
+		Autonomous:  true,
+		BinPath:     "/bin/true",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	envJoined := strings.Join(ocLayout.ExtraEnv, "\n")
+	if !strings.Contains(envJoined, `OPENCODE_PERMISSION={"*":"allow"}`) || !strings.Contains(envJoined, "OPENCODE_GO_API_KEY=oc_go_key_123") {
+		t.Fatalf("missing expected opencode env vars: %s", envJoined)
+	}
+
+	// 4. KIMI: OAuth file storage injection, model reading, wire.jsonl handoff extraction
+	kNorm, _, err := normalizeKimiOAuth([]byte(`{"access_token":"k-acc","refresh_token":"k-ref","email":"u@kimi.test"}`))
+	if err != nil {
+		t.Fatalf("normalizeKimiOAuth failed: %v", err)
+	}
+	kVault := p.VaultPath("kimi-1")
+	if err := writeVaultOAuth(kVault, "kimi", kNorm); err != nil {
+		t.Fatal(err)
+	}
+	kProf := p.ProfileDir("kimi", "coder")
+	if err := initKimiProfileDir(kProf); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(kProf, "config.toml"), []byte("default_model = \"kimi-k2.5\"\n"), 0o600)
+	if m, _ := readKimiProfileModel(kProf); m != "kimi-k2.5" {
+		t.Fatalf("unexpected kimi model: %q", m)
+	}
+	kSessDir := filepath.Join(p.SessionsDir, "run-kimi")
+	kLayout, err := buildKimiSandboxLayout(SandboxBuildCtx{
+		RealHome:    filepath.Join(tmp, "home"),
+		ProfileDir:  kProf,
+		VaultPath:   kVault,
+		SessionDir:  kSessDir,
+		EditProfile: false,
+		Autonomous:  true,
+		BinPath:     "/bin/true",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kStagedCfg, _ := os.ReadFile(filepath.Join(kLayout.StateDir, "config.toml"))
+	if !strings.Contains(string(kStagedCfg), `storage = "file"`) {
+		t.Fatalf("expected file-backed oauth block in staged kimi config.toml, got: %s", string(kStagedCfg))
+	}
+	wireDir := filepath.Join(kLayout.StateDir, "sessions", "ws1", "s1", "agents", "main")
+	_ = os.MkdirAll(wireDir, 0o700)
+	_ = os.WriteFile(filepath.Join(wireDir, "wire.jsonl"), []byte(`{"role":"assistant","text":"Implemented auth flow and tests."}`+"\n"), 0o600)
+	summary, err := extractKimiHandoffSummary(filepath.Join(kSessDir, "state"), 2000)
+	if err != nil || !strings.Contains(summary, "Implemented auth flow") {
+		t.Fatalf("unexpected kimi handoff summary: err=%v summary=%q", err, summary)
+	}
+}
+
+func TestMonthlyQuotaExclusionAndStrategies(t *testing.T) {
+	reg := defaultRegistry()
+	st := PoolStatus{
+		Accounts: []AccountStatus{
+			{ID: "opencode-1", Harness: "opencode", Number: 1, Label: "OPENCODE 1", AllowHerdr: true},
+			{ID: "opencode-2", Harness: "opencode", Number: 2, Label: "OPENCODE 2", AllowHerdr: true},
+			{ID: "opencode-3", Harness: "opencode", Number: 3, Label: "OPENCODE 3", AllowHerdr: true},
+		},
+	}
+	mkSnap := func(id string, p5, pw, pm int, r5, rw, rm string) AccountQuotaSnap {
+		var s AccountQuotaSnap
+		s.AccountID = id
+		s.Harness = "opencode"
+		s.Status = "ok"
+		s.PlanType = "go"
+		s.Limits.Primary = &QuotaGroupSnap{
+			FiveHour: &QuotaBucketSnap{Window: "5h", RemainingPercent: p5, ResetTime: r5},
+			Weekly:   &QuotaBucketSnap{Window: "weekly", RemainingPercent: pw, ResetTime: rw},
+			Monthly:  &QuotaBucketSnap{Window: "monthly", RemainingPercent: pm, ResetTime: rm},
+		}
+		return s
+	}
+	snaps := map[string]AccountQuotaSnap{
+		"opencode-1": mkSnap("opencode-1", 100, 100, 0, "2026-12-07T16:00:00Z", "2026-12-14T00:00:00Z", "2026-12-18T00:00:00Z"),
+		"opencode-2": mkSnap("opencode-2", 100, 100, 25, "2026-12-07T16:00:00Z", "2026-12-14T00:00:00Z", "2026-12-20T00:00:00Z"),
+		"opencode-3": mkSnap("opencode-3", 100, 100, 80, "2026-12-07T16:00:00Z", "2026-12-14T00:00:00Z", "2026-12-22T00:00:00Z"),
+	}
+
+	// smallest_first: opencode-1 must be exhausted (monthly=0%, unlock reset = monthly reset);
+	// opencode-2 (monthly=25%) must come before opencode-3 (monthly=80%).
+	polSmall := ResolvedSpacePolicy{
+		AccountStrategy: StrategySmallestFirst,
+		MinQuotaPct:     0,
+		AllowedAccounts: []string{"opencode-1", "opencode-2", "opencode-3"},
+	}
+	ranked, exhausted, earliestReset := rankAccountsForHarness(reg, st, snaps, polSmall, "opencode", nil, nil)
+	if len(exhausted) != 1 || exhausted[0].AccountID != "opencode-1" {
+		t.Fatalf("expected opencode-1 exhausted by monthly=0%%, got: %+v", exhausted)
+	}
+	if exhausted[0].ResetTime != "2026-12-18T00:00:00Z" || earliestReset != "2026-12-18T00:00:00Z" {
+		t.Fatalf("expected unlock reset to use monthly reset time, got exhausted=%q earliest=%q", exhausted[0].ResetTime, earliestReset)
+	}
+	if len(ranked) != 2 || ranked[0].AccountID != "opencode-2" || ranked[1].AccountID != "opencode-3" {
+		t.Fatalf("smallest_first should pick lower monthly first: %+v", ranked)
+	}
+	if ranked[0].MinPct != 25 || ranked[0].MonthlyPct != 25 {
+		t.Fatalf("expected min_pct=25 monthly_pct=25, got %+v", ranked[0])
+	}
+
+	// largest_first: opencode-3 (monthly=80%) must come before opencode-2 (monthly=25%).
+	polLarge := polSmall
+	polLarge.AccountStrategy = StrategyLargestFirst
+	rankedL, exhaustedL, _ := rankAccountsForHarness(reg, st, snaps, polLarge, "opencode", nil, nil)
+	if len(exhaustedL) != 1 || len(rankedL) != 2 || rankedL[0].AccountID != "opencode-3" || rankedL[1].AccountID != "opencode-2" {
+		t.Fatalf("largest_first should pick higher monthly first: ranked=%+v exhausted=%+v", rankedL, exhaustedL)
+	}
+}

@@ -1,6 +1,6 @@
 ---
 name: herdr-pool-orchestrator
-description: Orchestrate isolated sandboxed AI agents (AGY, Codex, and future harnesses) inside Herdr using hc (herdr-core) and herdr-pool. Activate whenever delegating tasks, spawning background coding/review workers, using hc run/templates, selecting agent profiles or models, or handling quota failover/handoff in a Herdr Space or worktree.
+description: Orchestrate isolated sandboxed AI agents (AGY, Codex, ZCode/Z.AI GLM, OpenCode, Kimi Code) inside Herdr using hc (herdr-core) and herdr-pool. Activate whenever delegating tasks, spawning background coding/review workers, using hc run/templates, selecting agent profiles or models, or handling quota failover/handoff in a Herdr Space or worktree.
 ---
 
 # Herdr Pool Sandboxed Orchestration
@@ -8,7 +8,7 @@ description: Orchestrate isolated sandboxed AI agents (AGY, Codex, and future ha
 This skill extends the official `hc --skill` (herdr-core) and `herdr-app --skill` manuals for our `herdr-pool` Bubblewrap (`bwrap`) sandbox infrastructure.
 - For general terminal lifecycle (`hc ls`, `hc get`, `hc wait`, `hc read`, `hc send`, `hc interrupt`, `hc kill`, `hc rm`) read `hc --skill` when needed.
 - For window/layout/space control read `herdr-app --skill` when needed.
-- **Whenever delegating work to AI agents**, follow the rules below instead of spawning bare `agy`, `codex`, or `claude`.
+- **Whenever delegating work to AI agents**, follow the rules below instead of spawning bare `agy`, `codex`, `zcode`, `opencode`, `kimi`, or `claude`.
 
 ## Core Overrides Over Official `hc --skill`
 
@@ -30,8 +30,8 @@ herdr-pool available --cwd /path/to/space-or-worktree
 Key fields in the JSON output:
 - `policy`: resolved `account_strategy` (`smallest_first` or `largest_first`), `network_mode` (`host`, `isolated`, `offline`), `effective_profile_proxies`, `allowed_profiles`, `allowed_accounts`.
 - `allowed_profiles`: profiles permitted in this Space. Each entry includes:
-  - `id` (e.g. `agy/task-agent`, `codex/reviewer`)
-  - `harness` (`agy`, `codex`, ...)
+  - `id` (e.g. `agy/task-agent`, `codex/reviewer`, `zcode/glm`, `opencode/dev`, `kimi/coder`)
+  - `harness` (`agy`, `codex`, `zcode`, `opencode`, `kimi`)
   - `description` — use this to match the right profile (skills, MCP, role) to the subtask
   - `default_model` & `reasoning_effort` — the model configured inside the profile (if set)
 - `accounts_by_harness`: eligible accounts already ranked in exact selection order (preferring free accounts with `active_leases: 0` and live quota from Podman `usage-streamer` containers).
@@ -42,17 +42,29 @@ You can also check `hc templates` to see synced `pool-<harness>-<profile>` templ
 
 ---
 
-## 2. Models: Profile Default vs Explicit Override
+## 2. Supported Harnesses & Models
 
-- By default, `herdr-pool run` uses whatever model is configured inside the profile (`default_model` in `herdr-pool available`, stored in `settings.json` for AGY or `config.toml` for Codex).
+| Harness ID | CLI | Auth / Quotas | Default Model Source | `--autonomous` Flag / Env |
+|---|---|---|---|---|
+| `agy` | `agy` | Google OAuth (`code`), 5h/weekly Gemini + 3P | `settings.json` (`model`) | `--dangerously-skip-permissions` |
+| `codex` | `codex` | ChatGPT OAuth (`callback_url`), 5h/weekly + plan tier | `config.toml` (`model`) | `--dangerously-bypass-approvals-and-sandbox` (`--no-daemon`) |
+| `zcode` | `zcode` | Z.AI GLM Coding Plan API key (`api_key`), 5h/weekly + MCP + `lite`/`pro`/`max` tier | `config.json` (`model.main`) | `--yolo` (HTTP CONNECT proxy bridge auto-enabled) |
+| `opencode` | `opencode` | OpenCode Go / Zen API key or BYOK `auth.json` (`api_key`), 5h/weekly/monthly (Go) or BYOK | `opencode.json` (`model`) | `OPENCODE_PERMISSION={"*":"allow"}` |
+| `kimi` | `kimi` | Kimi Code OAuth Device Flow (`device_code`) or `sk-kimi-...`, 5h/weekly + membership tier | `config.toml` (`default_model`) | `--auto` (file-backed OAuth forced inside `bwrap`) |
+
+- By default, `herdr-pool run` uses whatever model is configured inside the profile (`default_model` in `herdr-pool available`).
 - To override the model for a specific worker without editing the profile, pass `--model <model-id>`:
   ```sh
   herdr-pool run --profile agy/task-agent --account auto --autonomous --model gemini-4-neon-high ...
   herdr-pool run --profile codex/reviewer --account auto --autonomous --model gpt-5.3-codex ...
+  herdr-pool run --profile zcode/glm --account auto --autonomous --model zai/GLM-5.3 ...
+  herdr-pool run --profile opencode/dev --account auto --autonomous --model opencode-go/claude-sonnet-4-5 ...
+  herdr-pool run --profile kimi/coder --account auto --autonomous --model kimi-k2.5 ...
   ```
-- To list available AGY model IDs inside a sandboxed account (if you need an exact ID):
+- To list available models inside a sandboxed account (if you need an exact ID):
   ```sh
   herdr-pool run --profile agy/<profile> --cwd /path/to/space -- models
+  herdr-pool run --profile opencode/<profile> --cwd /path/to/space -- models
   ```
 - Any extra harness-specific flags (e.g. `--effort high`) can be forwarded after `--`.
 
@@ -136,7 +148,7 @@ hc run --bg --name worker-api-3 --cwd /path/to/worktree-1 -- \
   --task "$HANDOFF"
 ```
 
-### Tier 3 — Cross-Harness Failover (`AGY <-> Codex` + `handoff`)
+### Tier 3 — Cross-Harness Failover (`AGY / Codex / ZCode / OpenCode / Kimi` + `handoff`)
 If `herdr-pool available --cwd /path/to/worktree-1` shows **0 eligible accounts** left for the original harness:
 1. Check `allowed_profiles` and `accounts_by_harness` for another harness allowed by this Space policy with remaining quota.
 2. Generate `HANDOFF="$(herdr-pool handoff <run-id> --format markdown)"` and launch an allowed profile of that alternate harness in the **same worktree** with `--autonomous --task "$HANDOFF"`.

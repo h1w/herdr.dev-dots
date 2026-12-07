@@ -2,14 +2,18 @@ package main
 
 import (
 	"context"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
 type SlotConfig struct {
 	ID       string `json:"id"`
-	Harness  string `json:"harness"` // "agy" | "codex"
+	Harness  string `json:"harness"` // "agy" | "codex" | "zcode" | "opencode" | "kimi"
 	Label    string `json:"label"`
 	Home     string `json:"home"` // e.g. "/vaults/agy" or "/vaults/codex"
 	ProxyURL string `json:"proxy_url,omitempty"`
@@ -29,6 +33,7 @@ type LimitBucket struct {
 type GroupLimits struct {
 	FiveHour *LimitBucket `json:"five_hour,omitempty"`
 	Weekly   *LimitBucket `json:"weekly,omitempty"`
+	Monthly  *LimitBucket `json:"monthly,omitempty"`
 }
 
 type LimitsSummary struct {
@@ -63,7 +68,8 @@ type UsageSnapshot struct {
 
 type AuthStartResult struct {
 	URL       string `json:"url"`
-	InputKind string `json:"input_kind"` // "code" | "callback_url"
+	InputKind string `json:"input_kind"` // "code" | "callback_url" | "api_key" | "device_code"
+	UserCode  string `json:"user_code,omitempty"`
 	Hint      string `json:"hint,omitempty"`
 }
 
@@ -145,4 +151,61 @@ func slotEnv(home string, proxyURL string, extra ...string) []string {
 		)
 	}
 	return append(base, extra...)
+}
+
+func newSlotHTTPClient(proxyURL string, timeout time.Duration) (*http.Transport, *http.Client) {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	proxyFn := http.ProxyFromEnvironment
+	if rawProxy := strings.TrimSpace(proxyURL); rawProxy != "" {
+		if parsed, err := url.Parse(rawProxy); err == nil && parsed.Host != "" {
+			if strings.EqualFold(parsed.Scheme, "socks5h") {
+				parsed.Scheme = "socks5"
+			}
+			proxyFn = http.ProxyURL(parsed)
+		}
+	}
+	transport := &http.Transport{
+		Proxy: proxyFn,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// Prefer IPv4 inside rootless podman containers where IPv6 routes often fail.
+			if network == "tcp" {
+				conn, err := dialer.DialContext(ctx, "tcp4", addr)
+				if err == nil {
+					return conn, nil
+				}
+			}
+			return dialer.DialContext(ctx, network, addr)
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   2,
+	}
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	return transport, &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+	}
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, mode); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, mode)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }

@@ -797,9 +797,17 @@ func assignBucketToGroupLimits(gl *GroupLimits, b *LimitBucket, slotKind string)
 	if b == nil {
 		return
 	}
+	if b.Window == "monthly" || b.WindowSeconds >= 25*86400 {
+		if gl.Monthly == nil {
+			gl.Monthly = b
+			return
+		}
+	}
 	if slotKind == "long" {
 		if gl.Weekly == nil {
 			gl.Weekly = b
+		} else if gl.Monthly == nil {
+			gl.Monthly = b
 		} else if gl.FiveHour == nil {
 			gl.FiveHour = b
 		}
@@ -809,6 +817,8 @@ func assignBucketToGroupLimits(gl *GroupLimits, b *LimitBucket, slotKind string)
 		gl.FiveHour = b
 	} else if gl.Weekly == nil {
 		gl.Weekly = b
+	} else if gl.Monthly == nil {
+		gl.Monthly = b
 	}
 }
 

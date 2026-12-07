@@ -42,6 +42,21 @@ func NewSlotMonitor(cfg SlotConfig, pollInterval, codexPollInterval, unauthInter
 		slotPoll = codexPollInterval
 		minBackoff = 10 * time.Second
 		forceBackoff = 5 * time.Second
+	case "zcode":
+		drv = NewZcodeDriver(cfg, execTimeout)
+		slotPoll = codexPollInterval
+		minBackoff = 10 * time.Second
+		forceBackoff = 5 * time.Second
+	case "opencode":
+		drv = NewOpencodeDriver(cfg, execTimeout)
+		slotPoll = codexPollInterval
+		minBackoff = 10 * time.Second
+		forceBackoff = 5 * time.Second
+	case "kimi":
+		drv = NewKimiDriver(cfg, execTimeout)
+		slotPoll = codexPollInterval
+		minBackoff = 10 * time.Second
+		forceBackoff = 5 * time.Second
 	default:
 		cfg.Harness = "agy"
 		drv = NewAgyDriver(cfg, execTimeout)
@@ -435,6 +450,7 @@ func main() {
 			"harness":    mon.cfg.Harness,
 			"input_kind": res.InputKind,
 			"url":        res.URL,
+			"user_code":  res.UserCode,
 			"hint":       res.Hint,
 		})
 	})

@@ -25,7 +25,7 @@ type HarnessMeta struct {
 	ID        string `json:"id"`
 	Label     string `json:"label"`
 	Prefix    string `json:"prefix"`
-	InputKind string `json:"input_kind"` // "code" | "callback_url"
+	InputKind string `json:"input_kind"` // "code" | "callback_url" | "api_key" | "device_code"
 }
 
 func findHarness(id string) (HarnessMeta, int, bool) {
@@ -66,6 +66,9 @@ type Registry struct {
 	PollInterval string                 `json:"poll_interval"`
 	AgyBin       string                 `json:"agy_bin"`
 	CodexBin     string                 `json:"codex_bin,omitempty"`
+	ZcodeBin     string                 `json:"zcode_bin,omitempty"`
+	OpencodeBin  string                 `json:"opencode_bin,omitempty"`
+	KimiBin      string                 `json:"kimi_bin,omitempty"`
 	Defaults     GlobalDefaults         `json:"defaults"`
 	Proxies      []ProxyEntry           `json:"proxies,omitempty"`
 	Accounts     []Account              `json:"accounts"`
@@ -202,6 +205,18 @@ func defaultRegistry() Registry {
 	if resolved, err := exec.LookPath("codex"); err == nil && resolved != "" {
 		codexBin = resolved
 	}
+	zcodeBin := ""
+	if resolved, err := exec.LookPath("zcode"); err == nil && resolved != "" {
+		zcodeBin = resolved
+	}
+	opencodeBin := ""
+	if resolved, err := exec.LookPath("opencode"); err == nil && resolved != "" {
+		opencodeBin = resolved
+	}
+	kimiBin := ""
+	if resolved, err := exec.LookPath("kimi"); err == nil && resolved != "" {
+		kimiBin = resolved
+	}
 	return Registry{
 		Version:      2,
 		Image:        "localhost/usage-streamer:latest",
@@ -209,6 +224,9 @@ func defaultRegistry() Registry {
 		PollInterval: "10s",
 		AgyBin:       agyBin,
 		CodexBin:     codexBin,
+		ZcodeBin:     zcodeBin,
+		OpencodeBin:  opencodeBin,
+		KimiBin:      kimiBin,
 		Defaults:     defaultGlobalDefaults(),
 		Proxies:      []ProxyEntry{},
 		Accounts:     []Account{},
@@ -248,6 +266,15 @@ func loadRegistry(p Paths) (Registry, error) {
 	}
 	if reg.CodexBin == "" {
 		reg.CodexBin = defaultRegistry().CodexBin
+	}
+	if reg.ZcodeBin == "" {
+		reg.ZcodeBin = defaultRegistry().ZcodeBin
+	}
+	if reg.OpencodeBin == "" {
+		reg.OpencodeBin = defaultRegistry().OpencodeBin
+	}
+	if reg.KimiBin == "" {
+		reg.KimiBin = defaultRegistry().KimiBin
 	}
 	if reg.Proxies == nil {
 		reg.Proxies = []ProxyEntry{}
@@ -726,11 +753,11 @@ func cmdAdd(p Paths, args []string) {
 		harnessArg = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
 	if harnessArg == "" {
-		fatal("usage: herdr-pool add <agy|codex> [--label NAME] [--show-usage=true] [--allow-herdr=true]")
+		fatal("usage: herdr-pool add <%s> [--label NAME] [--show-usage=true] [--allow-herdr=true]", supportedHarnessPipe())
 	}
 	meta, _, ok := findHarness(harnessArg)
 	if !ok {
-		fatal("unsupported harness %q (supported: agy, codex)", harnessArg)
+		fatal("unsupported harness %q (supported: %s)", harnessArg, supportedHarnessIDs())
 	}
 
 	var added AccountStatus
@@ -961,7 +988,7 @@ func cmdMigrateVolume(p Paths, args []string) {
 	labelFlag := fs.String("label", "", "account label")
 	_ = fs.Parse(args)
 	if fs.NArg() < 2 {
-		fatal("usage: herdr-pool migrate-volume <podman-volume-name> <agy|codex> [--label NAME]")
+		fatal("usage: herdr-pool migrate-volume <podman-volume-name> <%s> [--label NAME]", supportedHarnessPipe())
 	}
 	volName := strings.TrimSpace(fs.Arg(0))
 	harnessArg := strings.ToLower(strings.TrimSpace(fs.Arg(1)))
@@ -1153,11 +1180,11 @@ func cmdImport(p Paths, args []string) {
 		harnessArg = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
 	if harnessArg == "" {
-		fatal("usage: herdr-pool import <agy|codex> (--file <path> | --stdin) [--label NAME]")
+		fatal("usage: herdr-pool import <%s> (--file <path> | --stdin) [--label NAME]", supportedHarnessPipe())
 	}
 	meta, _, ok := findHarness(harnessArg)
 	if !ok {
-		fatal("unsupported harness %q (supported: agy, codex)", harnessArg)
+		fatal("unsupported harness %q (supported: %s)", harnessArg, supportedHarnessIDs())
 	}
 
 	raw, err := readOAuthPayload(*fileFlag, *stdinFlag, *deleteSource)
@@ -1316,13 +1343,14 @@ func cmdSetAuth(p Paths, args []string) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `herdr-pool - dynamic usage-streamer, account vault & sandbox orchestrator
+	hList := supportedHarnessPipe()
+	fmt.Fprintf(os.Stderr, `herdr-pool - dynamic usage-streamer, account vault & sandbox orchestrator
 
 Usage:
   herdr-pool status [--reconcile]
   herdr-pool reconcile
-  herdr-pool add <agy|codex> [--label NAME] [--show-usage=true] [--allow-herdr=true]
-  herdr-pool import <agy|codex> (--file <path> | --stdin) [--label NAME] [--show-usage=true] [--allow-herdr=true]
+  herdr-pool add <%s> [--label NAME] [--show-usage=true] [--allow-herdr=true]
+  herdr-pool import <%s> (--file <path> | --stdin) [--label NAME] [--show-usage=true] [--allow-herdr=true]
   herdr-pool set-auth <account-id> (--file <path> | --stdin)
   herdr-pool remove <account-id>
   herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
@@ -1330,13 +1358,14 @@ Usage:
   herdr-pool profile <list|add|set|remove|path> ...
   herdr-pool config <get|set> ...
   herdr-pool space <list|get|set|reset> ...
-  herdr-pool available [--cwd <path>] [--space <path>] [--harness <agy|codex>]
-  herdr-pool pick <agy|codex> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
+  herdr-pool available [--cwd <path>] [--space <path>] [--harness <%s>]
+  herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
   herdr-pool run --profile <harness/name> [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task "..."]
   herdr-pool sessions [--active]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
-  herdr-pool migrate-volume <podman-volume> <agy|codex> [--label NAME]`)
+  herdr-pool migrate-volume <podman-volume> <%s> [--label NAME]
+`, hList, hList, hList, hList, hList)
 }
 
 func main() {
