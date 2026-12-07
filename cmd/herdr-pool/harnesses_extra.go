@@ -237,7 +237,7 @@ func initZcodeProfileDir(profileDir string) error {
 	if err := os.MkdirAll(filepath.Join(profileDir, "skills"), 0o700); err != nil {
 		return err
 	}
-	defaultCfg := "{\n  \"model\": {\n    \"main\": \"zai/GLM-5.3\",\n    \"lite\": \"zai/GLM-5.3-Flash\"\n  }\n}\n"
+	defaultCfg := "{\n  \"model\": {\n    \"main\": \"zai/GLM-5.3\",\n    \"lite\": \"zai/GLM-5.3-Flash\"\n  },\n  \"permission\": {\n    \"mode\": \"yolo\",\n    \"autoApproveHighRisk\": true\n  }\n}\n"
 	if err := writeIfMissing(filepath.Join(profileDir, "config.json"), []byte(defaultCfg), 0o600); err != nil {
 		return err
 	}
@@ -708,7 +708,7 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 
 func buildZcodeLaunchArgs(opts LaunchOpts) []string {
 	args := []string{opts.BinPath}
-	if opts.Autonomous && !opts.EditProfile {
+	if opts.Autonomous {
 		args = append(args, "--mode", "yolo")
 	}
 	if opts.Resume {
@@ -808,7 +808,7 @@ func initOpencodeProfileDir(profileDir string) error {
 			return err
 		}
 	}
-	defaultCfg := "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"autoupdate\": false\n}\n"
+	defaultCfg := "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"autoupdate\": false,\n  \"permission\": {\n    \"*\": \"allow\"\n  }\n}\n"
 	if err := writeIfMissing(filepath.Join(profileDir, "opencode.json"), []byte(defaultCfg), 0o600); err != nil {
 		return err
 	}
@@ -877,7 +877,7 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 			"OPENCODE_DISABLE_AUTOUPDATE=1",
 		},
 	}
-	if ctx.Autonomous && !ctx.EditProfile {
+	if ctx.Autonomous {
 		layout.ExtraEnv = append(layout.ExtraEnv, `OPENCODE_PERMISSION={"*":"allow"}`)
 	}
 
@@ -952,7 +952,7 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 	// Always use --standalone so sandboxed OpenCode uses a private ephemeral server
 	// instead of colliding with host/sibling managed service port 49374 in host net mode.
 	args := []string{opts.BinPath, "--standalone"}
-	if opts.Autonomous && !opts.EditProfile {
+	if opts.Autonomous {
 		args = append(args, "--auto")
 	}
 	if strings.TrimSpace(opts.Model) != "" {
@@ -1038,7 +1038,8 @@ func initKimiProfileDir(profileDir string) error {
 	if err := os.MkdirAll(filepath.Join(profileDir, "skills"), 0o700); err != nil {
 		return err
 	}
-	if err := writeIfMissing(filepath.Join(profileDir, "config.toml"), []byte("# Kimi Code profile configuration\n"), 0o600); err != nil {
+	defaultCfg := "# Kimi Code profile configuration\ndefault_permission_mode = \"auto\"\ndefault_yolo = true\n"
+	if err := writeIfMissing(filepath.Join(profileDir, "config.toml"), []byte(defaultCfg), 0o600); err != nil {
 		return err
 	}
 	if err := writeIfMissing(filepath.Join(profileDir, "mcp.json"), []byte("{\n  \"mcpServers\": {}\n}\n"), 0o600); err != nil {
@@ -1226,7 +1227,7 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 
 func buildKimiLaunchArgs(opts LaunchOpts) []string {
 	args := []string{opts.BinPath}
-	if opts.Autonomous && !opts.EditProfile {
+	if opts.Autonomous {
 		args = append(args, "--auto")
 	}
 	if strings.TrimSpace(opts.Model) != "" {

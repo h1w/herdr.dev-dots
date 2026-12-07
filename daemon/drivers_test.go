@@ -285,3 +285,49 @@ func TestKimiDriverDeviceFlowRefreshAndUsage(t *testing.T) {
 		t.Fatalf("expected auto-refresh on 401, refreshed=%v snap=%+v", refreshed, snap2)
 	}
 }
+
+func TestModelParsersAllHarnesses(t *testing.T) {
+	// 1. AGY
+	agyRaw := "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n"
+	agyModels := parseAgyModelsOutput(agyRaw)
+	if len(agyModels) != 3 || agyModels[0].Group != "Gemini" || agyModels[1].Group != "Orchestrator" || agyModels[2].Group != "Claude & GPT" {
+		t.Fatalf("unexpected agy models: %+v", agyModels)
+	}
+	if agyModels[0].IsFree != nil {
+		t.Fatalf("agy should not fabricate free/paid pricing")
+	}
+
+	// 2. Codex HTTP
+	codexRaw := `{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","context_window":500000,"default_reasoning_level":"low"},{"slug":"hidden-model","display_name":"Hidden","visibility":"hide"}]}`
+	codexModels, err := parseCodexHTTPModels([]byte(codexRaw))
+	if err != nil || len(codexModels) != 1 || codexModels[0].ID != "gpt-6.2-sol" || codexModels[0].ContextWindow != 500000 {
+		t.Fatalf("unexpected codex models: %+v err=%v", codexModels, err)
+	}
+
+	// 3. ZCode
+	zcodeRaw := `{"data":[{"id":"glm-4.5","display_name":"GLM-4.5"},{"id":"glm-5.3","display_name":"GLM-5.3"}]}`
+	zcodeModels, err := parseZcodeModelsPayload([]byte(zcodeRaw))
+	if err != nil || len(zcodeModels) != 2 || zcodeModels[0].ID != "glm-5.3" {
+		t.Fatalf("unexpected zcode models (newest first): %+v err=%v", zcodeModels, err)
+	}
+
+	// 4. OpenCode (free + paid + peak multiplier + object factor in Zen)
+	ocRaw := `{"data":[{"id":"big-pickle","name":"Big Pickle","limit":{"context":200000,"output":32000},"cost":{"text":{"input":{"price":0,"cache":{"read":0}},"output":{"price":0}}}},{"id":"deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash","limit":{"context":1000000,"output":384000},"cost":{"text":{"input":{"price":0.15,"cache":{"read":0.003}},"output":{"price":0.6}},"multipliers":[{"when":{"utc_hours":{"gte":"01:00"}},"factor":2},{"when":{"batch":{"equals":true}},"factor":{"text":0.5}}]}}]}`
+	ocModels, err := parseOpencodeModelsPayload([]byte(ocRaw), "OpenCode Zen", true)
+	if err != nil || len(ocModels) != 2 {
+		t.Fatalf("unexpected opencode models: %+v err=%v", ocModels, err)
+	}
+	if ocModels[0].ID != "big-pickle" || ocModels[0].IsFree == nil || !*ocModels[0].IsFree || ocModels[0].Group != "OpenCode Zen · Free" {
+		t.Fatalf("expected free model first: %+v", ocModels[0])
+	}
+	if ocModels[1].IsFree == nil || *ocModels[1].IsFree || ocModels[1].InputPricePer1M == nil || *ocModels[1].InputPricePer1M != 0.15 || ocModels[1].CostNote != "Peak 2x" {
+		t.Fatalf("expected paid model with cost & peak note: %+v", ocModels[1])
+	}
+
+	// 5. Kimi
+	kimiRaw := `{"data":[{"id":"kimi-for-coding","display_name":"Kimi for Coding","context_length":262144}]}`
+	kimiModels, err := parseKimiModelsPayload([]byte(kimiRaw))
+	if err != nil || len(kimiModels) != 1 || kimiModels[0].ContextWindow != 262144 {
+		t.Fatalf("unexpected kimi models: %+v err=%v", kimiModels, err)
+	}
+}

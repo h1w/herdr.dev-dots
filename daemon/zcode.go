@@ -16,10 +16,13 @@ import (
 )
 
 const (
-	defaultZcodeUsageURL     = "https://api.z.ai/api/monitor/usage/quota/limit"
-	defaultBigModelUsageURL  = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
-	defaultZcodeAnthropicURL = "https://api.z.ai/api/anthropic"
-	defaultZcodeAPIKeyPage   = "https://z.ai/manage-apikey/apikey-list"
+	defaultZcodeUsageURL        = "https://api.z.ai/api/monitor/usage/quota/limit"
+	defaultBigModelUsageURL     = "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
+	defaultZcodeAnthropicURL    = "https://api.z.ai/api/anthropic"
+	defaultZcodeModelsURL       = "https://api.z.ai/api/anthropic/v1/models"
+	defaultZcodeCodingModelsURL = "https://api.z.ai/api/coding/paas/v4/models"
+	defaultBigModelModelsURL    = "https://open.bigmodel.cn/api/anthropic/v1/models"
+	defaultZcodeAPIKeyPage      = "https://z.ai/manage-apikey/apikey-list"
 )
 
 type zcodeLimitItem struct {
@@ -47,6 +50,7 @@ type zcodeQuotaResp struct {
 type ZcodeDriver struct {
 	slot        SlotConfig
 	usageURL    string
+	modelsURL   string
 	execTimeout time.Duration
 	transport   *http.Transport
 	httpClient  *http.Client
@@ -57,6 +61,7 @@ func NewZcodeDriver(slot SlotConfig, execTimeout time.Duration) *ZcodeDriver {
 	return &ZcodeDriver{
 		slot:        slot,
 		usageURL:    strings.TrimSpace(os.Getenv("ZCODE_USAGE_URL")),
+		modelsURL:   strings.TrimSpace(os.Getenv("ZCODE_MODELS_URL")),
 		execTimeout: execTimeout,
 		transport:   transport,
 		httpClient:  client,
@@ -624,3 +629,101 @@ func (d *ZcodeDriver) SubmitAuth(ctx context.Context, value string) (UsageSnapsh
 }
 
 func (d *ZcodeDriver) CancelAuth() {}
+
+func (d *ZcodeDriver) resolveModelsURLs(baseURL string) []string {
+	if d.modelsURL != "" {
+		return []string{d.modelsURL}
+	}
+	if strings.Contains(strings.ToLower(baseURL), "bigmodel.cn") {
+		return []string{defaultBigModelModelsURL, "https://open.bigmodel.cn/api/coding/paas/v4/models"}
+	}
+	return []string{defaultZcodeModelsURL, defaultZcodeCodingModelsURL}
+}
+
+func parseZcodeModelsPayload(body []byte) ([]ModelInfo, error) {
+	var parsed struct {
+		Data []struct {
+			ID          string `json:"id"`
+			DisplayName string `json:"display_name"`
+			Name        string `json:"name"`
+			CreatedAt   string `json:"created_at"`
+			Created     int64  `json:"created"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	out := make([]ModelInfo, 0, len(parsed.Data))
+	// Reverse order so newest GLM versions appear at top
+	for i := len(parsed.Data) - 1; i >= 0; i-- {
+		it := parsed.Data[i]
+		id := strings.TrimSpace(it.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		name := strings.TrimSpace(it.DisplayName)
+		if name == "" {
+			name = strings.TrimSpace(it.Name)
+		}
+		if name == "" {
+			name = id
+		}
+		out = append(out, ModelInfo{
+			ID:   id,
+			Name: name,
+		})
+	}
+	return out, nil
+}
+
+func (d *ZcodeDriver) FetchModels(parent context.Context) ([]ModelInfo, error) {
+	apiKey, baseURL, _ := extractZcodeCredentials(d.slot.Home)
+	if apiKey == "" {
+		return nil, errors.New("not signed in")
+	}
+	var lastErr error
+	for _, endpoint := range d.resolveModelsURLs(baseURL) {
+		req, err := http.NewRequestWithContext(parent, http.MethodGet, endpoint, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("x-api-key", apiKey)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "zcode-cli/1.0")
+
+		resp, err := d.httpClient.Do(req)
+		if err != nil {
+			d.transport.CloseIdleConnections()
+			lastErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			d.transport.CloseIdleConnections()
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d from z.ai models API", resp.StatusCode)
+			continue
+		}
+		models, perr := parseZcodeModelsPayload(body)
+		if perr != nil {
+			lastErr = perr
+			continue
+		}
+		if len(models) > 0 {
+			return models, nil
+		}
+		lastErr = errors.New("z.ai models API returned empty list")
+	}
+	if lastErr == nil {
+		lastErr = errors.New("failed to fetch z.ai models")
+	}
+	return nil, lastErr
+}

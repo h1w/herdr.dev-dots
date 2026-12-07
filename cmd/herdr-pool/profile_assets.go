@@ -231,8 +231,20 @@ func readProfileMCPServers(harness, profileDir string) ([]ProfileMCPServer, erro
 		return nil, err
 	}
 	out := map[string]map[string]any{}
-	if harness == "opencode" {
+	if harness == "opencode" || harness == "zcode" {
 		out = extractOpencodeMCPMap(root)
+		// Also tolerate legacy mcpServers top-level key for zcode
+		if harness == "zcode" {
+			if m, ok := root["mcpServers"].(map[string]any); ok {
+				for k, v := range m {
+					if cfg, ok := v.(map[string]any); ok {
+						if _, exists := out[k]; !exists {
+							out[k] = cfg
+						}
+					}
+				}
+			}
+		}
 	} else {
 		if m, ok := root["mcpServers"].(map[string]any); ok {
 			for k, v := range m {
@@ -263,7 +275,7 @@ func upsertProfileMCPServer(harness, profileDir, name string, cfg map[string]any
 	if err != nil {
 		return err
 	}
-	if harness == "opencode" {
+	if harness == "opencode" || harness == "zcode" {
 		mcpObj, _ := root["mcp"].(map[string]any)
 		if mcpObj == nil {
 			mcpObj = map[string]any{}
@@ -276,6 +288,16 @@ func upsertProfileMCPServer(harness, profileDir, name string, cfg map[string]any
 		delete(mcpObj, name) // migrate flat entry into mcp.servers cleanly
 		mcpObj["servers"] = servers
 		root["mcp"] = mcpObj
+		if harness == "zcode" {
+			if legacy, ok := root["mcpServers"].(map[string]any); ok {
+				delete(legacy, name)
+				if len(legacy) == 0 {
+					delete(root, "mcpServers")
+				} else {
+					root["mcpServers"] = legacy
+				}
+			}
+		}
 	} else {
 		servers, _ := root["mcpServers"].(map[string]any)
 		if servers == nil {
@@ -302,7 +324,7 @@ func removeProfileMCPServer(harness, profileDir, name string) (bool, error) {
 		return false, err
 	}
 	removed := false
-	if harness == "opencode" {
+	if harness == "opencode" || harness == "zcode" {
 		if mcpObj, ok := root["mcp"].(map[string]any); ok {
 			if servers, ok := mcpObj["servers"].(map[string]any); ok {
 				if _, exists := servers[name]; exists {
@@ -316,6 +338,19 @@ func removeProfileMCPServer(harness, profileDir, name string) (bool, error) {
 				removed = true
 			}
 			root["mcp"] = mcpObj
+		}
+		if harness == "zcode" {
+			if legacy, ok := root["mcpServers"].(map[string]any); ok {
+				if _, exists := legacy[name]; exists {
+					delete(legacy, name)
+					removed = true
+				}
+				if len(legacy) == 0 {
+					delete(root, "mcpServers")
+				} else {
+					root["mcpServers"] = legacy
+				}
+			}
 		}
 	} else {
 		if servers, ok := root["mcpServers"].(map[string]any); ok {

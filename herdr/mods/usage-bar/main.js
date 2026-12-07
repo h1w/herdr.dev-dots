@@ -129,6 +129,69 @@ function formatClock(iso) {
   return `${hh}:${mm}:${ss}`;
 }
 
+function formatContextTokens(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return "";
+  if (v >= 1000000) {
+    const m = v / 1000000;
+    const rounded = Math.abs(m - Math.round(m)) < 0.06 ? String(Math.round(m)) : m.toFixed(1);
+    return `${rounded}M`;
+  }
+  if (v >= 1000) {
+    return `${Math.round(v / 1000)}K`;
+  }
+  return String(Math.round(v));
+}
+
+function formatTokenPrice(p) {
+  const v = Number(p);
+  if (!Number.isFinite(v)) return "";
+  if (v === 0) return "$0";
+  if (v >= 10) return `$${Number(v.toFixed(1))}`;
+  if (v >= 0.1) return `$${Number(v.toFixed(2))}`;
+  return `$${Number(v.toFixed(3))}`;
+}
+
+function formatModelCostShort(m) {
+  const hasIn = m?.input_price_per_1m != null;
+  const hasOut = m?.output_price_per_1m != null;
+  if (!hasIn && !hasOut) return "";
+  const inStr = hasIn ? formatTokenPrice(m.input_price_per_1m) : "?";
+  const outStr = hasOut ? formatTokenPrice(m.output_price_per_1m) : "?";
+  return `${inStr}/${outStr} /1M`;
+}
+
+function formatModelTooltip(m) {
+  const parts = [];
+  if (m?.name && m?.id && m.name !== m.id) {
+    parts.push(`${m.name} (${m.id})`);
+  } else if (m?.id || m?.name) {
+    parts.push(m.id || m.name);
+  }
+  if (m?.is_free === true) {
+    parts.push("Free ($0 / 1M tokens)");
+  } else if (m?.input_price_per_1m != null || m?.output_price_per_1m != null) {
+    const costBits = [];
+    if (m.input_price_per_1m != null) costBits.push(`In ${formatTokenPrice(m.input_price_per_1m)}/1M`);
+    if (m.output_price_per_1m != null) costBits.push(`Out ${formatTokenPrice(m.output_price_per_1m)}/1M`);
+    if (m.cache_read_per_1m != null && m.cache_read_per_1m > 0) {
+      costBits.push(`Cache ${formatTokenPrice(m.cache_read_per_1m)}/1M`);
+    }
+    if (m.cost_note) costBits.push(m.cost_note);
+    parts.push(costBits.join(" · "));
+  } else if (m?.cost_note) {
+    parts.push(m.cost_note);
+  }
+  const limBits = [];
+  if (m?.context_window > 0) limBits.push(`Context: ${formatContextTokens(m.context_window)}`);
+  if (m?.max_output_tokens > 0) limBits.push(`Max out: ${formatContextTokens(m.max_output_tokens)}`);
+  if (m?.reasoning_default) limBits.push(`Reasoning: ${m.reasoning_default}`);
+  if (limBits.length > 0) parts.push(limBits.join(" · "));
+  if (m?.description) parts.push(m.description);
+  parts.push("Click to copy model ID");
+  return parts.join("\n");
+}
+
 function primaryLimits(snap) {
   const p = snap?.limits?.primary;
   if (p && (p.five_hour || p.weekly || p.monthly)) return p;
@@ -768,6 +831,9 @@ export default class UsageBar extends View {
       };
       this.pollMs = Number(p.pollMs) >= 3000 ? Number(p.pollMs) : 10000;
       this.refreshing = false;
+      this.popupTab = "limits"; // "limits" | "models"
+      this.popupModelsFilter = "all"; // "all" | "free"
+      this.copiedModelId = null;
       if (!checking()) {
         if (!p.snapshot) this.refreshPopup(cx, false);
         cx.timer.every(this.pollMs, (cx) => {
@@ -1379,6 +1445,7 @@ export default class UsageBar extends View {
       poolBin(),
       "run",
       "--edit-profile",
+      "--autonomous",
       "--profile",
       profile.id,
       "--account",
@@ -2673,6 +2740,21 @@ export default class UsageBar extends View {
     });
   }
 
+  copyModelId(cx, modelId) {
+    if (!modelId) return;
+    try {
+      cx.write_to_clipboard(modelId);
+      this.copiedModelId = modelId;
+      cx.notify();
+      cx.timer.after(1500, (cx) => {
+        if (this.copiedModelId === modelId) {
+          this.copiedModelId = null;
+          cx.notify();
+        }
+      });
+    } catch (_e) {}
+  }
+
   // --- Render helpers ---
 
   renderBucketMetric(t, label, bucket) {
@@ -2775,15 +2857,16 @@ export default class UsageBar extends View {
           !hasExtraGroups &&
           Boolean(limits?.five_hour) !== Boolean(limits?.weekly);
         const zoom = Number(settings()?.zoom) || 1;
-        const popupWidth = 376;
-        let popupHeight = 210;
+        const popupWidth = 396;
+        let popupHeight = 230;
         if (status === "ok") {
-          if (isAgyMulti || hasExtraGroups) {
-            popupHeight = 364;
+          const hasModels = Array.isArray(snap?.models) && snap.models.length > 0;
+          if (isAgyMulti || hasExtraGroups || hasModels) {
+            popupHeight = 396;
           } else if (singleBucketOnly) {
-            popupHeight = 216;
+            popupHeight = 290;
           } else {
-            popupHeight = 254;
+            popupHeight = 320;
           }
         }
         const renderedHeight = Math.ceil(popupHeight * zoom);
@@ -7194,7 +7277,251 @@ export default class UsageBar extends View {
               .child(div().text_size(12).font_semibold().text_color(color).child(`${pct}%`))
           )
       )
-      .child(miniBar(bucket.remaining_fraction, 326, 6, color, t.border));
+      .child(miniBar(bucket.remaining_fraction, 346, 6, color, t.border));
+  }
+
+  renderPopupModelRow(t, m, idx) {
+    const id = String(m?.id || "");
+    const name = String(m?.name || id);
+    const showId = Boolean(id) && id.toLowerCase() !== name.toLowerCase();
+    const isFree = m?.is_free === true;
+    const costShort = !isFree ? formatModelCostShort(m) : "";
+    const ctxShort = m?.context_window > 0 ? formatContextTokens(m.context_window) : "";
+    const copied = this.copiedModelId === id && Boolean(id);
+    const tip = formatModelTooltip(m);
+
+    return h_flex()
+      .id(`popup-model-row-${idx}-${id}`)
+      .w_full()
+      .min_w(0)
+      .px(8)
+      .py(5)
+      .gap(8)
+      .items_center()
+      .justify_between()
+      .rounded(5)
+      .bg(t.popover)
+      .border_1()
+      .border_color(copied ? t.accent : t.border)
+      .hover((s) => s.bg(t.hover))
+      .cursor_pointer()
+      .tooltip(tip)
+      .on_click((_e, cx) => this.copyModelId(cx, id))
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(1)
+          .child(
+            div()
+              .w_full()
+              .truncate()
+              .text_size(11)
+              .font_medium()
+              .text_color(copied ? t.accent : t.foreground)
+              .child(copied ? `Copied: ${id}` : name)
+          )
+          .when(showId && !copied, (el) =>
+            el.child(
+              div()
+                .w_full()
+                .truncate()
+                .text_size(9.5)
+                .text_color(t.dim)
+                .child(id)
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .gap(4)
+          .items_center()
+          .flex_none()
+          .when(isFree, (el) =>
+            el.child(
+              div()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg("#16a34a22")
+                .border_1()
+                .border_color("#22c55e66")
+                .text_size(9.5)
+                .font_semibold()
+                .text_color("#22c55e")
+                .child("FREE")
+            )
+          )
+          .when(!isFree && Boolean(costShort), (el) =>
+            el.child(
+              div()
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(9.5)
+                .text_color(t.muted)
+                .child(costShort)
+            )
+          )
+          .when(Boolean(m?.cost_note), (el) =>
+            el.child(
+              div()
+                .px(4)
+                .py(1)
+                .rounded(4)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(9)
+                .text_color(t.working)
+                .child(m.cost_note)
+            )
+          )
+          .when(Boolean(ctxShort), (el) =>
+            el.child(
+              div()
+                .px(4)
+                .py(1)
+                .rounded(4)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(9)
+                .text_color(t.dim)
+                .child(ctxShort)
+            )
+          )
+      );
+  }
+
+  renderPopupModels(t, snap) {
+    const allModels = Array.isArray(snap?.models) ? snap.models : [];
+    const freeCount = allModels.filter((m) => m?.is_free === true).length;
+    const hasFreeToggle = freeCount > 0 && freeCount < allModels.length;
+    const filter = hasFreeToggle ? this.popupModelsFilter : "all";
+    const visible = filter === "free" ? allModels.filter((m) => m?.is_free === true) : allModels;
+
+    if (allModels.length === 0) {
+      return v_flex()
+        .flex_1()
+        .min_h(0)
+        .gap(6)
+        .p(10)
+        .rounded(6)
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.border)
+        .child(
+          div()
+            .text_size(11.5)
+            .font_medium()
+            .text_color(snap?.models_error ? t.blocked : t.dim)
+            .child(
+              snap?.models_error
+                ? "Could not load models"
+                : this.refreshing
+                  ? "Loading available models…"
+                  : "No models reported yet"
+            )
+        )
+        .when(Boolean(snap?.models_error), (el) =>
+          el.child(div().text_size(10.5).text_color(t.muted).child(snap.models_error))
+        )
+        .when(!snap?.models_error, (el) =>
+          el.child(
+            div()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child("Click Refresh now to fetch the model catalog for this account.")
+          )
+        );
+    }
+
+    // Group models preserving their original order
+    const grouped = [];
+    const byGroup = new Map();
+    for (const m of visible) {
+      const g = String(m?.group || "").trim();
+      if (!byGroup.has(g)) {
+        const entry = { title: g, items: [] };
+        byGroup.set(g, entry);
+        grouped.push(entry);
+      }
+      byGroup.get(g).items.push(m);
+    }
+    const showGroupHeaders = grouped.length > 1 || (grouped.length === 1 && Boolean(grouped[0].title));
+
+    const filterPill = (id, label) => {
+      const active = filter === id;
+      return h_flex()
+        .id(`popup-models-filter-${id}`)
+        .h(22)
+        .px(8)
+        .items_center()
+        .rounded(5)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? t.selected : t.surface)
+        .text_size(10)
+        .font_medium()
+        .text_color(active ? t.foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          this.popupModelsFilter = id;
+          cx.notify();
+        })
+        .child(label);
+    };
+
+    let rowIdx = 0;
+    return v_flex()
+      .flex_1()
+      .min_h(0)
+      .gap(6)
+      .when(hasFreeToggle, (el) =>
+        el.child(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(filterPill("all", `All (${allModels.length})`))
+            .child(filterPill("free", `Free (${freeCount})`))
+        )
+      )
+      .child(
+        v_flex()
+          .id("usage-popup-models-scroll")
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scroll()
+          .gap(8)
+          .children(
+            grouped.map((grp, gIdx) =>
+              v_flex()
+                .id(`popup-model-group-${gIdx}`)
+                .gap(4)
+                .p(8)
+                .rounded(6)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .when(showGroupHeaders, (el) =>
+                  el.child(
+                    h_flex()
+                      .items_center()
+                      .justify_between()
+                      .pb(2)
+                      .child(div().text_size(10.5).font_semibold().text_color(t.foreground).child(grp.title || "Models"))
+                      .child(div().text_size(9.5).text_color(t.dim).child(`${grp.items.length}`))
+                  )
+                )
+                .children(grp.items.map((m) => this.renderPopupModelRow(t, m, rowIdx++)))
+            )
+          )
+      );
   }
 
   renderPopup(cx) {
@@ -7206,6 +7533,33 @@ export default class UsageBar extends View {
     const containerName = this.account?.container || "";
 
     const groups = extractSnapshotGroups(snap, this.account?.harness);
+    const modelsCount = Array.isArray(snap.models) ? snap.models.length : 0;
+    const activeTab = status === "ok" ? (this.popupTab || "limits") : "limits";
+
+    const popupTabBtn = (id, label) => {
+      const active = activeTab === id;
+      return h_flex()
+        .id(`usage-popup-tab-${id}`)
+        .flex_1()
+        .h(26)
+        .px(8)
+        .items_center()
+        .justify_center()
+        .rounded(5)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? t.selected : t.surface)
+        .text_size(11)
+        .font_medium()
+        .text_color(active ? t.foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          this.popupTab = id;
+          cx.notify();
+        })
+        .child(label);
+    };
 
     return v_flex()
       .size_full()
@@ -7272,24 +7626,44 @@ export default class UsageBar extends View {
             el.child(div().text_size(11.5).text_color(t.muted).child(snap.email))
           )
       )
-      .when(status === "ok" && groups.length > 0, (el) =>
-        el.children(
-          groups.map((grp) =>
-            v_flex()
-              .gap(8)
-              .p(10)
-              .rounded(6)
-              .bg(t.surface)
-              .border_1()
-              .border_color(t.border)
-              .child(div().text_size(11).font_semibold().text_color(t.foreground).child(grp.title))
-              .children(
-                grp.buckets.map((bucket) =>
-                  this.renderPopupBucket(t, bucketLongLabel(bucket, bucket.window || "Limit"), bucket)
-                )
-              )
-          )
+      .when(status === "ok", (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .gap(6)
+            .child(popupTabBtn("limits", "Limits"))
+            .child(popupTabBtn("models", modelsCount > 0 ? `Models (${modelsCount})` : "Models"))
         )
+      )
+      .when(status === "ok" && activeTab === "limits" && groups.length > 0, (el) =>
+        el.child(
+          v_flex()
+            .id("usage-popup-limits-scroll")
+            .flex_1()
+            .min_h(0)
+            .overflow_y_scroll()
+            .gap(10)
+            .children(
+              groups.map((grp) =>
+                v_flex()
+                  .gap(8)
+                  .p(10)
+                  .rounded(6)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .child(div().text_size(11).font_semibold().text_color(t.foreground).child(grp.title))
+                  .children(
+                    grp.buckets.map((bucket) =>
+                      this.renderPopupBucket(t, bucketLongLabel(bucket, bucket.window || "Limit"), bucket)
+                    )
+                  )
+              )
+            )
+        )
+      )
+      .when(status === "ok" && activeTab === "models", (el) =>
+        el.child(this.renderPopupModels(t, snap))
       )
       .when(status === "unauthenticated", (el) =>
         el.child(
@@ -7359,7 +7733,7 @@ export default class UsageBar extends View {
             )
         )
       )
-      .child(div().flex_1())
+      .when(status !== "ok" || (activeTab === "limits" && groups.length === 0), (el) => el.child(div().flex_1()))
       .child(
         (() => {
           const footerMeta = [

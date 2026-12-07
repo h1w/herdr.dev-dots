@@ -61,7 +61,7 @@ herdr-pool profile inspect <harness/name>
 |---|---|---|---|---|
 | `agy` | `agy` | Google OAuth (`code`), 5h/weekly Gemini + 3P | `settings.json` (`model`) | `--dangerously-skip-permissions` |
 | `codex` | `codex` | ChatGPT OAuth (`callback_url`), 5h/weekly + plan tier | `config.toml` (`model`) | `--dangerously-bypass-approvals-and-sandbox` (`--no-daemon`) |
-| `zcode` | `zcode` | Z.AI GLM Coding Plan API key (`api_key`), 5h/weekly + MCP + `lite`/`pro`/`max` tier | `config.json` (`model.main`) | `--yolo` (HTTP CONNECT proxy bridge auto-enabled) |
+| `zcode` | `zcode` | Z.AI GLM Coding Plan API key (`api_key`), 5h/weekly + MCP + `lite`/`pro`/`max` tier | `provider_config.json` / `config.json` (`model.main`) | `--mode yolo` (HTTP CONNECT proxy bridge auto-enabled; default on) |
 | `opencode` | `opencode` | OpenCode Go / Zen API key or BYOK `auth.json` (`api_key`), 5h/weekly/monthly (Go) or BYOK | `opencode.json` (`model`) | `OPENCODE_PERMISSION={"*":"allow"}` |
 | `kimi` | `kimi` | Kimi Code OAuth Device Flow (`device_code`) or `sk-kimi-...`, 5h/weekly + membership tier | `config.toml` (`default_model`) | `--auto` (file-backed OAuth forced inside `bwrap`) |
 

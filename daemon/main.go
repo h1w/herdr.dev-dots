@@ -21,12 +21,17 @@ type SlotMonitor struct {
 	unauthInterval    time.Duration
 	minRefreshBackoff time.Duration
 	forceMinBackoff   time.Duration
+	modelsTTL         time.Duration
 
 	mu                sync.RWMutex
 	snapshot          UsageSnapshot
 	lastAttempt       time.Time
 	backoffUntil      time.Time
 	consecutiveErrors int
+	models            []ModelInfo
+	modelsUpdatedAt   string
+	modelsErr         string
+	modelsLastAttempt time.Time
 	refreshMu         sync.Mutex
 }
 
@@ -68,6 +73,7 @@ func NewSlotMonitor(cfg SlotConfig, pollInterval, codexPollInterval, unauthInter
 		unauthInterval:    unauthInterval,
 		minRefreshBackoff: minBackoff,
 		forceMinBackoff:   forceBackoff,
+		modelsTTL:         durationEnv("MODELS_POLL_INTERVAL", 10*time.Minute),
 		snapshot: UsageSnapshot{
 			AccountID:   cfg.ID,
 			AccountName: cfg.Label,
@@ -84,14 +90,82 @@ func (m *SlotMonitor) Get() UsageSnapshot {
 	return m.snapshot
 }
 
+func (m *SlotMonitor) attachModelsLocked(snap *UsageSnapshot) {
+	if snap == nil {
+		return
+	}
+	if len(m.models) > 0 {
+		cp := make([]ModelInfo, len(m.models))
+		copy(cp, m.models)
+		snap.Models = cp
+		snap.ModelsUpdatedAt = m.modelsUpdatedAt
+		snap.ModelsError = ""
+	} else if m.modelsErr != "" {
+		snap.ModelsError = m.modelsErr
+	}
+}
+
+func (m *SlotMonitor) maybeRefreshModels(ctx context.Context, force bool) {
+	mf, ok := m.driver.(ModelFetcher)
+	if !ok {
+		return
+	}
+	m.mu.RLock()
+	hasModels := len(m.models) > 0
+	lastTry := m.modelsLastAttempt
+	ttl := m.modelsTTL
+	m.mu.RUnlock()
+
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	now := time.Now()
+	if !force {
+		if hasModels && now.Sub(lastTry) < ttl {
+			return
+		}
+		if !hasModels && !lastTry.IsZero() && now.Sub(lastTry) < time.Minute {
+			return
+		}
+	}
+
+	mCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	models, err := mf.FetchModels(mCtx)
+
+	m.mu.Lock()
+	m.modelsLastAttempt = time.Now()
+	if err == nil {
+		m.models = models
+		m.modelsUpdatedAt = time.Now().UTC().Format(time.RFC3339)
+		m.modelsErr = ""
+		if m.snapshot.Status == "ok" {
+			m.attachModelsLocked(&m.snapshot)
+		}
+	} else {
+		log.Printf("[%s] models fetch error: %v", m.cfg.ID, err)
+		m.modelsErr = truncate(err.Error(), 240)
+		if m.snapshot.Status == "ok" && len(m.models) == 0 {
+			m.snapshot.ModelsError = m.modelsErr
+		}
+	}
+	m.mu.Unlock()
+}
+
 func (m *SlotMonitor) SetSnapshot(snap UsageSnapshot) {
 	m.mu.Lock()
-	m.snapshot = snap
-	m.lastAttempt = time.Now()
 	if snap.Status == "ok" {
+		m.attachModelsLocked(&snap)
 		m.consecutiveErrors = 0
 		m.backoffUntil = time.Time{}
+	} else if snap.Status == "unauthenticated" {
+		m.models = nil
+		m.modelsUpdatedAt = ""
+		m.modelsErr = ""
+		m.modelsLastAttempt = time.Time{}
 	}
+	m.snapshot = snap
+	m.lastAttempt = time.Now()
 	m.mu.Unlock()
 }
 
@@ -135,14 +209,19 @@ func (m *SlotMonitor) Refresh(ctx context.Context, force bool) UsageSnapshot {
 	}
 
 	if next.Status == "ok" {
+		m.maybeRefreshModels(ctx, force)
 		m.SetSnapshot(next)
-		return next
+		return m.Get()
 	}
 
 	if next.Status == "unauthenticated" {
 		m.mu.Lock()
 		m.consecutiveErrors = 0
 		m.backoffUntil = time.Time{}
+		m.models = nil
+		m.modelsUpdatedAt = ""
+		m.modelsErr = ""
+		m.modelsLastAttempt = time.Time{}
 		m.snapshot = next
 		m.lastAttempt = time.Now()
 		m.mu.Unlock()
@@ -502,6 +581,9 @@ func main() {
 			return
 		}
 		mon.SetSnapshot(snap)
+		if snap.Status == "ok" {
+			go mon.maybeRefreshModels(context.Background(), true)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":   "ok",
 			"snapshot": snap,

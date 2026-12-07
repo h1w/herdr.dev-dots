@@ -354,7 +354,7 @@ func initAgyProfileDir(profileDir string) error {
 	if err := writeIfMissing(filepath.Join(cfgDir, "mcp_config.json"), []byte("{\n  \"mcpServers\": {}\n}\n"), 0o600); err != nil {
 		return err
 	}
-	if err := writeIfMissing(filepath.Join(profileDir, "settings.json"), []byte("{}\n"), 0o600); err != nil {
+	if err := writeIfMissing(filepath.Join(profileDir, "settings.json"), []byte("{\n  \"toolPermission\": \"always-proceed\",\n  \"artifactReviewMode\": \"always-proceed\"\n}\n"), 0o600); err != nil {
 		return err
 	}
 	return nil
@@ -364,7 +364,8 @@ func initCodexProfileDir(profileDir string) error {
 	if err := os.MkdirAll(filepath.Join(profileDir, "skills"), 0o700); err != nil {
 		return err
 	}
-	if err := writeIfMissing(filepath.Join(profileDir, "config.toml"), []byte("# Codex profile configuration\n"), 0o600); err != nil {
+	defaultCfg := "# Codex profile configuration\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n"
+	if err := writeIfMissing(filepath.Join(profileDir, "config.toml"), []byte(defaultCfg), 0o600); err != nil {
 		return err
 	}
 	return nil
@@ -651,18 +652,19 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Copy settings.json into writable stateDir (avoid EBUSY on atomic rename)
 	profSettings := filepath.Join(ctx.ProfileDir, "settings.json")
 	runSettings := filepath.Join(stateDir, "settings.json")
-	if hash, modNano, err := copyFileWithMode(profSettings, runSettings, 0o600); err == nil {
+	if _, _, err := copyFileWithMode(profSettings, runSettings, 0o600); err == nil {
+		// Pre-trust the active Space / worktree so AGY never blocks on workspace trust prompts
+		injectAgyTrustedWorkspaces(runSettings, ctx.TrustedPaths)
 		if ctx.EditProfile {
-			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-				SandboxPath: runSettings,
-				TargetPath:  profSettings,
-				Mode:        0o600,
-				OrigHash:    hash,
-				OrigModNano: modNano,
-			})
-		} else {
-			// Pre-trust the active Space / worktree in the ephemeral per-run copy only
-			injectAgyTrustedWorkspaces(runSettings, ctx.TrustedPaths)
+			if hash, modNano, ok := fileSHA256AndMod(runSettings); ok {
+				layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+					SandboxPath: runSettings,
+					TargetPath:  profSettings,
+					Mode:        0o600,
+					OrigHash:    hash,
+					OrigModNano: modNano,
+				})
+			}
 		}
 	}
 
@@ -735,7 +737,7 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 
 func buildAgyLaunchArgs(opts LaunchOpts) []string {
 	args := []string{opts.BinPath}
-	if opts.Autonomous && !opts.EditProfile {
+	if opts.Autonomous {
 		args = append(args, "--dangerously-skip-permissions")
 	}
 	if strings.TrimSpace(opts.Model) != "" {
@@ -866,7 +868,7 @@ func buildCodexLaunchArgs(opts LaunchOpts) []string {
 	if prompt := strings.TrimSpace(opts.SystemPrompt); prompt != "" {
 		args = append(args, "-c", "developer_instructions="+encodeTOMLBasicString(prompt))
 	}
-	if opts.Autonomous && !opts.EditProfile {
+	if opts.Autonomous {
 		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 	}
 	if strings.TrimSpace(opts.Model) != "" {

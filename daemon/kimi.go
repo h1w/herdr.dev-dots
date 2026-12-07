@@ -23,6 +23,7 @@ const (
 	defaultKimiDeviceAuthURL = "https://auth.kimi.com/api/oauth/device_authorization"
 	defaultKimiTokenURL      = "https://auth.kimi.com/api/oauth/token"
 	defaultKimiUsageURL      = "https://api.kimi.com/coding/v1/usages"
+	defaultKimiModelsURL     = "https://api.kimi.com/coding/v1/models"
 	defaultKimiMeURL         = "https://api.kimi.com/coding/v1/me"
 )
 
@@ -130,6 +131,7 @@ type KimiDriver struct {
 	deviceAuthURL string
 	tokenURL      string
 	usageURL      string
+	modelsURL     string
 	meURL         string
 	execTimeout   time.Duration
 
@@ -148,6 +150,7 @@ func NewKimiDriver(slot SlotConfig, execTimeout time.Duration) *KimiDriver {
 		deviceAuthURL: envOr("KIMI_DEVICE_AUTH_URL", defaultKimiDeviceAuthURL),
 		tokenURL:      envOr("KIMI_TOKEN_URL", defaultKimiTokenURL),
 		usageURL:      envOr("KIMI_USAGE_URL", defaultKimiUsageURL),
+		modelsURL:     envOr("KIMI_MODELS_URL", defaultKimiModelsURL),
 		meURL:         envOr("KIMI_ME_URL", defaultKimiMeURL),
 		execTimeout:   execTimeout,
 		transport:     transport,
@@ -821,4 +824,93 @@ func (d *KimiDriver) CancelAuth() {
 	d.authMu.Lock()
 	d.authSession = nil
 	d.authMu.Unlock()
+}
+
+func parseKimiModelsPayload(body []byte) ([]ModelInfo, error) {
+	var parsed struct {
+		Data []struct {
+			ID              string `json:"id"`
+			DisplayName     string `json:"display_name"`
+			Name            string `json:"name"`
+			Description     string `json:"description"`
+			ContextLength   int64  `json:"context_length"`
+			ContextWindow   int64  `json:"context_window"`
+			MaxOutputTokens int64  `json:"max_output_tokens"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	out := make([]ModelInfo, 0, len(parsed.Data))
+	for _, it := range parsed.Data {
+		id := strings.TrimSpace(it.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		name := strings.TrimSpace(it.DisplayName)
+		if name == "" {
+			name = strings.TrimSpace(it.Name)
+		}
+		if name == "" {
+			name = id
+		}
+		ctxWin := it.ContextLength
+		if ctxWin <= 0 {
+			ctxWin = it.ContextWindow
+		}
+		out = append(out, ModelInfo{
+			ID:              id,
+			Name:            name,
+			Description:     strings.TrimSpace(it.Description),
+			ContextWindow:   ctxWin,
+			MaxOutputTokens: it.MaxOutputTokens,
+		})
+	}
+	return out, nil
+}
+
+func (d *KimiDriver) FetchModels(parent context.Context) ([]ModelInfo, error) {
+	creds, err := d.readCreds()
+	if err != nil {
+		return nil, errors.New("not signed in")
+	}
+	bearer := strings.TrimSpace(creds.AccessToken)
+	if bearer == "" {
+		bearer = strings.TrimSpace(creds.APIKey)
+	}
+	if bearer == "" {
+		return nil, errors.New("missing access token")
+	}
+
+	req, err := http.NewRequestWithContext(parent, http.MethodGet, d.modelsURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	d.applyKimiHeaders(req)
+	req.Header.Set("Authorization", "Bearer "+bearer)
+
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		d.transport.CloseIdleConnections()
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if rerr != nil {
+		d.transport.CloseIdleConnections()
+		return nil, rerr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from kimi models API", resp.StatusCode)
+	}
+	models, perr := parseKimiModelsPayload(body)
+	if perr != nil {
+		return nil, perr
+	}
+	if len(models) == 0 {
+		return nil, errors.New("kimi models API returned empty list")
+	}
+	return models, nil
 }

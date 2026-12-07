@@ -431,7 +431,7 @@ func cmdRun(p Paths, args []string) {
 	sessionIDFlag := fs.String("session-id", "", "reuse an existing session ID (for --resume)")
 	resumeFlag := fs.Bool("resume", false, "resume the most recent session in this session-id")
 	editProfileFlag := fs.Bool("edit-profile", false, "mount profile config dirs rw for interactive setup")
-	autonomousFlag := fs.Bool("autonomous", false, "run worker without interactive tool-approval prompts (safe inside bwrap sandbox)")
+	autonomousFlag := fs.Bool("autonomous", true, "run without interactive tool-approval prompts (YOLO mode; default true inside bwrap sandbox)")
 	modelFlag := fs.String("model", "", "override model for this run (defaults to profile config)")
 	netFlag := fs.String("net", "", "override network mode (cannot weaken Space policy): host, isolated, offline")
 	sandboxProxyFlag := fs.String("sandbox-proxy", "", "override sandbox proxy: same_as_account, direct, or <proxy-id>")

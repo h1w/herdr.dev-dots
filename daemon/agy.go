@@ -360,6 +360,76 @@ func (d *AgyDriver) FetchUsage(parent context.Context) UsageSnapshot {
 	}
 }
 
+func parseAgyModelsOutput(raw string) []ModelInfo {
+	var out []ModelInfo
+	seen := map[string]bool{}
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(strings.ToLower(line), "fetching ") {
+			continue
+		}
+		var id, name string
+		if idx := strings.IndexByte(line, '\t'); idx > 0 {
+			id = strings.TrimSpace(line[:idx])
+			name = strings.TrimSpace(line[idx+1:])
+		} else if fields := strings.Fields(line); len(fields) >= 1 {
+			id = strings.TrimSpace(fields[0])
+			if len(fields) > 1 {
+				name = strings.TrimSpace(strings.Join(fields[1:], " "))
+			}
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if name == "" {
+			name = id
+		}
+		lid := strings.ToLower(id)
+		group := "Claude & GPT"
+		switch {
+		case strings.Contains(lid, "orchestrator"):
+			group = "Orchestrator"
+		case strings.HasPrefix(lid, "gemini"):
+			group = "Gemini"
+		}
+		out = append(out, ModelInfo{
+			ID:    id,
+			Name:  name,
+			Group: group,
+		})
+	}
+	return out
+}
+
+func (d *AgyDriver) FetchModels(parent context.Context) ([]ModelInfo, error) {
+	if !d.authFileExists() {
+		return nil, errors.New("not signed in")
+	}
+	ctx, cancel := context.WithTimeout(parent, d.execTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, d.binPath, "models")
+	cmd.Env = d.env()
+	cmd.Dir = d.slot.Home
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		combined := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
+		if combined != "" {
+			return nil, errors.New(truncate(firstLine(combined), 240))
+		}
+		return nil, err
+	}
+	models := parseAgyModelsOutput(stdout.String())
+	if len(models) == 0 {
+		return nil, errors.New("agy models returned empty list")
+	}
+	return models, nil
+}
+
 func extractAgyLimits(rawGroups []agyGroup) (LimitsSummary, []UsageGroup) {
 	var out LimitsSummary
 	var groups []UsageGroup

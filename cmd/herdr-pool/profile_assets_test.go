@@ -116,6 +116,24 @@ func TestAgyAndOpencodeMCPCrud(t *testing.T) {
 	if ok, err := removeProfileMCPServer("opencode", ocDir, "hindsight"); err != nil || !ok {
 		t.Fatalf("remove opencode server failed: ok=%v err=%v", ok, err)
 	}
+
+	zcDir := t.TempDir()
+	if err := initZcodeProfileDir(zcDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertProfileMCPServer("zcode", zcDir, "hindsight", map[string]any{
+		"type": "http",
+		"url":  "http://127.0.0.1:8888/mcp/",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zcServers, err := readProfileMCPServers("zcode", zcDir)
+	if err != nil || len(zcServers) != 1 || zcServers[0].Name != "hindsight" || zcServers[0].Transport != "http" {
+		t.Fatalf("unexpected zcode servers: %+v err=%v", zcServers, err)
+	}
+	if ok, err := removeProfileMCPServer("zcode", zcDir, "hindsight"); err != nil || !ok {
+		t.Fatalf("remove zcode server failed: ok=%v err=%v", ok, err)
+	}
 }
 
 func TestProfileSkillSymlinkRemovalPreservesSharedTarget(t *testing.T) {
@@ -211,6 +229,23 @@ func TestOpencodeLaunchArgsUsesStandaloneAndAuto(t *testing.T) {
 	joined := strings.Join(autoArgs, " ")
 	if !strings.Contains(joined, "--standalone") || !strings.Contains(joined, "--auto") || !strings.Contains(joined, "--prompt fix bug") {
 		t.Fatalf("unexpected autonomous opencode args: %v", autoArgs)
+	}
+
+	// Verify YOLO flags are active in --edit-profile interactive tabs too when Autonomous=true (the default)
+	if a := strings.Join(buildAgyLaunchArgs(LaunchOpts{BinPath: "agy", EditProfile: true, Autonomous: true}), " "); !strings.Contains(a, "--dangerously-skip-permissions") {
+		t.Fatalf("expected agy YOLO flag in edit-profile: %s", a)
+	}
+	if a := strings.Join(buildCodexLaunchArgs(LaunchOpts{BinPath: "codex", EditProfile: true, Autonomous: true}), " "); !strings.Contains(a, "--dangerously-bypass-approvals-and-sandbox") {
+		t.Fatalf("expected codex YOLO flag in edit-profile: %s", a)
+	}
+	if a := strings.Join(buildZcodeLaunchArgs(LaunchOpts{BinPath: "zcode", EditProfile: true, Autonomous: true}), " "); !strings.Contains(a, "--mode yolo") {
+		t.Fatalf("expected zcode YOLO flag in edit-profile: %s", a)
+	}
+	if a := strings.Join(buildOpencodeLaunchArgs(LaunchOpts{BinPath: "opencode", EditProfile: true, Autonomous: true}), " "); !strings.Contains(a, "--auto") {
+		t.Fatalf("expected opencode YOLO flag in edit-profile: %s", a)
+	}
+	if a := strings.Join(buildKimiLaunchArgs(LaunchOpts{BinPath: "kimi", EditProfile: true, Autonomous: true}), " "); !strings.Contains(a, "--auto") {
+		t.Fatalf("expected kimi YOLO flag in edit-profile: %s", a)
 	}
 }
 

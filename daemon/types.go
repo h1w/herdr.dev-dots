@@ -49,18 +49,37 @@ type UsageGroup struct {
 	Buckets     []LimitBucket `json:"buckets"`
 }
 
+type ModelInfo struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name,omitempty"`
+	Group            string   `json:"group,omitempty"`
+	Description      string   `json:"description,omitempty"`
+	IsFree           *bool    `json:"is_free,omitempty"`
+	InputPricePer1M  *float64 `json:"input_price_per_1m,omitempty"`
+	OutputPricePer1M *float64 `json:"output_price_per_1m,omitempty"`
+	CacheReadPer1M   *float64 `json:"cache_read_per_1m,omitempty"`
+	CostNote         string   `json:"cost_note,omitempty"`
+	ContextWindow    int64    `json:"context_window,omitempty"`
+	MaxOutputTokens  int64    `json:"max_output_tokens,omitempty"`
+	ReasoningDefault string   `json:"reasoning_default,omitempty"`
+	IsDefault        bool     `json:"is_default,omitempty"`
+}
+
 type UsageSnapshot struct {
-	AccountID   string        `json:"account_id"`
-	AccountName string        `json:"account_name"`
-	Harness     string        `json:"harness"`
-	Provider    string        `json:"provider"`
-	Email       string        `json:"email,omitempty"`
-	PlanType    string        `json:"plan_type,omitempty"`
-	Status      string        `json:"status"` // "loading" | "ok" | "unauthenticated" | "error"
-	Error       string        `json:"error,omitempty"`
-	UpdatedAt   string        `json:"updated_at,omitempty"`
-	Limits      LimitsSummary `json:"limits"`
-	Groups      []UsageGroup  `json:"groups,omitempty"`
+	AccountID       string        `json:"account_id"`
+	AccountName     string        `json:"account_name"`
+	Harness         string        `json:"harness"`
+	Provider        string        `json:"provider"`
+	Email           string        `json:"email,omitempty"`
+	PlanType        string        `json:"plan_type,omitempty"`
+	Status          string        `json:"status"` // "loading" | "ok" | "unauthenticated" | "error"
+	Error           string        `json:"error,omitempty"`
+	UpdatedAt       string        `json:"updated_at,omitempty"`
+	Limits          LimitsSummary `json:"limits"`
+	Groups          []UsageGroup  `json:"groups,omitempty"`
+	Models          []ModelInfo   `json:"models,omitempty"`
+	ModelsError     string        `json:"models_error,omitempty"`
+	ModelsUpdatedAt string        `json:"models_updated_at,omitempty"`
 
 	// Internal rate-limit hint (e.g. HTTP 429 Retry-After), not serialized.
 	RetryAfter time.Duration `json:"-"`
@@ -80,6 +99,11 @@ type HarnessDriver interface {
 	StartAuth(ctx context.Context) (AuthStartResult, error)
 	SubmitAuth(ctx context.Context, value string) (UsageSnapshot, error)
 	CancelAuth()
+}
+
+// ModelFetcher is optionally implemented by drivers that can list available models for the account.
+type ModelFetcher interface {
+	FetchModels(ctx context.Context) ([]ModelInfo, error)
 }
 
 func envOr(key, fallback string) string {

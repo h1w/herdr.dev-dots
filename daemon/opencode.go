@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	defaultOpencodeUsageURL = "https://opencode.ai/zen/go/v1/usage"
-	defaultOpencodeAuthPage = "https://opencode.ai/auth"
+	defaultOpencodeUsageURL     = "https://opencode.ai/zen/go/v1/usage"
+	defaultOpencodeGoModelsURL  = "https://opencode.ai/zen/go/v1/models"
+	defaultOpencodeZenModelsURL = "https://opencode.ai/zen/v1/models"
+	defaultOpencodeAuthPage     = "https://opencode.ai/auth"
 )
 
 type opencodeWindow struct {
@@ -43,21 +45,25 @@ type opencodeUsageResp struct {
 }
 
 type OpencodeDriver struct {
-	slot        SlotConfig
-	usageURL    string
-	execTimeout time.Duration
-	transport   *http.Transport
-	httpClient  *http.Client
+	slot         SlotConfig
+	usageURL     string
+	goModelsURL  string
+	zenModelsURL string
+	execTimeout  time.Duration
+	transport    *http.Transport
+	httpClient   *http.Client
 }
 
 func NewOpencodeDriver(slot SlotConfig, execTimeout time.Duration) *OpencodeDriver {
-	transport, client := newSlotHTTPClient(slot.ProxyURL, 20*time.Second)
+	transport, client := newSlotHTTPClient(slot.ProxyURL, 25*time.Second)
 	return &OpencodeDriver{
-		slot:        slot,
-		usageURL:    envOr("OPENCODE_USAGE_URL", defaultOpencodeUsageURL),
-		execTimeout: execTimeout,
-		transport:   transport,
-		httpClient:  client,
+		slot:         slot,
+		usageURL:     envOr("OPENCODE_USAGE_URL", defaultOpencodeUsageURL),
+		goModelsURL:  envOr("OPENCODE_GO_MODELS_URL", defaultOpencodeGoModelsURL),
+		zenModelsURL: envOr("OPENCODE_ZEN_MODELS_URL", defaultOpencodeZenModelsURL),
+		execTimeout:  execTimeout,
+		transport:    transport,
+		httpClient:   client,
 	}
 }
 
@@ -417,3 +423,202 @@ func (d *OpencodeDriver) SubmitAuth(ctx context.Context, value string) (UsageSna
 }
 
 func (d *OpencodeDriver) CancelAuth() {}
+
+func parseOpencodeModelsPayload(body []byte, defaultGroup string, splitFreeGroup bool) ([]ModelInfo, error) {
+	var parsed struct {
+		Data []struct {
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
+			Limit       *struct {
+				Context int64 `json:"context"`
+				Output  int64 `json:"output"`
+			} `json:"limit"`
+			Cost *struct {
+				Text *struct {
+					Input *struct {
+						Price *float64 `json:"price"`
+						Cache *struct {
+							Read *float64 `json:"read"`
+						} `json:"cache"`
+					} `json:"input"`
+					Output *struct {
+						Price *float64 `json:"price"`
+					} `json:"output"`
+				} `json:"text"`
+				Multipliers []struct {
+					When   json.RawMessage `json:"when"`
+					Factor json.RawMessage `json:"factor"`
+				} `json:"multipliers"`
+			} `json:"cost"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var freeList []ModelInfo
+	var paidList []ModelInfo
+
+	for _, it := range parsed.Data {
+		id := strings.TrimSpace(it.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		name := strings.TrimSpace(it.Name)
+		if name == "" {
+			name = id
+		}
+		mi := ModelInfo{
+			ID:          id,
+			Name:        name,
+			Group:       defaultGroup,
+			Description: strings.TrimSpace(it.Description),
+		}
+		if it.Limit != nil {
+			mi.ContextWindow = it.Limit.Context
+			mi.MaxOutputTokens = it.Limit.Output
+		}
+		if it.Cost != nil {
+			if it.Cost.Text != nil {
+				if it.Cost.Text.Input != nil && it.Cost.Text.Input.Price != nil {
+					v := *it.Cost.Text.Input.Price
+					mi.InputPricePer1M = &v
+					if it.Cost.Text.Input.Cache != nil && it.Cost.Text.Input.Cache.Read != nil {
+						cv := *it.Cost.Text.Input.Cache.Read
+						mi.CacheReadPer1M = &cv
+					}
+				}
+				if it.Cost.Text.Output != nil && it.Cost.Text.Output.Price != nil {
+					v := *it.Cost.Text.Output.Price
+					mi.OutputPricePer1M = &v
+				}
+			}
+			if mi.InputPricePer1M != nil && mi.OutputPricePer1M != nil {
+				isFree := *mi.InputPricePer1M == 0 && *mi.OutputPricePer1M == 0
+				mi.IsFree = &isFree
+			}
+			var maxPeakMult float64
+			for _, m := range it.Cost.Multipliers {
+				// Only surface automatic peak-hour multipliers (utc_hours / utc_days) as Peak Nx;
+				// skip opt-in batch/flex/priority service_tier multipliers.
+				if !strings.Contains(string(m.When), "utc_") {
+					continue
+				}
+				var f float64
+				if json.Unmarshal(m.Factor, &f) == nil && f > maxPeakMult {
+					maxPeakMult = f
+				}
+			}
+			if maxPeakMult > 1 {
+				if maxPeakMult == float64(int(maxPeakMult)) {
+					mi.CostNote = fmt.Sprintf("Peak %dx", int(maxPeakMult))
+				} else {
+					mi.CostNote = fmt.Sprintf("Peak %.1fx", maxPeakMult)
+				}
+			}
+		}
+
+		if mi.IsFree != nil && *mi.IsFree {
+			if splitFreeGroup {
+				mi.Group = defaultGroup + " · Free"
+			}
+			freeList = append(freeList, mi)
+		} else {
+			paidList = append(paidList, mi)
+		}
+	}
+
+	sort.Slice(freeList, func(i, j int) bool { return strings.ToLower(freeList[i].Name) < strings.ToLower(freeList[j].Name) })
+	sort.Slice(paidList, func(i, j int) bool { return strings.ToLower(paidList[i].Name) < strings.ToLower(paidList[j].Name) })
+	return append(freeList, paidList...), nil
+}
+
+func (d *OpencodeDriver) fetchOpencodeModelEndpoint(ctx context.Context, endpoint, apiKey, group string, splitFree bool) ([]ModelInfo, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "opencode-cli/1.0")
+
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		d.transport.CloseIdleConnections()
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if rerr != nil {
+		d.transport.CloseIdleConnections()
+		return nil, rerr
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, endpoint)
+	}
+	return parseOpencodeModelsPayload(body, group, splitFree)
+}
+
+func (d *OpencodeDriver) FetchModels(parent context.Context) ([]ModelInfo, error) {
+	goKey, providers, hasAuth := extractOpencodeAuth(d.authFilePath())
+	if !hasAuth {
+		return nil, errors.New("not signed in")
+	}
+
+	hasGo := false
+	hasZen := false
+	for _, p := range providers {
+		switch strings.ToLower(p) {
+		case "opencode-go":
+			hasGo = true
+		case "opencode", "zen":
+			hasZen = true
+		}
+	}
+
+	var zenFree []ModelInfo
+	var zenPaid []ModelInfo
+	var goModels []ModelInfo
+	var lastErr error
+
+	if hasZen || goKey != "" {
+		models, err := d.fetchOpencodeModelEndpoint(parent, d.zenModelsURL, goKey, "OpenCode Zen", true)
+		if err != nil {
+			lastErr = err
+		} else {
+			for _, m := range models {
+				if m.IsFree != nil && *m.IsFree {
+					zenFree = append(zenFree, m)
+				} else {
+					zenPaid = append(zenPaid, m)
+				}
+			}
+		}
+	}
+
+	if hasGo && goKey != "" {
+		models, err := d.fetchOpencodeModelEndpoint(parent, d.goModelsURL, goKey, "OpenCode Go", false)
+		if err != nil {
+			lastErr = err
+		} else {
+			goModels = models
+		}
+	}
+
+	out := make([]ModelInfo, 0, len(zenFree)+len(goModels)+len(zenPaid))
+	out = append(out, zenFree...)
+	out = append(out, goModels...)
+	out = append(out, zenPaid...)
+
+	if len(out) == 0 {
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, errors.New("no models returned for OpenCode account")
+	}
+	return out, nil
+}

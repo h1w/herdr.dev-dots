@@ -24,6 +24,7 @@ import (
 
 const (
 	defaultCodexUsageURL  = "https://chatgpt.com/backend-api/wham/usage"
+	defaultCodexModelsURL = "https://chatgpt.com/backend-api/codex/models?client_version=0.174.0"
 	defaultCodexUserAgent = "codex_cli_rs/0.174.0"
 )
 
@@ -293,6 +294,7 @@ type CodexDriver struct {
 	slot        SlotConfig
 	binPath     string
 	usageURL    string
+	modelsURL   string
 	userAgent   string
 	execTimeout time.Duration
 
@@ -339,12 +341,13 @@ func NewCodexDriver(slot SlotConfig, execTimeout time.Duration) *CodexDriver {
 		slot:        slot,
 		binPath:     envOr("CODEX_PATH", "/usr/local/bin/codex"),
 		usageURL:    envOr("CODEX_USAGE_URL", defaultCodexUsageURL),
+		modelsURL:   envOr("CODEX_MODELS_URL", defaultCodexModelsURL),
 		userAgent:   envOr("CODEX_USER_AGENT", defaultCodexUserAgent),
 		execTimeout: execTimeout,
 		transport:   transport,
 		httpClient: &http.Client{
 			Transport: transport,
-			Timeout:   20 * time.Second,
+			Timeout:   25 * time.Second,
 		},
 	}
 }
@@ -1108,4 +1111,153 @@ func (d *CodexDriver) SubmitAuth(reqCtx context.Context, callbackRaw string) (Us
 		return snap, fmt.Errorf("sign-in did not persist auth: %s", snap.Error)
 	}
 	return snap, nil
+}
+
+func parseCodexHTTPModels(body []byte) ([]ModelInfo, error) {
+	var parsed struct {
+		Models []struct {
+			Slug                  string `json:"slug"`
+			ID                    string `json:"id"`
+			DisplayName           string `json:"display_name"`
+			Description           string `json:"description"`
+			Visibility            string `json:"visibility"`
+			ContextWindow         int64  `json:"context_window"`
+			DefaultReasoningLevel string `json:"default_reasoning_level"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	out := make([]ModelInfo, 0, len(parsed.Models))
+	for _, m := range parsed.Models {
+		if strings.EqualFold(strings.TrimSpace(m.Visibility), "hide") {
+			continue
+		}
+		id := strings.TrimSpace(m.Slug)
+		if id == "" {
+			id = strings.TrimSpace(m.ID)
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		name := strings.TrimSpace(m.DisplayName)
+		if name == "" {
+			name = id
+		}
+		out = append(out, ModelInfo{
+			ID:               id,
+			Name:             name,
+			Description:      strings.TrimSpace(m.Description),
+			ContextWindow:    m.ContextWindow,
+			ReasoningDefault: strings.TrimSpace(m.DefaultReasoningLevel),
+		})
+	}
+	return out, nil
+}
+
+func (d *CodexDriver) fetchModelsViaAppServer(parent context.Context) ([]ModelInfo, error) {
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	defer cancel()
+
+	client, err := startCodexAppServer(ctx, d.binPath, d.slot.Home, d.slot.ProxyURL)
+	if err != nil {
+		return nil, err
+	}
+	defer client.close()
+
+	msg, err := client.call(ctx, "model/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	if msg.Error != nil {
+		return nil, errors.New(msg.Error.Message)
+	}
+	var res struct {
+		Data []struct {
+			ID                     string `json:"id"`
+			Model                  string `json:"model"`
+			DisplayName            string `json:"displayName"`
+			Description            string `json:"description"`
+			Hidden                 bool   `json:"hidden"`
+			DefaultReasoningEffort string `json:"defaultReasoningEffort"`
+			IsDefault              bool   `json:"isDefault"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(msg.Result, &res); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	out := make([]ModelInfo, 0, len(res.Data))
+	for _, m := range res.Data {
+		if m.Hidden {
+			continue
+		}
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			id = strings.TrimSpace(m.Model)
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		name := strings.TrimSpace(m.DisplayName)
+		if name == "" {
+			name = id
+		}
+		out = append(out, ModelInfo{
+			ID:               id,
+			Name:             name,
+			Description:      strings.TrimSpace(m.Description),
+			ReasoningDefault: strings.TrimSpace(m.DefaultReasoningEffort),
+			IsDefault:        m.IsDefault,
+		})
+	}
+	return out, nil
+}
+
+func (d *CodexDriver) FetchModels(parent context.Context) ([]ModelInfo, error) {
+	if !d.authFileExists() {
+		return nil, errors.New("not signed in")
+	}
+	af, err := d.readAuthFile()
+	if err != nil || af == nil || af.Tokens == nil || strings.TrimSpace(af.Tokens.AccessToken) == "" {
+		return nil, errors.New("missing access token")
+	}
+	accessToken := strings.TrimSpace(af.Tokens.AccessToken)
+	accountID := strings.TrimSpace(af.Tokens.AccountID)
+
+	req, err := http.NewRequestWithContext(parent, http.MethodGet, d.modelsURL, nil)
+	if err == nil {
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		if accountID != "" {
+			req.Header.Set("ChatGPT-Account-Id", accountID)
+		}
+		req.Header.Set("User-Agent", d.userAgent)
+		req.Header.Set("Accept", "application/json")
+
+		resp, rerr := d.httpClient.Do(req)
+		if rerr == nil {
+			body, berr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			_ = resp.Body.Close()
+			if berr == nil && resp.StatusCode == http.StatusOK {
+				if models, perr := parseCodexHTTPModels(body); perr == nil && len(models) > 0 {
+					return models, nil
+				}
+			}
+		} else {
+			d.transport.CloseIdleConnections()
+		}
+	}
+
+	// Fallback to official codex app-server model/list RPC
+	models, ferr := d.fetchModelsViaAppServer(parent)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if len(models) == 0 {
+		return nil, errors.New("codex returned empty model list")
+	}
+	return models, nil
 }
