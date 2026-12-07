@@ -18,6 +18,8 @@ fi
 ln -sfn "$REPO_DIR/herdr/mods/usage-bar" "$HERDR_HOME/mods/usage-bar"
 ln -sfn "$REPO_DIR/herdr/mods/pool-side" "$HERDR_HOME/mods/pool-side"
 ln -sfn "$REPO_DIR/herdr/layouts/main-usage.json" "$HERDR_HOME/layouts/main-usage.json"
+chmod +x "$REPO_DIR/scripts/herdr-hindsight.sh"
+ln -sfn "$REPO_DIR/scripts/herdr-hindsight.sh" "$BIN_DIR/herdr-hindsight"
 
 SKILL_SRC_DIR="$REPO_DIR/skills/herdr-pool-orchestrator"
 SKILL_DST="${HOME}/.config/herdr-pool/SKILL.md"

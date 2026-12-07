@@ -30,6 +30,7 @@ type GlobalDefaults struct {
 	SandboxProxy    string   `json:"sandbox_proxy"`
 	MinQuotaPct     int      `json:"min_quota_pct"`
 	ExtraROPaths    []string `json:"extra_ro_paths,omitempty"`
+	ExtraRWPaths    []string `json:"extra_rw_paths,omitempty"`
 }
 
 type SpacePolicy struct {
@@ -43,6 +44,7 @@ type SpacePolicy struct {
 	UseDefaultAccounts bool              `json:"use_default_accounts"`          // true => all allow_herdr accounts
 	AllowedAccounts    []string          `json:"allowed_accounts,omitempty"`    // used when UseDefaultAccounts == false
 	ExtraROPaths       []string          `json:"extra_ro_paths,omitempty"`
+	ExtraRWPaths       []string          `json:"extra_rw_paths,omitempty"`
 }
 
 type WorkspaceResolution struct {
@@ -69,6 +71,7 @@ type ResolvedSpacePolicy struct {
 	UseDefaultAccounts      bool              `json:"use_default_accounts"`
 	AllowedAccounts         []string          `json:"allowed_accounts"`
 	ExtraROPaths            []string          `json:"extra_ro_paths"`
+	ExtraRWPaths            []string          `json:"extra_rw_paths"`
 	RawPolicy               SpacePolicy       `json:"raw_policy"`
 }
 
@@ -79,6 +82,7 @@ func defaultGlobalDefaults() GlobalDefaults {
 		SandboxProxy:    SandboxProxySameAsAccount,
 		MinQuotaPct:     2,
 		ExtraROPaths:    []string{},
+		ExtraRWPaths:    []string{},
 	}
 }
 
@@ -94,6 +98,7 @@ func defaultSpacePolicy(label string) SpacePolicy {
 		UseDefaultAccounts: true,
 		AllowedAccounts:    []string{},
 		ExtraROPaths:       []string{},
+		ExtraRWPaths:       []string{},
 	}
 }
 
@@ -181,6 +186,7 @@ func normalizeGlobalDefaults(d GlobalDefaults, proxies []ProxyEntry) GlobalDefau
 		out.MinQuotaPct = d.MinQuotaPct
 	}
 	out.ExtraROPaths = cleanPathList(d.ExtraROPaths)
+	out.ExtraRWPaths = cleanPathList(d.ExtraRWPaths)
 	return out
 }
 
@@ -200,7 +206,7 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 	if !sp.UseDefaultProfiles || !sp.UseDefaultAccounts {
 		return true
 	}
-	if len(sp.ExtraROPaths) > 0 {
+	if len(sp.ExtraROPaths) > 0 || len(sp.ExtraRWPaths) > 0 {
 		return true
 	}
 	return false
@@ -335,6 +341,7 @@ func resolveSpacePolicy(reg Registry, profiles []ProfileInfo, spaceKey string) R
 			sp.ProfileProxies = map[string]string{}
 		}
 		sp.ExtraROPaths = cleanPathList(sp.ExtraROPaths)
+		sp.ExtraRWPaths = cleanPathList(sp.ExtraRWPaths)
 	}
 
 	effStrategy := defs.AccountStrategy
@@ -425,6 +432,10 @@ func resolveSpacePolicy(reg Registry, profiles []ProfileInfo, spaceKey string) R
 	extraRO = append(extraRO, sp.ExtraROPaths...)
 	extraRO = cleanPathList(extraRO)
 
+	extraRW := append([]string(nil), defs.ExtraRWPaths...)
+	extraRW = append(extraRW, sp.ExtraRWPaths...)
+	extraRW = cleanPathList(extraRW)
+
 	return ResolvedSpacePolicy{
 		SpaceKey:                spaceKey,
 		Label:                   sp.Label,
@@ -439,6 +450,7 @@ func resolveSpacePolicy(reg Registry, profiles []ProfileInfo, spaceKey string) R
 		UseDefaultAccounts:      sp.UseDefaultAccounts,
 		AllowedAccounts:         allowedAccounts,
 		ExtraROPaths:            extraRO,
+		ExtraRWPaths:            extraRW,
 		RawPolicy:               sp,
 	}
 }
@@ -470,13 +482,18 @@ func cmdConfigSet(p Paths, args []string) {
 	proxyFlag := fs.String("sandbox-proxy", "", "same_as_account, direct, or <proxy-id>")
 	minQuotaFlag := fs.Int("min-quota-pct", -1, "minimum quota percent threshold (0..100)")
 	extraROFlag := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none' to clear)")
+	extraRWFlag := fs.String("extra-rw", "", "comma-separated extra read-write host paths (or 'none' to clear)")
 	_ = fs.Parse(args)
 
 	extraROSet := false
+	extraRWSet := false
 	minQuotaSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "extra-ro" {
 			extraROSet = true
+		}
+		if f.Name == "extra-rw" {
+			extraRWSet = true
 		}
 		if f.Name == "min-quota-pct" {
 			minQuotaSet = true
@@ -523,6 +540,14 @@ func cmdConfigSet(p Paths, args []string) {
 				defs.ExtraROPaths = []string{}
 			} else {
 				defs.ExtraROPaths = cleanPathList(splitCSV(raw))
+			}
+		}
+		if extraRWSet {
+			raw := strings.TrimSpace(*extraRWFlag)
+			if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
+				defs.ExtraRWPaths = []string{}
+			} else {
+				defs.ExtraRWPaths = cleanPathList(splitCSV(raw))
 			}
 		}
 		reg.Defaults = defs
@@ -627,11 +652,13 @@ func cmdSpaceSet(p Paths, args []string) {
 	useDefAccStr := fs.String("use-default-accounts", "", "true or false")
 	allowedAccStr := fs.String("allowed-accounts", "", "comma-separated account IDs (or 'none')")
 	extraROStr := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none')")
+	extraRWStr := fs.String("extra-rw", "", "comma-separated extra read-write host paths (or 'none')")
 	_ = fs.Parse(args[1:])
 
 	allowedProfSet := false
 	allowedAccSet := false
 	extraROSet := false
+	extraRWSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "allowed-profiles":
@@ -640,6 +667,8 @@ func cmdSpaceSet(p Paths, args []string) {
 			allowedAccSet = true
 		case "extra-ro":
 			extraROSet = true
+		case "extra-rw":
+			extraRWSet = true
 		}
 	})
 
@@ -750,6 +779,14 @@ func cmdSpaceSet(p Paths, args []string) {
 				sp.ExtraROPaths = []string{}
 			} else {
 				sp.ExtraROPaths = cleanPathList(splitCSV(raw))
+			}
+		}
+		if extraRWSet {
+			raw := strings.TrimSpace(*extraRWStr)
+			if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
+				sp.ExtraRWPaths = []string{}
+			} else {
+				sp.ExtraRWPaths = cleanPathList(splitCSV(raw))
 			}
 		}
 

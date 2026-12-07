@@ -196,12 +196,54 @@ func parseProxyURLForRewrite(rawURL string) (string, error) {
 	return parsed.URL, nil
 }
 
+func isSafeExtraRWPath(realHome, p string) bool {
+	p = filepath.Clean(strings.TrimSpace(p))
+	realHome = filepath.Clean(realHome)
+	if p == "" || p == "/" || p == realHome {
+		return false
+	}
+	forbidden := []string{
+		filepath.Join(realHome, ".ssh"),
+		filepath.Join(realHome, ".gnupg"),
+		filepath.Join(realHome, ".aws"),
+		filepath.Join(realHome, ".kube"),
+		filepath.Join(realHome, ".config", "herdr-pool"),
+		filepath.Join(realHome, ".config", "herdr-app"),
+		filepath.Join(realHome, ".config", "herdr-core"),
+		filepath.Join(realHome, ".local", "share", "herdr-pool"),
+	}
+	for _, f := range forbidden {
+		if p == f || strings.HasPrefix(p, f+string(os.PathSeparator)) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAutoCreatableCacheDir(realHome, p string) bool {
+	p = filepath.Clean(p)
+	realHome = filepath.Clean(realHome)
+	allowedPrefixes := []string{
+		filepath.Join(realHome, ".cache") + string(os.PathSeparator),
+		filepath.Join(realHome, ".cargo") + string(os.PathSeparator),
+		filepath.Join(realHome, "go") + string(os.PathSeparator),
+	}
+	for _, pref := range allowedPrefixes {
+		if strings.HasPrefix(p, pref) {
+			return true
+		}
+	}
+	return false
+}
+
 func buildBwrapArgs(
 	realHome string,
+	p Paths,
 	ws WorkspaceResolution,
 	netMode string,
 	layout *SandboxLayout,
 	extraRO []string,
+	extraRW []string,
 	envVars []string,
 	launchArgv []string,
 ) []string {
@@ -264,6 +306,7 @@ func buildBwrapArgs(
 	userToolDirs := []string{
 		filepath.Join(realHome, ".local", "bin"),
 		filepath.Join(realHome, ".cargo", "bin"),
+		filepath.Join(realHome, ".rustup"),
 		filepath.Join(realHome, "go", "bin"),
 		filepath.Join(realHome, ".nvm"),
 		filepath.Join(realHome, ".local", "share", "mise"),
@@ -276,6 +319,13 @@ func buildBwrapArgs(
 	for _, d := range userToolDirs {
 		args = append(args, "--ro-bind-try", d, d)
 	}
+	// Shared pool skills and local MCP servers (read-only; never exposes accounts.json or vaults)
+	if p.SharedSkillsDir != "" {
+		args = append(args, "--ro-bind-try", p.SharedSkillsDir, p.SharedSkillsDir)
+	}
+	if p.MCPDir != "" {
+		args = append(args, "--ro-bind-try", p.MCPDir, p.MCPDir)
+	}
 	// Mask herdr-pool binary inside sandbox so workers cannot invoke pool management
 	poolExe := filepath.Join(realHome, ".local", "bin", "herdr-pool")
 	if _, err := os.Stat(poolExe); err == nil {
@@ -285,6 +335,19 @@ func buildBwrapArgs(
 	// Extra read-only host paths (from global defaults, space policy, profile)
 	for _, ro := range cleanPathList(extraRO) {
 		args = append(args, "--ro-bind-try", ro, ro)
+	}
+
+	// Extra read-write host paths (from global defaults, space policy, profile — e.g. build/REA/Playwright caches)
+	for _, rw := range cleanPathList(extraRW) {
+		if !isSafeExtraRWPath(realHome, rw) {
+			continue
+		}
+		if _, err := os.Stat(rw); err != nil && isAutoCreatableCacheDir(realHome, rw) {
+			_ = os.MkdirAll(rw, 0o755)
+		}
+		if _, err := os.Stat(rw); err == nil {
+			args = append(args, "--bind", rw, rw)
+		}
 	}
 
 	// Workspace mounts (rw): entire Space dir + Herdr worktrees dir for this repo
@@ -723,6 +786,9 @@ func cmdRun(p Paths, args []string) {
 	extraRO := append([]string(nil), policy.ExtraROPaths...)
 	extraRO = append(extraRO, profInfo.ExtraROPaths...)
 
+	extraRW := append([]string(nil), policy.ExtraRWPaths...)
+	extraRW = append(extraRW, profInfo.ExtraRWPaths...)
+
 	launchArgv := spec.BuildLaunchArgs(LaunchOpts{
 		BinPath:      layout.LaunchBin,
 		Resume:       *resumeFlag,
@@ -734,7 +800,7 @@ func cmdRun(p Paths, args []string) {
 		ExtraArgs:    extraArgs,
 	})
 
-	bwrapArgs := buildBwrapArgs(realHome, ws, netMode, layout, extraRO, envVars, launchArgv)
+	bwrapArgs := buildBwrapArgs(realHome, p, ws, netMode, layout, extraRO, extraRW, envVars, launchArgv)
 
 	var cmd *exec.Cmd
 	if netMode == NetModeIsolated {

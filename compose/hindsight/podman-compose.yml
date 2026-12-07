@@ -1,0 +1,46 @@
+services:
+  opencode-router:
+    image: localhost/herdr-opencode-router:latest
+    build:
+      context: ../..
+      dockerfile: compose/hindsight/Containerfile.router
+    container_name: hindsight-opencode-router
+    restart: unless-stopped
+    read_only: true
+    network_mode: host
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      LISTEN_ADDR: "127.0.0.1:8787"
+      HERDR_POOL_CONFIG_DIR: /herdr-config
+      HERDR_POOL_DATA_DIR: /herdr-data
+      REWRITE_LOOPBACK_PROXY: "false"
+      OPENCODE_ROUTER_MODELS: ${OPENCODE_ROUTER_MODELS:-}
+    volumes:
+      - ${HOME}/.config/herdr-pool:/herdr-config:ro
+      - ${HOME}/.local/share/herdr-pool/vaults:/herdr-data/vaults:ro
+
+  hindsight:
+    image: ghcr.io/vectorize-io/hindsight:latest
+    container_name: hindsight-memory
+    restart: unless-stopped
+    stop_grace_period: 75s
+    network_mode: "pasta:--map-host-loopback,169.254.1.2"
+    depends_on:
+      - opencode-router
+    ports:
+      - "127.0.0.1:8888:8888" # API + Streamable HTTP MCP (/mcp/ and /mcp/<bank>/)
+      - "127.0.0.1:9999:9999" # Control Plane / Web UI
+    environment:
+      HINDSIGHT_API_LLM_PROVIDER: ${HINDSIGHT_API_LLM_PROVIDER:-openai}
+      HINDSIGHT_API_LLM_BASE_URL: ${HINDSIGHT_API_LLM_BASE_URL:-http://169.254.1.2:8787/v1}
+      HINDSIGHT_API_LLM_API_KEY: ${HINDSIGHT_API_LLM_API_KEY:-herdr-opencode-router}
+      HINDSIGHT_API_LLM_MODEL: ${HINDSIGHT_API_LLM_MODEL:-opencode-free-pool}
+      NO_PROXY: "127.0.0.1,localhost,169.254.1.2"
+    volumes:
+      - hindsight-data:/home/hindsight/.pg0
+
+volumes:
+  hindsight-data:

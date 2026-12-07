@@ -23,6 +23,7 @@ type ProfileMeta struct {
 	Enabled      bool     `json:"enabled"`
 	SandboxProxy string   `json:"sandbox_proxy,omitempty"` // "same_as_account" (default) | "direct" | "<proxy-id>"
 	ExtraROPaths []string `json:"extra_ro_paths,omitempty"`
+	ExtraRWPaths []string `json:"extra_rw_paths,omitempty"`
 	CreatedAt    string   `json:"created_at,omitempty"`
 }
 
@@ -36,6 +37,9 @@ type ProfileInfo struct {
 	Enabled         bool     `json:"enabled"`
 	SandboxProxy    string   `json:"sandbox_proxy"`
 	ExtraROPaths    []string `json:"extra_ro_paths,omitempty"`
+	ExtraRWPaths    []string `json:"extra_rw_paths,omitempty"`
+	MCPCount        int      `json:"mcp_count"`
+	SkillCount      int      `json:"skill_count"`
 	Path            string   `json:"path"`
 	CreatedAt       string   `json:"created_at,omitempty"`
 }
@@ -49,6 +53,8 @@ type ProfileUpdateOpts struct {
 	SandboxProxy    string
 	ExtraROSet      bool
 	ExtraROPaths    []string
+	ExtraRWSet      bool
+	ExtraRWPaths    []string
 }
 
 func validateProfileName(name string) (string, error) {
@@ -109,6 +115,9 @@ func loadProfileInfo(p Paths, harness, name string) (ProfileInfo, error) {
 	if meta.ExtraROPaths == nil {
 		meta.ExtraROPaths = []string{}
 	}
+	if meta.ExtraRWPaths == nil {
+		meta.ExtraRWPaths = []string{}
+	}
 	if strings.TrimSpace(meta.SandboxProxy) == "" {
 		meta.SandboxProxy = SandboxProxySameAsAccount
 	}
@@ -116,6 +125,7 @@ func loadProfileInfo(p Paths, harness, name string) (ProfileInfo, error) {
 	if spec, _, ok := findHarnessSpec(harness); ok && spec.ReadProfileModel != nil {
 		defModel, defEffort = spec.ReadProfileModel(dir)
 	}
+	mcpCount, skillCount := countProfileAssets(harness, dir)
 	return ProfileInfo{
 		ID:              harness + "/" + name,
 		Harness:         harness,
@@ -126,6 +136,9 @@ func loadProfileInfo(p Paths, harness, name string) (ProfileInfo, error) {
 		Enabled:         meta.Enabled,
 		SandboxProxy:    strings.TrimSpace(meta.SandboxProxy),
 		ExtraROPaths:    cleanPathList(meta.ExtraROPaths),
+		ExtraRWPaths:    cleanPathList(meta.ExtraRWPaths),
+		MCPCount:        mcpCount,
+		SkillCount:      skillCount,
 		Path:            dir,
 		CreatedAt:       meta.CreatedAt,
 	}, nil
@@ -136,6 +149,7 @@ func saveProfileMeta(dir string, meta ProfileMeta) error {
 		return err
 	}
 	meta.ExtraROPaths = cleanPathList(meta.ExtraROPaths)
+	meta.ExtraRWPaths = cleanPathList(meta.ExtraRWPaths)
 	b, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
 		return err
@@ -221,7 +235,7 @@ func splitCSV(raw string) []string {
 
 func cmdProfile(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool profile <list|add|set|remove|path> ...")
+		fatal("usage: herdr-pool profile <list|add|set|remove|path|inspect|mcp|skill> ...")
 	}
 	switch args[0] {
 	case "list", "ls":
@@ -234,8 +248,14 @@ func cmdProfile(p Paths, args []string) {
 		cmdProfileRemove(p, args[1:])
 	case "path":
 		cmdProfilePath(p, args[1:])
+	case "inspect", "show":
+		cmdProfileInspect(p, args[1:])
+	case "mcp":
+		cmdProfileMCP(p, args[1:])
+	case "skill", "skills":
+		cmdProfileSkill(p, args[1:])
 	default:
-		fatal("unknown profile subcommand %q (expected: list, add, set, remove, path)", args[0])
+		fatal("unknown profile subcommand %q (expected: list, add, set, remove, path, inspect, mcp, skill)", args[0])
 	}
 }
 
@@ -271,6 +291,7 @@ func cmdProfileAdd(p Paths, args []string) {
 	enabledFlag := fs.Bool("enabled", true, "globally enabled for orchestration")
 	proxyFlag := fs.String("sandbox-proxy", SandboxProxySameAsAccount, "sandbox internet proxy: same_as_account, direct, or <proxy-id>")
 	extraROFlag := fs.String("extra-ro", "", "comma-separated extra read-only host paths")
+	extraRWFlag := fs.String("extra-rw", "", "comma-separated extra read-write host paths")
 	_ = fs.Parse(flagArgs)
 	pos = append(pos, fs.Args()...)
 
@@ -312,6 +333,7 @@ func cmdProfileAdd(p Paths, args []string) {
 			Enabled:      *enabledFlag,
 			SandboxProxy: normProxy,
 			ExtraROPaths: cleanPathList(splitCSV(*extraROFlag)),
+			ExtraRWPaths: cleanPathList(splitCSV(*extraRWFlag)),
 			CreatedAt:    time.Now().UTC().Format(time.RFC3339),
 		}
 		if err := saveProfileMeta(dir, meta); err != nil {
@@ -380,6 +402,7 @@ func updateProfile(p Paths, reg *Registry, harness, name string, opts ProfileUpd
 		Enabled:      cur.Enabled,
 		SandboxProxy: cur.SandboxProxy,
 		ExtraROPaths: cur.ExtraROPaths,
+		ExtraRWPaths: cur.ExtraRWPaths,
 		CreatedAt:    cur.CreatedAt,
 	}
 	if opts.SystemPromptSet {
@@ -400,6 +423,9 @@ func updateProfile(p Paths, reg *Registry, harness, name string, opts ProfileUpd
 	}
 	if opts.ExtraROSet {
 		meta.ExtraROPaths = cleanPathList(opts.ExtraROPaths)
+	}
+	if opts.ExtraRWSet {
+		meta.ExtraRWPaths = cleanPathList(opts.ExtraRWPaths)
 	}
 	if err := saveProfileMeta(targetDir, meta); err != nil {
 		if renamed {
@@ -469,17 +495,22 @@ func cmdProfileSet(p Paths, args []string) {
 	enabledStr := fs.String("enabled", "", "true or false")
 	proxyStr := fs.String("sandbox-proxy", "", "same_as_account, direct, or <proxy-id>")
 	extraROStr := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none' to clear)")
+	extraRWStr := fs.String("extra-rw", "", "comma-separated extra read-write host paths (or 'none' to clear)")
 	_ = fs.Parse(args[1:])
 
-	// Detect whether --system-prompt or --extra-ro was explicitly passed
+	// Detect whether --system-prompt, --extra-ro, or --extra-rw was explicitly passed
 	promptSet := false
 	extraROSet := false
+	extraRWSet := false
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "system-prompt" {
 			promptSet = true
 		}
 		if f.Name == "extra-ro" {
 			extraROSet = true
+		}
+		if f.Name == "extra-rw" {
+			extraRWSet = true
 		}
 	})
 
@@ -489,6 +520,7 @@ func cmdProfileSet(p Paths, args []string) {
 		SystemPrompt:    *promptFlag,
 		SandboxProxy:    strings.TrimSpace(*proxyStr),
 		ExtraROSet:      extraROSet,
+		ExtraRWSet:      extraRWSet,
 	}
 	if *enabledStr != "" {
 		v, err := strconv.ParseBool(*enabledStr)
@@ -504,6 +536,14 @@ func cmdProfileSet(p Paths, args []string) {
 			opts.ExtraROPaths = []string{}
 		} else {
 			opts.ExtraROPaths = cleanPathList(splitCSV(raw))
+		}
+	}
+	if extraRWSet {
+		raw := strings.TrimSpace(*extraRWStr)
+		if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
+			opts.ExtraRWPaths = []string{}
+		} else {
+			opts.ExtraRWPaths = cleanPathList(splitCSV(raw))
 		}
 	}
 

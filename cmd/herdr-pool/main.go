@@ -137,14 +137,16 @@ type PoolStatus struct {
 }
 
 type Paths struct {
-	ConfigDir    string
-	RegistryFile string
-	LockFile     string
-	HarnessesDir string
-	DataDir      string
-	VaultsDir    string
-	LeasesDir    string
-	SessionsDir  string
+	ConfigDir       string
+	RegistryFile    string
+	LockFile        string
+	HarnessesDir    string
+	SharedSkillsDir string
+	DataDir         string
+	VaultsDir       string
+	MCPDir          string
+	LeasesDir       string
+	SessionsDir     string
 }
 
 func resolvePaths() (Paths, error) {
@@ -161,16 +163,18 @@ func resolvePaths() (Paths, error) {
 		dataDir = filepath.Join(home, ".local", "share", "herdr-pool")
 	}
 	p := Paths{
-		ConfigDir:    cfgDir,
-		RegistryFile: filepath.Join(cfgDir, "accounts.json"),
-		LockFile:     filepath.Join(cfgDir, ".lock"),
-		HarnessesDir: filepath.Join(cfgDir, "harnesses"),
-		DataDir:      dataDir,
-		VaultsDir:    filepath.Join(dataDir, "vaults"),
-		LeasesDir:    filepath.Join(dataDir, "leases"),
-		SessionsDir:  filepath.Join(dataDir, "sessions"),
+		ConfigDir:       cfgDir,
+		RegistryFile:    filepath.Join(cfgDir, "accounts.json"),
+		LockFile:        filepath.Join(cfgDir, ".lock"),
+		HarnessesDir:    filepath.Join(cfgDir, "harnesses"),
+		SharedSkillsDir: filepath.Join(cfgDir, "shared-skills"),
+		DataDir:         dataDir,
+		VaultsDir:       filepath.Join(dataDir, "vaults"),
+		MCPDir:          filepath.Join(dataDir, "mcp"),
+		LeasesDir:       filepath.Join(dataDir, "leases"),
+		SessionsDir:     filepath.Join(dataDir, "sessions"),
 	}
-	for _, d := range []string{p.ConfigDir, p.HarnessesDir, p.VaultsDir, p.LeasesDir, p.SessionsDir} {
+	for _, d := range []string{p.ConfigDir, p.HarnessesDir, p.SharedSkillsDir, p.VaultsDir, p.MCPDir, p.LeasesDir, p.SessionsDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return Paths{}, err
 		}
@@ -1394,6 +1398,8 @@ func main() {
 		cmdSet(p, os.Args[2:])
 	case "proxy":
 		cmdProxy(p, os.Args[2:])
+	case "router":
+		cmdRouter(p, os.Args[2:])
 	case "profile", "profiles":
 		cmdProfile(p, os.Args[2:])
 	case "config":

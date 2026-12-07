@@ -1,0 +1,15 @@
+FROM docker.io/library/golang:1.23-alpine AS builder
+WORKDIR /src
+COPY cmd/opencode-router/go.mod cmd/opencode-router/*.go ./
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+    go build -trimpath -ldflags="-s -w" -o /opencode-router .
+
+FROM scratch
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=builder /opencode-router /opencode-router
+ENV LISTEN_ADDR=:8787 \
+    HERDR_POOL_CONFIG_DIR=/herdr-config \
+    HERDR_POOL_DATA_DIR=/herdr-data \
+    REWRITE_LOOPBACK_PROXY=true
+EXPOSE 8787
+ENTRYPOINT ["/opencode-router"]

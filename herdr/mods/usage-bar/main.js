@@ -74,6 +74,14 @@ function poolBin() {
   return `${home()}/.local/bin/herdr-pool`;
 }
 
+function hindsightBin() {
+  return `${home()}/.local/bin/herdr-hindsight`;
+}
+
+const HINDSIGHT_URL = "http://127.0.0.1:8888";
+const HINDSIGHT_UI_URL = "http://127.0.0.1:9999";
+const OPENCODE_ROUTER_URL = "http://127.0.0.1:8787";
+
 async function runPool(args) {
   const res = await exec(poolBin(), args, { timeout: 60000 });
   if (res.code !== 0) {
@@ -465,6 +473,93 @@ export default class UsageBar extends View {
       return;
     }
 
+    if (this.view === "profile-edit") {
+      this.handle = cx.focus_handle();
+      this.peProfile = p.profile ?? null;
+      this.peTab = p.subTab || "general"; // "general" | "mcp" | "skills"
+      this.peLoading = true;
+      this.peBusy = false;
+      this.peBusyLabel = "";
+      this.peError = "";
+      this.peNotice = "";
+      this.peInspection = null;
+
+      this.peNameValue = this.peProfile?.name || "";
+      this.pePromptValue = this.peProfile?.system_prompt || "";
+      this.peExtraROValue = Array.isArray(this.peProfile?.extra_ro_paths) ? this.peProfile.extra_ro_paths.join(", ") : "";
+      this.peExtraRWValue = Array.isArray(this.peProfile?.extra_rw_paths) ? this.peProfile.extra_rw_paths.join(", ") : "";
+      this.peNameFocused = false;
+      this.pePromptFocused = false;
+      this.peExtraROFocused = false;
+      this.peExtraRWFocused = false;
+
+      this.peNameInput = InputState.new({ placeholder: "Profile name (lowercase letters, digits, - or _)" });
+      this.peNameInput.set_value(this.peNameValue);
+      this.peNameInput.on("change", (_e, cx) => {
+        this.peNameValue = this.peNameInput.value();
+        cx.notify();
+      });
+      this.peNameInput.on("focus", (_e, cx) => { this.peNameFocused = true; cx.notify(); });
+      this.peNameInput.on("blur", (_e, cx) => { this.peNameFocused = false; cx.notify(); });
+
+      this.pePromptInput = TextareaState.new({ placeholder: "System prompt applied inside the harness…", rows: 8 });
+      this.pePromptInput.set_value(this.pePromptValue);
+      this.pePromptInput.on("change", (_e, cx) => {
+        this.pePromptValue = this.pePromptInput.value();
+        cx.notify();
+      });
+      this.pePromptInput.on("focus", (_e, cx) => { this.pePromptFocused = true; cx.notify(); });
+      this.pePromptInput.on("blur", (_e, cx) => { this.pePromptFocused = false; cx.notify(); });
+
+      this.peExtraROInput = InputState.new({ placeholder: "Optional extra read-only host paths (comma-separated)" });
+      this.peExtraROInput.set_value(this.peExtraROValue);
+      this.peExtraROInput.on("change", (_e, cx) => {
+        this.peExtraROValue = this.peExtraROInput.value();
+        cx.notify();
+      });
+      this.peExtraROInput.on("focus", (_e, cx) => { this.peExtraROFocused = true; cx.notify(); });
+      this.peExtraROInput.on("blur", (_e, cx) => { this.peExtraROFocused = false; cx.notify(); });
+
+      this.peExtraRWInput = InputState.new({ placeholder: "Optional extra read-write cache paths (comma-separated, e.g. ~/.cache/rea)" });
+      this.peExtraRWInput.set_value(this.peExtraRWValue);
+      this.peExtraRWInput.on("change", (_e, cx) => {
+        this.peExtraRWValue = this.peExtraRWInput.value();
+        cx.notify();
+      });
+      this.peExtraRWInput.on("focus", (_e, cx) => { this.peExtraRWFocused = true; cx.notify(); });
+      this.peExtraRWInput.on("blur", (_e, cx) => { this.peExtraRWFocused = false; cx.notify(); });
+
+      // MCP editor state
+      this.peEditingMcpName = null; // string | "__new__" | null
+      this.peMcpNameValue = "";
+      this.peMcpJsonValue = "";
+      this.peMcpNameFocused = false;
+      this.peMcpJsonFocused = false;
+      this.peConfirmDeleteMcp = null;
+      this.peConfirmDeleteSkill = null;
+
+      this.peMcpNameInput = InputState.new({ placeholder: "MCP server name (e.g. context7, hindsight, rea)" });
+      this.peMcpNameInput.on("change", (_e, cx) => {
+        this.peMcpNameValue = this.peMcpNameInput.value();
+        cx.notify();
+      });
+      this.peMcpNameInput.on("focus", (_e, cx) => { this.peMcpNameFocused = true; cx.notify(); });
+      this.peMcpNameInput.on("blur", (_e, cx) => { this.peMcpNameFocused = false; cx.notify(); });
+
+      this.peMcpJsonInput = TextareaState.new({ placeholder: "{\n  \"command\": \"/usr/bin/node\",\n  \"args\": [\"...\"]\n}", rows: 10 });
+      this.peMcpJsonInput.on("change", (_e, cx) => {
+        this.peMcpJsonValue = this.peMcpJsonInput.value();
+        cx.notify();
+      });
+      this.peMcpJsonInput.on("focus", (_e, cx) => { this.peMcpJsonFocused = true; cx.notify(); });
+      this.peMcpJsonInput.on("blur", (_e, cx) => { this.peMcpJsonFocused = false; cx.notify(); });
+
+      if (!checking()) {
+        this.loadProfileInspection(cx);
+      }
+      return;
+    }
+
     if (this.view === "space-policy") {
       this.handle = cx.focus_handle();
       this.spaceInfo = p.space ?? { id: "", name: "Space", folder: activeSpaceFolder() };
@@ -536,7 +631,40 @@ export default class UsageBar extends View {
 
       this.addingProfileHarness = null;
       this.editingProfile = null;
+      this.profileHarnessFilter = "all";
       this.profileNameValue = "";
+
+      // Hindsight & opencode-router tab state
+      this.hsBusy = false;
+      this.hsBusyLabel = "";
+      this.hsError = "";
+      this.hsNotice = "";
+      this.hsContainerStatus = null; // { compose_file, router_container, hindsight_container }
+      this.hsHealthOk = false;
+      this.hsRouterStatus = null;
+      this.hsReadiness = null;
+      this.hsTestResult = null;
+      this.hsOpenRouterKeys = [];
+      this.orKeyValue = "";
+      this.orKeyFocused = false;
+      this.orProxyPickerId = null;
+      this.orConfirmDeleteId = null;
+      this.orKeyInput = InputState.new({
+        placeholder: "Paste OpenRouter API key (sk-or-v1-…) for Tier 2 & 3 free fallbacks",
+      });
+      this.orKeyInput.on("change", (_e, cx) => {
+        this.orKeyValue = this.orKeyInput.value();
+        cx.notify();
+      });
+      this.orKeyInput.on("submit", (_e, cx) => this.addOpenRouterKey(cx));
+      this.orKeyInput.on("focus", (_e, cx) => {
+        this.orKeyFocused = true;
+        cx.notify();
+      });
+      this.orKeyInput.on("blur", (_e, cx) => {
+        this.orKeyFocused = false;
+        cx.notify();
+      });
       this.profilePromptValue = "";
       this.profileNameFocused = false;
       this.profilePromptFocused = false;
@@ -579,19 +707,26 @@ export default class UsageBar extends View {
 
       if (!checking()) {
         this.reloadSettings(cx, false);
+        this.refreshHindsightStatus(cx);
         cx.timer.every(5000, (cx) => {
           if (
             window()?.visible === false ||
             this.busy ||
+            this.hsBusy ||
             this.proxyPickerAccountId ||
             this.profileAccPickerId ||
             this.profileProxyPickerId ||
+            this.orProxyPickerId ||
             this.addingProfileHarness ||
             this.editingProfile
           ) {
             return;
           }
-          this.reloadSettings(cx, false);
+          if (this.settingsTab === "hindsight") {
+            this.refreshHindsightStatus(cx);
+          } else {
+            this.reloadSettings(cx, false);
+          }
         });
       }
       return;
@@ -722,6 +857,25 @@ export default class UsageBar extends View {
         this.profilePromptInput.release();
       } catch (_e) {}
     }
+    if (this.orKeyInput) {
+      try {
+        this.orKeyInput.release();
+      } catch (_e) {}
+    }
+    for (const st of [
+      this.peNameInput,
+      this.pePromptInput,
+      this.peExtraROInput,
+      this.peExtraRWInput,
+      this.peMcpNameInput,
+      this.peMcpJsonInput,
+    ]) {
+      if (st) {
+        try {
+          st.release();
+        } catch (_e) {}
+      }
+    }
     if (
       this.view === "auth" &&
       (this.authPhase === "starting" || this.authPhase === "awaiting_input") &&
@@ -792,8 +946,8 @@ export default class UsageBar extends View {
       mod: "usage-bar",
       kind: "dialog",
       modal: true,
-      width: 720,
-      height: 600,
+      width: 780,
+      height: 660,
       props: {
         view: "settings",
         tab,
@@ -804,6 +958,22 @@ export default class UsageBar extends View {
         profiles: this.profiles,
         defaults: this.defaults,
         snapshots: this.snapshots,
+      },
+    });
+  }
+
+  openProfileEditDialog(profile, subTab = "general") {
+    if (!profile) return;
+    openOverlay({
+      mod: "usage-bar",
+      kind: "dialog",
+      modal: true,
+      width: 780,
+      height: 660,
+      props: {
+        view: "profile-edit",
+        profile,
+        subTab,
       },
     });
   }
@@ -1262,6 +1432,615 @@ export default class UsageBar extends View {
         this.busyLabel = "";
         cx.notify();
       }
+    });
+  }
+
+  // --- Profile Edit modal actions (General + MCP + Skills) ---
+
+  loadProfileInspection(cx) {
+    if (!this.peProfile?.id) {
+      this.peLoading = false;
+      this.peError = "No profile selected.";
+      cx.notify();
+      return;
+    }
+    this.peLoading = true;
+    this.peError = "";
+    cx.notify();
+
+    const targetId = this.peProfile.id;
+    cx.spawn(async (cx) => {
+      try {
+        const insp = await runPool(["profile", "inspect", targetId]);
+        this.peInspection = insp;
+        if (insp?.profile) {
+          this.peProfile = insp.profile;
+          this.peNameValue = insp.profile.name || "";
+          this.pePromptValue = insp.profile.system_prompt || "";
+          this.peExtraROValue = Array.isArray(insp.profile.extra_ro_paths) ? insp.profile.extra_ro_paths.join(", ") : "";
+          this.peExtraRWValue = Array.isArray(insp.profile.extra_rw_paths) ? insp.profile.extra_rw_paths.join(", ") : "";
+          this.peNameInput?.set_value(this.peNameValue);
+          this.pePromptInput?.set_value(this.pePromptValue);
+          this.peExtraROInput?.set_value(this.peExtraROValue);
+          this.peExtraRWInput?.set_value(this.peExtraRWValue);
+        }
+        this.peError = "";
+      } catch (err) {
+        this.peError = String(err?.message || err);
+      } finally {
+        this.peLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  saveProfileEditGeneral(cx) {
+    if (this.peBusy || !this.peProfile?.id) return;
+    const name = (this.peNameInput?.value() ?? this.peNameValue ?? "").trim();
+    const systemPrompt = (this.pePromptInput?.value() ?? this.pePromptValue ?? "").trim();
+    const extraRO = (this.peExtraROInput?.value() ?? this.peExtraROValue ?? "").trim();
+    const extraRW = (this.peExtraRWInput?.value() ?? this.peExtraRWValue ?? "").trim();
+    if (!name) {
+      this.peError = "Enter a profile name (lowercase letters, digits, - or _).";
+      this.peNameInput?.focus();
+      cx.notify();
+      return;
+    }
+
+    const oldId = this.peProfile.id;
+    this.peBusy = true;
+    this.peBusyLabel = "Saving profile…";
+    this.peError = "";
+    this.peNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const args = [
+          "profile",
+          "set",
+          oldId,
+          `--name=${name}`,
+          `--system-prompt=${systemPrompt}`,
+          `--extra-ro=${extraRO || "none"}`,
+          `--extra-rw=${extraRW || "none"}`,
+        ];
+        const res = await runPool(args);
+        if (res?.profile) {
+          this.peProfile = res.profile;
+        }
+        const insp = await runPool(["profile", "inspect", this.peProfile.id]);
+        this.peInspection = insp;
+        if (insp?.profile) this.peProfile = insp.profile;
+        this.peNotice = `Saved ${this.peProfile.id}`;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.peError = String(err?.message || err);
+      } finally {
+        this.peBusy = false;
+        this.peBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  defaultMcpTemplateForHarness(harness) {
+    if (harness === "opencode") {
+      return JSON.stringify(
+        {
+          type: "local",
+          command: ["/usr/bin/node", "/path/to/server.js"],
+          environment: {},
+        },
+        null,
+        2
+      );
+    }
+    return JSON.stringify(
+      {
+        command: "/usr/bin/node",
+        args: ["/path/to/server.js"],
+        env: {},
+      },
+      null,
+      2
+    );
+  }
+
+  startAddMcpServer(cx) {
+    this.peEditingMcpName = "__new__";
+    this.peMcpNameValue = "";
+    this.peMcpJsonValue = this.defaultMcpTemplateForHarness(this.peProfile?.harness);
+    this.peConfirmDeleteMcp = null;
+    this.peError = "";
+    this.peNotice = "";
+    this.peMcpNameInput?.set_value("");
+    this.peMcpJsonInput?.set_value(this.peMcpJsonValue);
+    cx.notify();
+    cx.timer.after(30, () => this.peMcpNameInput?.focus());
+  }
+
+  startEditMcpServer(cx, srv) {
+    if (!srv) return;
+    this.peEditingMcpName = srv.name;
+    this.peMcpNameValue = srv.name;
+    this.peMcpJsonValue = srv.raw_json || JSON.stringify(srv.config || {}, null, 2);
+    this.peConfirmDeleteMcp = null;
+    this.peError = "";
+    this.peNotice = "";
+    this.peMcpNameInput?.set_value(this.peMcpNameValue);
+    this.peMcpJsonInput?.set_value(this.peMcpJsonValue);
+    cx.notify();
+    cx.timer.after(30, () => this.peMcpJsonInput?.focus());
+  }
+
+  cancelMcpEdit(cx) {
+    this.peEditingMcpName = null;
+    this.peMcpNameValue = "";
+    this.peMcpJsonValue = "";
+    this.peError = "";
+    cx.notify();
+  }
+
+  formatMcpJson(cx) {
+    const raw = (this.peMcpJsonInput?.value() ?? this.peMcpJsonValue ?? "").trim();
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        this.peError = "MCP server config must be a JSON object ({ ... }).";
+        cx.notify();
+        return;
+      }
+      const pretty = JSON.stringify(parsed, null, 2);
+      this.peMcpJsonValue = pretty;
+      this.peMcpJsonInput?.set_value(pretty);
+      this.peError = "";
+      cx.notify();
+    } catch (err) {
+      this.peError = `Invalid JSON: ${err?.message || err}`;
+      cx.notify();
+    }
+  }
+
+  saveMcpServer(cx) {
+    if (this.peBusy || !this.peProfile?.id || !this.peEditingMcpName) return;
+    const isNew = this.peEditingMcpName === "__new__";
+    const srvName = isNew
+      ? (this.peMcpNameInput?.value() ?? this.peMcpNameValue ?? "").trim()
+      : this.peEditingMcpName;
+    const rawJson = (this.peMcpJsonInput?.value() ?? this.peMcpJsonValue ?? "").trim();
+
+    if (!srvName) {
+      this.peError = "Enter an MCP server name (letters, digits, ., -, _).";
+      this.peMcpNameInput?.focus();
+      cx.notify();
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(rawJson);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Root value must be a JSON object");
+      }
+    } catch (err) {
+      this.peError = `Invalid JSON: ${err?.message || err}`;
+      this.peMcpJsonInput?.focus();
+      cx.notify();
+      return;
+    }
+
+    const normalizedJson = JSON.stringify(parsed);
+    const profId = this.peProfile.id;
+    this.peBusy = true;
+    this.peBusyLabel = `Saving MCP "${srvName}"…`;
+    this.peError = "";
+    this.peNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["profile", "mcp", "set", profId, srvName, "--json", normalizedJson]);
+        if (res?.inspection) {
+          this.peInspection = res.inspection;
+          if (res.inspection.profile) this.peProfile = res.inspection.profile;
+        }
+        this.peEditingMcpName = null;
+        this.peMcpNameValue = "";
+        this.peMcpJsonValue = "";
+        this.peNotice = `Saved MCP server "${srvName}"`;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.peError = String(err?.message || err);
+      } finally {
+        this.peBusy = false;
+        this.peBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  deleteMcpServer(cx, srvName) {
+    if (this.peBusy || !this.peProfile?.id || !srvName) return;
+    if (this.peConfirmDeleteMcp !== srvName) {
+      this.peConfirmDeleteMcp = srvName;
+      this.peConfirmDeleteSkill = null;
+      cx.notify();
+      return;
+    }
+    this.peConfirmDeleteMcp = null;
+    const profId = this.peProfile.id;
+    this.peBusy = true;
+    this.peBusyLabel = `Deleting MCP "${srvName}"…`;
+    this.peError = "";
+    this.peNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["profile", "mcp", "remove", profId, srvName]);
+        if (res?.inspection) {
+          this.peInspection = res.inspection;
+          if (res.inspection.profile) this.peProfile = res.inspection.profile;
+        }
+        if (this.peEditingMcpName === srvName) {
+          this.peEditingMcpName = null;
+        }
+        this.peNotice = `Removed MCP server "${srvName}"`;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.peError = String(err?.message || err);
+      } finally {
+        this.peBusy = false;
+        this.peBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  deleteProfileSkill(cx, skillName) {
+    if (this.peBusy || !this.peProfile?.id || !skillName) return;
+    if (this.peConfirmDeleteSkill !== skillName) {
+      this.peConfirmDeleteSkill = skillName;
+      this.peConfirmDeleteMcp = null;
+      cx.notify();
+      return;
+    }
+    this.peConfirmDeleteSkill = null;
+    const profId = this.peProfile.id;
+    this.peBusy = true;
+    this.peBusyLabel = `Removing skill "${skillName}"…`;
+    this.peError = "";
+    this.peNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["profile", "skill", "remove", profId, skillName]);
+        if (res?.inspection) {
+          this.peInspection = res.inspection;
+          if (res.inspection.profile) this.peProfile = res.inspection.profile;
+        }
+        this.peNotice = `Removed skill "${skillName}"`;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.peError = String(err?.message || err);
+      } finally {
+        this.peBusy = false;
+        this.peBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  // --- Hindsight & opencode-router actions ---
+
+  refreshHindsightStatus(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(hindsightBin(), ["status"], { timeout: 10000 });
+        if (res.code === 0 && (res.stdout || "").trim()) {
+          try {
+            this.hsContainerStatus = JSON.parse(res.stdout.trim());
+          } catch (_e) {}
+        }
+      } catch (_e) {}
+
+      try {
+        const rd = await runPool(["router", "status"]);
+        if (rd && typeof rd === "object") {
+          this.hsReadiness = rd;
+          if (Array.isArray(rd.openrouter_keys)) {
+            this.hsOpenRouterKeys = rd.openrouter_keys;
+          }
+        }
+      } catch (_e) {}
+
+      try {
+        const r = await fetch(`${HINDSIGHT_URL}/health`);
+        this.hsHealthOk = r.ok;
+      } catch (_e) {
+        this.hsHealthOk = false;
+      }
+
+      try {
+        const r = await fetch(`${OPENCODE_ROUTER_URL}/status`);
+        if (r.ok) {
+          this.hsRouterStatus = await r.json();
+        } else {
+          this.hsRouterStatus = null;
+        }
+      } catch (_e) {
+        this.hsRouterStatus = null;
+      }
+      cx.notify();
+    });
+  }
+
+  async reloadOpencodeRouterLive() {
+    try {
+      const r = await fetch(`${OPENCODE_ROUTER_URL}/admin/reload`, { method: "POST" });
+      if (r.ok) {
+        this.hsRouterStatus = await r.json();
+      }
+    } catch (_e) {}
+  }
+
+  async enforceHindsightGateAfterChange(cx) {
+    try {
+      const rd = await runPool(["router", "status"]);
+      if (rd && typeof rd === "object") {
+        this.hsReadiness = rd;
+        if (Array.isArray(rd.openrouter_keys)) this.hsOpenRouterKeys = rd.openrouter_keys;
+      }
+      await this.reloadOpencodeRouterLive();
+      // If all 3 LLM sources are now inactive while Hindsight is running, stop Hindsight automatically
+      if (rd && !rd.can_start && (this.hsHealthOk || this.hsContainerStatus?.hindsight_container === "running")) {
+        await exec(hindsightBin(), ["stop"], { timeout: 60000 });
+        this.hsHealthOk = false;
+        this.hsNotice = "All 3 LLM sources disabled — Hindsight stopped automatically.";
+      }
+    } catch (_e) {}
+    this.refreshHindsightStatus(cx);
+  }
+
+  toggleRouterSource(cx, sourceFlag, nextVal) {
+    if (this.hsBusy) return;
+    this.hsBusy = true;
+    this.hsBusyLabel = "Updating LLM sources…";
+    this.hsError = "";
+    this.hsNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const rd = await runPool(["router", "set", `--${sourceFlag}=${nextVal ? "true" : "false"}`]);
+        if (rd && typeof rd === "object") {
+          this.hsReadiness = rd;
+          if (Array.isArray(rd.openrouter_keys)) this.hsOpenRouterKeys = rd.openrouter_keys;
+        }
+        await this.enforceHindsightGateAfterChange(cx);
+      } catch (err) {
+        this.hsError = String(err?.message || err);
+      } finally {
+        this.hsBusy = false;
+        this.hsBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  addOpenRouterKey(cx) {
+    if (this.hsBusy) return;
+    const rawKey = (this.orKeyInput?.value() ?? this.orKeyValue ?? "").trim();
+    if (!rawKey) {
+      this.hsError = "Paste an OpenRouter API key (sk-or-v1-…).";
+      this.orKeyInput?.focus();
+      cx.notify();
+      return;
+    }
+    this.hsBusy = true;
+    this.hsBusyLabel = "Adding OpenRouter key…";
+    this.hsError = "";
+    this.hsNotice = "";
+    this.orConfirmDeleteId = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const args = ["router", "openrouter", "add", rawKey];
+        // Default to first healthy proxy if user has proxies configured
+        const defProxy = (this.proxies ?? []).find((x) => x.status === "ok")?.id || this.proxies?.[0]?.id;
+        if (defProxy) args.push(`--proxy=${defProxy}`);
+        const res = await runPool(args);
+        if (Array.isArray(res?.keys)) this.hsOpenRouterKeys = res.keys;
+        this.orKeyValue = "";
+        this.orKeyInput?.set_value("");
+        await this.enforceHindsightGateAfterChange(cx);
+        this.hsNotice = `Added ${res?.added?.label || "OpenRouter key"} · Tier 2 & 3 free fallbacks active`;
+      } catch (err) {
+        this.hsError = String(err?.message || err);
+      } finally {
+        this.hsBusy = false;
+        this.hsBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  toggleOpenRouterKey(cx, keyEntry) {
+    if (this.hsBusy || !keyEntry) return;
+    this.hsBusy = true;
+    this.hsBusyLabel = `Updating ${keyEntry.label}…`;
+    this.hsError = "";
+    this.hsNotice = "";
+    this.orConfirmDeleteId = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["router", "openrouter", "set", keyEntry.id, `--enabled=${!keyEntry.enabled}`]);
+        if (Array.isArray(res?.keys)) this.hsOpenRouterKeys = res.keys;
+        await this.enforceHindsightGateAfterChange(cx);
+      } catch (err) {
+        this.hsError = String(err?.message || err);
+      } finally {
+        this.hsBusy = false;
+        this.hsBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  assignOpenRouterKeyProxy(cx, keyEntry, proxyId) {
+    this.orProxyPickerId = null;
+    if (this.hsBusy || !keyEntry) {
+      cx.notify();
+      return;
+    }
+    this.hsBusy = true;
+    this.hsBusyLabel = `Updating proxy for ${keyEntry.label}…`;
+    this.hsError = "";
+    this.hsNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["router", "openrouter", "set", keyEntry.id, `--proxy=${proxyId || "none"}`]);
+        if (Array.isArray(res?.keys)) this.hsOpenRouterKeys = res.keys;
+        await this.reloadOpencodeRouterLive();
+      } catch (err) {
+        this.hsError = String(err?.message || err);
+      } finally {
+        this.hsBusy = false;
+        this.hsBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  deleteOpenRouterKey(cx, keyEntry) {
+    if (this.hsBusy || !keyEntry) return;
+    if (this.orConfirmDeleteId !== keyEntry.id) {
+      this.orConfirmDeleteId = keyEntry.id;
+      cx.notify();
+      return;
+    }
+    this.orConfirmDeleteId = null;
+    this.hsBusy = true;
+    this.hsBusyLabel = `Removing ${keyEntry.label}…`;
+    this.hsError = "";
+    this.hsNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["router", "openrouter", "remove", keyEntry.id]);
+        if (Array.isArray(res?.keys)) this.hsOpenRouterKeys = res.keys;
+        await this.enforceHindsightGateAfterChange(cx);
+        if (!this.hsNotice) this.hsNotice = `Removed ${keyEntry.label}`;
+      } catch (err) {
+        this.hsError = String(err?.message || err);
+      } finally {
+        this.hsBusy = false;
+        this.hsBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  runHindsightAction(cx, action, label) {
+    if (this.hsBusy) return;
+    this.hsBusy = true;
+    this.hsBusyLabel = label;
+    this.hsError = "";
+    this.hsNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await exec(hindsightBin(), [action], { timeout: 180000 });
+        if (res.code !== 0) {
+          throw new Error((res.stderr || res.stdout || `herdr-hindsight ${action} exited ${res.code}`).trim());
+        }
+        this.hsNotice = `Hindsight stack: ${action} completed`;
+      } catch (err) {
+        this.hsError = String(err?.message || err);
+      } finally {
+        this.hsBusy = false;
+        this.hsBusyLabel = "";
+        this.refreshHindsightStatus(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  testOpencodeRouter(cx) {
+    if (this.hsBusy) return;
+    this.hsBusy = true;
+    this.hsBusyLabel = "Testing free model pool…";
+    this.hsError = "";
+    this.hsNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        // Use curl with explicit 45s max-time so Herdr's short default fetch timeout
+        // does not prematurely abort a multi-model failover probe.
+        const res = await exec(
+          "curl",
+          ["-sS", "--max-time", "45", "-X", "POST", `${OPENCODE_ROUTER_URL}/admin/test`],
+          { timeout: 50000 }
+        );
+        if (res.code !== 0) {
+          throw new Error((res.stderr || res.stdout || `curl exited ${res.code}`).trim());
+        }
+        const data = JSON.parse((res.stdout || "{}").trim());
+        this.hsTestResult = data;
+        if (data?.status) this.hsRouterStatus = data.status;
+        if (data?.ok) {
+          this.hsNotice = `Test OK via ${data.account_id} · ${data.model}`;
+        } else {
+          this.hsError = data?.error || "All models failed or are in cooldown";
+        }
+      } catch (err) {
+        this.hsError = `Router unreachable: ${err?.message || err}`;
+      } finally {
+        this.hsBusy = false;
+        this.hsBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  resetOpencodeCooldowns(cx) {
+    if (this.hsBusy) return;
+    this.hsBusy = true;
+    this.hsBusyLabel = "Resetting cooldowns…";
+    this.hsError = "";
+    this.hsNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const r = await fetch(`${OPENCODE_ROUTER_URL}/admin/reset-cooldowns`, { method: "POST" });
+        const data = await r.json();
+        if (data?.status) this.hsRouterStatus = data.status;
+        this.hsNotice = `Cleared ${data?.cleared ?? 0} cooldown${(data?.cleared ?? 0) === 1 ? "" : "s"}`;
+      } catch (err) {
+        this.hsError = `Router unreachable: ${err?.message || err}`;
+      } finally {
+        this.hsBusy = false;
+        this.hsBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  openHindsightWebUI(cx) {
+    cx.spawn(async () => {
+      try {
+        await exec("xdg-open", [HINDSIGHT_UI_URL], { timeout: 10000 });
+      } catch (_e) {}
     });
   }
 
@@ -2883,6 +3662,7 @@ export default class UsageBar extends View {
 
     const defaultsCard = v_flex()
       .w_full()
+      .flex_shrink_0()
       .overflow_hidden()
       .p(10)
       .gap(7)
@@ -3158,6 +3938,7 @@ export default class UsageBar extends View {
         .id(`profile-row-${pr.id}`)
         .w_full()
         .min_w(0)
+        .flex_shrink_0()
         .overflow_hidden()
         .px(10)
         .py(8)
@@ -3203,6 +3984,46 @@ export default class UsageBar extends View {
                     .flex_none()
                     .child(harnessBadgeLabel(pr.harness))
                 )
+                .when((pr.mcp_count || 0) > 0, (el) =>
+                  el.child(
+                    div()
+                      .id(`prof-mcp-badge-${pr.id}`)
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(9.5)
+                      .text_color(t.muted)
+                      .flex_none()
+                      .cursor_pointer()
+                      .hover((s) => s.border_color(t.accent).text_color(t.foreground))
+                      .tooltip("View & edit installed MCP servers")
+                      .on_click(() => this.openProfileEditDialog(pr, "mcp"))
+                      .child(`${pr.mcp_count} MCP`)
+                  )
+                )
+                .when((pr.skill_count || 0) > 0, (el) =>
+                  el.child(
+                    div()
+                      .id(`prof-skill-badge-${pr.id}`)
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(9.5)
+                      .text_color(t.muted)
+                      .flex_none()
+                      .cursor_pointer()
+                      .hover((s) => s.border_color(t.accent).text_color(t.foreground))
+                      .tooltip("View & manage installed skills")
+                      .on_click(() => this.openProfileEditDialog(pr, "skills"))
+                      .child(`${pr.skill_count} ${pr.skill_count === 1 ? "skill" : "skills"}`)
+                  )
+                )
             )
             .child(
               div()
@@ -3235,8 +4056,8 @@ export default class UsageBar extends View {
                 .text_size(10.5)
                 .cursor_pointer()
                 .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip(`Edit name & system prompt for ${pr.name}`)
-                .on_click((_e, cx) => (isEditing ? this.cancelProfileForm(cx) : this.startEditProfile(cx, pr)))
+                .tooltip(`Edit profile, MCP servers & skills for ${pr.name}`)
+                .on_click(() => this.openProfileEditDialog(pr, "general"))
                 .child("Edit")
             )
             .child(
@@ -3287,6 +4108,7 @@ export default class UsageBar extends View {
     const profileForm = formHarness
       ? v_flex()
           .w_full()
+          .flex_shrink_0()
           .overflow_hidden()
           .p(10)
           .gap(7)
@@ -3370,6 +4192,7 @@ export default class UsageBar extends View {
       .child(
         h_flex()
           .w_full()
+          .flex_shrink_0()
           .gap(6)
           .items_center()
           .flex_wrap()
@@ -3394,6 +4217,7 @@ export default class UsageBar extends View {
       .when(Boolean(this.profileError), (el) =>
         el.child(
           div()
+            .flex_shrink_0()
             .px(10)
             .py(6)
             .rounded(6)
@@ -3406,29 +4230,1445 @@ export default class UsageBar extends View {
         )
       )
       .child(
-        v_flex()
+        (() => {
+          const presentHarnesses = [...new Set(this.profiles.map((x) => x.harness))];
+          if (presentHarnesses.length <= 1) return div().flex_shrink_0();
+          const curFilter = this.profileHarnessFilter || "all";
+          return h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .gap(5)
+            .items_center()
+            .flex_wrap()
+            .child(
+              segBtn("prof-flt-all", `All (${this.profiles.length})`, curFilter === "all", (_e, cx) => {
+                this.profileHarnessFilter = "all";
+                cx.notify();
+              })
+            )
+            .children(
+              presentHarnesses.map((hid) => {
+                const cnt = this.profiles.filter((x) => x.harness === hid).length;
+                return segBtn(`prof-flt-${hid}`, `${harnessBadgeLabel(hid)} (${cnt})`, curFilter === hid, (_e, cx) => {
+                  this.profileHarnessFilter = hid;
+                  cx.notify();
+                });
+              })
+            );
+        })()
+      )
+      .child(
+        div()
           .id("settings-profiles-list")
+          .w_full()
           .flex_1()
-          .gap(6)
+          .min_h(0)
           .overflow_y_scroll()
-          .when(this.profiles.length === 0, (el) =>
-            el.child(
-              v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(4)
-                .py(24)
-                .child(div().text_size(12.5).text_color(t.muted).child("No harness profiles yet"))
-                .child(
-                  div()
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .child("Create a profile above, then click Open in tab to configure its skills & MCP.")
+          .child(
+            v_flex()
+              .w_full()
+              .gap(6)
+              .pb(4)
+              .when(this.profiles.length === 0, (el) =>
+                el.child(
+                  v_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(4)
+                    .py(24)
+                    .child(div().text_size(12.5).text_color(t.muted).child("No harness profiles yet"))
+                    .child(
+                      div()
+                        .text_size(11)
+                        .text_color(t.dim)
+                        .child("Create a profile above, then click Open in tab to configure its skills & MCP.")
+                    )
                 )
+              )
+              .when(this.profiles.length > 0, (el) => {
+                const curFilter = this.profileHarnessFilter || "all";
+                const visible =
+                  curFilter === "all"
+                    ? this.profiles
+                    : this.profiles.filter((x) => x.harness === curFilter);
+                return el.children(visible.map(renderProfileRow));
+              })
+          )
+      );
+  }
+
+  renderProfileEditDialog(cx) {
+    const t = theme();
+    const pr = this.peProfile ?? { id: "", harness: "agy", name: "profile", path: "" };
+    const insp = this.peInspection;
+    const mcpServers = Array.isArray(insp?.mcp_servers) ? insp.mcp_servers : [];
+    const skills = Array.isArray(insp?.skills) ? insp.skills : [];
+
+    const btn = (id, label, primary, disabled, onClick) =>
+      h_flex()
+        .id(id)
+        .h(26)
+        .px(10)
+        .items_center()
+        .justify_center()
+        .flex_none()
+        .rounded(6)
+        .bg(primary ? t.solid : t.raised)
+        .border_1()
+        .border_color(primary ? t.solid : t.border)
+        .text_color(primary ? t.solid_foreground : t.foreground)
+        .text_size(11)
+        .font_medium()
+        .when(disabled, (el) => el.opacity(0.45))
+        .when(!disabled, (el) =>
+          el
+            .cursor_pointer()
+            .hover((s) => (primary ? s.opacity(0.88) : s.bg(t.hover)))
+            .on_click(onClick)
+        )
+        .child(label);
+
+    const subTabBtn = (id, label, count) => {
+      const active = this.peTab === id;
+      return h_flex()
+        .id(`pe-tab-${id}`)
+        .h(26)
+        .px(11)
+        .gap(6)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(active ? t.accent : t.border)
+        .bg(active ? t.selected : t.surface)
+        .text_size(11.5)
+        .font_medium()
+        .text_color(active ? t.foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          this.peTab = id;
+          this.peConfirmDeleteMcp = null;
+          this.peConfirmDeleteSkill = null;
+          this.peError = "";
+          cx.notify();
+        })
+        .child(label)
+        .when(count != null, (el) =>
+          el.child(
+            div()
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .bg(t.background)
+              .text_size(9.5)
+              .text_color(active ? t.foreground : t.dim)
+              .child(String(count))
+          )
+        );
+    };
+
+    const generalTab = div()
+      .id("pe-general-scroll")
+      .w_full()
+      .flex_1()
+      .min_h(0)
+      .overflow_y_scroll()
+      .child(
+        v_flex()
+          .w_full()
+          .gap(10)
+          .pb(4)
+          .child(
+            v_flex()
+              .w_full()
+              .flex_shrink_0()
+              .gap(4)
+              .child(div().text_size(11).font_medium().text_color(t.muted).child("Profile name"))
+              .child(
+                Input.new(this.peNameInput)
+                  .w_full()
+                  .h(30)
+                  .px(9)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.peNameFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_color(t.foreground)
+                  .text_size(12)
+              )
+          )
+          .child(
+            v_flex()
+              .w_full()
+              .flex_shrink_0()
+              .gap(4)
+              .child(
+                div()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.muted)
+                  .child("System prompt (automatically injected inside the harness on launch)")
+              )
+              .child(
+                Textarea.new(this.pePromptInput)
+                  .w_full()
+                  .h(180)
+                  .p(9)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.pePromptFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_color(t.foreground)
+                  .text_size(11.5)
+              )
+          )
+          .child(
+            v_flex()
+              .w_full()
+              .flex_shrink_0()
+              .gap(4)
+              .child(
+                div()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.muted)
+                  .child("Extra Read-Only host paths (comma-separated, optional)")
+              )
+              .child(
+                Input.new(this.peExtraROInput)
+                  .w_full()
+                  .h(28)
+                  .px(9)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.peExtraROFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_color(t.foreground)
+                  .text_size(11)
+              )
+          )
+          .child(
+            v_flex()
+              .w_full()
+              .flex_shrink_0()
+              .gap(4)
+              .child(
+                div()
+                  .text_size(11)
+                  .font_medium()
+                  .text_color(t.muted)
+                  .child("Extra Read-Write cache paths (comma-separated, e.g. ~/.cache/rea, ~/.cargo/registry)")
+              )
+              .child(
+                Input.new(this.peExtraRWInput)
+                  .w_full()
+                  .h(28)
+                  .px(9)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.peExtraRWFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_color(t.foreground)
+                  .text_size(11)
+              )
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .flex_shrink_0()
+              .pt(4)
+              .gap(8)
+              .items_center()
+              .child(
+                btn("pe-save-general", "Save General", true, this.peBusy, (_e, cx) =>
+                  this.saveProfileEditGeneral(cx)
+                )
+              )
+              .child(
+                div()
+                  .text_size(10.5)
+                  .text_color(t.dim)
+                  .truncate()
+                  .child(pr.path ? `Path: ${pr.path}` : "")
+              )
+          )
+      );
+
+    const mcpEditorCard = this.peEditingMcpName
+      ? v_flex()
+          .w_full()
+          .flex_shrink_0()
+          .p(10)
+          .gap(7)
+          .rounded(7)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.accent)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .child(
+                div()
+                  .text_size(11.5)
+                  .font_semibold()
+                  .text_color(t.foreground)
+                  .child(
+                    this.peEditingMcpName === "__new__"
+                      ? `Add MCP Server (${harnessBadgeLabel(pr.harness)})`
+                      : `Edit MCP Server · ${this.peEditingMcpName}`
+                  )
+              )
+              .child(
+                h_flex()
+                  .gap(5)
+                  .items_center()
+                  .child(btn("pe-mcp-fmt", "Format JSON", false, this.peBusy, (_e, cx) => this.formatMcpJson(cx)))
+                  .child(btn("pe-mcp-save", "Save MCP", true, this.peBusy, (_e, cx) => this.saveMcpServer(cx)))
+                  .child(btn("pe-mcp-cancel", "Cancel", false, false, (_e, cx) => this.cancelMcpEdit(cx)))
+              )
+          )
+          .when(this.peEditingMcpName === "__new__", (el) =>
+            el.child(
+              Input.new(this.peMcpNameInput)
+                .w_full()
+                .h(28)
+                .px(9)
+                .rounded(6)
+                .border_1()
+                .border_color(this.peMcpNameFocused ? t.accent : t.input)
+                .bg(t.background)
+                .text_color(t.foreground)
+                .text_size(11.5)
             )
           )
-          .when(this.profiles.length > 0, (el) => el.children(this.profiles.map(renderProfileRow)))
+          .child(
+            div()
+              .text_size(10)
+              .text_color(t.dim)
+              .child(
+                pr.harness === "codex"
+                  ? "JSON object for this server (automatically synced to [mcp_servers.<name>] in config.toml)"
+                  : pr.harness === "opencode"
+                  ? "JSON object written under mcp.servers.<name> in opencode.json"
+                  : "JSON object written under mcpServers.<name>"
+              )
+          )
+          .child(
+            Textarea.new(this.peMcpJsonInput)
+              .w_full()
+              .h(185)
+              .p(8)
+              .rounded(6)
+              .border_1()
+              .border_color(this.peMcpJsonFocused ? t.accent : t.input)
+              .bg(t.background)
+              .text_color(t.foreground)
+              .text_size(11)
+          )
+      : null;
+
+    const mcpTab = v_flex()
+      .w_full()
+      .flex_1()
+      .min_h(0)
+      .gap(8)
+      .child(
+        h_flex()
+          .w_full()
+          .gap(8)
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .text_size(10.5)
+              .text_color(t.dim)
+              .truncate()
+              .tooltip(insp?.mcp_file || "")
+              .child(insp?.mcp_file ? `Config: ${insp.mcp_file}` : "")
+          )
+          .child(
+            btn("pe-add-mcp-btn", "+ Add MCP server", true, this.peBusy, (_e, cx) => this.startAddMcpServer(cx))
+          )
+      )
+      .when(Boolean(mcpEditorCard), (el) => el.child(mcpEditorCard))
+      .child(
+        div()
+          .id("pe-mcp-list")
+          .w_full()
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scroll()
+          .child(
+            v_flex()
+              .w_full()
+              .gap(6)
+              .pb(4)
+              .when(mcpServers.length === 0, (el) =>
+                el.child(
+                  v_flex()
+                    .w_full()
+                    .py(28)
+                    .items_center()
+                    .justify_center()
+                    .gap(4)
+                    .child(div().text_size(12).text_color(t.muted).child("No MCP servers installed in this profile"))
+                    .child(div().text_size(10.5).text_color(t.dim).child("Click + Add MCP server above to configure one."))
+                )
+              )
+              .children(
+                mcpServers.map((srv) => {
+                  const isEditingThis = this.peEditingMcpName === srv.name;
+                  const isConfirming = this.peConfirmDeleteMcp === srv.name;
+                  return h_flex()
+                    .id(`pe-mcp-row-${srv.name}`)
+                    .w_full()
+                    .min_w(0)
+                    .flex_shrink_0()
+                    .px(10)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .rounded(7)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(isEditingThis ? t.accent : t.border)
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(2)
+                        .child(
+                          h_flex()
+                            .gap(6)
+                            .items_center()
+                            .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(srv.name))
+                            .child(
+                              div()
+                                .px(5)
+                                .py(1)
+                                .rounded(4)
+                                .bg(t.background)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(9.5)
+                                .text_color(t.dim)
+                                .flex_none()
+                                .child(srv.transport || "mcp")
+                            )
+                        )
+                        .child(
+                          div()
+                            .text_size(10.5)
+                            .text_color(t.muted)
+                            .truncate()
+                            .tooltip(srv.raw_json || srv.summary || "")
+                            .child(srv.summary || "(configured)")
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .gap(5)
+                        .items_center()
+                        .flex_none()
+                        .child(
+                          h_flex()
+                            .id(`pe-mcp-edit-${srv.name}`)
+                            .h(24)
+                            .px(8)
+                            .items_center()
+                            .rounded(5)
+                            .border_1()
+                            .border_color(isEditingThis ? t.accent : t.border)
+                            .bg(isEditingThis ? t.selected : t.raised)
+                            .text_color(isEditingThis ? t.foreground : t.muted)
+                            .text_size(10.5)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                            .on_click((_e, cx) =>
+                              isEditingThis ? this.cancelMcpEdit(cx) : this.startEditMcpServer(cx, srv)
+                            )
+                            .child(isEditingThis ? "Close" : "Edit JSON")
+                        )
+                        .child(
+                          h_flex()
+                            .id(`pe-mcp-del-${srv.name}`)
+                            .h(24)
+                            .px(8)
+                            .items_center()
+                            .rounded(5)
+                            .border_1()
+                            .border_color(isConfirming ? t.blocked : t.border)
+                            .bg(isConfirming ? t.blocked : t.raised)
+                            .text_color(isConfirming ? t.solid_foreground : t.dim)
+                            .text_size(10.5)
+                            .font_medium()
+                            .cursor_pointer()
+                            .hover((s) =>
+                              isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+                            )
+                            .tooltip(isConfirming ? `Click again to delete MCP server "${srv.name}"` : `Delete MCP server "${srv.name}"`)
+                            .on_click((_e, cx) => this.deleteMcpServer(cx, srv.name))
+                            .child(isConfirming ? "Confirm delete?" : "×")
+                        )
+                    );
+                })
+              )
+          )
+      );
+
+    const skillsTab = v_flex()
+      .w_full()
+      .flex_1()
+      .min_h(0)
+      .gap(8)
+      .child(
+        div()
+          .w_full()
+          .flex_shrink_0()
+          .text_size(10.5)
+          .text_color(t.dim)
+          .truncate()
+          .tooltip(insp?.skills_dir || "")
+          .child(insp?.skills_dir ? `Skills dir: ${insp.skills_dir}` : "")
+      )
+      .child(
+        div()
+          .id("pe-skills-list")
+          .w_full()
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scroll()
+          .child(
+            v_flex()
+              .w_full()
+              .gap(6)
+              .pb(4)
+              .when(skills.length === 0, (el) =>
+                el.child(
+                  v_flex()
+                    .w_full()
+                    .py(28)
+                    .items_center()
+                    .justify_center()
+                    .gap(4)
+                    .child(div().text_size(12).text_color(t.muted).child("No skills installed in this profile"))
+                    .child(div().text_size(10.5).text_color(t.dim).child("Add skills via folder or `herdr-pool profile skill link`."))
+                )
+              )
+              .children(
+                skills.map((sk) => {
+                  const isConfirming = this.peConfirmDeleteSkill === sk.name;
+                  return h_flex()
+                    .id(`pe-skill-row-${sk.name}`)
+                    .w_full()
+                    .min_w(0)
+                    .flex_shrink_0()
+                    .px(10)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .rounded(7)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(2)
+                        .child(
+                          h_flex()
+                            .gap(6)
+                            .items_center()
+                            .child(div().text_size(12).font_semibold().text_color(t.foreground).truncate().child(sk.name))
+                            .child(
+                              div()
+                                .px(5)
+                                .py(1)
+                                .rounded(4)
+                                .bg(t.background)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(9.5)
+                                .text_color(t.dim)
+                                .flex_none()
+                                .tooltip(sk.is_symlink ? `Shared symlink -> ${sk.target}` : `Local skill at ${sk.path}`)
+                                .child(sk.is_symlink ? "shared link" : "local")
+                            )
+                        )
+                        .child(
+                          div()
+                            .text_size(10.5)
+                            .text_color(sk.description ? t.muted : t.dim)
+                            .truncate()
+                            .tooltip(sk.description || sk.path)
+                            .child(sk.description || sk.path)
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .id(`pe-skill-del-${sk.name}`)
+                        .h(24)
+                        .px(8)
+                        .items_center()
+                        .flex_none()
+                        .rounded(5)
+                        .border_1()
+                        .border_color(isConfirming ? t.blocked : t.border)
+                        .bg(isConfirming ? t.blocked : t.raised)
+                        .text_color(isConfirming ? t.solid_foreground : t.dim)
+                        .text_size(10.5)
+                        .font_medium()
+                        .cursor_pointer()
+                        .hover((s) =>
+                          isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+                        )
+                        .tooltip(
+                          isConfirming
+                            ? sk.is_symlink
+                              ? `Click again to unlink "${sk.name}" from this profile (shared source stays intact)`
+                              : `Click again to permanently delete skill "${sk.name}" from this profile`
+                            : `Remove skill "${sk.name}"`
+                        )
+                        .on_click((_e, cx) => this.deleteProfileSkill(cx, sk.name))
+                        .child(isConfirming ? "Confirm delete?" : "×")
+                    );
+                })
+              )
+          )
+      );
+
+    return v_flex()
+      .id("profile-edit-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.peConfirmDeleteMcp || this.peConfirmDeleteSkill) {
+            this.peConfirmDeleteMcp = null;
+            this.peConfirmDeleteSkill = null;
+            cx.notify();
+          } else if (this.peEditingMcpName) {
+            this.cancelMcpEdit(cx);
+          } else if (this.overlayId) {
+            closeOverlay(this.overlayId);
+          }
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .overflow_hidden()
+      .p(16)
+      .gap(10)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        v_flex()
+          .w_full()
+          .gap(8)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(div().text_size(14.5).font_semibold().child(`Profile · ${pr.name}`))
+                  .child(
+                    div()
+                      .px(6)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(10)
+                      .text_color(t.dim)
+                      .child(harnessBadgeLabel(pr.harness))
+                  )
+              )
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(btn("pe-open-dir", "Open folder", false, !pr.path, (_e, cx) => this.openProfileFolder(cx, pr)))
+                  .child(div().text_size(11).text_color(t.dim).child("Esc"))
+              )
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .gap(6)
+              .items_center()
+              .child(subTabBtn("general", "General", null))
+              .child(subTabBtn("mcp", "MCP Servers", mcpServers.length))
+              .child(subTabBtn("skills", "Skills", skills.length))
+              .child(div().flex_1())
+              .when(this.peBusy, (el) =>
+                el.child(div().text_size(11).text_color(t.accent).child(this.peBusyLabel || "Working…"))
+              )
+          )
+      )
+      .when(Boolean(this.peError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.peError)
+        )
+      )
+      .when(Boolean(this.peNotice) && !this.peError, (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.done)
+            .text_size(11)
+            .text_color(t.done)
+            .child(this.peNotice)
+        )
+      )
+      .when(this.peLoading, (el) =>
+        el.child(
+          v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .child(div().text_size(12).text_color(t.dim).child("Loading profile configuration…"))
+        )
+      )
+      .when(!this.peLoading && this.peTab === "general", (el) => el.child(generalTab))
+      .when(!this.peLoading && this.peTab === "mcp", (el) => el.child(mcpTab))
+      .when(!this.peLoading && this.peTab === "skills", (el) => el.child(skillsTab))
+      .child(
+        h_flex()
+          .pt(8)
+          .border_t(1)
+          .border_color(t.border)
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child(
+                this.peTab === "skills"
+                  ? "Removing a shared-link skill unlinks it from this profile only"
+                  : this.peTab === "mcp"
+                  ? "All deletions require 2-click confirmation · Changes apply on next launch"
+                  : "Changes apply on next sandbox launch"
+              )
+          )
+          .child(
+            btn("pe-done-btn", "Done", false, false, () => {
+              if (this.overlayId) closeOverlay(this.overlayId);
+            })
+          )
+      );
+  }
+
+  renderHindsightTab(t, actionBtn) {
+    const hsState = this.hsContainerStatus?.hindsight_container || "stopped";
+    const rtState = this.hsContainerStatus?.router_container || "stopped";
+    const rt = this.hsRouterStatus;
+    const rd = this.hsReadiness;
+    const canStart = rd ? Boolean(rd.can_start) : true;
+    const enGo = rd ? Boolean(rd.enable_opencode_go) : true;
+    const enZen = rd ? Boolean(rd.enable_opencode_zen) : true;
+    const enOR = rd ? Boolean(rd.enable_openrouter) : true;
+    const rtOnline = Boolean(rt && rt.status === "ok");
+    const hsOnline = Boolean(this.hsHealthOk);
+    const accounts = Array.isArray(rt?.accounts) ? rt.accounts : [];
+    const orLiveById = new Map((Array.isArray(rt?.openrouter_accounts) ? rt.openrouter_accounts : []).map((x) => [x.id, x]));
+    const orKeys = Array.isArray(this.hsOpenRouterKeys) ? this.hsOpenRouterKeys : [];
+    const chatPool = Array.isArray(rt?.chat_pool) ? rt.chat_pool : [];
+    const attempts = Array.isArray(this.hsTestResult?.attempts) ? this.hsTestResult.attempts : [];
+
+    const pill = (text, color) =>
+      h_flex()
+        .px(6)
+        .py(1)
+        .gap(4)
+        .items_center()
+        .flex_none()
+        .rounded(4)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .child(div().size(6).rounded_full().bg(color).flex_none())
+        .child(div().text_size(10).text_color(t.foreground).child(text));
+
+    const hsColor = hsOnline ? t.done : hsState === "running" ? t.working : t.dim;
+    const hsLabel = hsOnline ? "Hindsight · healthy" : hsState === "running" ? "Hindsight · starting" : `Hindsight · ${hsState}`;
+    const rtColor = rtOnline ? t.done : rtState === "running" ? t.working : t.dim;
+    const enabledORCount = orKeys.filter((k) => k.enabled).length;
+    const rtLabel = rtOnline
+      ? `opencode-router · ok (${accounts.length} Go · ${enabledORCount} OR)`
+      : `opencode-router · ${rtState}`;
+
+    const stackCard = v_flex()
+      .w_full()
+      .flex_shrink_0()
+      .p(10)
+      .gap(8)
+      .rounded(7)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .gap(6)
+          .items_center()
+          .justify_between()
+          .flex_wrap()
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .flex_wrap()
+              .child(pill(hsLabel, hsColor))
+              .child(pill(rtLabel, rtColor))
+          )
+          .child(
+            div()
+              .text_size(10)
+              .text_color(t.dim)
+              .child("MCP: http://127.0.0.1:8888/mcp/")
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .gap(6)
+          .items_center()
+          .flex_wrap()
+          .child(
+            actionBtn("hs-start-btn", "Start", true, this.hsBusy || !canStart, (_e, cx) =>
+              this.runHindsightAction(cx, "start", "Starting Hindsight + opencode-router…")
+            )
+          )
+          .child(
+            actionBtn("hs-restart-btn", "Restart", false, this.hsBusy || !canStart, (_e, cx) =>
+              this.runHindsightAction(cx, "restart", "Restarting stack…")
+            )
+          )
+          .child(
+            actionBtn("hs-stop-btn", "Stop", false, this.hsBusy, (_e, cx) =>
+              this.runHindsightAction(cx, "stop", "Stopping stack…")
+            )
+          )
+          .child(
+            actionBtn("hs-webui-btn", "Web UI (:9999)", false, !hsOnline, (_e, cx) =>
+              this.openHindsightWebUI(cx)
+            )
+          )
+          .child(
+            actionBtn("hs-test-btn", "Test pool", false, this.hsBusy || !rtOnline, (_e, cx) =>
+              this.testOpencodeRouter(cx)
+            )
+          )
+          .child(
+            actionBtn("hs-reset-cd-btn", "Reset cooldowns", false, this.hsBusy || !rtOnline, (_e, cx) =>
+              this.resetOpencodeCooldowns(cx)
+            )
+          )
+          .child(
+            actionBtn("hs-refresh-btn", "↻", false, this.hsBusy, (_e, cx) =>
+              this.refreshHindsightStatus(cx)
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .pt(4)
+          .border_t(1)
+          .border_color(t.border)
+          .gap(10)
+          .items_center()
+          .flex_wrap()
+          .child(div().text_size(10.5).font_semibold().text_color(t.muted).child("LLM sources (need ≥1):"))
+          .child(
+            pill(
+              rd?.env_configured ? `.env LLM: ${rd.env_detail || "ready"}` : ".env LLM: off",
+              rd?.env_configured ? t.done : t.dim
+            )
+          )
+          .child(
+            this.renderCheckbox(
+              t,
+              "hs-src-go",
+              enGo,
+              `OpenCode Go (${rd?.opencode_go_accounts ?? accounts.length})`,
+              "Allow Hindsight to use free OpenCode Go Plus models",
+              this.hsBusy,
+              (_e, cx) => this.toggleRouterSource(cx, "opencode-go", !enGo)
+            )
+          )
+          .child(
+            this.renderCheckbox(
+              t,
+              "hs-src-zen",
+              enZen,
+              `OpenCode Zen (${rd?.opencode_go_accounts ?? accounts.length})`,
+              "Allow Hindsight to use OpenCode Zen API models (opencode.ai/zen/v1)",
+              this.hsBusy,
+              (_e, cx) => this.toggleRouterSource(cx, "opencode-zen", !enZen)
+            )
+          )
+          .child(
+            this.renderCheckbox(
+              t,
+              "hs-src-or",
+              enOR,
+              `OpenRouter (${rd?.openrouter_enabled_keys ?? enabledORCount})`,
+              "Allow Hindsight to use OpenRouter :free fallback models",
+              this.hsBusy,
+              (_e, cx) => this.toggleRouterSource(cx, "openrouter", !enOR)
+            )
+          )
+      )
+      .when(Boolean(rd && !rd.can_start), (el) =>
+        el.child(
+          div()
+            .px(8)
+            .py(5)
+            .rounded(5)
+            .bg(t.background)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(10.5)
+            .text_color(t.blocked)
+            .child(rd.block_reason || "Hindsight blocked: configure .env, enable OpenCode Go free, or add an OpenRouter key.")
+        )
+      )
+      .when(rtOnline, (el) =>
+        el.child(
+          h_flex()
+            .w_full()
+            .gap(12)
+            .items_center()
+            .flex_wrap()
+            .text_size(10.5)
+            .text_color(t.muted)
+            .child(div().child(`Requests: ${rt.total_requests ?? 0}`))
+            .child(div().child(`Fallbacks: ${rt.total_fallbacks ?? 0}`))
+            .child(div().child(`Failures: ${rt.total_failures ?? 0}`))
+            .when(Boolean(rt.last_model), (e2) =>
+              e2.child(div().text_color(t.done).child(`Last OK: ${rt.last_account || "?"} · ${rt.last_model}`))
+            )
+        )
+      );
+
+    const accountsCard = v_flex()
+      .w_full()
+      .flex_shrink_0()
+      .p(10)
+      .gap(6)
+      .rounded(7)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`OpenCode Accounts in Router (${accounts.length})`))
+          .child(div().text_size(10).text_color(t.dim).child("Auto-synced from Herdr Pool vaults"))
+      )
+      .when(!rtOnline, (el) =>
+        el.child(div().text_size(11).text_color(t.dim).child("Start the stack above to inspect live router accounts."))
+      )
+      .when(rtOnline && accounts.length === 0, (el) =>
+        el.child(div().text_size(11).text_color(t.blocked).child("No authorized OpenCode accounts found. Add and sign in an OPENCODE account in the Accounts tab."))
+      )
+      .when(rtOnline && accounts.length > 0, (el) =>
+        el.children(
+          accounts.map((a) =>
+            h_flex()
+              .id(`hs-acc-${a.id}`)
+              .w_full()
+              .flex_shrink_0()
+              .px(8)
+              .py(6)
+              .gap(8)
+              .items_center()
+              .rounded(5)
+              .bg(t.background)
+              .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(a.label || a.id))
+              .child(
+                div()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(9.5)
+                  .text_color(t.dim)
+                  .child(a.proxy_host ? `proxy ${a.proxy_host}` : "direct")
+              )
+              .child(div().flex_1())
+              .child(
+                div()
+                  .text_size(10)
+                  .text_color(t.muted)
+                  .child(`ok ${a.successes ?? 0} · err ${a.errors ?? 0} · 429 ${a.rate_limits ?? 0}`)
+              )
+          )
+        )
+      );
+
+    const openRouterCard = v_flex()
+      .w_full()
+      .flex_shrink_0()
+      .p(10)
+      .gap(7)
+      .rounded(7)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`OpenRouter Free Fallback Keys (${orKeys.length})`))
+          .child(div().text_size(10).text_color(t.dim).child("Stored 0600 in ~/.config/herdr-pool/openrouter.json"))
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .gap(6)
+          .items_center()
+          .child(
+            Input.new(this.orKeyInput)
+              .flex_1()
+              .min_w(0)
+              .h(26)
+              .px(8)
+              .rounded(6)
+              .border_1()
+              .border_color(this.orKeyFocused ? t.accent : t.input)
+              .bg(t.background)
+              .text_color(t.foreground)
+              .text_size(11)
+          )
+          .child(
+            actionBtn("hs-or-add-btn", "+ Add key", true, this.hsBusy, (_e, cx) =>
+              this.addOpenRouterKey(cx)
+            )
+          )
+      )
+      .when(orKeys.length === 0, (el) =>
+        el.child(
+          div()
+            .text_size(10.5)
+            .text_color(t.dim)
+            .child("Optional: paste a free OpenRouter API key above to activate 8 Tier 2 & Tier 3 :free fallback models.")
+        )
+      )
+      .when(orKeys.length > 0, (el) =>
+        el.children(
+          orKeys.map((k) => {
+            const live = orLiveById.get(k.id);
+            const isConfirming = this.orConfirmDeleteId === k.id;
+            const isPxOpen = this.orProxyPickerId === k.id;
+            const pxEntry = (this.proxies ?? []).find((x) => x.id === k.proxy_id);
+            const pxDot = pxEntry ? proxyIndicator(pxEntry, this.checkingProxyIds.has(pxEntry.id)).color : null;
+            const pxLabel = pxEntry ? pxEntry.label || `${pxEntry.host}:${pxEntry.port}` : "Direct";
+
+            const pxPopover = Popover.new(`or-px-pop-${k.id}`)
+              .open(isPxOpen)
+              .on_open_change((open, cx) => {
+                this.orProxyPickerId = open ? k.id : null;
+                cx.notify();
+              })
+              .anchor("bottom_right")
+              .trigger(
+                h_flex()
+                  .id(`or-px-btn-${k.id}`)
+                  .h(22)
+                  .px(7)
+                  .gap(4)
+                  .items_center()
+                  .flex_none()
+                  .rounded(5)
+                  .border_1()
+                  .border_color(isPxOpen ? t.accent : t.border)
+                  .bg(t.surface)
+                  .text_size(10)
+                  .text_color(k.proxy_id ? t.foreground : t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .when(Boolean(pxDot), (e2) => e2.child(div().size(6).rounded_full().bg(pxDot).flex_none()))
+                  .child(div().max_w(105).truncate().child(pxLabel))
+                  .child(div().text_size(9).text_color(t.dim).child("▾"))
+              )
+              .content(
+                v_flex()
+                  .w(210)
+                  .p(6)
+                  .gap(2)
+                  .rounded(7)
+                  .bg(t.popover)
+                  .border_1()
+                  .border_color(t.border)
+                  .child(
+                    h_flex()
+                      .id(`or-px-direct-${k.id}`)
+                      .px(8)
+                      .py(5)
+                      .rounded(5)
+                      .bg(!k.proxy_id ? t.selected : t.popover)
+                      .text_size(11)
+                      .text_color(t.foreground)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => this.assignOpenRouterKeyProxy(cx, k, ""))
+                      .child("Direct (no proxy)")
+                  )
+                  .children(
+                    (this.proxies ?? []).map((px) => {
+                      const ind = proxyIndicator(px, this.checkingProxyIds.has(px.id));
+                      return h_flex()
+                        .id(`or-px-opt-${k.id}-${px.id}`)
+                        .px(8)
+                        .py(5)
+                        .gap(6)
+                        .items_center()
+                        .rounded(5)
+                        .bg(k.proxy_id === px.id ? t.selected : t.popover)
+                        .text_size(11)
+                        .text_color(t.foreground)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover))
+                        .on_click((_e, cx) => this.assignOpenRouterKeyProxy(cx, k, px.id))
+                        .child(div().size(6).rounded_full().bg(ind.color).flex_none())
+                        .child(div().flex_1().truncate().child(px.label || `${px.host}:${px.port}`));
+                    })
+                  )
+              );
+
+            return h_flex()
+              .id(`hs-or-${k.id}`)
+              .w_full()
+              .flex_shrink_0()
+              .px(8)
+              .py(6)
+              .gap(8)
+              .items_center()
+              .rounded(5)
+              .bg(t.background)
+              .child(
+                this.renderCheckbox(
+                  t,
+                  `hs-or-chk-${k.id}`,
+                  Boolean(k.enabled),
+                  "",
+                  "Enable/disable this OpenRouter key",
+                  this.hsBusy,
+                  (_e, cx) => this.toggleOpenRouterKey(cx, k)
+                )
+              )
+              .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(k.label || k.id))
+              .child(
+                div()
+                  .px(5)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(9.5)
+                  .text_color(t.dim)
+                  .child(k.key_masked || "sk-or-••••")
+              )
+              .child(div().flex_1())
+              .when(Boolean(live), (e2) =>
+                e2.child(
+                  div()
+                    .text_size(10)
+                    .text_color(t.muted)
+                    .child(`ok ${live.successes ?? 0} · err ${live.errors ?? 0} · 429 ${live.rate_limits ?? 0}`)
+                )
+              )
+              .child(pxPopover)
+              .child(
+                h_flex()
+                  .id(`hs-or-del-${k.id}`)
+                  .h(22)
+                  .px(7)
+                  .items_center()
+                  .flex_none()
+                  .rounded(5)
+                  .border_1()
+                  .border_color(isConfirming ? t.blocked : t.border)
+                  .bg(isConfirming ? t.blocked : t.raised)
+                  .text_color(isConfirming ? t.solid_foreground : t.dim)
+                  .text_size(10)
+                  .font_medium()
+                  .cursor_pointer()
+                  .hover((s) =>
+                    isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+                  )
+                  .on_click((_e, cx) => this.deleteOpenRouterKey(cx, k))
+                  .child(isConfirming ? "Confirm?" : "×")
+              );
+          })
+        )
+      );
+
+    const poolCard = v_flex()
+      .w_full()
+      .flex_shrink_0()
+      .p(10)
+      .gap(6)
+      .rounded(7)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`Free LLM Failover Pool (${chatPool.length})`))
+          .child(div().text_size(10).text_color(t.dim).child("Best → Fallback · auto-skip on 429 / 5xx"))
+      )
+      .when(!rtOnline, (el) =>
+        el.child(div().text_size(11).text_color(t.dim).child("Router offline · click Start to launch opencode-router + Hindsight."))
+      )
+      .when(rtOnline, (el) =>
+        el.children(
+          chatPool.map((m) => {
+            const st = m.status || "ready";
+            const stColor =
+              st === "no_key" || st === "disabled"
+                ? t.dim
+                : st === "cooldown" || st === "no_accounts"
+                ? t.blocked
+                : st === "degraded"
+                ? t.working
+                : m.active
+                ? t.accent
+                : t.done;
+            const stText =
+              st === "disabled"
+                ? "disabled"
+                : st === "no_key"
+                ? "add OR key"
+                : st === "cooldown"
+                ? `cooldown ${m.cooldown_sec || 0}s`
+                : st === "degraded"
+                ? `partial cd ${m.cooldown_sec || 0}s`
+                : m.active
+                ? "active"
+                : st;
+            const detail = m.cooldown_reason || m.last_error || m.label || "";
+            const epLabel = m.endpoint === "openrouter" ? "OPENROUTER" : String(m.endpoint || "").toUpperCase();
+            return h_flex()
+              .id(`hs-mod-${m.key}`)
+              .w_full()
+              .min_w(0)
+              .flex_shrink_0()
+              .px(8)
+              .py(6)
+              .gap(8)
+              .items_center()
+              .rounded(5)
+              .bg(t.background)
+              .border_1()
+              .border_color(m.active ? t.accent : t.border)
+              .child(
+                div()
+                  .w(26)
+                  .flex_none()
+                  .text_size(10.5)
+                  .font_semibold()
+                  .text_color(t.dim)
+                  .child(`#${m.rank}`)
+              )
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(2)
+                  .child(
+                    h_flex()
+                      .gap(6)
+                      .items_center()
+                      .child(div().text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(m.model))
+                      .when(Boolean(m.tier), (e2) =>
+                        e2.child(
+                          div()
+                            .px(4)
+                            .py(1)
+                            .rounded(4)
+                            .bg(t.surface)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(9)
+                            .text_color(m.tier === 1 ? t.done : m.tier === 2 ? t.accent : t.dim)
+                            .flex_none()
+                            .child(`T${m.tier}`)
+                        )
+                      )
+                      .child(
+                        div()
+                          .px(5)
+                          .py(1)
+                          .rounded(4)
+                          .bg(t.surface)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(9)
+                          .text_color(t.dim)
+                          .flex_none()
+                          .child(epLabel)
+                      )
+                  )
+                  .when(Boolean(detail), (e2) =>
+                    e2.child(
+                      div()
+                        .text_size(10)
+                        .text_color(st === "cooldown" ? t.blocked : t.dim)
+                        .truncate()
+                        .tooltip(detail)
+                        .child(detail)
+                    )
+                  )
+              )
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .flex_none()
+                  .when((m.requests ?? 0) > 0, (e2) =>
+                    e2.child(
+                      div()
+                        .text_size(10)
+                        .text_color(t.muted)
+                        .child(
+                          `${m.successes ?? 0}/${m.requests ?? 0}${m.avg_latency_ms ? ` · ${m.avg_latency_ms}ms` : ""}`
+                        )
+                    )
+                  )
+                  .child(pill(stText, stColor))
+              );
+          })
+        )
+      );
+
+    const traceCard =
+      attempts.length > 0
+        ? v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .p(10)
+            .gap(4)
+            .rounded(7)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .child(div().text_size(11).font_semibold().text_color(t.muted).child(`Last Pool Test Trace (${attempts.length} attempts)`))
+            .children(
+              attempts.map((a, idx) =>
+                h_flex()
+                  .id(`hs-tr-${idx}`)
+                  .w_full()
+                  .flex_shrink_0()
+                  .gap(6)
+                  .items_center()
+                  .text_size(10)
+                  .child(div().text_color(t.dim).child(a.account_id || "?"))
+                  .child(div().text_color(t.foreground).child(`${a.endpoint}:${a.model}`))
+                  .child(
+                    div()
+                      .flex_1()
+                      .truncate()
+                      .text_color(a.error ? t.blocked : t.done)
+                      .child(a.error ? a.error : `HTTP ${a.status_code} (${a.latency_ms}ms)`)
+                  )
+              )
+            )
+        : null;
+
+    return v_flex()
+      .w_full()
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .overflow_hidden()
+      .gap(8)
+      .when(this.hsBusy, (el) =>
+        el.child(div().flex_shrink_0().text_size(11).text_color(t.accent).child(this.hsBusyLabel || "Working…"))
+      )
+      .when(Boolean(this.hsError), (el) =>
+        el.child(
+          div()
+            .flex_shrink_0()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.hsError)
+        )
+      )
+      .when(Boolean(this.hsNotice) && !this.hsError, (el) =>
+        el.child(
+          div()
+            .flex_shrink_0()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.done)
+            .text_size(11)
+            .text_color(t.done)
+            .child(this.hsNotice)
+        )
+      )
+      .child(
+        div()
+          .id("settings-hindsight-scroll")
+          .w_full()
+          .flex_1()
+          .min_h(0)
+          .overflow_y_scroll()
+          .child(
+            v_flex()
+              .w_full()
+              .gap(8)
+              .pb(4)
+              .child(stackCard)
+              .child(accountsCard)
+              .child(openRouterCard)
+              .child(poolCard)
+              .when(Boolean(traceCard), (el) => el.child(traceCard))
+          )
       );
   }
 
@@ -3696,17 +5936,24 @@ export default class UsageBar extends View {
       )
       .when(!this.spLoading, (el) =>
         el.child(
-          v_flex()
+          div()
             .id("space-policy-scroll")
+            .w_full()
             .flex_1()
-            .gap(10)
+            .min_h(0)
             .overflow_y_scroll()
             .child(
               v_flex()
                 .w_full()
-                .overflow_hidden()
-                .p(10)
-                .gap(8)
+                .gap(10)
+                .pb(4)
+                .child(
+                  v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .p(10)
+                    .gap(8)
                 .rounded(7)
                 .bg(t.surface)
                 .border_1()
@@ -3930,6 +6177,7 @@ export default class UsageBar extends View {
                   )
                 )
             )
+          )
         )
       )
       .child(
@@ -4306,29 +6554,36 @@ export default class UsageBar extends View {
         )
       )
       .child(
-        v_flex()
+        div()
           .id("settings-accounts-list")
+          .w_full()
           .flex_1()
-          .gap(6)
+          .min_h(0)
           .overflow_y_scroll()
-          .when(this.accounts.length === 0, (el) =>
-            el.child(
-              v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(4)
-                .py(28)
-                .child(div().text_size(12.5).text_color(t.muted).child("No accounts added yet"))
-                .child(
-                  div()
-                    .text_size(11)
-                    .text_color(t.dim)
-                    .child("Click + Add AGY or + Add Codex above. Containers spawn automatically.")
+          .child(
+            v_flex()
+              .w_full()
+              .gap(6)
+              .pb(4)
+              .when(this.accounts.length === 0, (el) =>
+                el.child(
+                  v_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(4)
+                    .py(28)
+                    .child(div().text_size(12.5).text_color(t.muted).child("No accounts added yet"))
+                    .child(
+                      div()
+                        .text_size(11)
+                        .text_color(t.dim)
+                        .child("Click + Add AGY or + Add Codex above. Containers spawn automatically.")
+                    )
                 )
-            )
+              )
+              .when(this.accounts.length > 0, (el) => el.children(this.accounts.map(renderRow)))
           )
-          .when(this.accounts.length > 0, (el) => el.children(this.accounts.map(renderRow)))
       );
 
     const proxiesTabBody = v_flex()
@@ -4342,17 +6597,19 @@ export default class UsageBar extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId) {
+          if (this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.orProxyPickerId) {
             this.proxyPickerAccountId = null;
             this.profileAccPickerId = null;
             this.profileProxyPickerId = null;
+            this.orProxyPickerId = null;
             cx.notify();
           } else if (this.addingProfileHarness) {
             this.addingProfileHarness = null;
             cx.notify();
-          } else if (this.confirmDeleteId || this.confirmDeleteProfileId) {
+          } else if (this.confirmDeleteId || this.confirmDeleteProfileId || this.orConfirmDeleteId) {
             this.confirmDeleteId = null;
             this.confirmDeleteProfileId = null;
+            this.orConfirmDeleteId = null;
             this.copiedErrorId = null;
             cx.notify();
           } else if (this.overlayId) {
@@ -4404,11 +6661,13 @@ export default class UsageBar extends View {
               .child(tabBtn("accounts", "Accounts", this.accounts.length))
               .child(tabBtn("proxies", "Proxy Pools", this.proxies.length))
               .child(tabBtn("profiles", "Profiles", this.profiles.length))
+              .child(tabBtn("hindsight", "Hindsight", this.hsHealthOk ? "ON" : "OFF"))
           )
       )
       .when(this.settingsTab === "accounts", (el) => el.child(accountsTabBody))
       .when(this.settingsTab === "proxies", (el) => el.child(proxiesTabBody))
       .when(this.settingsTab === "profiles", (el) => el.child(this.renderProfilesTab(t, actionBtn)))
+      .when(this.settingsTab === "hindsight", (el) => el.child(this.renderHindsightTab(t, actionBtn)))
       .child(
         h_flex()
           .pt(8)
@@ -4421,7 +6680,9 @@ export default class UsageBar extends View {
               .text_size(10.5)
               .text_color(t.dim)
               .child(
-                this.settingsTab === "profiles"
+                this.settingsTab === "hindsight"
+                  ? "opencode-router (:8787) → Hindsight (:8888 MCP / :9999 UI) · override pool via opencode-router.json"
+                  : this.settingsTab === "profiles"
                   ? "Profiles live in ~/.config/herdr-pool/harnesses/ · OAuth never leaks into profiles"
                   : this.settingsTab === "proxies"
                   ? "SOCKS5 proxies for accounts & split-routed sandboxes"
@@ -5100,45 +7361,54 @@ export default class UsageBar extends View {
       )
       .child(div().flex_1())
       .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .pt(6)
-          .border_t(1)
-          .border_color(t.border)
-          .child(
-            div()
-              .text_size(10.5)
-              .text_color(t.dim)
-              .child(
-                [
-                  containerName,
-                  this.account?.proxy_id
-                    ? `Proxy ${this.account.proxy_exit_ip || this.account.proxy_host || this.account.proxy_id}${this.account.proxy_ping_ms ? ` (${this.account.proxy_ping_ms}ms)` : ""}`
-                    : "",
-                  this.account?.allow_herdr ? "Herdr ON" : "Herdr OFF",
-                  snap.updated_at ? formatClock(snap.updated_at) : "",
-                ]
-                  .filter(Boolean)
-                  .join(" · ")
-              )
-          )
-          .child(
-            h_flex()
-              .id("usage-popup-refresh")
-              .px(8)
-              .py(3)
-              .rounded(5)
-              .bg(t.surface)
-              .border_1()
-              .border_color(t.border)
-              .text_size(11)
-              .text_color(this.refreshing ? t.accent : t.foreground)
-              .hover((s) => s.bg(t.hover))
-              .cursor_pointer()
-              .on_click((_e, cx) => this.refreshPopup(cx, true))
-              .child(this.refreshing ? "Refreshing…" : "Refresh now")
-          )
+        (() => {
+          const footerMeta = [
+            containerName,
+            this.account?.proxy_id
+              ? `Proxy ${this.account.proxy_exit_ip || this.account.proxy_host || this.account.proxy_id}${this.account.proxy_ping_ms ? ` (${this.account.proxy_ping_ms}ms)` : ""}`
+              : "",
+            this.account?.allow_herdr ? "Herdr ON" : "Herdr OFF",
+            snap.updated_at ? formatClock(snap.updated_at) : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return h_flex()
+            .w_full()
+            .min_w(0)
+            .gap(8)
+            .items_center()
+            .justify_between()
+            .pt(6)
+            .border_t(1)
+            .border_color(t.border)
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(10.5)
+                .text_color(t.dim)
+                .tooltip(footerMeta)
+                .child(footerMeta)
+            )
+            .child(
+              h_flex()
+                .id("usage-popup-refresh")
+                .flex_none()
+                .px(8)
+                .py(3)
+                .rounded(5)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .text_size(11)
+                .text_color(this.refreshing ? t.accent : t.foreground)
+                .hover((s) => s.bg(t.hover))
+                .cursor_pointer()
+                .on_click((_e, cx) => this.refreshPopup(cx, true))
+                .child(this.refreshing ? "Refreshing…" : "Refresh now")
+            );
+        })()
       );
   }
 
@@ -5585,6 +7855,7 @@ export default class UsageBar extends View {
   render(cx) {
     if (this.view === "auth") return this.renderAuthDialog(cx);
     if (this.view === "import") return this.renderImportDialog(cx);
+    if (this.view === "profile-edit") return this.renderProfileEditDialog(cx);
     if (this.view === "space-policy") return this.renderSpacePolicyDialog(cx);
     if (this.view === "settings") return this.renderSettingsDialog(cx);
     if (this.view === "limits") return this.renderLimitsDialog(cx);

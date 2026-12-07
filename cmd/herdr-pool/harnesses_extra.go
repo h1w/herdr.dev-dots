@@ -652,7 +652,12 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 }
 
 func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
-	args := []string{opts.BinPath}
+	// Always use --standalone so sandboxed OpenCode uses a private ephemeral server
+	// instead of colliding with host/sibling managed service port 49374 in host net mode.
+	args := []string{opts.BinPath, "--standalone"}
+	if opts.Autonomous && !opts.EditProfile {
+		args = append(args, "--auto")
+	}
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "--model", strings.TrimSpace(opts.Model))
 	}

@@ -67,3 +67,21 @@ Herdr automatically runs `herdr-pool reconcile` on startup. To also auto-start c
 ```bash
 systemctl --user enable --now podman-restart.service
 ```
+
+## Hindsight Persistent Memory + `opencode-router` (`podman-compose`)
+
+All sandboxed agent profiles are pre-wired to `http://127.0.0.1:8888/mcp/` for persistent cross-session memory ([compose/hindsight/podman-compose.yml](compose/hindsight/podman-compose.yml)). Out of the box, Hindsight routes LLM calls through the built-in pure-Go `opencode-router` sidecar ([cmd/opencode-router/](cmd/opencode-router/)), which automatically loads all `opencode` accounts & per-account SOCKS5 proxies from `herdr-pool` and fails over across a ranked pool of free OpenCode models on `429` / `5xx` / timeouts:
+
+```bash
+herdr-hindsight start     # builds opencode-router if needed + starts podman-compose stack
+herdr-hindsight status
+herdr-hindsight stop
+# or directly:
+podman-compose -f compose/hindsight/podman-compose.yml up -d
+```
+
+- **MCP endpoint (loopback-only):** `http://127.0.0.1:8888/mcp/` (or per-project bank `http://127.0.0.1:8888/mcp/<bank>/`, editable in **Herdr Pool → Profiles → Edit → MCP Servers**)
+- **Hindsight Web UI:** `http://127.0.0.1:9999`
+- **Router live status & UI tab:** `http://127.0.0.1:8787/status` and **Herdr Pool → Hindsight** tab
+- **Model pool override:** optional `~/.config/herdr-pool/opencode-router.json` (`{"chat_models":["go:beam-contributor","zen:deepseek-v4.1-flash-free",...]}`) or `OPENCODE_ROUTER_MODELS` in `compose/hindsight/.env`.
+- **Data volume:** named Podman volume `hindsight-data` mounted at `/home/hindsight/.pg0` (rootless UID-1000 safe).

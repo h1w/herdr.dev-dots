@@ -40,6 +40,19 @@ Key fields in the JSON output:
 
 You can also check `hc templates` to see synced `pool-<harness>-<profile>` templates.
 
+### Standard Role-Based Profile Matrix (when present)
+- `<h>/architect`: Architecture, ADR/contracts, worktree decomposition (read-focused, no code edits).
+- `<h>/systems-dev`: Rust, Go, C++ backend, CLI, TUI, and desktop implementation.
+- `<h>/frontend-dev`: ReactJS, TypeScript, CSS, web UI, and Herdr mods (with Playwright live verification).
+- `<h>/qa-tester`: Unit/integration/race/sanitizer/PTY/E2E testing and bug reproduction.
+- `<h>/reviewer`: Cross-model code review (e.g. `codex/reviewer` reviewing `agy` work, or vice versa).
+- `<h>/re-cpp`: Large C++ reverse engineering with REA MCP (disabled globally by default; enable per Space via `pool-side` ⚙).
+
+To inspect a profile's installed MCP servers and skills:
+```sh
+herdr-pool profile inspect <harness/name>
+```
+
 ---
 
 ## 2. Supported Harnesses & Models
