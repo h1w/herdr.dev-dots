@@ -41,18 +41,21 @@ type SandboxLayout struct {
 }
 
 type SandboxBuildCtx struct {
-	RealHome    string
-	ProfileDir  string
-	VaultPath   string
-	SessionDir  string
-	EditProfile bool
-	BinPath     string
+	RealHome     string
+	ProfileDir   string
+	VaultPath    string
+	SessionDir   string
+	EditProfile  bool
+	BinPath      string
+	TrustedPaths []string
 }
 
 type LaunchOpts struct {
 	BinPath     string
 	Resume      bool
 	EditProfile bool
+	Autonomous  bool
+	Model       string
 	Task        string
 	ExtraArgs   []string
 }
@@ -67,6 +70,7 @@ type HarnessSpec struct {
 	VaultAuthRelPath           string
 	NormalizeOAuth             func(raw []byte) ([]byte, string, error)
 	InitProfileDir             func(profileDir string) error
+	ReadProfileModel           func(profileDir string) (model string, effort string)
 	BuildSandboxLayout         func(ctx SandboxBuildCtx) (*SandboxLayout, error)
 	BuildLaunchArgs            func(opts LaunchOpts) []string
 	ExtractHandoffSummary      func(sessionStateDir string, maxChars int) (string, error)
@@ -79,6 +83,7 @@ var codexPlanTierRanks = map[string]int{
 	"edu":        40,
 	"team":       50,
 	"pro":        60,
+	"promax":     65,
 	"enterprise": 70,
 }
 
@@ -107,6 +112,7 @@ var harnessSpecs = []HarnessSpec{
 		VaultAuthRelPath:           filepath.Join(".gemini", "antigravity-cli", "antigravity-oauth-token"),
 		NormalizeOAuth:             normalizeAgyOAuth,
 		InitProfileDir:             initAgyProfileDir,
+		ReadProfileModel:           readAgyProfileModel,
 		BuildSandboxLayout:         buildAgySandboxLayout,
 		BuildLaunchArgs:            buildAgyLaunchArgs,
 		ExtractHandoffSummary:      extractAgyHandoffSummary,
@@ -121,6 +127,7 @@ var harnessSpecs = []HarnessSpec{
 		VaultAuthRelPath:           filepath.Join(".codex", "auth.json"),
 		NormalizeOAuth:             normalizeCodexOAuth,
 		InitProfileDir:             initCodexProfileDir,
+		ReadProfileModel:           readCodexProfileModel,
 		BuildSandboxLayout:         buildCodexSandboxLayout,
 		BuildLaunchArgs:            buildCodexLaunchArgs,
 		ExtractHandoffSummary:      extractCodexHandoffSummary,
@@ -278,6 +285,125 @@ func initCodexProfileDir(profileDir string) error {
 	return nil
 }
 
+func readAgyProfileModel(profileDir string) (string, string) {
+	raw, err := os.ReadFile(filepath.Join(profileDir, "settings.json"))
+	if err != nil {
+		return "", ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return "", ""
+	}
+	model, _ := obj["model"].(string)
+	effort, _ := obj["effort"].(string)
+	if effort == "" {
+		effort, _ = obj["reasoningEffort"].(string)
+	}
+	return strings.TrimSpace(model), strings.TrimSpace(effort)
+}
+
+func readCodexProfileModel(profileDir string) (string, string) {
+	raw, err := os.ReadFile(filepath.Join(profileDir, "config.toml"))
+	if err != nil {
+		return "", ""
+	}
+	var model, effort string
+	inSection := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.HasPrefix(t, "[") {
+			inSection = true
+			continue
+		}
+		if inSection {
+			continue
+		}
+		eq := strings.IndexByte(t, '=')
+		if eq <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(t[:eq])
+		val := strings.TrimSpace(t[eq+1:])
+		if idx := strings.Index(val, " #"); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		}
+		val = strings.Trim(val, `"'`)
+		switch key {
+		case "model":
+			model = val
+		case "model_reasoning_effort":
+			effort = val
+		}
+	}
+	return model, effort
+}
+
+func injectAgyTrustedWorkspaces(settingsPath string, paths []string) {
+	cleaned := cleanPathList(paths)
+	if len(cleaned) == 0 {
+		return
+	}
+	obj := map[string]any{}
+	if raw, err := os.ReadFile(settingsPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		_ = json.Unmarshal(raw, &obj)
+	}
+	if obj == nil {
+		obj = map[string]any{}
+	}
+	seen := map[string]bool{}
+	var merged []string
+	if arr, ok := obj["trustedWorkspaces"].([]any); ok {
+		for _, item := range arr {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				c := filepath.Clean(s)
+				if !seen[c] {
+					seen[c] = true
+					merged = append(merged, c)
+				}
+			}
+		}
+	}
+	for _, p := range cleaned {
+		if !seen[p] {
+			seen[p] = true
+			merged = append(merged, p)
+		}
+	}
+	obj["trustedWorkspaces"] = merged
+	if b, err := json.MarshalIndent(obj, "", "  "); err == nil {
+		_ = os.WriteFile(settingsPath, append(b, '\n'), 0o600)
+	}
+}
+
+func injectCodexTrustedProjects(configPath string, paths []string) {
+	cleaned := cleanPathList(paths)
+	raw, _ := os.ReadFile(configPath)
+	content := string(raw)
+	var extra strings.Builder
+	if !strings.Contains(content, "screen_reader_detection_done") && !strings.Contains(content, "[tui]") {
+		extra.WriteString("\n[tui]\nscreen_reader_detection_done = true\n")
+	}
+	for _, p := range cleaned {
+		header := fmt.Sprintf(`[projects.%q]`, p)
+		if strings.Contains(content, header) {
+			continue
+		}
+		extra.WriteString("\n")
+		extra.WriteString(header)
+		extra.WriteString("\ntrust_level = \"trusted\"\n")
+	}
+	if extra.Len() == 0 {
+		return
+	}
+	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	_ = os.WriteFile(configPath, []byte(content+extra.String()), 0o600)
+}
+
 func copyFileWithMode(src, dst string, mode os.FileMode) (string, int64, error) {
 	raw, err := os.ReadFile(src)
 	if err != nil {
@@ -331,17 +457,26 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		StateDir:  stateDir,
 	}
 
+	// Pre-seed AGY onboarding cache for fresh sandbox sessions so workers never block on the color-scheme wizard
+	onboardingPath := filepath.Join(stateDir, "cache", "onboarding.json")
+	_ = writeIfMissing(onboardingPath, []byte("{\n  \"consumerOnboardingComplete\": true,\n  \"enterpriseOnboardingComplete\": false,\n  \"onboardingComplete\": true\n}\n"), 0o600)
+
 	// Copy settings.json into writable stateDir (avoid EBUSY on atomic rename)
 	profSettings := filepath.Join(ctx.ProfileDir, "settings.json")
 	runSettings := filepath.Join(stateDir, "settings.json")
-	if hash, modNano, err := copyFileWithMode(profSettings, runSettings, 0o600); err == nil && ctx.EditProfile {
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runSettings,
-			TargetPath:  profSettings,
-			Mode:        0o600,
-			OrigHash:    hash,
-			OrigModNano: modNano,
-		})
+	if hash, modNano, err := copyFileWithMode(profSettings, runSettings, 0o600); err == nil {
+		if ctx.EditProfile {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runSettings,
+				TargetPath:  profSettings,
+				Mode:        0o600,
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		} else {
+			// Pre-trust the active Space / worktree in the ephemeral per-run copy only
+			injectAgyTrustedWorkspaces(runSettings, ctx.TrustedPaths)
+		}
 	}
 
 	// Copy single account OAuth token into writable stateDir & register vault sync-back
@@ -400,6 +535,12 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 
 func buildAgyLaunchArgs(opts LaunchOpts) []string {
 	args := []string{opts.BinPath}
+	if opts.Autonomous && !opts.EditProfile {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	if strings.TrimSpace(opts.Model) != "" {
+		args = append(args, "--model", strings.TrimSpace(opts.Model))
+	}
 	if opts.Resume {
 		args = append(args, "--continue")
 	}
@@ -429,14 +570,18 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Copy config.toml into writable stateDir (avoid EBUSY on atomic rename)
 	profCfg := filepath.Join(ctx.ProfileDir, "config.toml")
 	runCfg := filepath.Join(stateDir, "config.toml")
-	if hash, modNano, err := copyFileWithMode(profCfg, runCfg, 0o600); err == nil && ctx.EditProfile {
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runCfg,
-			TargetPath:  profCfg,
-			Mode:        0o600,
-			OrigHash:    hash,
-			OrigModNano: modNano,
-		})
+	if hash, modNano, err := copyFileWithMode(profCfg, runCfg, 0o600); err == nil {
+		if ctx.EditProfile {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runCfg,
+				TargetPath:  profCfg,
+				Mode:        0o600,
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		} else {
+			injectCodexTrustedProjects(runCfg, ctx.TrustedPaths)
+		}
 	}
 
 	// Optional AGENTS.md
@@ -517,6 +662,12 @@ func buildCodexLaunchArgs(opts LaunchOpts) []string {
 		opts.BinPath,
 		"--no-daemon",
 		"-c", `cli_auth_credentials_store="file"`,
+	}
+	if opts.Autonomous && !opts.EditProfile {
+		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+	}
+	if strings.TrimSpace(opts.Model) != "" {
+		args = append(args, "-m", strings.TrimSpace(opts.Model))
 	}
 	if opts.Resume {
 		args = append(args, "resume", "--last")

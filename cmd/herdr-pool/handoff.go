@@ -193,14 +193,18 @@ func cmdSyncTemplates(p Paths, _ []string) {
 		if desc == "" {
 			desc = fmt.Sprintf("Sandboxed %s profile %q via herdr-pool", strings.ToUpper(pr.Harness), pr.Name)
 		}
+		if pr.DefaultModel != "" {
+			desc = fmt.Sprintf("%s [model: %s]", desc, pr.DefaultModel)
+		}
 		content := fmt.Sprintf(`---
 name: %s
 description: %q
-command: %s run --profile %s --account auto
+command: %s run --profile %s --account auto --autonomous
 ---
 
-You are running inside a herdr-pool isolated bwrap sandbox using profile %s.
-Stay focused strictly on your assigned scope and report completion or blockers clearly.
+You are running inside an isolated herdr-pool Bubblewrap sandbox using profile %s.
+Herdr sockets (HC_SOCKET) are intentionally unavailable inside the sandbox — do NOT attempt to call hc or spawn sub-terminals.
+Stay focused strictly on your assigned scope and conclude with a concise final summary (or write detailed findings to the requested file path).
 `, tplName, desc, poolExe, pr.ID, pr.ID)
 		dst := filepath.Join(tplDir, fileName)
 		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {

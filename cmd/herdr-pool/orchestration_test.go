@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -327,5 +328,74 @@ func TestSandboxLayoutAndSyncBack(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(profDir, "auth.json")); !os.IsNotExist(err) {
 		t.Fatalf("OAuth token leaked into profile dir!")
+	}
+}
+
+func TestProfileModelDetectionAndTrustedPaths(t *testing.T) {
+	if got := planTierRank("codex", "promax"); got != 65 {
+		t.Fatalf("expected codex promax tier rank 65, got %d", got)
+	}
+
+	tmp := t.TempDir()
+	p := Paths{
+		ConfigDir:    filepath.Join(tmp, "cfg"),
+		DataDir:      filepath.Join(tmp, "data"),
+		HarnessesDir: filepath.Join(tmp, "cfg", "harnesses"),
+		SessionsDir:  filepath.Join(tmp, "data", "sessions"),
+	}
+
+	// AGY profile with default model
+	agyDir := p.ProfileDir("agy", "coder")
+	if err := initAgyProfileDir(agyDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "settings.json"), []byte(`{"model":"Gemini 4 Neon (High)","effort":"high"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	agyInfo, err := loadProfileInfo(p, "agy", "coder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agyInfo.DefaultModel != "Gemini 4 Neon (High)" || agyInfo.ReasoningEffort != "high" {
+		t.Fatalf("unexpected agy model info: %+v", agyInfo)
+	}
+
+	// Staged non-edit layout injects trustedWorkspaces without touching original profile
+	wtPath := filepath.Join(tmp, "worktrees", "repo", "feat-1")
+	layout, err := buildAgySandboxLayout(SandboxBuildCtx{
+		RealHome:     filepath.Join(tmp, "home"),
+		ProfileDir:   agyDir,
+		VaultPath:    filepath.Join(tmp, "vault"),
+		SessionDir:   filepath.Join(tmp, "sess-agy"),
+		EditProfile:  false,
+		BinPath:      "/bin/true",
+		TrustedPaths: []string{wtPath},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedRaw, err := os.ReadFile(filepath.Join(layout.StateDir, "settings.json"))
+	if err != nil || !strings.Contains(string(stagedRaw), wtPath) {
+		t.Fatalf("expected staged agy settings.json to contain %s, got: %s", wtPath, string(stagedRaw))
+	}
+	origRaw, _ := os.ReadFile(filepath.Join(agyDir, "settings.json"))
+	if strings.Contains(string(origRaw), wtPath) {
+		t.Fatalf("ephemeral worktree leaked into profile settings.json")
+	}
+
+	// Codex profile with default model & effort
+	codexDir := p.ProfileDir("codex", "reviewer")
+	if err := initCodexProfileDir(codexDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte("model = \"gpt-5.3-codex\"\nmodel_reasoning_effort = \"high\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codexInfo, err := loadProfileInfo(p, "codex", "reviewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if codexInfo.DefaultModel != "gpt-5.3-codex" || codexInfo.ReasoningEffort != "high" {
+		t.Fatalf("unexpected codex model info: %+v", codexInfo)
 	}
 }

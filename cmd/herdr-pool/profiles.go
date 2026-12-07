@@ -27,15 +27,17 @@ type ProfileMeta struct {
 }
 
 type ProfileInfo struct {
-	ID           string   `json:"id"`
-	Harness      string   `json:"harness"`
-	Name         string   `json:"name"`
-	Description  string   `json:"description,omitempty"`
-	Enabled      bool     `json:"enabled"`
-	SandboxProxy string   `json:"sandbox_proxy"`
-	ExtraROPaths []string `json:"extra_ro_paths,omitempty"`
-	Path         string   `json:"path"`
-	CreatedAt    string   `json:"created_at,omitempty"`
+	ID              string   `json:"id"`
+	Harness         string   `json:"harness"`
+	Name            string   `json:"name"`
+	Description     string   `json:"description,omitempty"`
+	DefaultModel    string   `json:"default_model,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	Enabled         bool     `json:"enabled"`
+	SandboxProxy    string   `json:"sandbox_proxy"`
+	ExtraROPaths    []string `json:"extra_ro_paths,omitempty"`
+	Path            string   `json:"path"`
+	CreatedAt       string   `json:"created_at,omitempty"`
 }
 
 func validateProfileName(name string) (string, error) {
@@ -93,16 +95,22 @@ func loadProfileInfo(p Paths, harness, name string) (ProfileInfo, error) {
 	if strings.TrimSpace(meta.SandboxProxy) == "" {
 		meta.SandboxProxy = SandboxProxySameAsAccount
 	}
+	var defModel, defEffort string
+	if spec, _, ok := findHarnessSpec(harness); ok && spec.ReadProfileModel != nil {
+		defModel, defEffort = spec.ReadProfileModel(dir)
+	}
 	return ProfileInfo{
-		ID:           harness + "/" + name,
-		Harness:      harness,
-		Name:         name,
-		Description:  strings.TrimSpace(meta.Description),
-		Enabled:      meta.Enabled,
-		SandboxProxy: strings.TrimSpace(meta.SandboxProxy),
-		ExtraROPaths: cleanPathList(meta.ExtraROPaths),
-		Path:         dir,
-		CreatedAt:    meta.CreatedAt,
+		ID:              harness + "/" + name,
+		Harness:         harness,
+		Name:            name,
+		Description:     strings.TrimSpace(meta.Description),
+		DefaultModel:    defModel,
+		ReasoningEffort: defEffort,
+		Enabled:         meta.Enabled,
+		SandboxProxy:    strings.TrimSpace(meta.SandboxProxy),
+		ExtraROPaths:    cleanPathList(meta.ExtraROPaths),
+		Path:            dir,
+		CreatedAt:       meta.CreatedAt,
 	}, nil
 }
 
