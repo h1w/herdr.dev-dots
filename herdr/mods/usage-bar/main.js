@@ -5225,29 +5225,26 @@ export default class UsageBar extends View {
                         const color = pctColor(pct, t);
                         const reset = formatReset(bucket.reset_time);
                         const label = bucketLongLabel(bucket, bucket.window || "Limit");
-                        return h_flex()
+                        const row = h_flex()
                           .w_full()
                           .items_center()
                           .justify_between()
-                          .gap(10)
+                          .gap(12)
                           .child(
                             h_flex()
                               .items_center()
-                              .gap(8)
+                              .gap(10)
                               .min_w(0)
                               .flex_1()
                               .child(
                                 div()
-                                  .w(130)
+                                  .w(136)
                                   .flex_none()
                                   .text_size(11)
                                   .text_color(t.foreground)
                                   .child(label)
                               )
-                              .child(miniBar(bucket.remaining_fraction, 190, 5, color, t.border))
-                              .when(Boolean(bucket.description), (dEl) =>
-                                dEl.child(div().text_size(10).text_color(t.dim).child(bucket.description))
-                              )
+                              .child(miniBar(bucket.remaining_fraction, 270, 5, color, t.border))
                           )
                           .child(
                             h_flex()
@@ -5258,14 +5255,19 @@ export default class UsageBar extends View {
                                 rEl.child(div().text_size(10.5).text_color(t.dim).child(`resets: ${reset}`))
                               )
                               .child(
-                                div()
-                                  .w(38)
+                                h_flex()
+                                  .w(40)
+                                  .justify_end()
                                   .text_size(11.5)
                                   .font_semibold()
                                   .text_color(color)
                                   .child(`${pct}%`)
                               )
                           );
+                        if (bucket.description) {
+                          return row.tooltip(bucket.description);
+                        }
+                        return row;
                       })
                     )
                 )
