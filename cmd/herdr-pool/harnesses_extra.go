@@ -12,28 +12,41 @@ import (
 	"strings"
 )
 
-// mountBinaryAndResolvedTarget mounts the harness binary RO and, if it is a symlink
-// (e.g. ~/.local/bin/zcode -> ~/src/ZCode/.../dist/zcode.cjs), also mounts the resolved
-// target and its containing directory (when safe) so Node/Bun/Python wrappers work inside bwrap.
+func isUnderHostSysRoot(p string) bool {
+	for _, sysRoot := range []string{"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/"} {
+		if strings.HasPrefix(p, sysRoot) {
+			return true
+		}
+	}
+	return false
+}
+
+// mountBinaryAndResolvedTarget ensures the harness binary and its symlink target are accessible
+// inside bwrap without ever mounting onto a symlink destination (which bwrap rejects with
+// "Can't mount on symlink destination") or redundantly binding files already under RO OS roots.
 func mountBinaryAndResolvedTarget(mounts []SandboxMount, binPath, realHome string) []SandboxMount {
 	binPath = strings.TrimSpace(binPath)
 	if binPath == "" {
 		return mounts
 	}
-	mounts = append(mounts, SandboxMount{
-		Src:      binPath,
-		Dst:      binPath,
-		ReadOnly: true,
-	})
+	isSymlink := false
+	if info, err := os.Lstat(binPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		isSymlink = true
+	}
+	if !isUnderHostSysRoot(binPath) && !isSymlink {
+		mounts = append(mounts, SandboxMount{
+			Src:      binPath,
+			Dst:      binPath,
+			ReadOnly: true,
+		})
+	}
 	resolved, err := filepath.EvalSymlinks(binPath)
 	if err != nil || resolved == "" || resolved == binPath {
 		return mounts
 	}
 	// If resolved target already lives under a standard host system root, it's already mounted RO
-	for _, sysRoot := range []string{"/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/opt/"} {
-		if strings.HasPrefix(resolved, sysRoot) {
-			return mounts
-		}
+	if isUnderHostSysRoot(resolved) {
+		return mounts
 	}
 	dir := filepath.Dir(resolved)
 	cleanHome := filepath.Clean(realHome)
@@ -291,6 +304,43 @@ func readZcodeProfileModel(profileDir string) (string, string) {
 	return "", ""
 }
 
+func normalizeZcodeModelID(modelID string) string {
+	s := strings.TrimSpace(modelID)
+	if s == "" {
+		return defaultZcodeModelID
+	}
+	lower := strings.ToLower(s)
+	if !strings.HasPrefix(lower, "glm-") {
+		return s
+	}
+	// ZCode v0.18 official GLM catalog uses case-sensitive IDs like GLM-5.3-Flash, GLM-5.3-FlashX,
+	// GLM-5-Turbo, GLM-4.5-Air, GLM-5.1-Highspeed, GLM-5.4, etc.
+	parts := strings.Split(lower, "-")
+	parts[0] = "GLM"
+	for i := 1; i < len(parts); i++ {
+		switch parts[i] {
+		case "flash":
+			parts[i] = "Flash"
+		case "flashx":
+			parts[i] = "FlashX"
+		case "turbo":
+			parts[i] = "Turbo"
+		case "air":
+			parts[i] = "Air"
+		case "highspeed":
+			parts[i] = "Highspeed"
+		case "thinking":
+			parts[i] = "Thinking"
+		default:
+			// Uppercase trailing 'v' in vision versions like 4.6v -> 4.6V, 5v -> 5V
+			if strings.HasSuffix(parts[i], "v") && len(parts[i]) > 1 {
+				parts[i] = parts[i][:len(parts[i])-1] + "V"
+			}
+		}
+	}
+	return strings.Join(parts, "-")
+}
+
 func parseZcodeModelSelection(rawModel, defaultProviderID string) (providerID, modelID string) {
 	if strings.TrimSpace(defaultProviderID) == "" {
 		defaultProviderID = zcodeTemplateZaiID
@@ -305,6 +355,7 @@ func parseZcodeModelSelection(rawModel, defaultProviderID string) (providerID, m
 		if m == "" {
 			m = defaultZcodeModelID
 		}
+		m = normalizeZcodeModelID(m)
 		switch strings.ToLower(p) {
 		case "zai", "zai-api", "glm", "account:zai-individual-coding-plan":
 			return defaultProviderID, m
@@ -314,7 +365,7 @@ func parseZcodeModelSelection(rawModel, defaultProviderID string) (providerID, m
 			return p, m
 		}
 	}
-	return defaultProviderID, s
+	return defaultProviderID, normalizeZcodeModelID(s)
 }
 
 // stripZcodeProviderConfigSecrets removes any apiKey fields before syncing v2/provider_config.json back to a profile.
@@ -853,6 +904,34 @@ func extractOpencodeKeysFromFile(path string) (goKey string, zenKey string) {
 	return goKey, zenKey
 }
 
+func stageOpencodeConfig(profCfgPath, runCfgPath, modelOverride string, editProfile bool) (string, int64, error) {
+	hash, modNano, err := copyFileWithMode(profCfgPath, runCfgPath, 0o600)
+	if err != nil {
+		return "", 0, err
+	}
+	modelOverride = strings.TrimSpace(modelOverride)
+	if editProfile || modelOverride == "" {
+		return hash, modNano, nil
+	}
+	raw, err := os.ReadFile(runCfgPath)
+	if err != nil {
+		return hash, modNano, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		obj = map[string]any{}
+	}
+	obj["model"] = modelOverride
+	out, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return hash, modNano, err
+	}
+	if err := os.WriteFile(runCfgPath, append(out, '\n'), 0o600); err != nil {
+		return hash, modNano, err
+	}
+	return hash, modNano, nil
+}
+
 func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initOpencodeProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
@@ -882,9 +961,10 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	}
 
 	// Copy opencode.json into writable cfgStateDir (avoid EBUSY on atomic rename)
+	// and stage effective model override for TUI & headless runs without mutating the profile.
 	profCfg := filepath.Join(ctx.ProfileDir, "opencode.json")
 	runCfg := filepath.Join(cfgStateDir, "opencode.json")
-	if hash, modNano, err := copyFileWithMode(profCfg, runCfg, 0o600); err == nil && ctx.EditProfile {
+	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, ctx.Model, ctx.EditProfile); err == nil && ctx.EditProfile {
 		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
 			SandboxPath: runCfg,
 			TargetPath:  profCfg,
@@ -951,18 +1031,42 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 	// Always use --standalone so sandboxed OpenCode uses a private ephemeral server
 	// instead of colliding with host/sibling managed service port 49374 in host net mode.
+	//
+	// OpenCode v2.x CLI split:
+	// - Interactive TTY runs (Herdr tabs, `hc run --bg` PTY workers, `--edit-profile`, or
+	//   no `--task`): launch the full native interactive TUI (`opencode --standalone ...`),
+	//   which natively emits Herdr OSC 7501 status reports (`working`/`idle`) and remains
+	//   watchable, steerable via `hc send`, and available for follow-up turns.
+	//   Root `opencode` does NOT accept `--model` on CLI — the resolved model is staged
+	//   into `~/.config/opencode/opencode.json` by `stageOpencodeConfig`.
+	// - Non-TTY piped runs with `--task`: fall back to headless `opencode run --model ...`
+	//   so non-interactive scripts without a PTY also work cleanly.
+	task := strings.TrimSpace(opts.Task)
+	if !opts.InteractiveTTY && !opts.EditProfile && task != "" {
+		args := []string{opts.BinPath, "run", "--standalone"}
+		if opts.Autonomous {
+			args = append(args, "--auto")
+		}
+		if m := strings.TrimSpace(opts.Model); m != "" {
+			args = append(args, "--model", m)
+		}
+		if opts.Resume {
+			args = append(args, "--continue")
+		}
+		args = append(args, opts.ExtraArgs...)
+		args = append(args, "--", task)
+		return args
+	}
+
 	args := []string{opts.BinPath, "--standalone"}
 	if opts.Autonomous {
 		args = append(args, "--auto")
 	}
-	if strings.TrimSpace(opts.Model) != "" {
-		args = append(args, "--model", strings.TrimSpace(opts.Model))
-	}
 	if opts.Resume {
 		args = append(args, "--continue")
 	}
-	if strings.TrimSpace(opts.Task) != "" {
-		args = append(args, "--prompt", opts.Task)
+	if task != "" {
+		args = append(args, "--prompt", task)
 	}
 	args = append(args, opts.ExtraArgs...)
 	return args

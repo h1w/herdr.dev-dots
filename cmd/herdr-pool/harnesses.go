@@ -55,14 +55,15 @@ type SandboxBuildCtx struct {
 }
 
 type LaunchOpts struct {
-	BinPath      string
-	Resume       bool
-	EditProfile  bool
-	Autonomous   bool
-	Model        string
-	SystemPrompt string
-	Task         string
-	ExtraArgs    []string
+	BinPath        string
+	Resume         bool
+	EditProfile    bool
+	Autonomous     bool
+	InteractiveTTY bool
+	Model          string
+	SystemPrompt   string
+	Task           string
+	ExtraArgs      []string
 }
 
 type HarnessSpec struct {
@@ -142,6 +143,7 @@ var harnessSpecs = []HarnessSpec{
 	{
 		Meta:                       HarnessMeta{ID: "codex", Label: "CODEX", Prefix: "CODEX", InputKind: "callback_url"},
 		DefaultBin:                 "codex",
+		RequireHTTPProxyBridge:     true,
 		APIDomains:                 []string{"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "auth0.com"},
 		UsePlanTierForSorting:      true,
 		PlanTierRanks:              codexPlanTierRanks,
@@ -703,12 +705,47 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		ReadOnly: false,
 	})
 
-	// Mount profile config dir ($HOME/.gemini/config): RO in agent mode, RW in --edit-profile
-	layout.Mounts = append(layout.Mounts, SandboxMount{
-		Src:      filepath.Join(ctx.ProfileDir, "config"),
-		Dst:      filepath.Join(ctx.RealHome, ".gemini", "config"),
-		ReadOnly: !ctx.EditProfile,
-	})
+	// Stage writable $HOME/.gemini/config so AGY CLI 1.5+ can create runtime projects/
+	// without hitting EROFS, while keeping profile skills RO (or RW in --edit-profile).
+	profConfigDir := filepath.Join(ctx.ProfileDir, "config")
+	agyConfigDst := filepath.Join(ctx.RealHome, ".gemini", "config")
+	if ctx.EditProfile {
+		layout.Mounts = append(layout.Mounts, SandboxMount{
+			Src:      profConfigDir,
+			Dst:      agyConfigDst,
+			ReadOnly: false,
+		})
+	} else {
+		cfgStateDir := filepath.Join(ctx.SessionDir, "state", "agy-config")
+		if err := os.MkdirAll(filepath.Join(cfgStateDir, "projects"), 0o700); err != nil {
+			return nil, fmt.Errorf("create agy config state dir: %w", err)
+		}
+		var childMounts []SandboxMount
+		if entries, rerr := os.ReadDir(profConfigDir); rerr == nil {
+			for _, ent := range entries {
+				name := ent.Name()
+				srcPath := filepath.Join(profConfigDir, name)
+				if ent.IsDir() {
+					if name == "projects" {
+						continue
+					}
+					childMounts = append(childMounts, SandboxMount{
+						Src:      srcPath,
+						Dst:      filepath.Join(agyConfigDst, name),
+						ReadOnly: true,
+					})
+					continue
+				}
+				_, _, _ = copyFileWithMode(srcPath, filepath.Join(cfgStateDir, name), 0o600)
+			}
+		}
+		layout.Mounts = append(layout.Mounts, SandboxMount{
+			Src:      cfgStateDir,
+			Dst:      agyConfigDst,
+			ReadOnly: false,
+		})
+		layout.Mounts = append(layout.Mounts, childMounts...)
+	}
 
 	// Inject profile system prompt as standalone always-on global rule ($HOME/.gemini/GEMINI.md)
 	if prompt := strings.TrimSpace(ctx.SystemPrompt); prompt != "" {
@@ -723,14 +760,7 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		})
 	}
 
-	// Ensure host agy binary is mounted RO at its path
-	if ctx.BinPath != "" {
-		layout.Mounts = append(layout.Mounts, SandboxMount{
-			Src:      ctx.BinPath,
-			Dst:      ctx.BinPath,
-			ReadOnly: true,
-		})
-	}
+	layout.Mounts = mountBinaryAndResolvedTarget(layout.Mounts, ctx.BinPath, ctx.RealHome)
 
 	return layout, nil
 }
@@ -848,13 +878,7 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		ReadOnly: !ctx.EditProfile,
 	})
 
-	if ctx.BinPath != "" {
-		layout.Mounts = append(layout.Mounts, SandboxMount{
-			Src:      ctx.BinPath,
-			Dst:      ctx.BinPath,
-			ReadOnly: true,
-		})
-	}
+	layout.Mounts = mountBinaryAndResolvedTarget(layout.Mounts, ctx.BinPath, ctx.RealHome)
 
 	return layout, nil
 }

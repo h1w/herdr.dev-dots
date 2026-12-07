@@ -3742,6 +3742,7 @@ export default class UsageBar extends View {
 
     const curStrategy = this.defaults?.account_strategy || "smallest_first";
     const curNet = this.defaults?.network_mode || "host";
+    const curKeepFree = this.defaults?.keep_free_model_accounts !== false;
 
     const defaultsCard = v_flex()
       .w_full()
@@ -3796,6 +3797,24 @@ export default class UsageBar extends View {
           .child(
             segBtn("g-net-off", "Offline", curNet === "offline", (_e, cx) =>
               this.updateGlobalDefault(cx, "network-mode", "offline")
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .flex_wrap()
+          .child(div().w(125).flex_none().text_size(11).text_color(t.dim).child("Free models:"))
+          .child(
+            this.renderCheckbox(
+              t,
+              "g-keep-free-models",
+              curKeepFree,
+              "Keep exhausted accounts with free models",
+              "Do not ignore accounts with 0% paid quota when they still offer free models (e.g. OpenCode Zen Free)",
+              this.busy,
+              (_e, cx) => this.updateGlobalDefault(cx, "keep-free-model-accounts", String(!curKeepFree))
             )
           )
       );
@@ -5761,12 +5780,23 @@ export default class UsageBar extends View {
       account_strategy: "inherit",
       network_mode: "inherit",
       sandbox_proxy: "inherit",
+      keep_free_model_accounts: "inherit",
       use_default_profiles: true,
       allowed_profiles: [],
       use_default_accounts: true,
       allowed_accounts: [],
     };
     const defs = this.defaults ?? {};
+    const rawKeepFree = raw.keep_free_model_accounts || "inherit";
+    const globalKeepFree = defs.keep_free_model_accounts !== false;
+    const effKeepFree =
+      this.policy?.keep_free_model_accounts !== undefined
+        ? Boolean(this.policy.keep_free_model_accounts)
+        : rawKeepFree === "true"
+        ? true
+        : rawKeepFree === "false"
+        ? false
+        : globalKeepFree;
 
     const segBtn = (id, label, active, onClick) =>
       h_flex()
@@ -6096,6 +6126,48 @@ export default class UsageBar extends View {
                       )
                     )
                 )
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().w(118).flex_none().text_size(11).text_color(t.muted).child("Free models:"))
+                    .child(
+                      this.renderCheckbox(
+                        t,
+                        "sp-keep-free-models",
+                        effKeepFree,
+                        "Keep exhausted accounts with free models",
+                        rawKeepFree === "inherit"
+                          ? `Inheriting global default (${globalKeepFree ? "On" : "Off"}). Click to override for this Space.`
+                          : "Space override active. Click to toggle.",
+                        this.spBusy,
+                        (_e, cx) =>
+                          this.saveSpacePolicy(cx, [`--keep-free-model-accounts=${effKeepFree ? "false" : "true"}`])
+                      )
+                    )
+                    .when(rawKeepFree === "inherit", (el) =>
+                      el.child(
+                        div()
+                          .px(6)
+                          .py(2)
+                          .rounded(4)
+                          .bg(t.background)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(10)
+                          .text_color(t.dim)
+                          .child(`Default (${globalKeepFree ? "On" : "Off"})`)
+                      )
+                    )
+                    .when(rawKeepFree !== "inherit", (el) =>
+                      el.child(
+                        segBtn("sp-keep-free-reset", "Use default", false, (_e, cx) =>
+                          this.saveSpacePolicy(cx, ["--keep-free-model-accounts=inherit"])
+                        ).tooltip(`Revert to global default: ${globalKeepFree ? "On" : "Off"}`)
+                      )
+                    )
+                )
             )
             .child(
               v_flex()
@@ -6223,9 +6295,14 @@ export default class UsageBar extends View {
                         this.accounts.map((acc) => {
                           const snap = this.snapshots[acc.id];
                           const lim = primaryLimits(snap);
+                          const freeCount = Array.isArray(snap?.models)
+                            ? snap.models.filter((m) => m?.is_free === true).length
+                            : 0;
                           const qParts = [];
                           if (lim?.five_hour) qParts.push(`5h ${lim.five_hour.remaining_percent}%`);
                           if (lim?.weekly) qParts.push(`W ${lim.weekly.remaining_percent}%`);
+                          if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
+                          if (freeCount > 0) qParts.push(`${freeCount} free`);
                           if (snap?.plan_type) qParts.push(snap.plan_type);
                           const detail = qParts.join(" · ") || snap?.status || "";
                           return h_flex()

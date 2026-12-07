@@ -25,26 +25,30 @@ const (
 )
 
 type GlobalDefaults struct {
-	AccountStrategy string   `json:"account_strategy"`
-	NetworkMode     string   `json:"network_mode"`
-	SandboxProxy    string   `json:"sandbox_proxy"`
-	MinQuotaPct     int      `json:"min_quota_pct"`
-	ExtraROPaths    []string `json:"extra_ro_paths,omitempty"`
-	ExtraRWPaths    []string `json:"extra_rw_paths,omitempty"`
+	AccountStrategy       string   `json:"account_strategy"`
+	NetworkMode           string   `json:"network_mode"`
+	SandboxProxy          string   `json:"sandbox_proxy"`
+	MinQuotaPct           int      `json:"min_quota_pct"`
+	KeepFreeModelAccounts *bool    `json:"keep_free_model_accounts"`
+	ExtraROPaths          []string `json:"extra_ro_paths,omitempty"`
+	ExtraRWPaths          []string `json:"extra_rw_paths,omitempty"`
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 type SpacePolicy struct {
-	Label              string            `json:"label,omitempty"`
-	AccountStrategy    string            `json:"account_strategy,omitempty"`    // "inherit" | "smallest_first" | "largest_first"
-	NetworkMode        string            `json:"network_mode,omitempty"`        // "inherit" | "host" | "isolated" | "offline"
-	SandboxProxy       string            `json:"sandbox_proxy,omitempty"`       // legacy space-wide override: "inherit" | "same_as_account" | "direct" | "<proxy-id>"
-	ProfileProxies     map[string]string `json:"profile_proxies,omitempty"`     // per-profile override: profileID -> "same_as_account" | "direct" | "<proxy-id>"
-	UseDefaultProfiles bool              `json:"use_default_profiles"`          // true => all globally enabled profiles
-	AllowedProfiles    []string          `json:"allowed_profiles,omitempty"`    // used when UseDefaultProfiles == false
-	UseDefaultAccounts bool              `json:"use_default_accounts"`          // true => all allow_herdr accounts
-	AllowedAccounts    []string          `json:"allowed_accounts,omitempty"`    // used when UseDefaultAccounts == false
-	ExtraROPaths       []string          `json:"extra_ro_paths,omitempty"`
-	ExtraRWPaths       []string          `json:"extra_rw_paths,omitempty"`
+	Label                 string            `json:"label,omitempty"`
+	AccountStrategy       string            `json:"account_strategy,omitempty"`         // "inherit" | "smallest_first" | "largest_first"
+	NetworkMode           string            `json:"network_mode,omitempty"`             // "inherit" | "host" | "isolated" | "offline"
+	SandboxProxy          string            `json:"sandbox_proxy,omitempty"`            // legacy space-wide override: "inherit" | "same_as_account" | "direct" | "<proxy-id>"
+	ProfileProxies        map[string]string `json:"profile_proxies,omitempty"`          // per-profile override: profileID -> "same_as_account" | "direct" | "<proxy-id>"
+	KeepFreeModelAccounts string            `json:"keep_free_model_accounts,omitempty"` // "inherit" | "true" | "false"
+	UseDefaultProfiles    bool              `json:"use_default_profiles"`               // true => all globally enabled profiles
+	AllowedProfiles       []string          `json:"allowed_profiles,omitempty"`         // used when UseDefaultProfiles == false
+	UseDefaultAccounts    bool              `json:"use_default_accounts"`               // true => all allow_herdr accounts
+	AllowedAccounts       []string          `json:"allowed_accounts,omitempty"`         // used when UseDefaultAccounts == false
+	ExtraROPaths          []string          `json:"extra_ro_paths,omitempty"`
+	ExtraRWPaths          []string          `json:"extra_rw_paths,omitempty"`
 }
 
 type WorkspaceResolution struct {
@@ -59,6 +63,7 @@ type WorkspaceResolution struct {
 
 type ResolvedSpacePolicy struct {
 	SpaceKey                string            `json:"space_key"`
+	InheritedFrom           string            `json:"inherited_from,omitempty"`
 	Label                   string            `json:"label"`
 	HasOverrides            bool              `json:"has_overrides"`
 	AccountStrategy         string            `json:"account_strategy"`
@@ -66,6 +71,7 @@ type ResolvedSpacePolicy struct {
 	SandboxProxy            string            `json:"sandbox_proxy"`
 	EffectiveProfileProxies map[string]string `json:"effective_profile_proxies"`
 	MinQuotaPct             int               `json:"min_quota_pct"`
+	KeepFreeModelAccounts   bool              `json:"keep_free_model_accounts"`
 	UseDefaultProfiles      bool              `json:"use_default_profiles"`
 	AllowedProfiles         []string          `json:"allowed_profiles"`
 	UseDefaultAccounts      bool              `json:"use_default_accounts"`
@@ -77,28 +83,44 @@ type ResolvedSpacePolicy struct {
 
 func defaultGlobalDefaults() GlobalDefaults {
 	return GlobalDefaults{
-		AccountStrategy: StrategySmallestFirst,
-		NetworkMode:     NetModeHost,
-		SandboxProxy:    SandboxProxySameAsAccount,
-		MinQuotaPct:     2,
-		ExtraROPaths:    []string{},
-		ExtraRWPaths:    []string{},
+		AccountStrategy:       StrategySmallestFirst,
+		NetworkMode:           NetModeHost,
+		SandboxProxy:          SandboxProxySameAsAccount,
+		MinQuotaPct:           2,
+		KeepFreeModelAccounts: boolPtr(true),
+		ExtraROPaths:          []string{},
+		ExtraRWPaths:          []string{},
 	}
 }
 
 func defaultSpacePolicy(label string) SpacePolicy {
 	return SpacePolicy{
-		Label:              label,
-		AccountStrategy:    "inherit",
-		NetworkMode:        "inherit",
-		SandboxProxy:       "inherit",
-		ProfileProxies:     map[string]string{},
-		UseDefaultProfiles: true,
-		AllowedProfiles:    []string{},
-		UseDefaultAccounts: true,
-		AllowedAccounts:    []string{},
-		ExtraROPaths:       []string{},
-		ExtraRWPaths:       []string{},
+		Label:                 label,
+		AccountStrategy:       "inherit",
+		NetworkMode:           "inherit",
+		SandboxProxy:          "inherit",
+		ProfileProxies:        map[string]string{},
+		KeepFreeModelAccounts: "inherit",
+		UseDefaultProfiles:    true,
+		AllowedProfiles:       []string{},
+		UseDefaultAccounts:    true,
+		AllowedAccounts:       []string{},
+		ExtraROPaths:          []string{},
+		ExtraRWPaths:          []string{},
+	}
+}
+
+func normalizeTriStateBool(s string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(s))
+	switch v {
+	case "", "inherit", "default":
+		return "inherit", nil
+	case "true", "1", "yes", "on":
+		return "true", nil
+	case "false", "0", "no", "off":
+		return "false", nil
+	default:
+		return "", fmt.Errorf("invalid boolean override %q (expected: inherit, true, false)", s)
 	}
 }
 
@@ -185,6 +207,9 @@ func normalizeGlobalDefaults(d GlobalDefaults, proxies []ProxyEntry) GlobalDefau
 	if d.MinQuotaPct >= 0 && d.MinQuotaPct <= 100 {
 		out.MinQuotaPct = d.MinQuotaPct
 	}
+	if d.KeepFreeModelAccounts != nil {
+		out.KeepFreeModelAccounts = boolPtr(*d.KeepFreeModelAccounts)
+	}
 	out.ExtraROPaths = cleanPathList(d.ExtraROPaths)
 	out.ExtraRWPaths = cleanPathList(d.ExtraRWPaths)
 	return out
@@ -198,6 +223,9 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 		return true
 	}
 	if sp.SandboxProxy != "" && sp.SandboxProxy != "inherit" {
+		return true
+	}
+	if sp.KeepFreeModelAccounts != "" && sp.KeepFreeModelAccounts != "inherit" {
 		return true
 	}
 	if len(sp.ProfileProxies) > 0 {
@@ -311,11 +339,41 @@ func resolveWorkspace(cwdArg, spaceArg string) (WorkspaceResolution, error) {
 	return res, nil
 }
 
+func findAncestorSpacePolicy(reg Registry, spaceKey string) (string, SpacePolicy, bool) {
+	cur := canonicalPath(spaceKey)
+	for {
+		parent := filepath.Dir(cur)
+		if parent == "" || parent == cur {
+			return "", SpacePolicy{}, false
+		}
+		if sp, ok := reg.Spaces[parent]; ok && spacePolicyHasOverrides(sp) {
+			return parent, sp, true
+		}
+		cur = parent
+	}
+}
+
 func resolveSpacePolicy(reg Registry, profiles []ProfileInfo, spaceKey string) ResolvedSpacePolicy {
+	return resolveSpacePolicyInternal(reg, profiles, spaceKey, true)
+}
+
+func resolveSpacePolicyExact(reg Registry, profiles []ProfileInfo, spaceKey string) ResolvedSpacePolicy {
+	return resolveSpacePolicyInternal(reg, profiles, spaceKey, false)
+}
+
+func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey string, inheritAncestor bool) ResolvedSpacePolicy {
 	spaceKey = canonicalPath(spaceKey)
 	defs := normalizeGlobalDefaults(reg.Defaults, reg.Proxies)
 
 	sp, exists := reg.Spaces[spaceKey]
+	inheritedFrom := ""
+	if (!exists || !spacePolicyHasOverrides(sp)) && inheritAncestor {
+		if ancKey, ancPolicy, ok := findAncestorSpacePolicy(reg, spaceKey); ok {
+			sp = ancPolicy
+			exists = true
+			inheritedFrom = ancKey
+		}
+	}
 	if !exists {
 		sp = defaultSpacePolicy(filepath.Base(spaceKey))
 	} else {
@@ -327,6 +385,13 @@ func resolveSpacePolicy(reg Registry, profiles []ProfileInfo, spaceKey string) R
 		}
 		if sp.SandboxProxy == "" {
 			sp.SandboxProxy = "inherit"
+		}
+		if sp.KeepFreeModelAccounts == "" {
+			sp.KeepFreeModelAccounts = "inherit"
+		} else if norm, err := normalizeTriStateBool(sp.KeepFreeModelAccounts); err == nil {
+			sp.KeepFreeModelAccounts = norm
+		} else {
+			sp.KeepFreeModelAccounts = "inherit"
 		}
 		if sp.Label == "" {
 			sp.Label = filepath.Base(spaceKey)
@@ -436,8 +501,16 @@ func resolveSpacePolicy(reg Registry, profiles []ProfileInfo, spaceKey string) R
 	extraRW = append(extraRW, sp.ExtraRWPaths...)
 	extraRW = cleanPathList(extraRW)
 
+	effKeepFree := defs.KeepFreeModelAccounts == nil || *defs.KeepFreeModelAccounts
+	if sp.KeepFreeModelAccounts == "true" {
+		effKeepFree = true
+	} else if sp.KeepFreeModelAccounts == "false" {
+		effKeepFree = false
+	}
+
 	return ResolvedSpacePolicy{
 		SpaceKey:                spaceKey,
+		InheritedFrom:           inheritedFrom,
 		Label:                   sp.Label,
 		HasOverrides:            exists && spacePolicyHasOverrides(sp),
 		AccountStrategy:         effStrategy,
@@ -445,6 +518,7 @@ func resolveSpacePolicy(reg Registry, profiles []ProfileInfo, spaceKey string) R
 		SandboxProxy:            effProxy,
 		EffectiveProfileProxies: effProfileProxies,
 		MinQuotaPct:             defs.MinQuotaPct,
+		KeepFreeModelAccounts:   effKeepFree,
 		UseDefaultProfiles:      sp.UseDefaultProfiles,
 		AllowedProfiles:         allowedProfiles,
 		UseDefaultAccounts:      sp.UseDefaultAccounts,
@@ -481,6 +555,7 @@ func cmdConfigSet(p Paths, args []string) {
 	netFlag := fs.String("network-mode", "", "host, isolated, or offline")
 	proxyFlag := fs.String("sandbox-proxy", "", "same_as_account, direct, or <proxy-id>")
 	minQuotaFlag := fs.Int("min-quota-pct", -1, "minimum quota percent threshold (0..100)")
+	keepFreeFlag := fs.String("keep-free-model-accounts", "", "keep exhausted accounts that still offer free models (true or false)")
 	extraROFlag := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none' to clear)")
 	extraRWFlag := fs.String("extra-rw", "", "comma-separated extra read-write host paths (or 'none' to clear)")
 	_ = fs.Parse(args)
@@ -533,6 +608,13 @@ func cmdConfigSet(p Paths, args []string) {
 				return fmt.Errorf("invalid --min-quota-pct %d (expected 0..100)", *minQuotaFlag)
 			}
 			defs.MinQuotaPct = *minQuotaFlag
+		}
+		if strings.TrimSpace(*keepFreeFlag) != "" {
+			v, err := strconv.ParseBool(strings.TrimSpace(*keepFreeFlag))
+			if err != nil {
+				return fmt.Errorf("invalid --keep-free-model-accounts: %w", err)
+			}
+			defs.KeepFreeModelAccounts = boolPtr(v)
 		}
 		if extraROSet {
 			raw := strings.TrimSpace(*extraROFlag)
@@ -594,7 +676,7 @@ func cmdSpaceList(p Paths) {
 	sort.Strings(keys)
 	out := make([]ResolvedSpacePolicy, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, resolveSpacePolicy(reg, profiles, k))
+		out = append(out, resolveSpacePolicyExact(reg, profiles, k))
 	}
 	printJSON(map[string]any{
 		"defaults": normalizeGlobalDefaults(reg.Defaults, reg.Proxies),
@@ -616,7 +698,7 @@ func cmdSpaceGet(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	profiles := listProfiles(p)
-	resolved := resolveSpacePolicy(reg, profiles, ws.SpaceKey)
+	resolved := resolveSpacePolicyExact(reg, profiles, ws.SpaceKey)
 	st, err := computeCurrentStatus(p, reg)
 	if err != nil {
 		fatal("%v", err)
@@ -634,7 +716,7 @@ func cmdSpaceGet(p Paths, args []string) {
 
 func cmdSpaceSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool space set <folder-path> [--account-strategy=...] [--network-mode=...] [--sandbox-proxy=...] [--use-default-profiles=true|false] [--allowed-profiles=...] [--use-default-accounts=true|false] [--allowed-accounts=...]")
+		fatal("usage: herdr-pool space set <folder-path> [--account-strategy=...] [--network-mode=...] [--sandbox-proxy=...] [--keep-free-model-accounts=inherit|true|false] [--use-default-profiles=true|false] [--allowed-profiles=...] [--use-default-accounts=true|false] [--allowed-accounts=...]")
 	}
 	ws, err := resolveWorkspace(args[0], args[0])
 	if err != nil {
@@ -647,6 +729,7 @@ func cmdSpaceSet(p Paths, args []string) {
 	netFlag := fs.String("network-mode", "", "inherit, host, isolated, or offline")
 	proxyFlag := fs.String("sandbox-proxy", "", "inherit, same_as_account, direct, or <proxy-id>")
 	profileProxyFlag := fs.String("profile-proxy", "", "per-profile proxy override: <harness/name>=<inherit|same_as_account|direct|proxy-id>")
+	keepFreeFlag := fs.String("keep-free-model-accounts", "", "inherit, true, or false")
 	useDefProfStr := fs.String("use-default-profiles", "", "true or false")
 	allowedProfStr := fs.String("allowed-profiles", "", "comma-separated profile IDs (or 'none')")
 	useDefAccStr := fs.String("use-default-accounts", "", "true or false")
@@ -735,6 +818,13 @@ func cmdSpaceSet(p Paths, args []string) {
 				}
 			}
 		}
+		if *keepFreeFlag != "" {
+			v, err := normalizeTriStateBool(*keepFreeFlag)
+			if err != nil {
+				return fmt.Errorf("invalid --keep-free-model-accounts: %w", err)
+			}
+			sp.KeepFreeModelAccounts = v
+		}
 		if *useDefProfStr != "" {
 			v, err := strconv.ParseBool(*useDefProfStr)
 			if err != nil {
@@ -799,7 +889,7 @@ func cmdSpaceSet(p Paths, args []string) {
 			return err
 		}
 		profiles := listProfiles(p)
-		resolved = resolveSpacePolicy(reg, profiles, ws.SpaceKey)
+		resolved = resolveSpacePolicyExact(reg, profiles, ws.SpaceKey)
 		st, err = computeCurrentStatus(p, reg)
 		return err
 	})
@@ -834,7 +924,7 @@ func cmdSpaceReset(p Paths, args []string) {
 			return err
 		}
 		profiles := listProfiles(p)
-		resolved = resolveSpacePolicy(reg, profiles, ws.SpaceKey)
+		resolved = resolveSpacePolicyExact(reg, profiles, ws.SpaceKey)
 		st, err = computeCurrentStatus(p, reg)
 		return err
 	})

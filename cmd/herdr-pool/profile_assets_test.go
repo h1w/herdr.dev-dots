@@ -220,15 +220,110 @@ func TestOpencodeLaunchArgsUsesStandaloneAndAuto(t *testing.T) {
 		t.Fatalf("unexpected edit-profile opencode args: %v", editArgs)
 	}
 
+	// Non-TTY piped task run falls back to headless `opencode run --model`
 	autoArgs := buildOpencodeLaunchArgs(LaunchOpts{
-		BinPath:     "/usr/sbin/opencode",
-		EditProfile: false,
-		Autonomous:  true,
-		Task:        "fix bug",
+		BinPath:        "/usr/sbin/opencode",
+		EditProfile:    false,
+		Autonomous:     true,
+		InteractiveTTY: false,
+		Model:          "opencode/big-pickle",
+		Task:           "fix bug",
 	})
 	joined := strings.Join(autoArgs, " ")
-	if !strings.Contains(joined, "--standalone") || !strings.Contains(joined, "--auto") || !strings.Contains(joined, "--prompt fix bug") {
-		t.Fatalf("unexpected autonomous opencode args: %v", autoArgs)
+	if joined != "/usr/sbin/opencode run --standalone --auto --model opencode/big-pickle -- fix bug" {
+		t.Fatalf("unexpected non-TTY opencode args: %v", autoArgs)
+	}
+
+	// Interactive TTY task run (Herdr / hc run --bg) launches full native TUI without --model flag
+	ttyTaskArgs := buildOpencodeLaunchArgs(LaunchOpts{
+		BinPath:        "/usr/sbin/opencode",
+		EditProfile:    false,
+		Autonomous:     true,
+		InteractiveTTY: true,
+		Model:          "opencode/big-pickle",
+		Task:           "fix bug",
+	})
+	if strings.Contains(strings.Join(ttyTaskArgs, " "), "--model") {
+		t.Fatalf("interactive TUI must not pass --model CLI flag: %v", ttyTaskArgs)
+	}
+	if strings.Join(ttyTaskArgs, " ") != "/usr/sbin/opencode --standalone --auto --prompt fix bug" {
+		t.Fatalf("unexpected interactive TTY task opencode args: %v", ttyTaskArgs)
+	}
+
+	// Interactive TUI (no Task) must NOT pass --model on CLI (opencode v2 root rejects --model; staged via opencode.json)
+	tuiArgs := buildOpencodeLaunchArgs(LaunchOpts{
+		BinPath:        "/usr/sbin/opencode",
+		EditProfile:    false,
+		Autonomous:     true,
+		InteractiveTTY: true,
+		Model:          "opencode/big-pickle",
+	})
+	if strings.Contains(strings.Join(tuiArgs, " "), "--model") {
+		t.Fatalf("root opencode TUI must not pass --model CLI flag: %v", tuiArgs)
+	}
+	if strings.Join(tuiArgs, " ") != "/usr/sbin/opencode --standalone --auto" {
+		t.Fatalf("unexpected interactive opencode TUI args: %v", tuiArgs)
+	}
+
+	// Test OSC 7501 startup-idle filter across arbitrary byte chunk boundaries
+	var out strings.Builder
+	f := newOSC7501StartupFilter(&out)
+	stream := "boot\x1b[32mgreen\x1b]11;?\x07" +
+		"\x1b]7501;state=idle:app=opencode\x07" + // spurious startup idle (BEL) -> MUST BE DROPPED
+		"\x1b]7501;state=idle:app=opencode\x1b\\" + // spurious startup idle (ST) -> MUST BE DROPPED
+		"mid" +
+		"\x1b]7501;state=working:app=opencode:title=x\x07" + // child started working -> latch passthrough
+		"done-text" +
+		"\x1b]7501;state=idle:app=opencode\x07" // post-turn idle -> MUST PASS THROUGH
+	for i := 0; i < len(stream); i++ {
+		if _, err := f.Write([]byte{stream[i]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	want := "boot\x1b[32mgreen\x1b]11;?\x07mid\x1b]7501;state=working:app=opencode:title=x\x07done-text\x1b]7501;state=idle:app=opencode\x07"
+	if out.String() != want {
+		t.Fatalf("osc7501StartupFilter mismatch:\ngot:  %q\nwant: %q", out.String(), want)
+	}
+
+	// ZCode GLM model casing normalization
+	if _, mod := parseZcodeModelSelection("glm-5.3-flash", ""); mod != "GLM-5.3-Flash" {
+		t.Fatalf("expected GLM-5.3-Flash, got %q", mod)
+	}
+	if _, mod := parseZcodeModelSelection("zai/glm-5-turbo", ""); mod != "GLM-5-Turbo" {
+		t.Fatalf("expected GLM-5-Turbo, got %q", mod)
+	}
+	if _, mod := parseZcodeModelSelection("glm-5.4", ""); mod != "GLM-5.4" {
+		t.Fatalf("expected GLM-5.4, got %q", mod)
+	}
+
+	// mountBinaryAndResolvedTarget must NOT mount onto /usr/bin/* symlinks (already under RO /usr)
+	mounts := mountBinaryAndResolvedTarget(nil, "/usr/bin/codex", "/home/test")
+	for _, m := range mounts {
+		if m.Dst == "/usr/bin/codex" {
+			t.Fatalf("must not bind-mount onto /usr/bin/codex: %+v", mounts)
+		}
+	}
+
+	// stageOpencodeConfig injects model into runCfg without mutating profCfg
+	tmp := t.TempDir()
+	profCfg := filepath.Join(tmp, "prof-opencode.json")
+	runCfg := filepath.Join(tmp, "run-opencode.json")
+	if err := os.WriteFile(profCfg, []byte("{\"autoupdate\":false}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stageOpencodeConfig(profCfg, runCfg, "opencode/big-pickle", false); err != nil {
+		t.Fatalf("stageOpencodeConfig failed: %v", err)
+	}
+	runBytes, _ := os.ReadFile(runCfg)
+	if !strings.Contains(string(runBytes), `"model": "opencode/big-pickle"`) {
+		t.Fatalf("expected staged model in runCfg, got: %s", string(runBytes))
+	}
+	profBytes, _ := os.ReadFile(profCfg)
+	if strings.Contains(string(profBytes), "big-pickle") {
+		t.Fatalf("profCfg should not be mutated, got: %s", string(profBytes))
 	}
 
 	// Verify YOLO flags are active in --edit-profile interactive tabs too when Autonomous=true (the default)

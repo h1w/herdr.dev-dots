@@ -21,6 +21,7 @@ type SessionMeta struct {
 	Harness      string `json:"harness"`
 	Profile      string `json:"profile"`
 	AccountID    string `json:"account_id"`
+	Model        string `json:"model,omitempty"`
 	SpaceKey     string `json:"space_key"`
 	Cwd          string `json:"cwd"`
 	Task         string `json:"task,omitempty"`
@@ -424,6 +425,7 @@ func cmdRun(p Paths, args []string) {
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>)")
+	roleFlag := fs.String("role", "", "role profile name (e.g. systems-dev, reviewer) to auto-route across allowed harnesses by --model and quota strategy")
 	accountFlag := fs.String("account", "auto", "account ID or 'auto'")
 	excludeFlag := fs.String("exclude-account", "", "comma-separated account IDs to exclude")
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
@@ -432,22 +434,41 @@ func cmdRun(p Paths, args []string) {
 	resumeFlag := fs.Bool("resume", false, "resume the most recent session in this session-id")
 	editProfileFlag := fs.Bool("edit-profile", false, "mount profile config dirs rw for interactive setup")
 	autonomousFlag := fs.Bool("autonomous", true, "run without interactive tool-approval prompts (YOLO mode; default true inside bwrap sandbox)")
-	modelFlag := fs.String("model", "", "override model for this run (defaults to profile config)")
+	modelFlag := fs.String("model", "", "override model for this run (defaults to profile config; used for cross-harness routing with --role)")
 	netFlag := fs.String("net", "", "override network mode (cannot weaken Space policy): host, isolated, offline")
 	sandboxProxyFlag := fs.String("sandbox-proxy", "", "override sandbox proxy: same_as_account, direct, or <proxy-id>")
 	taskFlag := fs.String("task", "", "initial interactive task prompt")
 	_ = fs.Parse(flagArgs)
 
-	if strings.TrimSpace(*profileFlag) == "" {
-		fatal("usage: herdr-pool run --profile <%s>/<name> [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task \"...\"]", supportedHarnessPipe())
+	profileStr := strings.TrimSpace(*profileFlag)
+	roleStr := strings.TrimSpace(*roleFlag)
+	modelQuery := strings.TrimSpace(*modelFlag)
+	if profileStr == "" && roleStr == "" {
+		fatal("usage: herdr-pool run (--profile <%s>/<name> | --role <name>) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task \"...\"]", supportedHarnessPipe())
 	}
-	harness, profName, err := parseProfileID(*profileFlag)
-	if err != nil {
-		fatal("%v", err)
+	if profileStr != "" && roleStr != "" {
+		fatal("specify either --profile or --role, not both")
 	}
-	spec, _, ok := findHarnessSpec(harness)
-	if !ok {
-		fatal("unsupported harness %q", harness)
+	if *editProfileFlag && roleStr != "" {
+		fatal("--edit-profile requires an explicit --profile <harness>/<name>")
+	}
+
+	var (
+		harness  string
+		profName string
+		spec     HarnessSpec
+	)
+	if profileStr != "" {
+		var perr error
+		harness, profName, perr = parseProfileID(profileStr)
+		if perr != nil {
+			fatal("%v", perr)
+		}
+		var ok bool
+		spec, _, ok = findHarnessSpec(harness)
+		if !ok {
+			fatal("unsupported harness %q", harness)
+		}
 	}
 
 	if _, err := exec.LookPath("bwrap"); err != nil {
@@ -479,20 +500,17 @@ func cmdRun(p Paths, args []string) {
 		profInfo     ProfileInfo
 		policy       ResolvedSpacePolicy
 		chosenAcc    AccountStatus
+		chosenRanked *RankedAccount
 		chosenProxy  string
 		netMode      string
 		sandboxProxy string
 		binPath      string
 	)
 
-	// Atomically validate policy, pick account, and acquire lease under flock
+	// Atomically validate policy, pick harness/profile/account, and acquire lease under flock
 	err = p.withLock(func() error {
 		var lerr error
 		reg, lerr = loadRegistry(p)
-		if lerr != nil {
-			return lerr
-		}
-		profInfo, lerr = loadProfileInfo(p, harness, profName)
 		if lerr != nil {
 			return lerr
 		}
@@ -501,6 +519,76 @@ func cmdRun(p Paths, args []string) {
 			return lerr
 		}
 		policy = resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+		accReq := strings.TrimSpace(*accountFlag)
+
+		// If --role was given without --profile, auto-route harness + account by --model and Space quota policy
+		if roleStr != "" {
+			if accReq == "" || strings.EqualFold(accReq, "auto") {
+				snaps := fetchAllQuotaSnapshots(st)
+				leases := pruneAndListLeases(p)
+				leaseCounts := countLeasesByAccount(leases)
+				ranked, _, earliestReset := rankCandidatesForModel(reg, st, snaps, policy, "", roleStr, modelQuery, exclude, leaseCounts)
+				if len(ranked) == 0 {
+					target := "role " + roleStr
+					if modelQuery != "" {
+						target += " with model " + modelQuery
+					}
+					if earliestReset != "" {
+						return fmt.Errorf("no eligible harness/account available for %s in Space %s (earliest reset: %s)", target, ws.SpaceKey, earliestReset)
+					}
+					return fmt.Errorf("no eligible harness/account available for %s in Space %s", target, ws.SpaceKey)
+				}
+				best := ranked[0]
+				chosenRanked = &best
+				harness = best.Harness
+				profName = roleStr
+				var ok bool
+				spec, _, ok = findHarnessSpec(harness)
+				if !ok {
+					return fmt.Errorf("unsupported harness %q", harness)
+				}
+				for _, a := range st.Accounts {
+					if a.ID == best.AccountID {
+						chosenAcc = a
+						break
+					}
+				}
+			} else {
+				found := false
+				for _, a := range st.Accounts {
+					if a.ID == accReq {
+						chosenAcc = a
+						harness = a.Harness
+						profName = roleStr
+						found = true
+						break
+					}
+				}
+				if !found {
+					return fmt.Errorf("account %q not found", accReq)
+				}
+				var ok bool
+				spec, _, ok = findHarnessSpec(harness)
+				if !ok {
+					return fmt.Errorf("unsupported harness %q", harness)
+				}
+				allowed := false
+				for _, aid := range policy.AllowedAccounts {
+					if aid == chosenAcc.ID {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
+				}
+			}
+		}
+
+		profInfo, lerr = loadProfileInfo(p, harness, profName)
+		if lerr != nil {
+			return lerr
+		}
 
 		// Enforce profile policy in normal agent mode (allow editing any profile in --edit-profile)
 		if !*editProfileFlag {
@@ -550,65 +638,78 @@ func cmdRun(p Paths, args []string) {
 			return lerr
 		}
 
-		// Pick or validate account
-		accReq := strings.TrimSpace(*accountFlag)
-		if accReq == "" || strings.EqualFold(accReq, "auto") {
-			snaps := fetchAllQuotaSnapshots(st)
-			leases := pruneAndListLeases(p)
-			leaseCounts := countLeasesByAccount(leases)
-			ranked, _, earliestReset := rankAccountsForHarness(reg, st, snaps, policy, harness, exclude, leaseCounts)
-			if len(ranked) == 0 {
-				if *editProfileFlag {
-					// In --edit-profile, fall back to first existing account of this harness
+		// Pick or validate account (if not already selected by --role routing)
+		if chosenAcc.ID == "" {
+			if accReq == "" || strings.EqualFold(accReq, "auto") {
+				snaps := fetchAllQuotaSnapshots(st)
+				leases := pruneAndListLeases(p)
+				leaseCounts := countLeasesByAccount(leases)
+				var ranked []RankedAccount
+				var earliestReset string
+				if !*editProfileFlag && modelQuery != "" {
+					ranked, _, earliestReset = rankCandidatesForModel(reg, st, snaps, policy, harness, "", modelQuery, exclude, leaseCounts)
+				} else {
+					ranked, _, earliestReset = rankAccountsForHarness(reg, st, snaps, policy, harness, exclude, leaseCounts)
+				}
+				if len(ranked) == 0 {
+					if *editProfileFlag {
+						// In --edit-profile, fall back to first existing account of this harness
+						for _, a := range st.Accounts {
+							if a.Harness == harness && !exclude[a.ID] {
+								chosenAcc = a
+								break
+							}
+						}
+						if chosenAcc.ID == "" {
+							return fmt.Errorf("no %s account exists yet; add and sign in an account first", harness)
+						}
+					} else {
+						target := harness
+						if modelQuery != "" {
+							target += " (model " + modelQuery + ")"
+						}
+						if earliestReset != "" {
+							return fmt.Errorf("no eligible %s account available (earliest reset: %s)", target, earliestReset)
+						}
+						return fmt.Errorf("no eligible %s account available for Space %s", target, ws.SpaceKey)
+					}
+				} else {
+					best := ranked[0]
+					chosenRanked = &best
+					bestID := best.AccountID
 					for _, a := range st.Accounts {
-						if a.Harness == harness && !exclude[a.ID] {
+						if a.ID == bestID {
 							chosenAcc = a
 							break
 						}
 					}
-					if chosenAcc.ID == "" {
-						return fmt.Errorf("no %s account exists yet; add and sign in an account first", harness)
-					}
-				} else {
-					if earliestReset != "" {
-						return fmt.Errorf("no eligible %s account available (earliest reset: %s)", harness, earliestReset)
-					}
-					return fmt.Errorf("no eligible %s account available for Space %s", harness, ws.SpaceKey)
 				}
 			} else {
-				bestID := ranked[0].AccountID
+				found := false
 				for _, a := range st.Accounts {
-					if a.ID == bestID {
+					if a.ID == accReq {
+						if a.Harness != harness {
+							return fmt.Errorf("account %q is harness %q, expected %q", a.ID, a.Harness, harness)
+						}
 						chosenAcc = a
+						found = true
 						break
 					}
 				}
-			}
-		} else {
-			found := false
-			for _, a := range st.Accounts {
-				if a.ID == accReq {
-					if a.Harness != harness {
-						return fmt.Errorf("account %q is harness %q, expected %q", a.ID, a.Harness, harness)
-					}
-					chosenAcc = a
-					found = true
-					break
+				if !found {
+					return fmt.Errorf("account %q not found", accReq)
 				}
-			}
-			if !found {
-				return fmt.Errorf("account %q not found", accReq)
-			}
-			if !*editProfileFlag {
-				allowed := false
-				for _, aid := range policy.AllowedAccounts {
-					if aid == chosenAcc.ID {
-						allowed = true
-						break
+				if !*editProfileFlag {
+					allowed := false
+					for _, aid := range policy.AllowedAccounts {
+						if aid == chosenAcc.ID {
+							allowed = true
+							break
+						}
 					}
-				}
-				if !allowed {
-					return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
+					if !allowed {
+						return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
+					}
 				}
 			}
 		}
@@ -638,6 +739,24 @@ func cmdRun(p Paths, args []string) {
 	}
 	defer removeLease(p, runID)
 
+	effectiveModel := modelQuery
+	if chosenRanked != nil && strings.TrimSpace(chosenRanked.ResolvedModel) != "" {
+		effectiveModel = strings.TrimSpace(chosenRanked.ResolvedModel)
+	} else if !*editProfileFlag && effectiveModel == "" && chosenRanked != nil && chosenRanked.FreeModelsOnly && len(chosenRanked.FreeModels) > 0 {
+		defaultIsFree := false
+		if profModel := strings.TrimSpace(profInfo.DefaultModel); profModel != "" {
+			for _, fm := range chosenRanked.FreeModels {
+				if strings.EqualFold(fm, profModel) {
+					defaultIsFree = true
+					break
+				}
+			}
+		}
+		if !defaultIsFree {
+			effectiveModel = chooseFallbackFreeModel(chosenRanked.FreeModels)
+		}
+	}
+
 	// Prepare session directory & metadata
 	sessionDir := p.SessionDir(runID)
 	meta := SessionMeta{
@@ -645,6 +764,7 @@ func cmdRun(p Paths, args []string) {
 		Harness:      harness,
 		Profile:      profInfo.ID,
 		AccountID:    chosenAcc.ID,
+		Model:        effectiveModel,
 		SpaceKey:     ws.SpaceKey,
 		Cwd:          ws.Cwd,
 		Task:         strings.TrimSpace(*taskFlag),
@@ -666,7 +786,7 @@ func cmdRun(p Paths, args []string) {
 		SessionDir:   sessionDir,
 		EditProfile:  *editProfileFlag,
 		Autonomous:   *autonomousFlag,
-		Model:        *modelFlag,
+		Model:        effectiveModel,
 		BinPath:      binPath,
 		TrustedPaths: []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
 	})
@@ -803,15 +923,17 @@ func cmdRun(p Paths, args []string) {
 	extraRW := append([]string(nil), policy.ExtraRWPaths...)
 	extraRW = append(extraRW, profInfo.ExtraRWPaths...)
 
+	interactiveTTY := isInteractiveTTY()
 	launchArgv := spec.BuildLaunchArgs(LaunchOpts{
-		BinPath:      layout.LaunchBin,
-		Resume:       *resumeFlag,
-		EditProfile:  *editProfileFlag,
-		Autonomous:   *autonomousFlag,
-		Model:        *modelFlag,
-		SystemPrompt: profInfo.SystemPrompt,
-		Task:         *taskFlag,
-		ExtraArgs:    extraArgs,
+		BinPath:        layout.LaunchBin,
+		Resume:         *resumeFlag,
+		EditProfile:    *editProfileFlag,
+		Autonomous:     *autonomousFlag,
+		InteractiveTTY: interactiveTTY,
+		Model:          effectiveModel,
+		SystemPrompt:   profInfo.SystemPrompt,
+		Task:           *taskFlag,
+		ExtraArgs:      extraArgs,
 	})
 
 	bwrapArgs := buildBwrapArgs(realHome, p, ws, netMode, layout, extraRO, extraRW, envVars, launchArgv)
@@ -834,52 +956,86 @@ func cmdRun(p Paths, args []string) {
 	} else {
 		cmd = exec.Command("bwrap", bwrapArgs...)
 	}
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
 
-	if err := cmd.Start(); err != nil {
-		fatal("start sandbox: %v", err)
+	exitCode := 0
+	oscApp := ""
+	if interactiveTTY && !*editProfileFlag && strings.TrimSpace(*taskFlag) != "" {
+		switch harness {
+		case "opencode":
+			oscApp = "opencode"
+		case "agy":
+			oscApp = "antigravity"
+		case "codex":
+			oscApp = "codex"
+		}
 	}
 
-	// Forward termination and resize signals to sandbox child
-	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	stopSync := make(chan struct{})
-
-	go func() {
-		ticker := time.NewTicker(3 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopSync:
-				return
-			case sig := <-sigCh:
-				if cmd.Process != nil {
-					_ = cmd.Process.Signal(sig)
+	if oscApp != "" {
+		stopSync := make(chan struct{})
+		code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, func() {
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopSync:
+					return
+				case <-ticker.C:
+					syncSandboxFiles(p, layout.SyncFiles)
 				}
-			case <-ticker.C:
-				syncSandboxFiles(p, layout.SyncFiles)
+			}
+		})
+		close(stopSync)
+		if runErr != nil {
+			fatal("start sandbox: %v", runErr)
+		}
+		exitCode = code
+	} else {
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+
+		if err := cmd.Start(); err != nil {
+			fatal("start sandbox: %v", err)
+		}
+
+		// Forward termination and resize signals to sandbox child
+		sigCh := make(chan os.Signal, 4)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		stopSync := make(chan struct{})
+
+		go func() {
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopSync:
+					return
+				case sig := <-sigCh:
+					if cmd.Process != nil {
+						_ = cmd.Process.Signal(sig)
+					}
+				case <-ticker.C:
+					syncSandboxFiles(p, layout.SyncFiles)
+				}
+			}
+		}()
+
+		waitErr := cmd.Wait()
+		close(stopSync)
+		signal.Stop(sigCh)
+
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				exitCode = 1
 			}
 		}
-	}()
-
-	waitErr := cmd.Wait()
-	close(stopSync)
-	signal.Stop(sigCh)
+	}
 
 	// Final sync-back of OAuth and --edit-profile files
 	syncSandboxFiles(p, layout.SyncFiles)
-
-	exitCode := 0
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = 1
-		}
-	}
 	meta.EndedAt = time.Now().UTC().Format(time.RFC3339)
 	meta.ExitCode = &exitCode
 	_ = saveSessionMeta(sessionDir, meta)

@@ -853,3 +853,331 @@ func TestSystemPromptInjectionAllHarnesses(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepFreeModelAccountsPolicyAndRanking(t *testing.T) {
+	reg := defaultRegistry()
+	// Default global setting should be true even if nil in legacy accounts.json
+	reg.Defaults.KeepFreeModelAccounts = nil
+	polDefault := resolveSpacePolicy(reg, nil, "/tmp/space-free-default")
+	if !polDefault.KeepFreeModelAccounts {
+		t.Fatalf("expected default KeepFreeModelAccounts=true when unset, got false")
+	}
+
+	// Explicit global false inherited by spaces unless overridden
+	reg.Defaults.KeepFreeModelAccounts = boolPtr(false)
+	polGlobalOff := resolveSpacePolicy(reg, nil, "/tmp/space-free-off")
+	if polGlobalOff.KeepFreeModelAccounts {
+		t.Fatalf("expected inherited KeepFreeModelAccounts=false, got true")
+	}
+
+	// Per-space override to true
+	spKey := canonicalPath("/tmp/space-free-override")
+	reg.Spaces[spKey] = SpacePolicy{
+		Label:                 "space-free-override",
+		KeepFreeModelAccounts: "true",
+		UseDefaultProfiles:    true,
+		UseDefaultAccounts:    true,
+	}
+	polSpaceOn := resolveSpacePolicy(reg, nil, spKey)
+	if !polSpaceOn.HasOverrides || !polSpaceOn.KeepFreeModelAccounts {
+		t.Fatalf("expected per-space override KeepFreeModelAccounts=true + HasOverrides=true, got %+v", polSpaceOn)
+	}
+
+	// Ranking behavior: opencode-1 has monthly=0% + free models; opencode-2 has monthly=20%; opencode-3 has monthly=0% without free models.
+	st := PoolStatus{
+		Accounts: []AccountStatus{
+			{ID: "opencode-1", Harness: "opencode", Number: 1, Label: "OPENCODE 1", AllowHerdr: true},
+			{ID: "opencode-2", Harness: "opencode", Number: 2, Label: "OPENCODE 2", AllowHerdr: true},
+			{ID: "opencode-3", Harness: "opencode", Number: 3, Label: "OPENCODE 3", AllowHerdr: true},
+			{ID: "opencode-4", Harness: "opencode", Number: 4, Label: "OPENCODE 4", AllowHerdr: true},
+		},
+	}
+	isFree := true
+	isPaid := false
+	snaps := map[string]AccountQuotaSnap{
+		"opencode-1": {
+			AccountID: "opencode-1",
+			Harness:   "opencode",
+			Status:    "ok",
+			PlanType:  "go",
+			Limits: AccountQuotaLimitsSnap{
+				Primary: &QuotaGroupSnap{
+					FiveHour: &QuotaBucketSnap{Window: "5h", RemainingPercent: 100},
+					Weekly:   &QuotaBucketSnap{Window: "weekly", RemainingPercent: 100},
+					Monthly:  &QuotaBucketSnap{Window: "monthly", RemainingPercent: 0, ResetTime: "2026-12-18T00:00:00Z"},
+				},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "big-pickle", Name: "Big Pickle", Group: "OpenCode Zen · Free", IsFree: &isFree},
+				{ID: "deepseek-v4.1-flash-free", Name: "DeepSeek Free", Group: "OpenCode Zen · Free", IsFree: &isFree},
+				{ID: "claude-sonnet-4-5", Name: "Claude", Group: "OpenCode Go", IsFree: &isPaid},
+			},
+		},
+		"opencode-2": {
+			AccountID: "opencode-2",
+			Harness:   "opencode",
+			Status:    "ok",
+			PlanType:  "go",
+			Limits: AccountQuotaLimitsSnap{
+				Primary: &QuotaGroupSnap{
+					FiveHour: &QuotaBucketSnap{Window: "5h", RemainingPercent: 100},
+					Weekly:   &QuotaBucketSnap{Window: "weekly", RemainingPercent: 100},
+					Monthly:  &QuotaBucketSnap{Window: "monthly", RemainingPercent: 20},
+				},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "big-pickle", Name: "Big Pickle", Group: "OpenCode Zen · Free", IsFree: &isFree},
+			},
+		},
+		"opencode-3": {
+			AccountID: "opencode-3",
+			Harness:   "opencode",
+			Status:    "ok",
+			PlanType:  "go",
+			Limits: AccountQuotaLimitsSnap{
+				Primary: &QuotaGroupSnap{
+					FiveHour: &QuotaBucketSnap{Window: "5h", RemainingPercent: 100},
+					Weekly:   &QuotaBucketSnap{Window: "weekly", RemainingPercent: 100},
+					Monthly:  &QuotaBucketSnap{Window: "monthly", RemainingPercent: 0, ResetTime: "2026-12-19T00:00:00Z"},
+				},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "claude-sonnet-4-5", Name: "Claude", Group: "OpenCode Go", IsFree: &isPaid},
+			},
+		},
+		"opencode-4": {
+			AccountID: "opencode-4",
+			Harness:   "opencode",
+			Status:    "ok",
+			PlanType:  "zen",
+			Models: []ModelInfoSnap{
+				{ID: "big-pickle", Name: "Big Pickle", Group: "OpenCode Zen · Free", IsFree: &isFree},
+			},
+		},
+	}
+
+	// KeepFreeModelAccounts = true: opencode-2 (paid) ranks first, then opencode-1 and opencode-4 (free_models_only), while opencode-3 (no free models) is exhausted.
+	polKeep := ResolvedSpacePolicy{
+		AccountStrategy:       StrategySmallestFirst,
+		MinQuotaPct:           2,
+		KeepFreeModelAccounts: true,
+		AllowedAccounts:       []string{"opencode-1", "opencode-2", "opencode-3", "opencode-4"},
+	}
+	ranked, exhausted, earliest := rankAccountsForHarness(reg, st, snaps, polKeep, "opencode", nil, nil)
+	if len(ranked) != 3 {
+		t.Fatalf("expected 3 ranked accounts (1 paid + 2 free-only), got %+v (exhausted=%+v)", ranked, exhausted)
+	}
+	if ranked[0].AccountID != "opencode-2" || ranked[0].FreeModelsOnly {
+		t.Fatalf("expected paid account opencode-2 ranked first, got %+v", ranked[0])
+	}
+	if ranked[1].AccountID != "opencode-1" || !ranked[1].FreeModelsOnly || len(ranked[1].FreeModels) != 2 || ranked[1].FreeModels[0] != "opencode/big-pickle" {
+		t.Fatalf("expected opencode-1 as free_models_only with opencode/big-pickle, got %+v", ranked[1])
+	}
+	if ranked[2].AccountID != "opencode-4" || !ranked[2].FreeModelsOnly {
+		t.Fatalf("expected primary-less zen account opencode-4 kept as free_models_only, got %+v", ranked[2])
+	}
+	if len(exhausted) != 1 || exhausted[0].AccountID != "opencode-3" {
+		t.Fatalf("expected only opencode-3 exhausted, got %+v", exhausted)
+	}
+	if earliest != "2026-12-18T00:00:00Z" {
+		t.Fatalf("expected earliestReset preserved as 2026-12-18T00:00:00Z, got %q", earliest)
+	}
+
+	// KeepFreeModelAccounts = false: opencode-1, opencode-3, opencode-4 all exhausted; only opencode-2 ranked.
+	polSkip := polKeep
+	polSkip.KeepFreeModelAccounts = false
+	rankedOff, exhaustedOff, _ := rankAccountsForHarness(reg, st, snaps, polSkip, "opencode", nil, nil)
+	if len(rankedOff) != 1 || rankedOff[0].AccountID != "opencode-2" {
+		t.Fatalf("expected only opencode-2 when KeepFreeModelAccounts=false, got %+v", rankedOff)
+	}
+	if len(exhaustedOff) != 3 {
+		t.Fatalf("expected 3 exhausted accounts when KeepFreeModelAccounts=false, got %+v", exhaustedOff)
+	}
+}
+
+func TestCrossHarnessModelRoutingAndAgyThirdPartyQuota(t *testing.T) {
+	reg := defaultRegistry()
+	st := PoolStatus{
+		Accounts: []AccountStatus{
+			{ID: "agy-1", Harness: "agy", Number: 1, Label: "AGY 1", AllowHerdr: true},
+			{ID: "agy-3", Harness: "agy", Number: 3, Label: "AGY 3", AllowHerdr: true},
+			{ID: "codex-1", Harness: "codex", Number: 1, Label: "CODEX 1", AllowHerdr: true},
+			{ID: "zcode-1", Harness: "zcode", Number: 1, Label: "ZCODE 1", AllowHerdr: true},
+			{ID: "opencode-1", Harness: "opencode", Number: 1, Label: "OPENCODE 1", AllowHerdr: true},
+		},
+	}
+	isFree := true
+	isPaid := false
+	snaps := map[string]AccountQuotaSnap{
+		"agy-1": {
+			AccountID: "agy-1",
+			Harness:   "agy",
+			Status:    "ok",
+			Limits: AccountQuotaLimitsSnap{
+				Primary:    &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 100}, Weekly: &QuotaBucketSnap{RemainingPercent: 2}},
+				Gemini:     &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 100}, Weekly: &QuotaBucketSnap{RemainingPercent: 2}},
+				ThirdParty: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 100}, Weekly: &QuotaBucketSnap{RemainingPercent: 50}},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "gemini-4-neon-high", Group: "Gemini"},
+				{ID: "claude-opus-5-5-high", Group: "Claude & GPT"},
+			},
+		},
+		"agy-3": {
+			AccountID: "agy-3",
+			Harness:   "agy",
+			Status:    "ok",
+			Limits: AccountQuotaLimitsSnap{
+				Primary:    &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 40}, Weekly: &QuotaBucketSnap{RemainingPercent: 60}},
+				Gemini:     &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 40}, Weekly: &QuotaBucketSnap{RemainingPercent: 60}},
+				ThirdParty: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 100}, Weekly: &QuotaBucketSnap{RemainingPercent: 100}},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "gemini-4-neon-high", Group: "Gemini"},
+				{ID: "claude-opus-5-5-high", Group: "Claude & GPT"},
+			},
+		},
+		"codex-1": {
+			AccountID: "codex-1",
+			Harness:   "codex",
+			Status:    "ok",
+			PlanType:  "promax",
+			Limits: AccountQuotaLimitsSnap{
+				Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 100}, Weekly: &QuotaBucketSnap{RemainingPercent: 10}},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "gpt-6.2-sol"},
+			},
+		},
+		"zcode-1": {
+			AccountID: "zcode-1",
+			Harness:   "zcode",
+			Status:    "ok",
+			PlanType:  "max",
+			Limits: AccountQuotaLimitsSnap{
+				Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 80}, Weekly: &QuotaBucketSnap{RemainingPercent: 45}},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "glm-5.4"},
+			},
+		},
+		"opencode-1": {
+			AccountID: "opencode-1",
+			Harness:   "opencode",
+			Status:    "ok",
+			PlanType:  "go",
+			Limits: AccountQuotaLimitsSnap{
+				Primary: &QuotaGroupSnap{
+					FiveHour: &QuotaBucketSnap{RemainingPercent: 100},
+					Weekly:   &QuotaBucketSnap{RemainingPercent: 100},
+					Monthly:  &QuotaBucketSnap{RemainingPercent: 0, ResetTime: "2026-12-18T00:00:00Z"},
+				},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "big-pickle", Group: "OpenCode Zen · Free", IsFree: &isFree},
+				{ID: "claude-sonnet-4-5", Group: "OpenCode Go", IsFree: &isPaid},
+			},
+		},
+	}
+
+	pol := ResolvedSpacePolicy{
+		AccountStrategy:       StrategySmallestFirst,
+		MinQuotaPct:           2,
+		KeepFreeModelAccounts: true,
+		AllowedProfiles:       []string{"agy/systems-dev", "codex/systems-dev", "zcode/systems-dev", "opencode/systems-dev", "agy/reviewer"},
+		AllowedAccounts:       []string{"agy-1", "agy-3", "codex-1", "zcode-1", "opencode-1"},
+	}
+
+	// 1. Claude model on AGY uses third_party quota pool -> agy-1 (50% 3P) is eligible and picked first under smallest_first!
+	cClaude, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "claude-opus-5-5-high", nil, nil)
+	if len(cClaude) != 2 || cClaude[0].AccountID != "agy-1" || cClaude[0].QuotaPool != "third_party" || cClaude[0].ProfileID != "agy/systems-dev" {
+		t.Fatalf("expected agy-1 via third_party pool first for claude-opus-5-5-high, got %+v", cClaude)
+	}
+
+	// 2. Gemini model on AGY uses gemini pool -> agy-1 (2% <= MinQuotaPct) is excluded, only agy-3 eligible!
+	cGemini, exhGemini, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "gemini-4-neon-high", nil, nil)
+	if len(cGemini) != 1 || cGemini[0].AccountID != "agy-3" || len(exhGemini) != 1 || exhGemini[0].AccountID != "agy-1" {
+		t.Fatalf("expected only agy-3 eligible for gemini-4-neon-high, got ranked=%+v exh=%+v", cGemini, exhGemini)
+	}
+
+	// 3. Codex model routes to codex/systems-dev; ZCode prefixed model zai/glm-5.4 routes to zcode/systems-dev with normalized ID glm-5.4
+	cCodex, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "gpt-6.2-sol", nil, nil)
+	if len(cCodex) != 1 || cCodex[0].Harness != "codex" || cCodex[0].ProfileID != "codex/systems-dev" {
+		t.Fatalf("expected codex/systems-dev for gpt-6.2-sol, got %+v", cCodex)
+	}
+	cZcode, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "zai/GLM-5.4", nil, nil)
+	if len(cZcode) != 1 || cZcode[0].Harness != "zcode" || cZcode[0].ResolvedModel != "glm-5.4" {
+		t.Fatalf("expected zcode/systems-dev with resolved glm-5.4, got %+v", cZcode)
+	}
+
+	// 4. Role restriction: reviewer is only allowed on agy -> gpt-6.2-sol for role reviewer must return empty!
+	cDisallowedRole, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "reviewer", "gpt-6.2-sol", nil, nil)
+	if len(cDisallowedRole) != 0 {
+		t.Fatalf("expected 0 candidates when codex/reviewer is not allowed, got %+v", cDisallowedRole)
+	}
+
+	// 5. OpenCode monthly=0%: bare free model "big-pickle" resolves to "opencode/big-pickle" (free_models_only),
+	// while paid Go model "opencode-go/claude-sonnet-4-5" is rejected into exhausted!
+	cFree, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "big-pickle", nil, nil)
+	if len(cFree) != 1 || cFree[0].Harness != "opencode" || cFree[0].ResolvedModel != "opencode/big-pickle" || !cFree[0].FreeModelsOnly {
+		t.Fatalf("expected opencode/big-pickle free fallback, got %+v", cFree)
+	}
+	cPaidOC, exhPaidOC, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "opencode-go/claude-sonnet-4-5", nil, nil)
+	if len(cPaidOC) != 0 || len(exhPaidOC) != 1 {
+		t.Fatalf("expected paid opencode-go model rejected when monthly=0%%, got ranked=%+v exh=%+v", cPaidOC, exhPaidOC)
+	}
+
+	// 6. Catalog includes agy 3P Claude models even if only agy-1 is allowed
+	polAgy1Only := pol
+	polAgy1Only.AllowedAccounts = []string{"agy-1", "opencode-1"}
+	cat := buildModelsByHarness(st, snaps, polAgy1Only, "", nil)
+	if len(cat["agy"].Paid) != 1 || cat["agy"].Paid[0] != "claude-opus-5-5-high" {
+		t.Fatalf("expected agy-1 catalog to expose only healthy 3P claude model, got %+v", cat["agy"])
+	}
+	if len(cat["opencode"].Free) != 1 || cat["opencode"].Free[0] != "opencode/big-pickle" || len(cat["opencode"].Paid) != 0 {
+		t.Fatalf("expected opencode-1 catalog to expose only free model, got %+v", cat["opencode"])
+	}
+}
+
+func TestNestedSpacePolicyInheritance(t *testing.T) {
+	reg := defaultRegistry()
+	reg.Accounts = []Account{
+		{ID: "agy-1", Harness: "agy", AllowHerdr: true},
+		{ID: "zcode-1", Harness: "zcode", AllowHerdr: true},
+		{ID: "opencode-1", Harness: "opencode", AllowHerdr: true},
+	}
+	parentKey := canonicalPath("/tmp/wrsr_parent_space")
+	childKey := canonicalPath("/tmp/wrsr_parent_space/wrsr_port")
+	otherKey := canonicalPath("/tmp/unrelated_space")
+
+	reg.Spaces[parentKey] = SpacePolicy{
+		Label:              "wrsr_parent_space",
+		AccountStrategy:    "inherit",
+		NetworkMode:        "inherit",
+		SandboxProxy:       "inherit",
+		UseDefaultProfiles: true,
+		UseDefaultAccounts: false,
+		AllowedAccounts:    []string{"opencode-1"},
+	}
+
+	// Child repo inside parent Space inherits parent's restricted AllowedAccounts
+	polChild := resolveSpacePolicy(reg, nil, childKey)
+	if polChild.InheritedFrom != parentKey {
+		t.Fatalf("expected child Space policy inherited from %q, got %q", parentKey, polChild.InheritedFrom)
+	}
+	if !polChild.HasOverrides || polChild.UseDefaultAccounts || len(polChild.AllowedAccounts) != 1 || polChild.AllowedAccounts[0] != "opencode-1" {
+		t.Fatalf("expected child to inherit allowed_accounts=[opencode-1], got %+v", polChild)
+	}
+
+	// Exact lookup (used by Space Settings UI) does NOT pretend child has direct overrides
+	polExact := resolveSpacePolicyExact(reg, nil, childKey)
+	if polExact.HasOverrides || polExact.InheritedFrom != "" || !polExact.UseDefaultAccounts {
+		t.Fatalf("expected exact policy lookup on child to have no direct overrides, got %+v", polExact)
+	}
+
+	// Unrelated Space is unaffected
+	polOther := resolveSpacePolicy(reg, nil, otherKey)
+	if polOther.InheritedFrom != "" || len(polOther.AllowedAccounts) != 3 {
+		t.Fatalf("expected unrelated Space to use default accounts, got %+v", polOther)
+	}
+}
