@@ -1,56 +1,55 @@
-# herdr.dev-dots — Usage Streamers + Herdr Footer Bar
+# Herdr Usage Pool & Streamers
 
-Максимально легковесные Podman-контейнеры (`usage-streamer-1`, `usage-streamer-2`, `usage-streamer-3`), которые опрашивают 5-часовые и недельные лимиты аккаунтов (`agy usage --json`) и отдают их в реальном времени в кастомный footbar-мод **Herdr App**.
+Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness quota streamers (`AGY` + `Codex`) + adaptive native Herdr App footer bar with built-in Settings and one-click browser OAuth.
 
-## Архитектура
+## Architecture
 
-- **Контейнеры (`usage-streamer-1..3`)**:
-  - Один общий минимальный образ (`debian:bookworm-slim` + `ca-certificates` + статический Go-демон ~5 MB RAM).
-  - Бинарник `agy` монтируется с хоста в режиме read-only (`:ro`), поэтому не дублируется в образах.
-  - Безопасность и минимализм: `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, публикация только на `127.0.0.1:18701..18703`.
-  - **Микро-вольюмы** (`usage_streamer_1`, `usage_streamer_2`, `usage_streamer_3` → `/data`, < 1 MB): хранят файловые OAuth-токены каждого аккаунта отдельно; старые логи `agy` автоматически чистятся, чтобы вольюмы не разрастались.
-- **Herdr Mod (`herdr/mods/usage-bar`) + Layout (`herdr/layouts/main-usage.json`)**:
-  - Отображает 5-часовой (`5h`) и недельный (`W`) остаток лимитов всех аккаунтов в нижнем footbar в цветах текущей темы Herdr.
-  - По клику на любой аккаунт открывается popup с деталями по группам моделей (*Gemini* и *Claude & GPT*), таймерами сброса и кнопкой обновления.
-  - Автоматически приостанавливает опрос, когда окно Herdr скрыто.
+- **`herdr-pool`** (`~/.local/bin/herdr-pool`, built from `cmd/herdr-pool/`):
+  - Stores account registry in `~/.config/herdr-pool/accounts.json`.
+  - Stores each account's OAuth credentials in its own isolated vault (`~/.local/share/herdr-pool/vaults/<account-id>/`, `0700`).
+  - Dynamically spawns, updates, and removes hardened `usage-streamer-<N>` Podman containers (`--read-only`, `--cap-drop ALL`, `no-new-privileges`, `mem=512m`, `pids=128`, loopback-only `127.0.0.1:18701+`).
+  - **Strict packing rule:** each container holds **at most 1 account per harness** (e.g. `1 AGY + 1 CODEX`), so container count is `max(active accounts per harness)`. Empty containers are automatically removed.
+  - Deleting an account stops/updates its container and permanently wipes its OAuth vault directory.
+- **`usage-streamer-daemon`** (`daemon/` inside `localhost/usage-streamer:latest`):
+  - Polls `agy usage --json` (Antigravity) and ChatGPT `wham/usage` directly (OpenAI Codex, 60s default with `Retry-After` backoff and automatic `codex` token refresh on expiry/401).
+  - Exposes `/usage`, `/health`, `/auth/start`, `/auth/submit`, `/auth/cancel` per account slot.
+  - Supports browser OAuth from Herdr:
+    - **AGY:** opens Google OAuth URL → paste authorization code.
+    - **Codex:** opens ChatGPT OAuth URL → paste `http://localhost:1455/auth/callback?...` redirect URL.
+- **Herdr Mod & Layout** (`herdr/mods/usage-bar/`, `herdr/layouts/main-usage.json`):
+  - Leftmost `⚙` Settings button opens account management: `+ Add AGY`, `+ Add Codex`, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
+  - Adaptive footer pills ordered `AGY 1, AGY 2, ..., CODEX 1, CODEX 2, ...` showing live 5h & weekly limits.
 
-## Быстрый старт
+## Quick Setup
 
-### 1. Поднять контейнеры
-```bash
-podman-compose up -d --build
-```
-*(Опционально: скопируй `.env.example` в `.env`, чтобы переименовать аккаунты или поменять порты/интервал опроса.)*
-
-### 2. Авторизоваться в каждом аккаунте (прямо из Herdr в 1 клик)
-Просто нажми на нужную кнопку в нижнем footbar (`AGY 1 sign in`, `AGY 2 sign in`, `AGY 3 sign in`):
-1. Контейнер запустит `agy` во встроенном PTY и вернёт OAuth-ссылку.
-2. Herdr автоматически откроет её в браузере (также доступны кнопки **Open link again** и **Copy link** для инкогнито/другого профиля).
-3. Логинишься в браузере, копируешь код и вставляешь прямо в поле ввода в диалоге Herdr (`Ctrl+V` → `Enter`).
-4. Токен сохраняется в микро-вольюм `usage_streamer_N`, и лимиты сразу появляются в footbar.
-
-*(При желании можно по-прежнему логиниться из терминала через `./scripts/login.sh 1|2|3` или `podman exec -it usage-streamer-1 agy`.)*
-
-### 3. Установить плагин и layout в Herdr
 ```bash
 ./scripts/install-herdr.sh
 ```
-Скрипт создаст симлинки в `~/.config/herdr-app/`, прогонит `herdr-app check` и переключит Herdr на layout `main-usage` (**Herdr + Usage**).
 
-## Полезные команды
+Or rebuild the container image manually:
 
 ```bash
-# Проверить статус и RAM контейнеров
-podman stats --no-stream usage-streamer-1 usage-streamer-2 usage-streamer-3
-
-# Посмотреть JSON-ответ вручную (или принудительно обновить через ?refresh=1)
-curl -s http://127.0.0.1:18701/usage
-curl -s "http://127.0.0.1:18701/usage?refresh=1"
-
-# Остановить контейнеры (микро-вольюмы с авторизацией сохраняются!)
-podman-compose down
+podman build -t localhost/usage-streamer:latest .
+herdr-pool reconcile
 ```
 
-## Добавление новых стримеров (`usage-streamer-4` и т.д.)
-1. Добавь новый сервис `usage-streamer-4` и volume `usage_streamer_4` в `podman-compose.yml` (на порт `18704`).
-2. Добавь его URL в массив `streamers` в `herdr/layouts/main-usage.json`.
+## CLI Commands (`herdr-pool`)
+
+```bash
+herdr-pool status
+herdr-pool add agy
+herdr-pool add codex
+herdr-pool set agy-1 --show-usage=true --allow-herdr=true
+herdr-pool remove codex-1
+herdr-pool reconcile
+herdr-pool pick agy      # returns highest-quota allow_herdr account + vault_path
+herdr-pool pick codex
+```
+
+## Auto-start after host reboot
+
+Herdr automatically runs `herdr-pool reconcile` on startup. To also auto-start containers before opening Herdr:
+
+```bash
+systemctl --user enable --now podman-restart.service
+```

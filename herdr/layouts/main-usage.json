@@ -299,12 +299,7 @@
       "content": {
         "mod": "usage-bar",
         "props": {
-          "pollMs": 10000,
-          "streamers": [
-            { "id": "usage-streamer-1", "name": "AGY 1", "url": "http://127.0.0.1:18701/usage" },
-            { "id": "usage-streamer-2", "name": "AGY 2", "url": "http://127.0.0.1:18702/usage" },
-            { "id": "usage-streamer-3", "name": "AGY 3", "url": "http://127.0.0.1:18703/usage" }
-          ]
+          "pollMs": 10000
         }
       }
     }

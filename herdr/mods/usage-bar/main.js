@@ -1,26 +1,34 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import {
   checking,
   closeOverlay,
   exec,
+  home,
   nextCommand,
   notify,
   openOverlay,
+  pickFiles,
   props,
   run,
+  settings,
   theme,
   window,
+  writeTextFile,
 } from "herdr";
 
-const DEFAULT_STREAMERS = [
-  { id: "usage-streamer-1", name: "AGY 1", url: "http://127.0.0.1:18701/usage" },
-  { id: "usage-streamer-2", name: "AGY 2", url: "http://127.0.0.1:18702/usage" },
-  { id: "usage-streamer-3", name: "AGY 3", url: "http://127.0.0.1:18703/usage" },
-];
+function poolBin() {
+  return `${home()}/.local/bin/herdr-pool`;
+}
 
-function streamerBaseUrl(streamer) {
-  return String(streamer?.url ?? "").replace(/\/usage(\?.*)?$/, "");
+async function runPool(args) {
+  const res = await exec(poolBin(), args, { timeout: 60000 });
+  if (res.code !== 0) {
+    throw new Error((res.stderr || res.stdout || `herdr-pool exited ${res.code}`).trim());
+  }
+  const raw = (res.stdout || "").trim();
+  if (!raw) return {};
+  return JSON.parse(raw);
 }
 
 function clamp01(v) {
@@ -61,11 +69,31 @@ function formatClock(iso) {
 }
 
 function primaryLimits(snap) {
+  const p = snap?.limits?.primary;
+  if (p && (p.five_hour || p.weekly)) return p;
   const g = snap?.limits?.gemini;
   if (g && (g.five_hour || g.weekly)) return g;
+  const c = snap?.limits?.codex;
+  if (c && (c.five_hour || c.weekly)) return c;
   const tp = snap?.limits?.third_party;
   if (tp && (tp.five_hour || tp.weekly)) return tp;
   return null;
+}
+
+function bucketShortLabel(bucket, fallback = "") {
+  const w = String(bucket?.window || "").trim().toLowerCase();
+  if (!w) return fallback;
+  if (w === "weekly" || w === "7d" || w === "1w") return "W";
+  return w;
+}
+
+function bucketLongLabel(bucket, fallback = "") {
+  const w = String(bucket?.window || "").trim().toLowerCase();
+  if (w === "5h") return "5-hour window";
+  if (w === "weekly" || w === "7d" || w === "1w") return "Weekly window";
+  const name = String(bucket?.name || "").trim();
+  if (name) return name;
+  return w || fallback;
 }
 
 function miniBar(fraction, width, height, color, trackColor) {
@@ -75,16 +103,32 @@ function miniBar(fraction, width, height, color, trackColor) {
   return bar.child(div().w(fill).h(height).rounded(height / 2).bg(color));
 }
 
-async function fetchStreamer(streamer, forceRefresh) {
+function harnessBadgeLabel(harness) {
+  if (harness === "agy") return "AGY";
+  if (harness === "codex") return "CODEX";
+  return String(harness || "").toUpperCase();
+}
+
+async function fetchAccountSnapshot(account, forceRefresh) {
+  if (!account?.usage_url) {
+    return {
+      account_id: account?.id ?? "",
+      account_name: account?.label ?? account?.id ?? "",
+      harness: account?.harness ?? "",
+      status: account?.active ? "offline" : "idle",
+      error: account?.active ? "container not assigned" : "paused",
+    };
+  }
   const url = forceRefresh
-    ? `${streamer.url}${streamer.url.includes("?") ? "&" : "?"}refresh=1`
-    : streamer.url;
+    ? `${account.usage_url}${account.usage_url.includes("?") ? "&" : "?"}refresh=1`
+    : account.usage_url;
   try {
     const res = await fetch(url);
     if (!res.ok) {
       return {
-        account_id: streamer.id,
-        account_name: streamer.name,
+        account_id: account.id,
+        account_name: account.label,
+        harness: account.harness,
         status: "error",
         error: `HTTP ${res.status}`,
       };
@@ -92,17 +136,76 @@ async function fetchStreamer(streamer, forceRefresh) {
     const data = await res.json();
     return {
       ...data,
-      account_id: data.account_id || streamer.id,
-      account_name: data.account_name || streamer.name,
+      account_id: data.account_id || account.id,
+      account_name: data.account_name || account.label,
+      harness: data.harness || account.harness,
     };
   } catch (_err) {
     return {
-      account_id: streamer.id,
-      account_name: streamer.name,
+      account_id: account.id,
+      account_name: account.label,
+      harness: account.harness,
       status: "offline",
       error: "container unreachable",
     };
   }
+}
+
+async function fetchAllSnapshots(containers, accounts, forceRefresh) {
+  const out = {};
+  const byContainer = new Map();
+  for (const c of containers ?? []) {
+    byContainer.set(c.name, c);
+  }
+
+  // Fetch 1 HTTP request per active container to get all its slots at once.
+  const containerPromises = (containers ?? []).map(async (c) => {
+    const url = forceRefresh ? `${c.base_url}/usage?refresh=1` : `${c.base_url}/usage`;
+    try {
+      const res = await fetch(url);
+      if (!res.ok) {
+        return { name: c.name, error: `HTTP ${res.status}`, accounts: null };
+      }
+      const data = await res.json();
+      return { name: c.name, error: null, accounts: data?.accounts ?? null };
+    } catch (_e) {
+      return { name: c.name, error: "container unreachable", accounts: null };
+    }
+  });
+
+  const results = await Promise.all(containerPromises);
+  const byName = new Map(results.map((r) => [r.name, r]));
+
+  for (const acc of accounts ?? []) {
+    if (!acc.active || !acc.container) {
+      out[acc.id] = {
+        account_id: acc.id,
+        account_name: acc.label,
+        harness: acc.harness,
+        status: "idle",
+      };
+      continue;
+    }
+    const cr = byName.get(acc.container);
+    if (cr?.accounts && cr.accounts[acc.id]) {
+      const snap = cr.accounts[acc.id];
+      out[acc.id] = {
+        ...snap,
+        account_id: snap.account_id || acc.id,
+        account_name: snap.account_name || acc.label,
+        harness: snap.harness || acc.harness,
+      };
+    } else {
+      out[acc.id] = {
+        account_id: acc.id,
+        account_name: acc.label,
+        harness: acc.harness,
+        status: cr?.error === "container unreachable" ? "offline" : "error",
+        error: cr?.error || "slot missing",
+      };
+    }
+  }
+  return out;
 }
 
 export default class UsageBar extends View {
@@ -112,20 +215,26 @@ export default class UsageBar extends View {
     this.overlayId = p.overlay ?? null;
 
     if (this.view === "auth") {
-      this.account = p.account ?? DEFAULT_STREAMERS[0];
-      this.authPhase = "starting"; // "starting" | "awaiting_code" | "submitting" | "done" | "error"
+      this.account = p.account ?? null;
+      this.authPhase = "starting"; // "starting" | "awaiting_input" | "submitting" | "done" | "error"
+      this.inputKind = this.account?.harness === "codex" ? "callback_url" : "code";
       this.authUrl = "";
+      this.authHint = "";
       this.authError = "";
       this.copied = false;
-      this.code = "";
+      this.inputValue = "";
       this.inputFocused = false;
       this.handle = cx.focus_handle();
-      this.input = InputState.new({ placeholder: "Paste authorization code..." });
+      const placeholder =
+        this.inputKind === "callback_url"
+          ? "Paste http://localhost:1455/auth/callback?code=..."
+          : "Paste authorization code...";
+      this.input = InputState.new({ placeholder });
       this.input.on("change", (_e, cx) => {
-        this.code = this.input.value();
+        this.inputValue = this.input.value();
         cx.notify();
       });
-      this.input.on("submit", (_e, cx) => this.submitAuthCode(cx));
+      this.input.on("submit", (_e, cx) => this.submitAuth(cx));
       this.input.on("focus", (_e, cx) => {
         this.inputFocused = true;
         cx.notify();
@@ -141,11 +250,78 @@ export default class UsageBar extends View {
       return;
     }
 
+    if (this.view === "import") {
+      this.targetAccount = p.targetAccount ?? null;
+      this.importHarness = this.targetAccount?.harness || p.harness || "agy";
+      this.importFilePath = "";
+      this.importJson = "";
+      this.importBusy = false;
+      this.importError = "";
+      this.pathFocused = false;
+      this.jsonFocused = false;
+      this.handle = cx.focus_handle();
+
+      this.pathInput = InputState.new({
+        placeholder: "Path to OAuth file (e.g. ~/Downloads/auth.json) or click Choose file…",
+      });
+      this.pathInput.on("change", (_e, cx) => {
+        this.importFilePath = this.pathInput.value();
+        cx.notify();
+      });
+      this.pathInput.on("focus", (_e, cx) => {
+        this.pathFocused = true;
+        cx.notify();
+      });
+      this.pathInput.on("blur", (_e, cx) => {
+        this.pathFocused = false;
+        cx.notify();
+      });
+
+      this.jsonInput = TextareaState.new({
+        placeholder: "Or paste OAuth JSON content here…",
+        rows: 6,
+      });
+      this.jsonInput.on("change", (_e, cx) => {
+        this.importJson = this.jsonInput.value();
+        cx.notify();
+      });
+      this.jsonInput.on("focus", (_e, cx) => {
+        this.jsonFocused = true;
+        cx.notify();
+      });
+      this.jsonInput.on("blur", (_e, cx) => {
+        this.jsonFocused = false;
+        cx.notify();
+      });
+      return;
+    }
+
+    if (this.view === "settings") {
+      this.handle = cx.focus_handle();
+      this.accounts = Array.isArray(p.accounts) ? p.accounts : [];
+      this.containers = Array.isArray(p.containers) ? p.containers : [];
+      this.snapshots = p.snapshots ?? {};
+      this.busy = false;
+      this.busyLabel = "";
+      this.settingsError = "";
+      this.confirmDeleteId = null;
+
+      if (!checking()) {
+        this.reloadSettings(cx, false);
+        cx.timer.every(5000, (cx) => {
+          if (window()?.visible === false || this.busy) return;
+          this.reloadSettings(cx, false);
+        });
+      }
+      return;
+    }
+
     if (this.view === "popup") {
-      this.account = p.account ?? DEFAULT_STREAMERS[0];
+      this.account = p.account ?? null;
       this.snapshot = p.snapshot ?? {
-        account_id: this.account.id,
-        account_name: this.account.name,
+        account_id: this.account?.id ?? "",
+        account_name: this.account?.label ?? "",
+        harness: this.account?.harness ?? "",
         status: "loading",
       };
       this.pollMs = Number(p.pollMs) >= 3000 ? Number(p.pollMs) : 10000;
@@ -160,37 +336,37 @@ export default class UsageBar extends View {
       return;
     }
 
-    this.streamers = Array.isArray(p.streamers) && p.streamers.length > 0
-      ? p.streamers
-      : DEFAULT_STREAMERS;
+    // Main footer bar
     this.pollMs = Number(p.pollMs) >= 3000 ? Number(p.pollMs) : 10000;
+    this.accounts = [];
+    this.containers = [];
     this.snapshots = {};
+    this.poolError = "";
+    this.loadedPool = false;
     this.refreshing = false;
     this.refreshStartedAt = 0;
 
-    for (const s of this.streamers) {
-      this.snapshots[s.id] = {
-        account_id: s.id,
-        account_name: s.name,
-        status: "loading",
-      };
-    }
-
     if (checking()) return;
 
-    this.refreshAll(cx, false);
+    // On startup: reconcile containers so previously added accounts auto-start after reboot
+    this.bootAndRefresh(cx);
+
     cx.timer.every(this.pollMs, (cx) => {
       if (window()?.visible === false) return;
-      this.refreshAll(cx, false);
+      this.refreshAll(cx, false, false);
     });
 
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
         if (cmd === "sync") {
-          await this.doRefreshAll(cx, false);
+          await this.doRefreshAll(cx, false, true);
         } else if (cmd === "refresh") {
-          await this.doRefreshAll(cx, true);
+          await this.doRefreshAll(cx, true, true, true);
+        } else if (cmd === "settings") {
+          this.openSettingsDialog();
+        } else if (cmd === "import") {
+          this.openImportDialog({ harness: "agy" });
         }
       }
     });
@@ -202,44 +378,261 @@ export default class UsageBar extends View {
         this.input.release();
       } catch (_e) {}
     }
+    if (this.pathInput) {
+      try {
+        this.pathInput.release();
+      } catch (_e) {}
+    }
+    if (this.jsonInput) {
+      try {
+        this.jsonInput.release();
+      } catch (_e) {}
+    }
     if (
       this.view === "auth" &&
-      (this.authPhase === "starting" || this.authPhase === "awaiting_code")
+      (this.authPhase === "starting" || this.authPhase === "awaiting_input") &&
+      this.account?.base_url
     ) {
-      const base = streamerBaseUrl(this.account);
-      if (base) {
-        try {
-          await fetch(`${base}/auth/cancel`, { method: "POST" });
-        } catch (_e) {}
-      }
+      try {
+        await fetch(`${this.account.base_url}/auth/cancel`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            account_id: this.account.id,
+            harness: this.account.harness,
+          }),
+        });
+      } catch (_e) {}
     }
   }
 
-  openAuthDialog(streamer) {
+  openSettingsDialog() {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
       modal: true,
-      width: 450,
-      height: 300,
+      width: 600,
+      height: 480,
       props: {
-        view: "auth",
-        account: streamer,
+        view: "settings",
+        accounts: this.accounts,
+        containers: this.containers,
+        snapshots: this.snapshots,
       },
     });
   }
 
+  openAuthDialog(account) {
+    openOverlay({
+      mod: "usage-bar",
+      kind: "dialog",
+      modal: true,
+      width: 500,
+      height: 335,
+      props: {
+        view: "auth",
+        account,
+      },
+    });
+  }
+
+  openImportDialog(opts = {}) {
+    openOverlay({
+      mod: "usage-bar",
+      kind: "dialog",
+      modal: true,
+      width: 560,
+      height: 470,
+      props: {
+        view: "import",
+        harness: opts.harness || opts.targetAccount?.harness || "agy",
+        targetAccount: opts.targetAccount || null,
+      },
+    });
+  }
+
+  bootAndRefresh(cx) {
+    cx.spawn((cx) => this.doRefreshAll(cx, false, true, true));
+  }
+
+  async doRefreshAll(cx, forceRefresh, reloadTopology, doReconcile = false) {
+    const now = Date.now();
+    if (this.refreshing && now - this.refreshStartedAt < 30000) return;
+    this.refreshing = true;
+    this.refreshStartedAt = now;
+    cx.notify();
+    try {
+      if (reloadTopology || !this.loadedPool) {
+        try {
+          const st = await runPool([doReconcile ? "reconcile" : "status"]);
+          this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+          this.containers = Array.isArray(st.containers) ? st.containers : [];
+          this.poolError = "";
+          this.loadedPool = true;
+        } catch (err) {
+          this.poolError = String(err?.message || err);
+        }
+      }
+      if (this.accounts.length > 0) {
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, forceRefresh);
+      } else {
+        this.snapshots = {};
+      }
+    } finally {
+      this.refreshing = false;
+      cx.notify();
+    }
+  }
+
+  refreshAll(cx, forceRefresh, reloadTopology = false, doReconcile = false) {
+    cx.spawn((cx) => this.doRefreshAll(cx, forceRefresh, reloadTopology, doReconcile));
+  }
+
+  // --- Settings actions ---
+
+  reloadSettings(cx, doReconcile = false) {
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool([doReconcile ? "reconcile" : "status"]);
+        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+        this.containers = Array.isArray(st.containers) ? st.containers : [];
+        this.settingsError = "";
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        cx.notify();
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+        cx.notify();
+      }
+    });
+  }
+
+  addAccount(cx, harness) {
+    if (this.busy) return;
+    this.busy = true;
+    this.busyLabel = `Adding ${harnessBadgeLabel(harness)}…`;
+    this.settingsError = "";
+    this.confirmDeleteId = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await runPool(["add", harness]);
+        this.accounts = Array.isArray(res.accounts) ? res.accounts : [];
+        this.containers = Array.isArray(res.containers) ? res.containers : [];
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        run("usage-bar.sync");
+        const added = res.added;
+        if (added) {
+          notify({
+            title: `${added.label} added`,
+            body: added.container
+              ? `Assigned to ${added.container}. Click Sign in to authorize.`
+              : "Account created.",
+            level: "info",
+          });
+        }
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  toggleAccountFlag(cx, account, flagName, nextValue) {
+    if (this.busy) return;
+    this.busy = true;
+    this.busyLabel = `Updating ${account.label}…`;
+    this.settingsError = "";
+    this.confirmDeleteId = null;
+    cx.notify();
+
+    const flagArg = flagName === "show_usage"
+      ? `--show-usage=${nextValue ? "true" : "false"}`
+      : `--allow-herdr=${nextValue ? "true" : "false"}`;
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["set", account.id, flagArg]);
+        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+        this.containers = Array.isArray(st.containers) ? st.containers : [];
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  deleteAccount(cx, account) {
+    if (this.busy) return;
+    if (this.confirmDeleteId !== account.id) {
+      this.confirmDeleteId = account.id;
+      cx.notify();
+      return;
+    }
+
+    this.busy = true;
+    this.busyLabel = `Deleting ${account.label} & OAuth…`;
+    this.settingsError = "";
+    this.confirmDeleteId = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["remove", account.id]);
+        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+        this.containers = Array.isArray(st.containers) ? st.containers : [];
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        run("usage-bar.sync");
+        notify({
+          title: `${account.label} deleted`,
+          body: "Account and its OAuth session files were permanently removed.",
+          level: "info",
+        });
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  // --- Auth dialog actions ---
+
   startAuth(cx) {
-    const base = streamerBaseUrl(this.account);
+    const base = this.account?.base_url;
+    if (!base) {
+      this.authPhase = "error";
+      this.authError = "Account has no active container. Enable Usage or Herdr first.";
+      cx.notify();
+      return;
+    }
     this.authPhase = "starting";
     this.authError = "";
     this.authUrl = "";
+    this.authHint = "";
     this.copied = false;
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const res = await fetch(`${base}/auth/start`, { method: "POST" });
+        const res = await fetch(`${base}/auth/start`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            account_id: this.account.id,
+            harness: this.account.harness,
+          }),
+        });
         const data = await res.json();
         if (!res.ok || !data?.url) {
           this.authPhase = "error";
@@ -248,44 +641,50 @@ export default class UsageBar extends View {
           return;
         }
         this.authUrl = data.url;
-        this.authPhase = "awaiting_code";
+        this.inputKind = data.input_kind || (this.account.harness === "codex" ? "callback_url" : "code");
+        this.authHint = data.hint || "";
+        this.authPhase = "awaiting_input";
         cx.notify();
 
-        // Automatically open the OAuth URL in the user's default browser
         exec("xdg-open", [data.url]).catch(() => {});
-
-        // Focus code input so user only needs to Ctrl+V + Enter
         this.input?.focus();
         cx.timer.after(400, () => this.input?.focus());
       } catch (_err) {
         this.authPhase = "error";
-        this.authError = "Could not reach container. Is podman-compose running?";
+        this.authError = `Could not reach ${this.account.container || "container"}.`;
         cx.notify();
       }
     });
   }
 
-  submitAuthCode(cx) {
-    if (this.authPhase !== "awaiting_code") return;
-    const code = (this.input?.value() ?? this.code ?? "").trim();
-    if (!code) {
-      this.authError = "Paste the authorization code from the browser first.";
+  submitAuth(cx) {
+    if (this.authPhase !== "awaiting_input") return;
+    const value = (this.input?.value() ?? this.inputValue ?? "").trim();
+    if (!value) {
+      this.authError =
+        this.inputKind === "callback_url"
+          ? "Paste the localhost callback URL from your browser address bar first."
+          : "Paste the authorization code from the browser first.";
       this.input?.focus();
       cx.notify();
       return;
     }
 
-    const base = streamerBaseUrl(this.account);
+    const base = this.account?.base_url;
     this.authPhase = "submitting";
     this.authError = "";
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const res = await fetch(`${base}/auth/code`, {
+        const res = await fetch(`${base}/auth/submit`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code }),
+          body: JSON.stringify({
+            account_id: this.account.id,
+            harness: this.account.harness,
+            value,
+          }),
         });
         const data = await res.json();
         if (!res.ok || data?.status !== "ok") {
@@ -297,23 +696,30 @@ export default class UsageBar extends View {
         this.authPhase = "done";
         run("usage-bar.sync");
         notify({
-          title: `${this.account?.name || this.account?.id} signed in`,
-          body: "Session saved in micro-volume. Usage limits updated.",
+          title: `${this.account?.label || this.account?.id} signed in`,
+          body: "OAuth session saved in account vault. Usage limits updated.",
           level: "success",
         });
         if (this.overlayId) closeOverlay(this.overlayId);
       } catch (_err) {
         this.authPhase = "error";
-        this.authError = "Failed to send code to container.";
+        this.authError = "Failed to send response to container.";
         cx.notify();
       }
     });
   }
 
   cancelAuth() {
-    const base = streamerBaseUrl(this.account);
+    const base = this.account?.base_url;
     if (base) {
-      fetch(`${base}/auth/cancel`, { method: "POST" }).catch(() => {});
+      fetch(`${base}/auth/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          account_id: this.account.id,
+          harness: this.account.harness,
+        }),
+      }).catch(() => {});
     }
     this.authPhase = "done";
     if (this.overlayId) closeOverlay(this.overlayId);
@@ -334,36 +740,122 @@ export default class UsageBar extends View {
     });
   }
 
-  async doRefreshAll(cx, forceRefresh) {
-    const now = Date.now();
-    if (this.refreshing && now - this.refreshStartedAt < 30000) return;
-    this.refreshing = true;
-    this.refreshStartedAt = now;
-    cx.notify();
-    try {
-      const results = await Promise.all(
-        this.streamers.map((s) => fetchStreamer(s, forceRefresh))
-      );
-      for (let i = 0; i < this.streamers.length; i++) {
-        this.snapshots[this.streamers[i].id] = results[i];
+  // --- Import OAuth dialog actions ---
+
+  chooseOAuthFile(cx) {
+    if (this.importBusy) return;
+    this.importError = "";
+    cx.spawn(async (cx) => {
+      try {
+        const picked = await pickFiles({ prompt: "Select OAuth file", multiple: false });
+        if (Array.isArray(picked) && picked.length > 0 && picked[0]) {
+          this.importFilePath = picked[0];
+          this.pathInput?.set_value(picked[0]);
+          cx.notify();
+        }
+      } catch (err) {
+        this.importError = String(err?.message || err);
+        cx.notify();
       }
-    } finally {
-      this.refreshing = false;
-      cx.notify();
-    }
+    });
   }
 
-  refreshAll(cx, forceRefresh) {
-    cx.spawn((cx) => this.doRefreshAll(cx, forceRefresh));
+  pasteClipboardToImport(cx) {
+    if (this.importBusy) return;
+    this.importError = "";
+    cx.spawn(async (cx) => {
+      try {
+        let res = await exec("wl-paste", ["--no-newline"], { timeout: 5000 });
+        if (res.code !== 0) {
+          res = await exec("wl-paste", [], { timeout: 5000 });
+        }
+        if (res.code !== 0 || !res.stdout) {
+          this.importError = "Clipboard is empty or wl-paste unavailable.";
+          cx.notify();
+          return;
+        }
+        const text = res.stdout.trim();
+        this.importJson = text;
+        this.jsonInput?.set_value(text);
+        cx.notify();
+      } catch (err) {
+        this.importError = String(err?.message || err);
+        cx.notify();
+      }
+    });
   }
+
+  submitImport(cx) {
+    if (this.importBusy) return;
+    const rawJson = (this.jsonInput?.value() ?? this.importJson ?? "").trim();
+    const filePath = (this.pathInput?.value() ?? this.importFilePath ?? "").trim();
+    if (!rawJson && !filePath) {
+      this.importError = "Select an OAuth file or paste its JSON content first.";
+      cx.notify();
+      return;
+    }
+
+    this.importBusy = true;
+    this.importError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        let sourcePath = filePath;
+        let deleteSource = false;
+        if (rawJson) {
+          // Validate JSON client-side for immediate feedback before writing temp file.
+          let parsed;
+          try {
+            parsed = JSON.parse(rawJson);
+          } catch (_e) {
+            throw new Error("Pasted text is not valid JSON.");
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("OAuth content must be a JSON object.");
+          }
+          sourcePath = `${home()}/.config/herdr-pool/.import-${Date.now()}-${Math.floor(Math.random() * 1e6)}.json`;
+          await writeTextFile(sourcePath, rawJson, null);
+          deleteSource = true;
+        }
+
+        const args = this.targetAccount
+          ? ["set-auth", this.targetAccount.id, "--file", sourcePath]
+          : ["import", this.importHarness, "--file", sourcePath];
+        if (deleteSource) {
+          args.push("--delete-source");
+        }
+
+        const res = await runPool(args);
+        run("usage-bar.sync");
+
+        const acc = this.targetAccount ? res.account || this.targetAccount : res.added;
+        const label = acc?.label || acc?.id || harnessBadgeLabel(this.importHarness);
+        const emailSuffix = res.email ? ` (${res.email})` : "";
+        notify({
+          title: `${label} ready`,
+          body: `OAuth credentials imported${emailSuffix}. Limits will update automatically.`,
+          level: "success",
+        });
+        if (this.overlayId) closeOverlay(this.overlayId);
+      } catch (err) {
+        this.importError = String(err?.message || err);
+      } finally {
+        this.importBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // --- Popup actions ---
 
   refreshPopup(cx, forceRefresh) {
-    if (this.refreshing) return;
+    if (this.refreshing || !this.account) return;
     this.refreshing = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        this.snapshot = await fetchStreamer(this.account, forceRefresh);
+        this.snapshot = await fetchAccountSnapshot(this.account, forceRefresh);
         if (forceRefresh) {
           run("usage-bar.sync");
         }
@@ -373,6 +865,8 @@ export default class UsageBar extends View {
       }
     });
   }
+
+  // --- Render helpers ---
 
   renderBucketMetric(t, label, bucket) {
     if (!bucket) return null;
@@ -387,42 +881,55 @@ export default class UsageBar extends View {
       .child(div().text_color(color).font_medium().text_size(11).child(`${pct}%`));
   }
 
-  renderPill(t, streamer) {
-    const snap = this.snapshots[streamer.id] ?? {
-      account_id: streamer.id,
-      account_name: streamer.name,
+  renderPill(t, account) {
+    const snap = this.snapshots[account.id] ?? {
+      account_id: account.id,
+      account_name: account.label,
+      harness: account.harness,
       status: "loading",
     };
-    const name = snap.account_name || streamer.name;
+    const name = account.label || snap.account_name || account.id;
     const limits = primaryLimits(snap);
     const status = snap.status || "loading";
 
     let dotColor = t.dim;
-    let tooltipText = `${name} (${streamer.id})`;
+    let tooltipText = `${name} (${account.container || "idle"})`;
 
     if (status === "ok" && limits) {
       const p5 = limits.five_hour?.remaining_percent ?? 100;
       const pw = limits.weekly?.remaining_percent ?? 100;
       dotColor = pctColor(Math.min(p5, pw), t);
-      const isGemini = Boolean(snap?.limits?.gemini);
-      const grpLabel = isGemini ? "Gemini" : "3P";
-      const r5 = limits.five_hour ? `5h ${p5}% (${formatReset(limits.five_hour.reset_time)})` : "";
-      const rw = limits.weekly ? `W ${pw}% (${formatReset(limits.weekly.reset_time)})` : "";
-      const tp = isGemini ? snap?.limits?.third_party : null;
+      const grpLabel =
+        account.harness === "codex"
+          ? snap.plan_type
+            ? `Codex (${snap.plan_type})`
+            : "Codex"
+          : snap?.limits?.gemini
+            ? "Gemini"
+            : "3P";
+      const r5 = limits.five_hour
+        ? `${bucketShortLabel(limits.five_hour, "5h")} ${p5}% (${formatReset(limits.five_hour.reset_time)})`
+        : "";
+      const rw = limits.weekly
+        ? `${bucketShortLabel(limits.weekly, "W")} ${pw}% (${formatReset(limits.weekly.reset_time)})`
+        : "";
+      const tp = account.harness === "agy" && snap?.limits?.gemini ? snap?.limits?.third_party : null;
       const tpStr = tp
         ? ` | Claude/GPT: 5h ${tp.five_hour?.remaining_percent ?? "-"}% · W ${tp.weekly?.remaining_percent ?? "-"}%`
         : "";
-      tooltipText = `${name} · ${grpLabel}: ${[r5, rw].filter(Boolean).join(" · ")}${tpStr}`;
+      const herdrTag = account.allow_herdr ? " · Herdr ON" : " · Herdr OFF";
+      const emailTag = snap.email ? ` (${snap.email})` : "";
+      tooltipText = `${name}${emailTag} · ${grpLabel}: ${[r5, rw].filter(Boolean).join(" · ")}${tpStr} [${account.container}${herdrTag}]`;
     } else if (status === "unauthenticated") {
       dotColor = t.working;
-      tooltipText = `${name}: click to sign in via browser`;
+      tooltipText = `${name}: click to sign in via browser (${account.container || ""})`;
     } else if (status === "offline" || status === "error") {
       dotColor = t.blocked;
       tooltipText = `${name}: ${snap.error || status}`;
     }
 
     const pill = h_flex()
-      .id(`usage-pill-${streamer.id}`)
+      .id(`usage-pill-${account.id}`)
       .h(20)
       .px(8)
       .gap(6)
@@ -434,20 +941,53 @@ export default class UsageBar extends View {
       .hover((s) => s.bg(t.hover))
       .cursor_pointer()
       .tooltip(tooltipText)
-      .on_click(() => {
+      .on_mouse_down("left", (e) => {
         if (status === "unauthenticated") {
-          this.openAuthDialog(streamer);
+          this.openAuthDialog(account);
           return;
         }
+        const isAgyMulti =
+          account.harness === "agy" &&
+          Boolean(snap?.limits?.gemini) &&
+          Boolean(snap?.limits?.third_party);
+        const codexExtraGroups =
+          account.harness === "codex" &&
+          Array.isArray(snap?.groups) &&
+          snap.groups.filter((g) => Array.isArray(g?.buckets) && g.buckets.length > 0).length > 1;
+        const singleBucketOnly =
+          !isAgyMulti &&
+          !codexExtraGroups &&
+          Boolean(limits?.five_hour) !== Boolean(limits?.weekly);
+        const zoom = Number(settings()?.zoom) || 1;
+        const popupWidth = 376;
+        let popupHeight = 210;
+        if (status === "ok") {
+          if (isAgyMulti || codexExtraGroups) {
+            popupHeight = 364;
+          } else if (singleBucketOnly) {
+            popupHeight = 216;
+          } else {
+            popupHeight = 254;
+          }
+        }
+        const renderedHeight = Math.ceil(popupHeight * zoom);
+        // Footer bar is 28px high and pill is 20px centered inside it => bounds.y - 4*zoom is footer top edge.
+        const barTopY = e?.bounds
+          ? Math.floor(e.bounds.y - 4 * zoom)
+          : Math.floor((e?.position?.y ?? renderedHeight + 40) - 14 * zoom);
+        const popupX = Math.max(8, Math.round(e?.bounds ? e.bounds.x : (e?.position?.x ?? 12)));
+        const popupY = Math.max(8, barTopY - renderedHeight - Math.ceil(6 * zoom));
         openOverlay({
           mod: "usage-bar",
           kind: "popup",
-          width: 360,
-          height: 310,
+          width: popupWidth,
+          height: popupHeight,
+          at: { x: popupX, y: popupY },
           props: {
             view: "popup",
-            account: streamer,
+            account,
             snapshot: snap,
+            pollMs: this.pollMs,
           },
         });
       })
@@ -455,8 +995,8 @@ export default class UsageBar extends View {
       .child(div().text_color(t.foreground).font_medium().text_size(11).flex_none().child(name));
 
     if (status === "ok" && limits) {
-      const five = this.renderBucketMetric(t, "5h", limits.five_hour);
-      const week = this.renderBucketMetric(t, "W", limits.weekly);
+      const five = this.renderBucketMetric(t, bucketShortLabel(limits.five_hour, "5h"), limits.five_hour);
+      const week = this.renderBucketMetric(t, bucketShortLabel(limits.weekly, "W"), limits.weekly);
       return pill
         .when(Boolean(five), (el) => el.child(five))
         .when(Boolean(five) && Boolean(week), (el) =>
@@ -478,15 +1018,20 @@ export default class UsageBar extends View {
 
   renderBar(_cx) {
     const t = theme();
-    const latestUpdated = this.streamers
-      .map((s) => this.snapshots[s.id]?.updated_at)
+    const visibleAccounts = this.accounts.filter((a) => a.show_usage);
+    const latestUpdated = visibleAccounts
+      .map((a) => this.snapshots[a.id]?.updated_at)
       .filter(Boolean)
       .sort()
       .pop();
 
+    const containerSummary = this.containers
+      .map((c) => `${c.name}: ${(c.slots || []).join(", ")}`)
+      .join(" | ");
+
     return h_flex()
       .size_full()
-      .px(12)
+      .px(8)
       .gap(8)
       .items_center()
       .bg(t.chrome)
@@ -495,6 +1040,26 @@ export default class UsageBar extends View {
       .text_size(11.5)
       .text_color(t.muted)
       .child(
+        h_flex()
+          .id("usage-settings-btn")
+          .h(20)
+          .px(6)
+          .items_center()
+          .justify_center()
+          .rounded(5)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .text_size(12)
+          .text_color(t.muted)
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .cursor_pointer()
+          .flex_none()
+          .tooltip("Manage accounts (AGY, Codex) & containers")
+          .on_click(() => this.openSettingsDialog())
+          .child("⚙")
+      )
+      .child(
         div()
           .text_size(10)
           .font_semibold()
@@ -502,8 +1067,51 @@ export default class UsageBar extends View {
           .flex_none()
           .child("LIMITS")
       )
-      .children(this.streamers.map((s) => this.renderPill(t, s)))
+      .when(visibleAccounts.length > 0, (el) =>
+        el.children(visibleAccounts.map((a) => this.renderPill(t, a)))
+      )
+      .when(visibleAccounts.length === 0 && this.loadedPool && !this.poolError, (el) =>
+        el.child(
+          h_flex()
+            .id("usage-empty-add")
+            .h(20)
+            .px(8)
+            .items_center()
+            .rounded(5)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .text_size(11)
+            .text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .cursor_pointer()
+            .on_click(() => this.openSettingsDialog())
+            .child("+ Add account")
+        )
+      )
+      .when(Boolean(this.poolError), (el) =>
+        el.child(
+          div()
+            .text_size(10.5)
+            .text_color(t.blocked)
+            .tooltip(this.poolError)
+            .child("pool error (click ⚙)")
+        )
+      )
       .child(div().flex_1())
+      .when(this.containers.length > 0, (el) =>
+        el.child(
+          div()
+            .px(5)
+            .py(1)
+            .rounded(4)
+            .text_size(10)
+            .text_color(t.dim)
+            .flex_none()
+            .tooltip(containerSummary || "Managed podman containers")
+            .child(`${this.containers.length} box${this.containers.length === 1 ? "" : "es"}`)
+        )
+      )
       .when(Boolean(latestUpdated), (el) =>
         el.child(
           div()
@@ -524,16 +1132,357 @@ export default class UsageBar extends View {
           .text_color(this.refreshing ? t.accent : t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .cursor_pointer()
-          .tooltip("Refresh all usage streamers now")
-          .on_click((_e, cx) => this.refreshAll(cx, true))
+          .tooltip("Reconcile & refresh all usage streamers now")
+          .on_click((_e, cx) => this.refreshAll(cx, true, true, true))
           .child(this.refreshing ? "…" : "↻")
+      );
+  }
+
+  renderCheckbox(t, id, checked, label, tooltipText, disabled, onToggle) {
+    return h_flex()
+      .id(id)
+      .gap(6)
+      .px(6)
+      .py(3)
+      .items_center()
+      .rounded(5)
+      .hover((s) => (disabled ? s : s.bg(t.hover)))
+      .cursor_pointer()
+      .tooltip(tooltipText)
+      .on_click((e, cx) => {
+        if (!disabled) onToggle(e, cx);
+      })
+      .child(
+        h_flex()
+          .size(14)
+          .items_center()
+          .justify_center()
+          .rounded(3)
+          .border_1()
+          .border_color(checked ? t.accent : t.input)
+          .bg(checked ? t.accent : t.background)
+          .text_color(checked ? t.solid_foreground : t.dim)
+          .text_size(10)
+          .font_semibold()
+          .child(checked ? "✓" : "")
+      )
+      .child(
+        div()
+          .text_size(11)
+          .text_color(checked ? t.foreground : t.dim)
+          .child(label)
+      );
+  }
+
+  renderSettingsDialog(cx) {
+    const t = theme();
+    const cCount = this.containers.length;
+    const cBadge = `${cCount} container${cCount === 1 ? "" : "s"}`;
+
+    const actionBtn = (id, label, primary, disabled, onClick) =>
+      h_flex()
+        .id(id)
+        .h(28)
+        .px(11)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(primary ? t.solid : t.input)
+        .bg(primary ? t.solid : t.raised)
+        .text_color(primary ? t.solid_foreground : t.foreground)
+        .text_size(11.5)
+        .font_medium()
+        .when(disabled, (el) => el.opacity(0.5))
+        .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick))
+        .child(label);
+
+    const renderRow = (acc) => {
+      const snap = this.snapshots[acc.id];
+      const status = !acc.active ? "idle" : snap?.status || "loading";
+      const limits = primaryLimits(snap);
+      const isConfirming = this.confirmDeleteId === acc.id;
+
+      let dotColor = t.dim;
+      let statusText = "loading…";
+      if (status === "ok" && limits) {
+        const p5 = limits.five_hour?.remaining_percent;
+        const pw = limits.weekly?.remaining_percent;
+        dotColor = pctColor(Math.min(p5 ?? 100, pw ?? 100), t);
+        const parts = [];
+        if (snap?.email) parts.push(snap.email);
+        if (p5 != null) parts.push(`${bucketShortLabel(limits.five_hour, "5h")} ${p5}%`);
+        if (pw != null) parts.push(`${bucketShortLabel(limits.weekly, "W")} ${pw}%`);
+        if (snap?.plan_type) parts.push(snap.plan_type);
+        statusText = parts.join(" · ");
+      } else if (status === "unauthenticated") {
+        dotColor = t.working;
+        statusText = "not signed in";
+      } else if (status === "idle") {
+        dotColor = t.dim;
+        statusText = "paused (no container)";
+      } else if (status === "offline" || status === "error") {
+        dotColor = t.blocked;
+        statusText = snap?.error || status;
+      }
+
+      return h_flex()
+        .id(`settings-row-${acc.id}`)
+        .px(10)
+        .py(8)
+        .gap(8)
+        .items_center()
+        .rounded(7)
+        .bg(t.surface)
+        .border_1()
+        .border_color(t.border)
+        .child(div().size(7).rounded_full().bg(dotColor).flex_none())
+        .child(
+          v_flex()
+            .flex_1()
+            .gap(2)
+            .child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(acc.label))
+                .child(
+                  div()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.background)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(9.5)
+                    .text_color(t.dim)
+                    .child(harnessBadgeLabel(acc.harness))
+                )
+                .when(Boolean(acc.container), (el) =>
+                  el.child(
+                    div()
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .text_size(9.5)
+                      .text_color(t.dim)
+                      .child(acc.container)
+                  )
+                )
+            )
+            .child(div().text_size(10.5).text_color(t.muted).child(statusText))
+        )
+        .child(
+          this.renderCheckbox(
+            t,
+            `chk-usage-${acc.id}`,
+            Boolean(acc.show_usage),
+            "Usage",
+            "Show live limits in the footer bar",
+            this.busy,
+            (_e, cx) => this.toggleAccountFlag(cx, acc, "show_usage", !acc.show_usage)
+          )
+        )
+        .child(
+          this.renderCheckbox(
+            t,
+            `chk-herdr-${acc.id}`,
+            Boolean(acc.allow_herdr),
+            "Herdr",
+            "Allow Herdr orchestrator to use this account",
+            this.busy,
+            (_e, cx) => this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
+          )
+        )
+        .when(acc.active && status === "unauthenticated", (el) =>
+          el
+            .child(
+              h_flex()
+                .id(`settings-signin-${acc.id}`)
+                .h(24)
+                .px(8)
+                .items_center()
+                .rounded(5)
+                .bg(t.solid)
+                .text_color(t.solid_foreground)
+                .text_size(11)
+                .font_medium()
+                .cursor_pointer()
+                .hover((s) => s.opacity(0.88))
+                .on_click(() => this.openAuthDialog(acc))
+                .child("Sign in")
+            )
+            .child(
+              h_flex()
+                .id(`settings-import-${acc.id}`)
+                .h(24)
+                .px(7)
+                .items_center()
+                .rounded(5)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.raised)
+                .text_color(t.muted)
+                .text_size(11)
+                .font_medium()
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .tooltip("Import prepared OAuth file or JSON into this account")
+                .on_click(() => this.openImportDialog({ targetAccount: acc }))
+                .child("File")
+            )
+        )
+        .child(
+          h_flex()
+            .id(`settings-del-${acc.id}`)
+            .h(24)
+            .px(8)
+            .items_center()
+            .rounded(5)
+            .border_1()
+            .border_color(isConfirming ? t.blocked : t.border)
+            .bg(isConfirming ? t.blocked : t.raised)
+            .text_color(isConfirming ? t.solid_foreground : t.dim)
+            .text_size(11)
+            .font_medium()
+            .cursor_pointer()
+            .hover((s) =>
+              isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+            )
+            .tooltip(
+              isConfirming
+                ? "Click again to permanently delete account and its OAuth tokens"
+                : "Delete account and OAuth session"
+            )
+            .on_click((_e, cx) => this.deleteAccount(cx, acc))
+            .child(isConfirming ? "Confirm?" : "×")
+        );
+    };
+
+    return v_flex()
+      .id("usage-settings-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.confirmDeleteId) {
+            this.confirmDeleteId = null;
+            cx.notify();
+          } else if (this.overlayId) {
+            closeOverlay(this.overlayId);
+          }
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .p(16)
+      .gap(12)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(div().text_size(14.5).font_semibold().child("Usage & Accounts"))
+              .child(
+                div()
+                  .px(6)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .child(cBadge)
+              )
+          )
+          .child(div().text_size(11).text_color(t.dim).child("Esc"))
+      )
+      .child(
+        h_flex()
+          .gap(8)
+          .items_center()
+          .child(actionBtn("add-agy-btn", "+ Add AGY", true, this.busy, (_e, cx) => this.addAccount(cx, "agy")))
+          .child(actionBtn("add-codex-btn", "+ Add Codex", true, this.busy, (_e, cx) => this.addAccount(cx, "codex")))
+          .child(
+            actionBtn("import-oauth-btn", "↑ Import OAuth", false, this.busy, () =>
+              this.openImportDialog({ harness: "agy" })
+            )
+          )
+          .child(div().flex_1())
+          .when(this.busy, (el) =>
+            el.child(div().text_size(11).text_color(t.accent).child(this.busyLabel || "Working…"))
+          )
+      )
+      .when(Boolean(this.settingsError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.settingsError)
+        )
+      )
+      .child(
+        v_flex()
+          .id("settings-accounts-list")
+          .flex_1()
+          .gap(6)
+          .overflow_y_scroll()
+          .when(this.accounts.length === 0, (el) =>
+            el.child(
+              v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(4)
+                .py(28)
+                .child(div().text_size(12.5).text_color(t.muted).child("No accounts added yet"))
+                .child(
+                  div()
+                    .text_size(11)
+                    .text_color(t.dim)
+                    .child("Click + Add AGY or + Add Codex above. Containers spawn automatically.")
+                )
+            )
+          )
+          .when(this.accounts.length > 0, (el) => el.children(this.accounts.map(renderRow)))
+      )
+      .child(
+        h_flex()
+          .pt(8)
+          .border_t(1)
+          .border_color(t.border)
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child("Max 1 account per harness per container · Delete wipes OAuth")
+          )
+          .child(
+            actionBtn("settings-done-btn", "Done", false, false, () => {
+              if (this.overlayId) closeOverlay(this.overlayId);
+            })
+          )
       );
   }
 
   renderAuthDialog(cx) {
     const t = theme();
-    const name = this.account?.name || this.account?.id || "Account";
-    const id = this.account?.id || "";
+    const name = this.account?.label || this.account?.id || "Account";
+    const harnessTag = harnessBadgeLabel(this.account?.harness);
+    const isCallback = this.inputKind === "callback_url";
 
     const btn = (btnId, label, primary, onClick) =>
       h_flex()
@@ -552,6 +1501,10 @@ export default class UsageBar extends View {
         .hover((s) => s.opacity(0.88))
         .on_click(onClick)
         .child(label);
+
+    const promptText = isCallback
+      ? "Browser opened. Sign in with ChatGPT. After it redirects to localhost (page won't load), copy the full URL from the address bar and paste it here:"
+      : "Browser opened. Sign in with your Google account, copy the authorization code, and paste it here:";
 
     return v_flex()
       .id("usage-auth-dialog")
@@ -586,7 +1539,7 @@ export default class UsageBar extends View {
                   .border_color(t.border)
                   .text_size(10)
                   .text_color(t.dim)
-                  .child(id)
+                  .child(harnessTag)
               )
           )
           .child(div().text_size(11).text_color(t.dim).child("Esc"))
@@ -606,17 +1559,12 @@ export default class UsageBar extends View {
             )
         )
       )
-      .when(this.authPhase === "awaiting_code", (el) =>
+      .when(this.authPhase === "awaiting_input", (el) =>
         el.child(
           v_flex()
             .flex_1()
             .gap(10)
-            .child(
-              div()
-                .text_size(12)
-                .text_color(t.muted)
-                .child("Browser opened. Sign in with your Google account, copy the code, and paste it here:")
-            )
+            .child(div().text_size(12).text_color(t.muted).child(promptText))
             .child(
               Input.new(this.input)
                 .h(36)
@@ -678,12 +1626,17 @@ export default class UsageBar extends View {
             .flex_1()
             .justify_center()
             .gap(6)
-            .child(div().text_size(12.5).text_color(t.foreground).child("Verifying authorization code…"))
+            .child(
+              div()
+                .text_size(12.5)
+                .text_color(t.foreground)
+                .child(isCallback ? "Completing Codex callback…" : "Verifying authorization code…")
+            )
             .child(
               div()
                 .text_size(11.5)
                 .text_color(t.dim)
-                .child("Saving session into the container's micro-volume and fetching initial limits.")
+                .child("Saving OAuth session into the account vault and fetching initial limits.")
             )
         )
       )
@@ -703,13 +1656,249 @@ export default class UsageBar extends View {
           .border_t(1)
           .border_color(t.border)
           .gap(8)
-          .justify_end()
-          .child(btn("usage-auth-cancel", "Cancel", false, () => this.cancelAuth()))
-          .when(this.authPhase === "awaiting_code", (el) =>
-            el.child(btn("usage-auth-submit", "Confirm code", true, (_e, cx) => this.submitAuthCode(cx)))
+          .items_center()
+          .justify_between()
+          .child(
+            btn("usage-auth-import-file", "Import OAuth file…", false, () => {
+              const acc = this.account;
+              this.cancelAuth();
+              this.openImportDialog({ targetAccount: acc });
+            })
           )
-          .when(this.authPhase === "error", (el) =>
-            el.child(btn("usage-auth-retry", "Try again", true, (_e, cx) => this.startAuth(cx)))
+          .child(
+            h_flex()
+              .gap(8)
+              .child(btn("usage-auth-cancel", "Cancel", false, () => this.cancelAuth()))
+              .when(this.authPhase === "awaiting_input", (el) =>
+                el.child(
+                  btn(
+                    "usage-auth-submit",
+                    isCallback ? "Complete sign-in" : "Confirm code",
+                    true,
+                    (_e, cx) => this.submitAuth(cx)
+                  )
+                )
+              )
+              .when(this.authPhase === "error", (el) =>
+                el.child(btn("usage-auth-retry", "Try again", true, (_e, cx) => this.startAuth(cx)))
+              )
+          )
+      );
+  }
+
+  renderImportDialog(cx) {
+    const t = theme();
+    const isTarget = Boolean(this.targetAccount);
+    const title = isTarget
+      ? `Import OAuth · ${this.targetAccount.label || this.targetAccount.id}`
+      : "Import OAuth Account";
+    const expectedHint =
+      this.importHarness === "codex"
+        ? "Codex file: ~/.codex/auth.json (or raw tokens JSON with access_token / refresh_token)"
+        : "AGY file: ~/.gemini/antigravity-cli/antigravity-oauth-token (or raw Google token JSON)";
+
+    const tabBtn = (harnessId, label) => {
+      const selected = this.importHarness === harnessId;
+      return h_flex()
+        .id(`import-harness-${harnessId}`)
+        .h(28)
+        .px(12)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(selected ? t.accent : t.border)
+        .bg(selected ? t.selected : t.surface)
+        .text_color(selected ? t.foreground : t.muted)
+        .text_size(12)
+        .font_medium()
+        .cursor_pointer()
+        .hover((s) => s.bg(selected ? t.selected : t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => {
+          if (this.importBusy) return;
+          this.importHarness = harnessId;
+          this.importError = "";
+          cx.notify();
+        })
+        .child(label);
+    };
+
+    const btn = (btnId, label, primary, disabled, onClick) =>
+      h_flex()
+        .id(btnId)
+        .h(30)
+        .px(12)
+        .items_center()
+        .rounded(7)
+        .border_1()
+        .border_color(primary ? t.solid : t.input)
+        .bg(primary ? t.solid : t.raised)
+        .text_color(primary ? t.solid_foreground : t.foreground)
+        .text_size(12)
+        .font_medium()
+        .when(disabled, (el) => el.opacity(0.5))
+        .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick))
+        .child(label);
+
+    return v_flex()
+      .id("usage-import-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.overlayId) closeOverlay(this.overlayId);
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .p(16)
+      .gap(11)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(div().text_size(14.5).font_semibold().child(title))
+              .when(isTarget, (el) =>
+                el.child(
+                  div()
+                    .px(6)
+                    .py(1)
+                    .rounded(4)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(10)
+                    .text_color(t.dim)
+                    .child(harnessBadgeLabel(this.importHarness))
+                )
+              )
+          )
+          .child(div().text_size(11).text_color(t.dim).child("Esc"))
+      )
+      .when(!isTarget, (el) =>
+        el.child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .child(div().text_size(11.5).text_color(t.muted).child("Harness:"))
+            .child(tabBtn("agy", "AGY (Antigravity)"))
+            .child(tabBtn("codex", "Codex (ChatGPT)"))
+        )
+      )
+      .child(div().text_size(11).text_color(t.dim).child(expectedHint))
+      .child(
+        v_flex()
+          .gap(6)
+          .child(div().text_size(11.5).font_medium().text_color(t.muted).child("1. Load from prepared file"))
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(
+                btn("import-choose-file", "Choose file…", false, this.importBusy, (_e, cx) =>
+                  this.chooseOAuthFile(cx)
+                )
+              )
+              .child(
+                Input.new(this.pathInput)
+                  .flex_1()
+                  .h(30)
+                  .px(10)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.pathFocused ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_size(12)
+                  .text_color(t.foreground)
+              )
+          )
+      )
+      .child(
+        v_flex()
+          .flex_1()
+          .gap(6)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .child(div().text_size(11.5).font_medium().text_color(t.muted).child("2. Or paste OAuth JSON content"))
+              .child(
+                div()
+                  .id("import-paste-clipboard")
+                  .px(8)
+                  .py(2)
+                  .rounded(5)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(10.5)
+                  .text_color(t.muted)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .cursor_pointer()
+                  .on_click((_e, cx) => this.pasteClipboardToImport(cx))
+                  .child("Paste from clipboard")
+              )
+          )
+          .child(
+            Textarea.new(this.jsonInput)
+              .flex_1()
+              .p(8)
+              .rounded(7)
+              .border_1()
+              .border_color(this.jsonFocused ? t.accent : t.input)
+              .bg(t.background)
+              .text_size(11.5)
+              .text_color(t.foreground)
+          )
+      )
+      .when(Boolean(this.importError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.importError)
+        )
+      )
+      .child(
+        h_flex()
+          .pt(8)
+          .border_t(1)
+          .border_color(t.border)
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child(this.importBusy ? "Importing & reconciling container…" : "Saved as 0600 inside isolated vault")
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .child(
+                btn("import-cancel-btn", "Cancel", false, this.importBusy, () => {
+                  if (this.overlayId) closeOverlay(this.overlayId);
+                })
+              )
+              .child(
+                btn(
+                  "import-submit-btn",
+                  this.importBusy ? "Importing…" : "Import & Connect",
+                  true,
+                  this.importBusy,
+                  (_e, cx) => this.submitImport(cx)
+                )
+              )
           )
       );
   }
@@ -737,23 +1926,44 @@ export default class UsageBar extends View {
               .child(div().text_size(12).font_semibold().text_color(color).child(`${pct}%`))
           )
       )
-      .child(miniBar(bucket.remaining_fraction, 316, 6, color, t.border));
+      .child(miniBar(bucket.remaining_fraction, 326, 6, color, t.border));
   }
 
   renderPopup(cx) {
     const t = theme();
     const snap = this.snapshot ?? {};
     const status = snap.status || "loading";
-    const name = snap.account_name || this.account?.name || "Streamer";
-    const id = snap.account_id || this.account?.id || "";
-    const provider = snap.provider || "antigravity";
+    const name = this.account?.label || snap.account_name || "Account";
+    const provider = snap.provider || this.account?.harness || "";
+    const containerName = this.account?.container || "";
 
     const groups = [];
-    if (snap.limits?.gemini) {
-      groups.push({ title: "Gemini Models", data: snap.limits.gemini });
-    }
-    if (snap.limits?.third_party) {
-      groups.push({ title: "Claude & GPT Models", data: snap.limits.third_party });
+    if (this.account?.harness === "agy") {
+      if (snap.limits?.gemini) {
+        const b = [snap.limits.gemini.five_hour, snap.limits.gemini.weekly].filter(Boolean);
+        if (b.length > 0) groups.push({ title: "Gemini Models", buckets: b });
+      }
+      if (snap.limits?.third_party) {
+        const b = [snap.limits.third_party.five_hour, snap.limits.third_party.weekly].filter(Boolean);
+        if (b.length > 0) groups.push({ title: "Claude & GPT Models", buckets: b });
+      }
+    } else if (Array.isArray(snap.groups) && snap.groups.some((g) => Array.isArray(g?.buckets) && g.buckets.length > 0)) {
+      for (const g of snap.groups) {
+        if (!Array.isArray(g?.buckets) || g.buckets.length === 0) continue;
+        const baseTitle = g.name || "Codex";
+        const title =
+          baseTitle === "Codex" && snap.plan_type ? `Codex (${snap.plan_type})` : baseTitle;
+        groups.push({ title, buckets: g.buckets });
+      }
+    } else if (snap.limits?.codex || snap.limits?.primary) {
+      const d = snap.limits.codex || snap.limits.primary;
+      const b = [d.five_hour, d.weekly].filter(Boolean);
+      if (b.length > 0) {
+        groups.push({
+          title: snap.plan_type ? `Codex (${snap.plan_type})` : "Codex",
+          buckets: b,
+        });
+      }
     }
 
     return v_flex()
@@ -763,89 +1973,107 @@ export default class UsageBar extends View {
       .gap(10)
       .text_color(t.foreground)
       .child(
-        h_flex()
-          .items_center()
-          .justify_between()
+        v_flex()
+          .gap(3)
           .child(
             h_flex()
-              .gap(8)
               .items_center()
-              .child(div().text_size(13.5).font_semibold().child(name))
+              .justify_between()
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(div().text_size(13.5).font_semibold().child(name))
+                  .child(
+                    div()
+                      .px(6)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(10)
+                      .text_color(t.dim)
+                      .child(provider)
+                  )
+                  .when(Boolean(snap.plan_type), (el) =>
+                    el.child(
+                      div()
+                        .px(6)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(10)
+                        .text_color(t.accent)
+                        .child(snap.plan_type)
+                    )
+                  )
+              )
               .child(
                 div()
+                  .id("usage-popup-close")
                   .px(6)
-                  .py(1)
+                  .py(2)
                   .rounded(4)
-                  .bg(t.surface)
-                  .border_1()
-                  .border_color(t.border)
-                  .text_size(10)
+                  .text_size(12)
                   .text_color(t.dim)
-                  .child(provider)
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .cursor_pointer()
+                  .on_click(() => {
+                    if (this.overlayId) closeOverlay(this.overlayId);
+                  })
+                  .child("×")
               )
           )
-          .child(
-            div()
-              .id("usage-popup-close")
-              .px(6)
-              .py(2)
-              .rounded(4)
-              .text_size(12)
-              .text_color(t.dim)
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .cursor_pointer()
-              .on_click(() => {
-                if (this.overlayId) closeOverlay(this.overlayId);
-              })
-              .child("×")
+          .when(Boolean(snap.email), (el) =>
+            el.child(div().text_size(11.5).text_color(t.muted).child(snap.email))
           )
       )
       .when(status === "ok" && groups.length > 0, (el) =>
-        el.child(
-          v_flex()
-            .flex_1()
-            .gap(12)
-            .children(
-              groups.map((g) =>
-                v_flex()
-                  .gap(6)
-                  .child(
-                    div()
-                      .text_size(11)
-                      .font_semibold()
-                      .text_color(t.dim)
-                      .child(g.title)
-                  )
-                  .when(Boolean(g.data.five_hour), (b) =>
-                    b.child(this.renderPopupBucket(t, "5-hour window", g.data.five_hour))
-                  )
-                  .when(Boolean(g.data.weekly), (b) =>
-                    b.child(this.renderPopupBucket(t, "Weekly limit", g.data.weekly))
-                  )
+        el.children(
+          groups.map((grp) =>
+            v_flex()
+              .gap(8)
+              .p(10)
+              .rounded(6)
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.border)
+              .child(div().text_size(11).font_semibold().text_color(t.foreground).child(grp.title))
+              .children(
+                grp.buckets.map((bucket) =>
+                  this.renderPopupBucket(t, bucketLongLabel(bucket, bucket.window || "Limit"), bucket)
+                )
               )
-            )
+          )
         )
       )
       .when(status === "unauthenticated", (el) =>
         el.child(
           v_flex()
-            .flex_1()
-            .justify_center()
             .gap(10)
+            .p(12)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .child(div().text_size(12).font_medium().text_color(t.working).child("Not signed in"))
             .child(
               div()
-                .text_size(12)
-                .text_color(t.working)
-                .child("Account is not signed in yet.")
+                .text_size(11)
+                .text_color(t.muted)
+                .child("Sign in through your browser; OAuth tokens persist in this account's vault.")
             )
             .child(
               h_flex()
                 .id("usage-popup-signin")
-                .h(32)
-                .px(14)
+                .h(30)
+                .px(12)
                 .items_center()
                 .justify_center()
-                .rounded(7)
+                .rounded(6)
                 .bg(t.solid)
                 .text_color(t.solid_foreground)
                 .text_size(12)
@@ -857,53 +2085,55 @@ export default class UsageBar extends View {
                   if (this.overlayId) closeOverlay(this.overlayId);
                   this.openAuthDialog(acc);
                 })
-                .child("Sign in via browser")
+                .child("Sign in in browser")
             )
         )
       )
-      .when(status === "offline" || status === "error", (el) =>
+      .when(status !== "ok" && status !== "unauthenticated", (el) =>
         el.child(
           v_flex()
-            .flex_1()
-            .gap(8)
+            .gap(6)
+            .p(10)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
             .child(
               div()
                 .text_size(12)
-                .text_color(t.blocked)
-                .child(status === "offline" ? "Container is unreachable." : `Error: ${snap.error || "unknown"}`)
+                .font_medium()
+                .text_color(status === "loading" ? t.dim : t.blocked)
+                .child(status === "loading" ? "Loading limits…" : `Status: ${status}`)
             )
-            .child(
-              div()
-                .p(8)
-                .rounded(6)
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.border)
-                .text_size(11)
-                .text_color(t.muted)
-                .child(`Endpoint: ${this.account?.url ?? ""}`)
+            .when(Boolean(snap.error), (eEl) =>
+              eEl.child(div().text_size(11).text_color(t.muted).child(snap.error))
             )
         )
       )
+      .child(div().flex_1())
       .child(
         h_flex()
-          .pt(8)
-          .border_t(1)
-          .border_color(t.border)
           .items_center()
           .justify_between()
+          .pt(6)
+          .border_t(1)
+          .border_color(t.border)
           .child(
             div()
               .text_size(10.5)
               .text_color(t.dim)
               .child(
-                snap.updated_at
-                  ? `${id} · updated ${formatClock(snap.updated_at)}`
-                  : id
+                [
+                  containerName,
+                  this.account?.allow_herdr ? "Herdr ON" : "Herdr OFF",
+                  snap.updated_at ? formatClock(snap.updated_at) : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
               )
           )
           .child(
-            div()
+            h_flex()
               .id("usage-popup-refresh")
               .px(8)
               .py(3)
@@ -912,7 +2142,7 @@ export default class UsageBar extends View {
               .border_1()
               .border_color(t.border)
               .text_size(11)
-              .text_color(t.foreground)
+              .text_color(this.refreshing ? t.accent : t.foreground)
               .hover((s) => s.bg(t.hover))
               .cursor_pointer()
               .on_click((_e, cx) => this.refreshPopup(cx, true))
@@ -923,6 +2153,8 @@ export default class UsageBar extends View {
 
   render(cx) {
     if (this.view === "auth") return this.renderAuthDialog(cx);
+    if (this.view === "import") return this.renderImportDialog(cx);
+    if (this.view === "settings") return this.renderSettingsDialog(cx);
     if (this.view === "popup") return this.renderPopup(cx);
     return this.renderBar(cx);
   }

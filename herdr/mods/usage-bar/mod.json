@@ -4,7 +4,17 @@
     {
       "title": "Refresh usage limits",
       "command": "usage-bar.refresh",
-      "words": "usage quota limits antigravity gemini streamer"
+      "words": "usage quota limits antigravity gemini codex streamer"
+    },
+    {
+      "title": "Manage usage accounts",
+      "command": "usage-bar.settings",
+      "words": "usage accounts settings agy codex podman containers oauth"
+    },
+    {
+      "title": "Import OAuth account",
+      "command": "usage-bar.import",
+      "words": "import oauth token file json agy codex account"
     }
   ]
 }
