@@ -427,7 +427,7 @@ func cmdRun(p Paths, args []string) {
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>, or 'auto' for JEV auto-selection)")
-	roleFlag := fs.String("role", "", "role profile name (e.g. systems-dev, reviewer) to auto-route across allowed harnesses by --model and quota strategy")
+	roleFlag := fs.String("role", "", "role profile name (e.g. developer, reviewer) to auto-route across allowed harnesses by --model and quota strategy")
 	autoFlag := fs.Bool("auto", false, "let JEV automatically select profile and model from Space catalog (requires JEV auto-select enabled)")
 	accountFlag := fs.String("account", "auto", "account ID or 'auto'")
 	excludeFlag := fs.String("exclude-account", "", "comma-separated account IDs to exclude")

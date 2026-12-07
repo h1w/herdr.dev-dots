@@ -608,7 +608,7 @@ func selectWithJev(ctx context.Context, backend JevResolvedBackend, task string,
 		questions["profile"] = JevSystemOneQuestion{
 			Type: "choice",
 			Instructions: "Select the single best agent profile for this task based strictly on each profile's system_prompt, skills, mcp_servers, and available harness models. " +
-				"Match specialized tools/skills when relevant (e.g. re-cpp for C++ reverse engineering with REA MCP, frontend-dev for React/TypeScript/CSS/UI, qa-tester for testing/repro, reviewer for code review, architect for design/planning, systems-dev for backend/CLI/systems coding).",
+				"Choose reviewer for code review, security audits, diff inspection, or PR review tasks; choose developer for implementation, architecture, debugging, testing, frontend/backend coding, or reverse engineering; match any other specialized profile when present.",
 			Criteria: profileCriteria,
 		}
 	}
@@ -906,14 +906,14 @@ func cmdJev(p Paths, args []string) {
 		defer cancel()
 		resp, err := callJevSystemOne(ctx, backend, JevSystemOneRequest{
 			Model: backend.Model,
-			State: "Task: Fix a CSS flexbox alignment bug in a React TypeScript component.",
+			State: "Task: Review a git diff for race conditions, input validation bugs, and security issues without modifying code.",
 			Questions: map[string]JevSystemOneQuestion{
 				"profile": {
 					Type:         "choice",
 					Instructions: "Select the best agent profile for this task.",
 					Criteria: map[string]string{
-						"frontend-dev": "ReactJS, TypeScript, CSS, web UI",
-						"systems-dev":  "Rust, Go, C++ backend and CLI",
+						"developer": "Full-stack implementation, architecture, debugging, testing, and reverse engineering",
+						"reviewer":  "Read-only code review, diff inspection, and security auditing",
 					},
 				},
 			},

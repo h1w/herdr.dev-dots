@@ -981,7 +981,7 @@ export default class UsageBar extends View {
       this.profileAccPickerId = null;
       this.profileProxyPickerId = null;
       this.profileNameInput = InputState.new({
-        placeholder: "Profile name (e.g. backend, reverse, reviewer)",
+        placeholder: "Profile name (e.g. developer, reviewer)",
       });
       this.profileNameInput.on("change", (_e, cx) => {
         this.profileNameValue = this.profileNameInput.value();
@@ -7244,6 +7244,13 @@ export default class UsageBar extends View {
     return v_flex()
       .id("space-policy-dialog")
       .track_focus(this.handle)
+      .on_mouse_down_out((_e, cx) => {
+        if (this.spProfileProxyPickerId) return;
+        if (this.overlayId) {
+          closeOverlay(this.overlayId);
+          cx.stop_propagation();
+        }
+      })
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           if (this.spProfileProxyPickerId) {

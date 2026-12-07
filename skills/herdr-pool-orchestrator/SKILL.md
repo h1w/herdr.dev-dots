@@ -47,12 +47,8 @@ herdr-pool select --cwd /path/to/space-or-worktree --task "Concise description o
 You can also check `hc templates` to see synced `pool-<harness>-<profile>` templates.
 
 ### Standard Role-Based Profile Matrix (when present)
-- `<h>/architect`: Architecture, ADR/contracts, worktree decomposition (read-focused, no code edits).
-- `<h>/systems-dev`: Rust, Go, C++ backend, CLI, TUI, and desktop implementation.
-- `<h>/frontend-dev`: ReactJS, TypeScript, CSS, web UI, and Herdr mods (with Playwright live verification).
-- `<h>/qa-tester`: Unit/integration/race/sanitizer/PTY/E2E testing and bug reproduction.
-- `<h>/reviewer`: Cross-model code review (e.g. `codex/reviewer` reviewing `agy` work, or vice versa).
-- `<h>/re-cpp`: Large C++ reverse engineering with REA MCP (enable per Space via `pool-side` ⚙ when needed).
+- `<h>/developer`: Full-stack software engineering, architecture, debugging, TDD/testing, UI verification, and reverse engineering (all MCPs: `context7`, `hindsight`, `playwright`, `rea` + community engineering skills).
+- `<h>/reviewer`: Cross-model code review and security audit (`hindsight`, `context7` + community review/security/API/perf skills; e.g. `codex/reviewer` reviewing `agy` work, or vice versa).
 
 ---
 
@@ -72,10 +68,10 @@ You can also check `hc templates` to see synced `pool-<harness>-<profile>` templ
   ```
 - **Model-driven cross-harness routing (`--role` + `--model`)** or **explicit `--profile` + `--model` + optional `--effort`** (from `herdr-pool select` or `herdr-pool available`):
   ```sh
-  herdr-pool run --profile agy/systems-dev --model gemini-4-neon-high --account auto --autonomous --cwd /path --task "..."
+  herdr-pool run --profile agy/developer --model gemini-4-neon-high --account auto --autonomous --cwd /path --task "..."
   herdr-pool run --profile codex/reviewer --model gpt-6.2-sol --effort high --account auto --autonomous --cwd /path --task "..."
-  herdr-pool run --profile zcode/systems-dev --model glm-5.4 --account auto --autonomous --cwd /path --task "..."
-  herdr-pool run --profile opencode/systems-dev --model opencode/deepseek-v4.1-flash-free --effort high --account auto --autonomous --cwd /path --task "..."
+  herdr-pool run --profile zcode/developer --model glm-5.4 --account auto --autonomous --cwd /path --task "..."
+  herdr-pool run --profile opencode/developer --model opencode/deepseek-v4.1-flash-free --effort high --account auto --autonomous --cwd /path --task "..."
   ```
 - Any extra harness-specific flags (e.g. `--effort high`) can be forwarded after `--`.
 
@@ -109,7 +105,7 @@ hc run --bg --name worker-review --cwd /path/to/worktree-1 -- \
 ### Option B — Synced `hc` template (`pool-<harness>-<profile>`)
 ```sh
 hc run --bg --name worker-api --cwd /path/to/worktree-1 \
-  pool-opencode-systems-dev "Implement endpoint X in src/api.go only. Do not spawn subagents. Print a concise summary when done."
+  pool-opencode-developer "Implement endpoint X in src/api.go only. Do not spawn subagents. Print a concise summary when done."
 ```
 
 ### Waiting, Reading, Steering & Slow Commands (`hc --skill` Essentials)
@@ -162,7 +158,7 @@ Look up the worker's `run_id` and `account_id` via `herdr-pool sessions`, then r
 
 ```sh
 hc run --bg --name worker-api-2 --cwd /path/to/worktree-1 -- \
-  herdr-pool run --profile agy/systems-dev --account auto --autonomous \
+  herdr-pool run --profile agy/developer --account auto --autonomous \
   --session-id <run-id> --resume --exclude-account <exhausted-account-id> \
   --cwd /path/to/worktree-1 \
   --task "Continue the task from where the previous turn stopped."
@@ -174,7 +170,7 @@ If the provider rejects cross-account `--resume` (or if the remaining account is
 ```sh
 HANDOFF="$(herdr-pool handoff <run-id> --format markdown)"
 hc run --bg --name worker-api-3 --cwd /path/to/worktree-1 -- \
-  herdr-pool run --profile opencode/systems-dev --account auto --autonomous \
+  herdr-pool run --profile opencode/developer --account auto --autonomous \
   --exclude-account <exhausted-account-id> \
   --cwd /path/to/worktree-1 \
   --task "$HANDOFF"
