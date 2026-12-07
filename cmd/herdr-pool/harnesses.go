@@ -49,6 +49,7 @@ type SandboxBuildCtx struct {
 	SessionDir   string
 	EditProfile  bool
 	Autonomous   bool
+	Model        string
 	BinPath      string
 	TrustedPaths []string
 }

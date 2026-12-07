@@ -666,6 +666,7 @@ func cmdRun(p Paths, args []string) {
 		SessionDir:   sessionDir,
 		EditProfile:  *editProfileFlag,
 		Autonomous:   *autonomousFlag,
+		Model:        *modelFlag,
 		BinPath:      binPath,
 		TrustedPaths: []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
 	})
@@ -727,6 +728,13 @@ func cmdRun(p Paths, args []string) {
 				"NO_PROXY=127.0.0.1,localhost,169.254.1.2",
 				"no_proxy=127.0.0.1,localhost,169.254.1.2",
 			}
+			if harness == "zcode" {
+				// ZCode v0.18+ ignores standard HTTP_PROXY/HTTPS_PROXY and only reads ZCODE_HTTP_PROXY/ZCODE_NO_PROXY.
+				proxyEnv = append(proxyEnv,
+					"ZCODE_HTTP_PROXY="+httpURL,
+					"ZCODE_NO_PROXY=127.0.0.1,localhost,169.254.1.2",
+				)
+			}
 		} else if sandboxUpstream != "" {
 			effURL := sandboxUpstream
 			if netMode == NetModeIsolated {
@@ -741,6 +749,12 @@ func cmdRun(p Paths, args []string) {
 				"all_proxy=" + effURL,
 				"NO_PROXY=127.0.0.1,localhost,169.254.1.2",
 				"no_proxy=127.0.0.1,localhost,169.254.1.2",
+			}
+			if harness == "zcode" {
+				proxyEnv = append(proxyEnv,
+					"ZCODE_HTTP_PROXY="+effURL,
+					"ZCODE_NO_PROXY=127.0.0.1,localhost,169.254.1.2",
+				)
 			}
 		}
 	}

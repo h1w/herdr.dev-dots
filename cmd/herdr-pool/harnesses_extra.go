@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,7 +59,29 @@ func mountBinaryAndResolvedTarget(mounts []SandboxMount, binPath, realHome strin
 
 // --- ZCODE (Z.AI GLM Coding Plan native harness) ---
 
-const defaultZcodeAnthropicURL = "https://api.z.ai/api/anthropic"
+const (
+	defaultZcodeAnthropicURL    = "https://api.z.ai/api/anthropic"
+	defaultBigModelAnthropicURL = "https://open.bigmodel.cn/api/anthropic"
+	zcodeTemplateZaiID          = "zai-api"
+	zcodeTemplateBigModelID     = "bigmodel-api"
+	defaultZcodeModelID         = "GLM-5.3"
+)
+
+func zcodeTemplateIDForBaseURL(baseURL string) string {
+	if strings.Contains(strings.ToLower(baseURL), "bigmodel.cn") {
+		return zcodeTemplateBigModelID
+	}
+	return zcodeTemplateZaiID
+}
+
+func isZcodeV2CredentialsMap(obj map[string]any) bool {
+	for k := range obj {
+		if strings.HasPrefix(k, "account-provider:") || strings.HasPrefix(k, "oauth:") {
+			return true
+		}
+	}
+	return false
+}
 
 func extractZcodeKeyFromMap(obj map[string]any) (apiKey string, baseURL string, email string) {
 	if obj == nil {
@@ -101,10 +125,31 @@ func extractZcodeKeyFromMap(obj map[string]any) (apiKey string, baseURL string, 
 		}
 	}
 	if apiKey == "" {
-		for _, k := range []string{"api_key", "apiKey", "ZAI_API_KEY", "GLM_API_KEY", "zcodejwttoken", "access_token", "token"} {
+		for _, k := range []string{
+			"api_key", "apiKey", "ZAI_API_KEY", "GLM_API_KEY",
+			"zcodejwttoken", "access_token", "token",
+			"oauth:zai:access_token", "oauth:bigmodel:access_token", "oauth:zai_cn:access_token",
+		} {
 			if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
 				apiKey = strings.TrimSpace(v)
+				if baseURL == "" && strings.Contains(k, "bigmodel") {
+					baseURL = defaultBigModelAnthropicURL
+				}
 				break
+			}
+		}
+	}
+	// ZCode v0.18+ standalone manual API key entries in v2/credentials.json
+	if apiKey == "" {
+		for k, v := range obj {
+			if strings.HasPrefix(k, "account-provider:coding-plan:") && strings.HasSuffix(k, ":api-key") {
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					apiKey = strings.TrimSpace(s)
+					if baseURL == "" && strings.Contains(strings.ToLower(k), "bigmodel") {
+						baseURL = defaultBigModelAnthropicURL
+					}
+					break
+				}
 			}
 		}
 	}
@@ -160,6 +205,9 @@ func normalizeZcodeOAuth(raw []byte) ([]byte, string, error) {
 	if _, hasProv := obj["provider"]; hasProv {
 		return append(trimmed, '\n'), email, nil
 	}
+	if isZcodeV2CredentialsMap(obj) {
+		return append(trimmed, '\n'), email, nil
+	}
 	if baseURL == "" {
 		baseURL = defaultZcodeAnthropicURL
 	}
@@ -197,6 +245,30 @@ func initZcodeProfileDir(profileDir string) error {
 }
 
 func readZcodeProfileModel(profileDir string) (string, string) {
+	// Prefer ZCode v0.18+ v2 provider_config.json defaultModelSelection when present
+	if raw, err := os.ReadFile(filepath.Join(profileDir, "provider_config.json")); err == nil {
+		var obj map[string]any
+		if json.Unmarshal(raw, &obj) == nil && obj != nil {
+			if cfg, ok := obj["config"].(map[string]any); ok {
+				if sel, ok := cfg["defaultModelSelection"].(map[string]any); ok {
+					prov, _ := sel["providerId"].(string)
+					mod, _ := sel["modelId"].(string)
+					prov = strings.TrimSpace(prov)
+					mod = strings.TrimSpace(mod)
+					if mod != "" {
+						switch prov {
+						case "", zcodeTemplateZaiID, "account:zai-individual-coding-plan":
+							return "zai/" + mod, ""
+						case zcodeTemplateBigModelID, "account:bigmodel-individual-coding-plan":
+							return "bigmodel/" + mod, ""
+						default:
+							return prov + "/" + mod, ""
+						}
+					}
+				}
+			}
+		}
+	}
 	raw, err := os.ReadFile(filepath.Join(profileDir, "config.json"))
 	if err != nil {
 		return "", ""
@@ -217,6 +289,207 @@ func readZcodeProfileModel(profileDir string) (string, string) {
 		}
 	}
 	return "", ""
+}
+
+func parseZcodeModelSelection(rawModel, defaultProviderID string) (providerID, modelID string) {
+	if strings.TrimSpace(defaultProviderID) == "" {
+		defaultProviderID = zcodeTemplateZaiID
+	}
+	s := strings.TrimSpace(rawModel)
+	if s == "" {
+		return defaultProviderID, defaultZcodeModelID
+	}
+	if idx := strings.IndexByte(s, '/'); idx > 0 {
+		p := strings.TrimSpace(s[:idx])
+		m := strings.TrimSpace(s[idx+1:])
+		if m == "" {
+			m = defaultZcodeModelID
+		}
+		switch strings.ToLower(p) {
+		case "zai", "zai-api", "glm", "account:zai-individual-coding-plan":
+			return defaultProviderID, m
+		case "bigmodel", "bigmodel-api", "account:bigmodel-individual-coding-plan":
+			return zcodeTemplateBigModelID, m
+		default:
+			return p, m
+		}
+	}
+	return defaultProviderID, s
+}
+
+// stripZcodeProviderConfigSecrets removes any apiKey fields before syncing v2/provider_config.json back to a profile.
+func stripZcodeProviderConfigSecrets(raw []byte) ([]byte, error) {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw, err
+	}
+	if cfg, ok := obj["config"].(map[string]any); ok {
+		if pcr, ok := cfg["providerConfigRules"].(map[string]any); ok {
+			if rules, ok := pcr["providerRules"].([]any); ok {
+				for _, item := range rules {
+					rm, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					if rc, ok := rm["config"].(map[string]any); ok {
+						if acc, ok := rc["access"].(map[string]any); ok {
+							delete(acc, "apiKey")
+							delete(acc, "api_key")
+							delete(acc, "token")
+						}
+					}
+				}
+			}
+		}
+	}
+	out, err := json.MarshalIndent(obj, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+// ensureZcodeCredentialSecret ensures a vault-local 64-char hex secret file exists so
+// ZCode v0.18+ can read/write v2/credentials.json inside bwrap without a D-Bus OS keyring.
+func ensureZcodeCredentialSecret(vaultSecretPath, runSecretPath string) error {
+	if _, err := os.Stat(vaultSecretPath); err != nil {
+		if err := os.MkdirAll(filepath.Dir(vaultSecretPath), 0o700); err != nil {
+			return err
+		}
+		buf := make([]byte, 32)
+		if _, rerr := rand.Read(buf); rerr != nil {
+			return rerr
+		}
+		if err := os.WriteFile(vaultSecretPath, []byte(hex.EncodeToString(buf)), 0o600); err != nil {
+			return err
+		}
+	}
+	_, _, err := copyFileWithMode(vaultSecretPath, runSecretPath, 0o600)
+	return err
+}
+
+// stageZcodeV2ProviderConfig writes ~/.zcode/v2/provider_config.json (schemaVersion 1)
+// using ZCode v0.18+'s built-in "zai-api" / "bigmodel-api" Coding Plan template so ZCode
+// boots authenticated with GLM-5.3 / GLM-5.3-Flash without requiring an OS keyring or /login.
+func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgPath, apiKey, baseURL, modelOverride string) error {
+	tmplID := zcodeTemplateIDForBaseURL(baseURL)
+	var doc map[string]any
+
+	if raw, err := os.ReadFile(profProviderCfgPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		var parsed map[string]any
+		if json.Unmarshal(raw, &parsed) == nil && parsed != nil {
+			if sv, ok := parsed["schemaVersion"].(float64); ok && int(sv) == 1 {
+				doc = parsed
+			}
+		}
+	}
+	if doc == nil {
+		doc = map[string]any{
+			"schemaVersion": 1,
+			"config": map[string]any{
+				"providerConfigRules": map[string]any{
+					"providerRules": []any{},
+				},
+				"modelConfigRules": map[string]any{
+					"providerModelRules":       []any{},
+					"manualProviderModelRules": []any{},
+				},
+			},
+		}
+	}
+
+	cfg, _ := doc["config"].(map[string]any)
+	if cfg == nil {
+		cfg = map[string]any{}
+		doc["config"] = cfg
+	}
+	pcr, _ := cfg["providerConfigRules"].(map[string]any)
+	if pcr == nil {
+		pcr = map[string]any{}
+		cfg["providerConfigRules"] = pcr
+	}
+	rules, _ := pcr["providerRules"].([]any)
+	if rules == nil {
+		rules = []any{}
+	}
+	if _, ok := cfg["modelConfigRules"]; !ok {
+		cfg["modelConfigRules"] = map[string]any{
+			"providerModelRules":       []any{},
+			"manualProviderModelRules": []any{},
+		}
+	}
+
+	// Upsert the built-in Coding Plan template rule with the vault's API key
+	if strings.TrimSpace(apiKey) != "" {
+		ruleCfg := map[string]any{
+			"group": "standard-personal",
+			"access": map[string]any{
+				"type":   "zhipu-coding-plan-api-key",
+				"apiKey": strings.TrimSpace(apiKey),
+			},
+		}
+		trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+		defaultBase := defaultZcodeAnthropicURL
+		if tmplID == zcodeTemplateBigModelID {
+			defaultBase = defaultBigModelAnthropicURL
+		}
+		if trimmedBase != "" && !strings.EqualFold(trimmedBase, defaultBase) {
+			ruleCfg["api"] = map[string]any{
+				"type":    "anthropic-messages",
+				"baseUrl": trimmedBase,
+			}
+		}
+		newRule := map[string]any{
+			"providerId": tmplID,
+			"templateId": tmplID,
+			"config":     ruleCfg,
+		}
+		replaced := false
+		for i, item := range rules {
+			if rm, ok := item.(map[string]any); ok {
+				if pid, _ := rm["providerId"].(string); pid == tmplID {
+					rules[i] = newRule
+					replaced = true
+					break
+				}
+			}
+		}
+		if !replaced {
+			rules = append([]any{newRule}, rules...)
+		}
+		pcr["providerRules"] = rules
+	}
+
+	// Determine effective defaultModelSelection
+	if strings.TrimSpace(modelOverride) != "" {
+		provID, modID := parseZcodeModelSelection(modelOverride, tmplID)
+		cfg["defaultModelSelection"] = map[string]any{
+			"providerId": provID,
+			"modelId":    modID,
+		}
+	} else {
+		sel, _ := cfg["defaultModelSelection"].(map[string]any)
+		curProv, _ := sel["providerId"].(string)
+		curMod, _ := sel["modelId"].(string)
+		normProv := strings.ToLower(strings.TrimSpace(curProv))
+		if normProv == "" || strings.TrimSpace(curMod) == "" || normProv == "zai" || normProv == "account:zai-individual-coding-plan" || normProv == "account:bigmodel-individual-coding-plan" {
+			profModel, _ := readZcodeProfileModel(profileDir)
+			provID, modID := parseZcodeModelSelection(profModel, tmplID)
+			cfg["defaultModelSelection"] = map[string]any{
+				"providerId": provID,
+				"modelId":    modID,
+			}
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(runProviderCfgPath), 0o700); err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(runProviderCfgPath, append(out, '\n'), 0o600)
 }
 
 // stripZcodeSecrets removes any apiKey / token fields before syncing config.json back to a profile.
@@ -357,7 +630,15 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		}
 	}
 
-	// Stage optional v2/credentials.json (for zcode login OAuth sessions) with sync-back to vault
+	// Provide a file-backed credential secret so ZCode v0.18+ can use v2/credentials.json
+	// inside bwrap without requiring a D-Bus OS keyring (fixes /login in sandbox).
+	vaultSecret := filepath.Join(ctx.VaultPath, ".zcode", "v2", "credential-secret")
+	runSecret := filepath.Join(stateDir, "v2", "credential-secret")
+	if err := ensureZcodeCredentialSecret(vaultSecret, runSecret); err == nil {
+		layout.ExtraEnv = append(layout.ExtraEnv, "ZCODE_CREDENTIAL_SECRET_FILE="+filepath.Join(zcodeHome, "v2", "credential-secret"))
+	}
+
+	// Stage optional v2/credentials.json (for zcode /login OAuth sessions) with sync-back to vault
 	runCreds := filepath.Join(stateDir, "v2", "credentials.json")
 	if _, err := os.Stat(vaultCreds); err == nil {
 		if hash, modNano, cerr := copyFileWithMode(vaultCreds, runCreds, 0o600); cerr == nil {
@@ -379,6 +660,25 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 			IsOAuth:     true,
 			Harness:     "zcode",
 		})
+	}
+
+	// Stage v2/provider_config.json (schemaVersion 1) for ZCode v0.18+ Coding Plan API key & model selection
+	profProviderCfg := filepath.Join(ctx.ProfileDir, "provider_config.json")
+	runProviderCfg := filepath.Join(stateDir, "v2", "provider_config.json")
+	if err := stageZcodeV2ProviderConfig(profProviderCfg, ctx.ProfileDir, runProviderCfg, apiKey, baseURL, ctx.Model); err != nil {
+		return nil, fmt.Errorf("stage zcode v2 provider config: %w", err)
+	}
+	if ctx.EditProfile {
+		if hash, modNano, ok := fileSHA256AndMod(runProviderCfg); ok {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath:         runProviderCfg,
+				TargetPath:          profProviderCfg,
+				Mode:                0o600,
+				OrigHash:            hash,
+				OrigModNano:         modNano,
+				TransformBeforeSync: stripZcodeProviderConfigSecrets,
+			})
+		}
 	}
 
 	// Optional AGENTS.md + profile system prompt injection
@@ -409,18 +709,15 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 func buildZcodeLaunchArgs(opts LaunchOpts) []string {
 	args := []string{opts.BinPath}
 	if opts.Autonomous && !opts.EditProfile {
-		args = append(args, "--yolo")
-	}
-	if strings.TrimSpace(opts.Model) != "" {
-		args = append(args, "--model", strings.TrimSpace(opts.Model))
+		args = append(args, "--mode", "yolo")
 	}
 	if opts.Resume {
 		args = append(args, "--continue")
 	}
-	args = append(args, opts.ExtraArgs...)
 	if strings.TrimSpace(opts.Task) != "" {
-		args = append(args, opts.Task)
+		args = append(args, "--prompt", opts.Task)
 	}
+	args = append(args, opts.ExtraArgs...)
 	return args
 }
 

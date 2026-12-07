@@ -475,6 +475,42 @@ func TestNewHarnessesZcodeOpencodeKimi(t *testing.T) {
 	if strings.Contains(string(gotProfCfg), "id.supersecret") {
 		t.Fatalf("SECURITY: apiKey leaked into zcode profile config.json: %s", string(gotProfCfg))
 	}
+	// Verify ZCode v0.18+ v2/provider_config.json & credential-secret staging + secret-stripped sync-back
+	zProvPath := filepath.Join(zLayout.StateDir, "v2", "provider_config.json")
+	zProvRaw, err := os.ReadFile(zProvPath)
+	if err != nil {
+		t.Fatalf("expected staged zcode v2/provider_config.json: %v", err)
+	}
+	if !strings.Contains(string(zProvRaw), `"templateId": "zai-api"`) || !strings.Contains(string(zProvRaw), `"zhipu-coding-plan-api-key"`) || !strings.Contains(string(zProvRaw), "id.supersecret") {
+		t.Fatalf("unexpected zcode v2/provider_config.json: %s", string(zProvRaw))
+	}
+	if !strings.Contains(string(zProvRaw), `"modelId": "GLM-5.3"`) {
+		t.Fatalf("expected default GLM-5.3 in v2/provider_config.json: %s", string(zProvRaw))
+	}
+	updatedProv := strings.Replace(string(zProvRaw), "GLM-5.3", "GLM-5.3-Flash", 1)
+	if err := os.WriteFile(zProvPath, []byte(updatedProv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	syncSandboxFiles(p, zLayout.SyncFiles)
+	gotProfProv, _ := os.ReadFile(filepath.Join(zProf, "provider_config.json"))
+	if !strings.Contains(string(gotProfProv), "GLM-5.3-Flash") {
+		t.Fatalf("expected updated model synced back to zcode profile provider_config.json, got: %s", string(gotProfProv))
+	}
+	if strings.Contains(string(gotProfProv), "id.supersecret") {
+		t.Fatalf("SECURITY: apiKey leaked into zcode profile provider_config.json: %s", string(gotProfProv))
+	}
+	if m, _ := readZcodeProfileModel(zProf); m != "zai/GLM-5.3-Flash" {
+		t.Fatalf("expected readZcodeProfileModel to return zai/GLM-5.3-Flash, got %q", m)
+	}
+	if !strings.Contains(strings.Join(zLayout.ExtraEnv, "\n"), "ZCODE_CREDENTIAL_SECRET_FILE=") {
+		t.Fatalf("expected ZCODE_CREDENTIAL_SECRET_FILE env var, got: %v", zLayout.ExtraEnv)
+	}
+	// Verify ZCode launch args use v0.18+ flags (--mode yolo, --prompt)
+	zArgs := buildZcodeLaunchArgs(LaunchOpts{BinPath: "/usr/sbin/zcode", Autonomous: true, Model: "GLM-5.3-Flash", Resume: true, Task: "hello"})
+	zArgsJoined := strings.Join(zArgs, " ")
+	if !strings.Contains(zArgsJoined, "--mode yolo") || !strings.Contains(zArgsJoined, "--prompt hello") || strings.Contains(zArgsJoined, "--yolo") || strings.Contains(zArgsJoined, "--model") {
+		t.Fatalf("unexpected zcode launch args: %v", zArgs)
+	}
 
 	// 3. OPENCODE: Normalize raw key, autonomous OPENCODE_PERMISSION, model reading
 	ocNorm, _, err := normalizeOpencodeOAuth([]byte("oc_go_key_123"))

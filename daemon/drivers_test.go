@@ -75,6 +75,48 @@ func TestZcodeDriverUsageAndAuth(t *testing.T) {
 	}
 }
 
+func TestZcodeDriverCreditLimits(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"code": 200,
+			"success": true,
+			"data": {
+				"level": "max",
+				"limits": [
+					{"type":"CREDIT_LIMIT","unit":3,"number":5,"usage":28000,"currentValue":4300,"remaining":23700,"percentage":15,"nextResetTime":1796666511000},
+					{"type":"CREDIT_LIMIT","unit":6,"number":1,"usage":140000,"currentValue":75520,"remaining":64480,"percentage":53,"nextResetTime":1797124527000}
+				]
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	home := t.TempDir()
+	drv := NewZcodeDriver(SlotConfig{ID: "zcode-1", Harness: "zcode", Label: "ZCODE 1", Home: home}, 5*time.Second)
+	drv.usageURL = srv.URL
+
+	snap, err := drv.SubmitAuth(context.Background(), "id.max-secret")
+	if err != nil {
+		t.Fatalf("SubmitAuth failed: %v", err)
+	}
+	if snap.Status != "ok" || snap.PlanType != "max" {
+		t.Fatalf("unexpected snap: %+v", snap)
+	}
+	if snap.Limits.Primary == nil || snap.Limits.Primary.FiveHour == nil || snap.Limits.Primary.Weekly == nil {
+		t.Fatalf("expected both 5h and weekly primary limits, got %+v", snap.Limits.Primary)
+	}
+	if snap.Limits.Primary.FiveHour.Window != "5h" || snap.Limits.Primary.FiveHour.RemainingPercent != 85 {
+		t.Fatalf("unexpected 5h bucket: %+v", snap.Limits.Primary.FiveHour)
+	}
+	if snap.Limits.Primary.Weekly.Window != "weekly" || snap.Limits.Primary.Weekly.RemainingPercent != 47 {
+		t.Fatalf("unexpected weekly bucket: %+v", snap.Limits.Primary.Weekly)
+	}
+	if len(snap.Groups) != 1 || len(snap.Groups[0].Buckets) != 2 {
+		t.Fatalf("expected 1 group with exactly 2 buckets (no fallback api bucket), got %+v", snap.Groups)
+	}
+}
+
 func TestOpencodeDriverGoAndBYOK(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")

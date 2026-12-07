@@ -149,10 +149,28 @@ func extractZcodeCredentials(home string) (apiKey string, baseURL string, email 
 						email = strings.TrimSpace(e)
 					}
 				}
-				for _, keyName := range []string{"api_key", "apiKey", "zcodejwttoken", "access_token", "token"} {
+				for _, keyName := range []string{"api_key", "apiKey", "zcodejwttoken", "access_token", "token", "oauth:zai:access_token", "oauth:bigmodel:access_token", "oauth:zai_cn:access_token"} {
 					if k, ok := obj[keyName].(string); ok && strings.TrimSpace(k) != "" {
 						apiKey = strings.TrimSpace(k)
+						if baseURL == "" && strings.Contains(keyName, "bigmodel") {
+							baseURL = "https://open.bigmodel.cn/api/anthropic"
+						}
 						break
+					}
+				}
+				// ZCode v0.18+ standalone manual API key format:
+				// account-provider:coding-plan:account:<zai|bigmodel>-individual-coding-plan:account:<id>:api-key
+				if apiKey == "" {
+					for k, v := range obj {
+						if strings.HasPrefix(k, "account-provider:coding-plan:") && strings.HasSuffix(k, ":api-key") {
+							if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+								apiKey = strings.TrimSpace(s)
+								if baseURL == "" && strings.Contains(strings.ToLower(k), "bigmodel") {
+									baseURL = "https://open.bigmodel.cn/api/anthropic"
+								}
+								break
+							}
+						}
 					}
 				}
 				if baseURL == "" {
@@ -317,7 +335,7 @@ func (d *ZcodeDriver) FetchUsage(parent context.Context) UsageSnapshot {
 		}
 	}
 
-	if parsed.Code != 0 && parsed.Code != 200 {
+	if (parsed.Code != 0 && parsed.Code != 200) || (parsed.Success != nil && !*parsed.Success) {
 		msg := strings.TrimSpace(parsed.Msg)
 		if msg == "" {
 			msg = strings.TrimSpace(parsed.Message)
@@ -370,40 +388,52 @@ func (d *ZcodeDriver) FetchUsage(parent context.Context) UsageSnapshot {
 			resetISO := formatResetMillis(item.NextResetTime)
 
 			typ := strings.ToUpper(strings.TrimSpace(item.Type))
+			isQuotaLimit := typ == "TOKENS_LIMIT" || typ == "CREDIT_LIMIT"
+			desc := ""
+			if item.Usage > 0 {
+				if typ == "CREDIT_LIMIT" {
+					desc = fmt.Sprintf("%.0f / %.0f credits used", item.CurrentValue, item.Usage)
+				} else {
+					desc = fmt.Sprintf("%.0f / %.0f used", item.CurrentValue, item.Usage)
+				}
+			}
 			switch {
-			case typ == "TOKENS_LIMIT" && item.Unit == 3:
+			case isQuotaLimit && item.Unit == 3:
 				b := LimitBucket{
 					ID:                "zai_5h",
-					Name:              "5-hour token quota",
+					Name:              "5-hour quota",
 					Window:            "5h",
 					WindowSeconds:     5 * 3600,
 					RemainingFraction: remFrac,
 					RemainingPercent:  remPct,
 					ResetTime:         resetISO,
+					Description:       desc,
 				}
 				primary.FiveHour = &b
 				tokenBuckets = append(tokenBuckets, b)
-			case typ == "TOKENS_LIMIT" && item.Unit == 6:
+			case isQuotaLimit && item.Unit == 6:
 				b := LimitBucket{
 					ID:                "zai_weekly",
-					Name:              "Weekly token quota",
+					Name:              "Weekly quota",
 					Window:            "weekly",
 					WindowSeconds:     7 * 86400,
 					RemainingFraction: remFrac,
 					RemainingPercent:  remPct,
 					ResetTime:         resetISO,
+					Description:       desc,
 				}
 				primary.Weekly = &b
 				tokenBuckets = append(tokenBuckets, b)
-			case typ == "TOKENS_LIMIT" && item.Unit == 5:
+			case isQuotaLimit && item.Unit == 5:
 				b := LimitBucket{
 					ID:                "zai_monthly",
-					Name:              "Monthly token quota",
+					Name:              "Monthly quota",
 					Window:            "monthly",
 					WindowSeconds:     30 * 86400,
 					RemainingFraction: remFrac,
 					RemainingPercent:  remPct,
 					ResetTime:         resetISO,
+					Description:       desc,
 				}
 				primary.Monthly = &b
 				tokenBuckets = append(tokenBuckets, b)
@@ -415,20 +445,18 @@ func (d *ZcodeDriver) FetchUsage(parent context.Context) UsageSnapshot {
 					RemainingFraction: remFrac,
 					RemainingPercent:  remPct,
 					ResetTime:         resetISO,
-				}
-				if item.Usage > 0 {
-					b.Description = fmt.Sprintf("%.0f / %.0f used", item.CurrentValue, item.Usage)
+					Description:       desc,
 				}
 				toolBuckets = append(toolBuckets, b)
 			default:
 				win := fmt.Sprintf("u%d", item.Unit)
 				name := fmt.Sprintf("%s (unit %d)", typ, item.Unit)
-				if typ == "TOKENS_LIMIT" && primary.FiveHour == nil {
+				if isQuotaLimit && primary.FiveHour == nil {
 					win = "5h"
-					name = "5-hour token quota"
-				} else if typ == "TOKENS_LIMIT" && primary.Weekly == nil {
+					name = "5-hour quota"
+				} else if isQuotaLimit && primary.Weekly == nil {
 					win = "weekly"
-					name = "Weekly token quota"
+					name = "Weekly quota"
 				}
 				b := LimitBucket{
 					ID:                fmt.Sprintf("zai_%s_%d", win, idx),
@@ -437,6 +465,7 @@ func (d *ZcodeDriver) FetchUsage(parent context.Context) UsageSnapshot {
 					RemainingFraction: remFrac,
 					RemainingPercent:  remPct,
 					ResetTime:         resetISO,
+					Description:       desc,
 				}
 				if win == "5h" && primary.FiveHour == nil {
 					primary.FiveHour = &b
