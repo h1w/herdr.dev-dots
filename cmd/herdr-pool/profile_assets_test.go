@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -395,5 +396,160 @@ func TestRouterThreeConditionReadinessGate(t *testing.T) {
 	rd, _ = computeRouterReadiness(p, reg, envFile)
 	if !rd.CanStart || !rd.OpenRouterReady || rd.OpencodeGoReady {
 		t.Fatalf("expected can_start=true via OpenRouter only: %+v", rd)
+	}
+}
+
+func TestCollectDisplayClipboardSpecAndBwrapArgs(t *testing.T) {
+	// parseLocalX11DisplayNum validation
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{":0", "0", true},
+		{":0.0", "0", true},
+		{"unix:1.0", "1", true},
+		{"localhost:10.0", "", false},
+		{"../x", "", false},
+		{"", "", false},
+	} {
+		got, ok := parseLocalX11DisplayNum(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("parseLocalX11DisplayNum(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	// Short /tmp root avoids Linux 108-byte sun_path limit for Unix sockets.
+	sockRoot, err := os.MkdirTemp("/tmp", "hp-sock-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockRoot) })
+
+	home := filepath.Join(sockRoot, "home")
+	wsDir := filepath.Join(home, "proj")
+	runtimeDir := filepath.Join(sockRoot, "run")
+	x11Dir := filepath.Join(sockRoot, "x11")
+	for _, d := range []string{wsDir, runtimeDir, x11Dir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	waylandSock := filepath.Join(runtimeDir, "wayland-0")
+	wl, err := net.Listen("unix", waylandSock)
+	if err != nil {
+		t.Fatalf("listen wayland sock: %v", err)
+	}
+	defer wl.Close()
+
+	decoySock := filepath.Join(runtimeDir, "herdr-core.sock")
+	dl, err := net.Listen("unix", decoySock)
+	if err != nil {
+		t.Fatalf("listen decoy sock: %v", err)
+	}
+	defer dl.Close()
+
+	x11Sock := filepath.Join(x11Dir, "X0")
+	xl, err := net.Listen("unix", x11Sock)
+	if err != nil {
+		t.Fatalf("listen x11 sock: %v", err)
+	}
+	defer xl.Close()
+
+	xauthPath := filepath.Join(runtimeDir, ".mutter-Xwaylandauth.TEST")
+	if err := os.WriteFile(xauthPath, []byte("xauth"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	envMap := map[string]string{
+		"XDG_RUNTIME_DIR":  runtimeDir,
+		"WAYLAND_DISPLAY":  "wayland-0",
+		"DISPLAY":          ":0",
+		"XAUTHORITY":       xauthPath,
+		"XDG_SESSION_TYPE": "wayland",
+	}
+	spec := collectDisplayClipboardSpec(home, func(k string) string { return envMap[k] }, x11Dir)
+
+	if len(spec.TmpfsDirs) != 1 || spec.TmpfsDirs[0] != runtimeDir {
+		t.Fatalf("expected TmpfsDirs=[%q], got %+v", runtimeDir, spec.TmpfsDirs)
+	}
+	if len(spec.Mounts) != 3 {
+		t.Fatalf("expected 3 mounts (wayland, x11, xauth), got %+v", spec.Mounts)
+	}
+	mountsByDst := map[string]SandboxMount{}
+	for _, m := range spec.Mounts {
+		mountsByDst[m.Dst] = m
+		if m.Src == decoySock || m.Src == runtimeDir {
+			t.Fatalf("unexpected broad/decoy mount: %+v", m)
+		}
+	}
+	if m, ok := mountsByDst[waylandSock]; !ok || m.ReadOnly {
+		t.Fatalf("expected RW wayland mount, got %+v (ok=%v)", m, ok)
+	}
+	if m, ok := mountsByDst[x11Sock]; !ok || m.ReadOnly {
+		t.Fatalf("expected RW x11 mount, got %+v (ok=%v)", m, ok)
+	}
+	if m, ok := mountsByDst[xauthPath]; !ok || !m.ReadOnly {
+		t.Fatalf("expected RO xauth mount, got %+v (ok=%v)", m, ok)
+	}
+
+	envJoined := strings.Join(spec.Env, "\n")
+	for _, want := range []string{
+		"WAYLAND_DISPLAY=wayland-0",
+		"XDG_RUNTIME_DIR=" + runtimeDir,
+		"DISPLAY=:0",
+		"XAUTHORITY=" + xauthPath,
+		"XDG_SESSION_TYPE=wayland",
+	} {
+		if !strings.Contains(envJoined, want) {
+			t.Fatalf("missing env %q in %v", want, spec.Env)
+		}
+	}
+
+	// Verify buildBwrapArgs orders --perms 0700 --tmpfs <runtimeDir> BEFORE --bind <waylandSock>
+	layout := &SandboxLayout{
+		TmpfsDirs: spec.TmpfsDirs,
+		Mounts:    spec.Mounts,
+	}
+	args := buildBwrapArgs(
+		home,
+		Paths{},
+		WorkspaceResolution{SpaceKey: wsDir, MainRepo: wsDir, Cwd: wsDir},
+		NetModeHost,
+		layout,
+		nil,
+		nil,
+		append([]string{"HOME=" + home}, spec.Env...),
+		[]string{"/bin/true"},
+	)
+	joinedArgs := strings.Join(args, " ")
+	tmpfsIdx := strings.Index(joinedArgs, "--perms 0700 --tmpfs "+runtimeDir)
+	bindIdx := strings.Index(joinedArgs, "--bind "+waylandSock+" "+waylandSock)
+	roXauthIdx := strings.Index(joinedArgs, "--ro-bind "+xauthPath+" "+xauthPath)
+	clearenvIdx := strings.Index(joinedArgs, "--clearenv")
+	wlEnvIdx := strings.Index(joinedArgs, "--setenv WAYLAND_DISPLAY wayland-0")
+	if tmpfsIdx < 0 || bindIdx < 0 || roXauthIdx < 0 || clearenvIdx < 0 || wlEnvIdx < 0 {
+		t.Fatalf("missing expected bwrap args in: %s", joinedArgs)
+	}
+	if tmpfsIdx > bindIdx || tmpfsIdx > roXauthIdx {
+		t.Fatalf("tmpfs runtime dir must precede socket/xauth mounts: %s", joinedArgs)
+	}
+	if wlEnvIdx < clearenvIdx {
+		t.Fatalf("WAYLAND_DISPLAY must follow --clearenv: %s", joinedArgs)
+	}
+
+	// Path traversal / non-socket WAYLAND_DISPLAY must be rejected
+	badSpec := collectDisplayClipboardSpec(home, func(k string) string {
+		if k == "WAYLAND_DISPLAY" {
+			return "../evil"
+		}
+		if k == "XDG_RUNTIME_DIR" {
+			return runtimeDir
+		}
+		return ""
+	}, x11Dir)
+	if len(badSpec.Mounts) != 0 || len(badSpec.TmpfsDirs) != 0 || len(badSpec.Env) != 0 {
+		t.Fatalf("expected path-traversal WAYLAND_DISPLAY rejected, got %+v", badSpec)
 	}
 }

@@ -243,6 +243,133 @@ func isAutoCreatableCacheDir(realHome, p string) bool {
 	return false
 }
 
+type displayClipboardSpec struct {
+	TmpfsDirs []string
+	Mounts    []SandboxMount
+	Env       []string
+}
+
+func parseLocalX11DisplayNum(display string) (string, bool) {
+	d := strings.TrimSpace(display)
+	if d == "" {
+		return "", false
+	}
+	if strings.HasPrefix(d, "unix:") {
+		d = strings.TrimPrefix(d, "unix:")
+	} else if !strings.HasPrefix(d, ":") {
+		return "", false
+	}
+	d = strings.TrimPrefix(d, ":")
+	if dot := strings.IndexByte(d, '.'); dot >= 0 {
+		d = d[:dot]
+	}
+	if d == "" {
+		return "", false
+	}
+	for i := 0; i < len(d); i++ {
+		if d[i] < '0' || d[i] > '9' {
+			return "", false
+		}
+	}
+	return d, true
+}
+
+func collectDisplayClipboardSpec(realHome string, getenv func(string) string, x11UnixDir string) displayClipboardSpec {
+	var spec displayClipboardSpec
+	if x11UnixDir == "" {
+		x11UnixDir = "/tmp/.X11-unix"
+	}
+	realHome = filepath.Clean(strings.TrimSpace(realHome))
+	xdgRuntime := strings.TrimSpace(getenv("XDG_RUNTIME_DIR"))
+	if xdgRuntime != "" {
+		if filepath.IsAbs(xdgRuntime) {
+			xdgRuntime = filepath.Clean(xdgRuntime)
+			if xdgRuntime == "/" {
+				xdgRuntime = ""
+			}
+		} else {
+			xdgRuntime = ""
+		}
+	}
+
+	waylandDisplay := strings.TrimSpace(getenv("WAYLAND_DISPLAY"))
+	display := strings.TrimSpace(getenv("DISPLAY"))
+	xauth := strings.TrimSpace(getenv("XAUTHORITY"))
+	sessionType := strings.TrimSpace(getenv("XDG_SESSION_TYPE"))
+
+	hasWayland := false
+	hasX11 := false
+	needRuntimeTmpfs := false
+
+	// Wayland display socket (read/write socket bind inside private 0700 tmpfs XDG_RUNTIME_DIR)
+	if waylandDisplay != "" {
+		var waylandSock string
+		if filepath.IsAbs(waylandDisplay) {
+			waylandSock = filepath.Clean(waylandDisplay)
+		} else if xdgRuntime != "" && !strings.ContainsAny(waylandDisplay, `/\`) && waylandDisplay != "." && waylandDisplay != ".." {
+			waylandSock = filepath.Join(xdgRuntime, waylandDisplay)
+		}
+		if waylandSock != "" {
+			if fi, err := os.Stat(waylandSock); err == nil && fi.Mode()&os.ModeSocket != 0 {
+				hasWayland = true
+				if xdgRuntime != "" && strings.HasPrefix(waylandSock, xdgRuntime+string(os.PathSeparator)) {
+					needRuntimeTmpfs = true
+				}
+				spec.Mounts = append(spec.Mounts, SandboxMount{
+					Src:      waylandSock,
+					Dst:      waylandSock,
+					ReadOnly: false,
+				})
+				spec.Env = append(spec.Env, "WAYLAND_DISPLAY="+waylandDisplay)
+			}
+		}
+	}
+
+	// X11 / XWayland display socket + optional XAUTHORITY (read-only)
+	if num, ok := parseLocalX11DisplayNum(display); ok {
+		x11Sock := filepath.Join(x11UnixDir, "X"+num)
+		if fi, err := os.Stat(x11Sock); err == nil && fi.Mode()&os.ModeSocket != 0 {
+			hasX11 = true
+			spec.Mounts = append(spec.Mounts, SandboxMount{
+				Src:      x11Sock,
+				Dst:      x11Sock,
+				ReadOnly: false,
+			})
+			spec.Env = append(spec.Env, "DISPLAY="+display)
+
+			if xauth != "" && filepath.IsAbs(xauth) {
+				xauth = filepath.Clean(xauth)
+				if fi, err := os.Stat(xauth); err == nil && fi.Mode().IsRegular() {
+					if xdgRuntime != "" && strings.HasPrefix(xauth, xdgRuntime+string(os.PathSeparator)) {
+						needRuntimeTmpfs = true
+					}
+					spec.Mounts = append(spec.Mounts, SandboxMount{
+						Src:      xauth,
+						Dst:      xauth,
+						ReadOnly: true,
+					})
+					spec.Env = append(spec.Env, "XAUTHORITY="+xauth)
+				}
+			}
+		}
+	}
+
+	// Provide a private empty 0700 XDG_RUNTIME_DIR so ONLY the mounted Wayland socket/XAUTHORITY
+	// are visible (keeping herdr-core, D-Bus, keyring, ssh-agent, gpg, podman hidden).
+	if (needRuntimeTmpfs || (hasWayland && xdgRuntime != "")) && xdgRuntime != "" {
+		if xdgRuntime != "/" && xdgRuntime != "/tmp" && xdgRuntime != realHome {
+			spec.TmpfsDirs = append(spec.TmpfsDirs, xdgRuntime)
+		}
+		spec.Env = append(spec.Env, "XDG_RUNTIME_DIR="+xdgRuntime)
+	}
+
+	if (hasWayland || hasX11) && sessionType != "" {
+		spec.Env = append(spec.Env, "XDG_SESSION_TYPE="+sessionType)
+	}
+
+	return spec
+}
+
 func buildBwrapArgs(
 	realHome string,
 	p Paths,
@@ -385,6 +512,11 @@ func buildBwrapArgs(
 		addRW(ws.WorktreesDir)
 	}
 	addRW(ws.Cwd)
+
+	// Private 0700 tmpfs directories (e.g. isolated XDG_RUNTIME_DIR for Wayland socket only)
+	for _, dir := range cleanPathList(layout.TmpfsDirs) {
+		args = append(args, "--perms", "0700", "--tmpfs", dir)
+	}
 
 	// Harness profile, runtime state & binary mounts
 	for _, m := range layout.Mounts {
@@ -1141,6 +1273,13 @@ func cmdRun(p Paths, args []string) {
 		Task:           *taskFlag,
 		ExtraArgs:      extraArgs,
 	})
+
+	// Expose only the active Wayland/X11 display socket (never whole XDG_RUNTIME_DIR)
+	// so sandboxed TUI agents can read/paste clipboard images.
+	dispSpec := collectDisplayClipboardSpec(realHome, os.Getenv, "/tmp/.X11-unix")
+	layout.TmpfsDirs = append(layout.TmpfsDirs, dispSpec.TmpfsDirs...)
+	layout.Mounts = append(layout.Mounts, dispSpec.Mounts...)
+	envVars = append(envVars, dispSpec.Env...)
 
 	bwrapArgs := buildBwrapArgs(realHome, p, ws, netMode, layout, extraRO, extraRW, envVars, launchArgv)
 
