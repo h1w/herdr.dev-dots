@@ -1467,15 +1467,16 @@ Usage:
   herdr-pool config <get|set> ...
   herdr-pool space <list|get|set|reset> ...
   herdr-pool available [--cwd <path>] [--space <path>] [--harness <%s>] [--full]
-  herdr-pool select --task "..." [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
+  herdr-pool select --task "..." [--cwd <path>] [--space <path>] [--role <name>] [--harness <%s>] [--exclude-account id1,id2]
   herdr-pool jev <status|test>
+  herdr-pool hindsight <bank|ensure> [--cwd <path>] [--space <path>] [--url <base-url>]
   herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
-  herdr-pool run (--profile <harness/name> | --role <name> | --auto) [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task "..."]
+  herdr-pool run (--auto [--role <name>] [--harness <%s>] | --profile <harness/name> | --role <name>) [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--manual] [--task "..."]
   herdr-pool sessions [--active]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
   herdr-pool migrate-volume <podman-volume> <%s> [--label NAME]
-`, hList, hList, hList, hList, hList)
+`, hList, hList, hList, hList, hList, hList, hList)
 }
 
 func main() {
@@ -1518,6 +1519,8 @@ func main() {
 		cmdSelect(p, os.Args[2:])
 	case "jev":
 		cmdJev(p, os.Args[2:])
+	case "hindsight":
+		cmdHindsight(p, os.Args[2:])
 	case "pick":
 		cmdPick(p, os.Args[2:])
 	case "run":

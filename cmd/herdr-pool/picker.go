@@ -1396,6 +1396,44 @@ func redactRankedAccountsForFull(in []RankedAccount) []RankedAccount {
 	return out
 }
 
+func buildPublicAvailablePayload(catalog OrchestratorCatalog) any {
+	if !catalog.JevAutoSelect {
+		return catalog
+	}
+	harnesses := make([]string, 0, len(catalog.ModelsByHarness))
+	for h := range catalog.ModelsByHarness {
+		harnesses = append(harnesses, h)
+	}
+	sort.Strings(harnesses)
+
+	roleSet := map[string]bool{}
+	for _, profs := range catalog.ProfilesByHarness {
+		for _, pr := range profs {
+			if pr.Name != "" {
+				roleSet[pr.Name] = true
+			}
+		}
+	}
+	roles := make([]string, 0, len(roleSet))
+	for r := range roleSet {
+		roles = append(roles, r)
+	}
+	sort.Strings(roles)
+
+	out := map[string]any{
+		"mode":                "jev",
+		"jev_auto_select":     true,
+		"has_capacity":        len(harnesses) > 0,
+		"available_harnesses": harnesses,
+		"available_roles":     roles,
+		"message":             `JEV auto-selection is ENABLED for this Space. Do NOT choose profile or model manually; launch workers with "herdr-pool run --auto [--role <role>] --account auto --autonomous --cwd <path> --task \"...\"" or preview with "herdr-pool select --task \"...\"".`,
+	}
+	if catalog.EarliestResetTime != "" {
+		out["earliest_reset_time"] = catalog.EarliestResetTime
+	}
+	return out
+}
+
 func cmdAvailable(p Paths, args []string) {
 	fs := flag.NewFlagSet("available", flag.ExitOnError)
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
@@ -1440,7 +1478,7 @@ func cmdAvailable(p Paths, args []string) {
 
 	catalog := buildOrchestratorCatalog(reg, st, snaps, policy, harnessFilter, roleFilter, exclude, leaseCounts)
 	if !*fullFlag {
-		printJSON(catalog)
+		printJSON(buildPublicAvailablePayload(catalog))
 		return
 	}
 

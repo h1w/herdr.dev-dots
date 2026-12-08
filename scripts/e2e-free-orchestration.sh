@@ -95,7 +95,7 @@ require_bin bwrap
 
 # Pre-flight: ensure opencode-1 is present and exposes free models
 log "Pre-flight: checking herdr-pool availability and free models ($MODEL)..."
-AVAIL_JSON="$(herdr-pool available --cwd "$TMP_ROOT")"
+AVAIL_JSON="$(herdr-pool available --full --cwd "$TMP_ROOT")"
 if ! jq -e '.models_by_harness.opencode | length > 0' <<<"$AVAIL_JSON" >/dev/null; then
   fail "No eligible opencode account available (check keep_free_model_accounts and opencode-1)"
 fi
@@ -125,7 +125,7 @@ run_s1() {
 
   # Intentionally omit --model to test automatic free-model fallback when opencode-1 monthly_pct=0%
   hc run --bg --no-notify --name "$tname" --cwd "$ws" -- \
-    herdr-pool run --profile opencode/developer --account auto --autonomous --cwd "$ws" --task "$task" >/dev/null
+    herdr-pool run --manual --profile opencode/developer --account auto --autonomous --cwd "$ws" --task "$task" >/dev/null
 
   hc wait --timeout "$TIMEOUT" "$tname" >/dev/null
   assert_tui_turn_done "$tname" 1
@@ -170,7 +170,7 @@ run_s2() {
   local tname="${RUN_TAG}-s2"
   TERMS_TO_CLEAN+=("$tname")
   hc run --bg --no-notify --name "$tname" --cwd "$subrepo" -- \
-    herdr-pool run --role developer --model "$MODEL_SHORT" --account auto --autonomous --cwd "$subrepo" \
+    herdr-pool run --manual --role developer --model "$MODEL_SHORT" --account auto --autonomous --cwd "$subrepo" \
     --task "Write 'ROUTED_FREE_OK' to $subrepo/s2_routed.txt and reply ONLY: DONE_S2" >/dev/null
 
   hc wait --timeout "$TIMEOUT" "$tname" >/dev/null
@@ -196,7 +196,7 @@ run_s3() {
 1. Read /home/bpqvg/.config/opencode/skills/herdr-pool-orchestrator/SKILL.md (skim the launch/wait workflow).
 2. Run: herdr-pool available --cwd $ws
 3. Do NOT create $ws/subagent_proof.txt yourself. You MUST delegate it to a sandboxed worker using this exact command (keep single quotes around the task):
-   hc run --bg --no-notify --name $child_name --cwd $ws -- herdr-pool run --role developer --model $MODEL_SHORT --account auto --autonomous --cwd $ws --task 'Run a bash command to write $ws/subagent_proof.txt with 3 lines: MARKER=FROM_SANDBOXED_WORKER, HERDR_SANDBOX=(value of env var HERDR_SANDBOX from printenv), and HERDR_POOL_ACCOUNT=(value of env var HERDR_POOL_ACCOUNT from printenv). Then reply DONE_WORKER.'
+   hc run --bg --no-notify --name $child_name --cwd $ws -- herdr-pool run --manual --role developer --model $MODEL_SHORT --account auto --autonomous --cwd $ws --task 'Run a bash command to write $ws/subagent_proof.txt with 3 lines: MARKER=FROM_SANDBOXED_WORKER, HERDR_SANDBOX=(value of env var HERDR_SANDBOX from printenv), and HERDR_POOL_ACCOUNT=(value of env var HERDR_POOL_ACCOUNT from printenv). Then reply DONE_WORKER.'
 4. Wait for the worker to finish using: hc wait --timeout 120 $child_name
 5. Inspect output with: hc read --lines 40 $child_name and verify $ws/subagent_proof.txt exists.
 6. Stop and clean up the interactive worker terminal with: hc kill $child_name && hc rm $child_name
@@ -237,12 +237,12 @@ run_s4() {
   TERMS_TO_CLEAN+=("$ta" "$tb" "$tr")
 
   hc run --bg --no-notify --name "$ta" --cwd "$ws" -- \
-    herdr-pool run --profile opencode/developer --model "$MODEL" --account auto --autonomous \
+    herdr-pool run --manual --profile opencode/developer --model "$MODEL" --account auto --autonomous \
     --session-id "$sid" --cwd "$ws" \
     --task "Write 'PART_A_OK' to $ws/part_a.txt. Also remember this secret code for the next turn: ORBIT-9421. Reply ONLY: DONE_A" >/dev/null
 
   hc run --bg --no-notify --name "$tb" --cwd "$ws" -- \
-    herdr-pool run --profile opencode/developer --model "$MODEL" --account auto --autonomous \
+    herdr-pool run --manual --profile opencode/developer --model "$MODEL" --account auto --autonomous \
     --cwd "$ws" \
     --task "Write 'PART_B_OK' to $ws/part_b.txt. Reply ONLY: DONE_B" >/dev/null
 

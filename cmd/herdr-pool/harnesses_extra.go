@@ -570,7 +570,7 @@ func stripZcodeSecrets(raw []byte) ([]byte, error) {
 	return append(out, '\n'), nil
 }
 
-func mergeZcodeConfigWithVault(profCfgPath, vaultCfgPath, vaultCredsPath, dstCfgPath string) (apiKey string, baseURL string, err error) {
+func mergeZcodeConfigWithVault(profCfgPath, vaultCfgPath, vaultCredsPath, dstCfgPath, modelOverride string) (apiKey string, baseURL string, err error) {
 	merged := map[string]any{}
 	if raw, rerr := os.ReadFile(profCfgPath); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
 		_ = json.Unmarshal(raw, &merged)
@@ -618,6 +618,23 @@ func mergeZcodeConfigWithVault(profCfgPath, vaultCfgPath, vaultCredsPath, dstCfg
 		merged["provider"] = provs
 	}
 
+	// Keep cli/config.json model.main synchronized with explicit model override (ZCode v0.18
+	// prioritizes cli/config.json model.main over v2/provider_config.json defaultModelSelection).
+	if strings.TrimSpace(modelOverride) != "" {
+		tmplID := zcodeTemplateIDForBaseURL(baseURL)
+		provID, modID := parseZcodeModelSelection(modelOverride, tmplID)
+		cliProv := "zai"
+		if provID == zcodeTemplateBigModelID {
+			cliProv = "bigmodel"
+		}
+		modMap, _ := merged["model"].(map[string]any)
+		if modMap == nil {
+			modMap = map[string]any{}
+		}
+		modMap["main"] = cliProv + "/" + modID
+		merged["model"] = modMap
+	}
+
 	if err := os.MkdirAll(filepath.Dir(dstCfgPath), 0o700); err != nil {
 		return apiKey, baseURL, err
 	}
@@ -654,9 +671,12 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	vaultCreds := filepath.Join(ctx.VaultPath, ".zcode", "v2", "credentials.json")
 	runCfg := filepath.Join(stateDir, "cli", "config.json")
 
-	apiKey, baseURL, err := mergeZcodeConfigWithVault(profCfg, vaultCfg, vaultCreds, runCfg)
+	apiKey, baseURL, err := mergeZcodeConfigWithVault(profCfg, vaultCfg, vaultCreds, runCfg, ctx.Model)
 	if err != nil {
 		return nil, fmt.Errorf("stage zcode config: %w", err)
+	}
+	if !ctx.EditProfile && ctx.HindsightBankID != "" {
+		scopeHindsightInJSONMCPConfig(runCfg, ctx.HindsightBankID, ctx.NetworkMode, []string{"mcp", "servers"})
 	}
 	if apiKey != "" {
 		layout.ExtraEnv = append(layout.ExtraEnv,
@@ -974,14 +994,18 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	profCfg := filepath.Join(ctx.ProfileDir, "opencode.json")
 	runCfg := filepath.Join(cfgStateDir, "opencode.json")
 	stagedModel := formatOpencodeModelWithEffort(ctx.Model, ctx.Effort)
-	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, stagedModel, ctx.EditProfile); err == nil && ctx.EditProfile {
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runCfg,
-			TargetPath:  profCfg,
-			Mode:        0o600,
-			OrigHash:    hash,
-			OrigModNano: modNano,
-		})
+	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, stagedModel, ctx.EditProfile); err == nil {
+		if ctx.EditProfile {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runCfg,
+				TargetPath:  profCfg,
+				Mode:        0o600,
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		} else if ctx.HindsightBankID != "" {
+			scopeHindsightInJSONMCPConfig(runCfg, ctx.HindsightBankID, ctx.NetworkMode, []string{"mcp", "servers"}, []string{"mcp"})
+		}
 	}
 
 	// Optional AGENTS.md + profile system prompt injection
@@ -1310,14 +1334,18 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 
 	profMCP := filepath.Join(ctx.ProfileDir, "mcp.json")
 	runMCP := filepath.Join(stateDir, "mcp.json")
-	if hash, modNano, err := copyFileWithMode(profMCP, runMCP, 0o600); err == nil && ctx.EditProfile {
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runMCP,
-			TargetPath:  profMCP,
-			Mode:        0o600,
-			OrigHash:    hash,
-			OrigModNano: modNano,
-		})
+	if hash, modNano, err := copyFileWithMode(profMCP, runMCP, 0o600); err == nil {
+		if ctx.EditProfile {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runMCP,
+				TargetPath:  profMCP,
+				Mode:        0o600,
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+		} else if ctx.HindsightBankID != "" {
+			scopeHindsightInJSONMCPConfig(runMCP, ctx.HindsightBankID, ctx.NetworkMode, []string{"mcpServers"})
+		}
 	}
 
 	// Optional AGENTS.md + profile system prompt injection

@@ -21,30 +21,38 @@ This skill combines the essential operational rules of Herdr's official `hc --sk
    - Instead, monitor workers from the orchestrator with `hc wait --children all` (or `--children any`) and collect output via `hc read --lines 100 <name>` or by asking the worker to write a report file inside its worktree and print a concise final summary.
 3. **Never pass `--edit-profile` for autonomous workers.** That flag mounts profile configs read-write for interactive setup only. Pass `--autonomous` for background workers so they do not block on approval prompts inside `bwrap`.
 4. **Prefer `herdr-pool` workers for Space-managed delegation.** When delegating coding, review, QA, RE, or cross-model tasks under Herdr, use `hc run --bg ... herdr-pool run` (respecting Space `allowed_profiles` and `allowed_accounts`). Built-in harness subagents remain available when appropriate (e.g., quick local read-only lookups), as long as Herdr worker delegation still follows this skill.
+5. **MANDATORY JEV Routing when `jev_auto_select: true` (default ON).** NEVER hardcode `--profile` or `--model` from memory, guesswork, or `herdr-pool sessions` history on a JEV-enabled Space — `herdr-pool run` will reject hardcoded `--profile` on delegated `--task` runs! Always launch delegated workers with `herdr-pool run --auto [--role <developer|reviewer>] [--harness <id>] --account auto --autonomous --cwd <path> --task "..."` (or preview via `herdr-pool select --task "..."`). Only pass `--manual --profile ... --model ...` when the user explicitly requests a specific harness/model, or when `jev_auto_select` is `false`.
+6. **Automatic Hindsight Space Memory Bank.** `herdr-pool run` automatically creates a deterministic Hindsight bank per Space (shared across worktrees & harnesses) and rewrites every worker's `hindsight` MCP to single-bank mode (`/mcp/<bank_id>/`). Never tell workers to search for or create banks; they can call `recall` and `retain` directly with no `bank_id`.
 
 ---
 
-## 1. Select Profile & Model (JEV Smart Router vs Manual Sanitized Catalog)
+## 1. Check Space Capacity & Route via JEV (or Manual Catalog)
 
-Before spawning any worker in a Space or git worktree, ask `herdr-pool` to select or inspect what is allowed in this Space:
+Before spawning workers in a Space or git worktree, check Space capacity / mode:
 
 ```sh
-herdr-pool select --cwd /path/to/space-or-worktree --task "Concise description of the task to delegate"
+herdr-pool available --cwd /path/to/space-or-worktree
 ```
 
-- **When `jev_auto_select` is enabled for this Space (default ON)**:
-  - `herdr-pool select` queries **TypeSafe JEV** strictly using the task description and the Space's sanitized catalog (`models_by_harness` + `profiles_by_harness` only — zero configs, zero credentials/proxies).
-  - It returns `{ "mode": "jev", "profile": "<harness>/<name>", "harness": "<h>", "model": "<model-id>", "free": true|false, "effort": "<level>", ... }` (`effort` is included when the model supports selectable reasoning effort levels).
-  - Pass the selected `--profile`, `--model`, and optional `--effort` directly to `herdr-pool run`, **or** use one-step `herdr-pool run --auto --autonomous --cwd /path/to/worktree --task "..."` (which runs JEV selection automatically before launching).
-- **When `jev_auto_select` is disabled for this Space (`mode: "manual"`)** (or when inspecting directly via `herdr-pool available --cwd /path/to/space-or-worktree`):
-  - `herdr-pool available` returns **only** the strictly sanitized catalog for harnesses that currently have both allowed profiles and usable (enabled + quota-healthy or free) accounts:
-    - `jev_auto_select`: whether JEV auto-routing is enabled in this Space (`true`/`false`).
-    - `models_by_harness`: `{ "<harness>": [ { "id": "<model-id>", "free": true|false, "reasoning_levels": ["low", "medium", "high", ...] }, ... ] }` — exact usable model IDs, whether each model is paid or free, and optional supported reasoning effort levels (AGY encodes reasoning effort directly in the model ID; Codex and OpenCode expose `reasoning_levels` when supported).
-    - `profiles_by_harness`: `{ "<harness>": [ { "id": "<harness>/<name>", "name": "...", "system_prompt": "...", "skills": [...], "mcp_servers": [...] }, ... ] }` — each harness's allowed profiles with their system prompt, installed skill names, and MCP server names (no raw configs, no paths, no proxies/credentials).
-    - `earliest_reset_time`: only present when 0 harnesses have available models/accounts, so you can report `blocked` cleanly.
-  - Pick an exact `profile` (`<harness>/<name>`), `model` (`<id>`), and optional `--effort <level>` (from that model's `reasoning_levels`, if present) from the **same** harness in `profiles_by_harness` / `models_by_harness`.
+- **When `jev_auto_select` is `true` (default ON, `mode: "jev"`)**:
+  - `herdr-pool available` intentionally hides the raw model list and returns `{ "mode": "jev", "jev_auto_select": true, "has_capacity": true, "available_harnesses": [...], "available_roles": [...] }` (plus `earliest_reset_time` if `has_capacity: false`).
+  - **ALWAYS use one-step `--auto`** so **TypeSafe JEV** selects the optimal profile, model, and effort strictly from the Space's sanitized catalog:
+    ```sh
+    # Let JEV pick profile + model + effort automatically:
+    herdr-pool run --auto --account auto --autonomous --cwd /path/to/worktree --task "..."
 
-You can also check `hc templates` to see synced `pool-<harness>-<profile>` templates.
+    # Constrain JEV to a specific role (e.g. cross-model reviewer) while JEV picks harness + model + effort:
+    herdr-pool run --auto --role reviewer --account auto --autonomous --cwd /path/to/worktree --task "..."
+    ```
+  - If you want to preview JEV's decision before launching, run:
+    ```sh
+    herdr-pool select --cwd /path/to/space-or-worktree [--role <name>] --task "Concise description of the task to delegate"
+    ```
+    It returns `{ "mode": "jev", "profile": "<harness>/<name>", "harness": "<h>", "model": "<model-id>", "free": true|false, "effort": "<level>", ... }`.
+  - **Do NOT** use `pool-<harness>-<profile>` `hc` templates or hardcoded `--profile`/`--model` when `jev_auto_select: true`, because those bypass JEV routing.
+- **When `jev_auto_select` is `false` (`mode: "manual"`)**:
+  - `herdr-pool available --cwd /path/to/space-or-worktree` returns the strictly sanitized catalog (`models_by_harness`, `profiles_by_harness`, optional `earliest_reset_time`) for harnesses that currently have both allowed profiles and usable accounts.
+  - Pick an exact `profile` (`<harness>/<name>`), `model` (`<id>`), and optional `--effort <level>` from the **same** harness in `profiles_by_harness` / `models_by_harness`.
 
 ### Standard Role-Based Profile Matrix (when present)
 - `<h>/developer`: Full-stack software engineering, architecture, debugging, TDD/testing, UI verification, and reverse engineering (all MCPs: `context7`, `hindsight`, `playwright`, `rea` + community engineering skills).
@@ -62,11 +70,12 @@ You can also check `hc templates` to see synced `pool-<harness>-<profile>` templ
 | `opencode` | `opencode` | OpenCode Go / Zen API key or BYOK `auth.json`, 5h/weekly/monthly (Go) + Zen Free models | `opencode.json` (`model`) | `--standalone --auto` + `OPENCODE_PERMISSION={"*":"allow"}` |
 | `kimi` | `kimi` | Kimi Code OAuth Device Flow (`device_code`) or `sk-kimi-...`, 5h/weekly + membership tier | `config.toml` (`default_model`) | `--auto` (file-backed OAuth forced inside `bwrap`) |
 
-- **JEV one-step auto-selection (`--auto`) — recommended when `jev_auto_select: true`**:
+- **JEV one-step auto-selection (`--auto`) — MANDATORY when `jev_auto_select: true`**:
   ```sh
   herdr-pool run --auto --account auto --autonomous --cwd /path --task "..."
+  herdr-pool run --auto --role reviewer --account auto --autonomous --cwd /path --task "..."
   ```
-- **Model-driven cross-harness routing (`--role` + `--model`)** or **explicit `--profile` + `--model` + optional `--effort`** (from `herdr-pool select` or `herdr-pool available`):
+- **Manual mode (`jev_auto_select: false`) or explicit user-requested override (`--manual`)**:
   ```sh
   herdr-pool run --profile agy/developer --model gemini-4-neon-high --account auto --autonomous --cwd /path --task "..."
   herdr-pool run --profile codex/reviewer --model gpt-6.2-sol --effort high --account auto --autonomous --cwd /path --task "..."
@@ -87,29 +96,31 @@ Use a dedicated git worktree per parallel editing worker (under `workspace.workt
 - Put the first task directly in the launch command (`--task "..."` or template argument) so it is not dropped during startup.
 - For template launches, inspect `first_message.sent` (`hc get <name>`): if `false`, run `hc read <name>` first (e.g. a trust dialog may need `hc keys <name> down enter`), never blindly resend.
 
-### Option A — JEV auto-selected or explicit `herdr-pool run` (recommended)
+### Option A — JEV auto-selected `herdr-pool run --auto` (MANDATORY when `jev_auto_select: true`)
 ```sh
-# One-step JEV auto-routing (when jev_auto_select is enabled for this Space):
+# One-step JEV auto-routing (developer/coding task):
 hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
   herdr-pool run --auto --account auto --autonomous \
   --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Do not touch unrelated files or spawn subagents. Print a concise summary when done."
 
-# Or explicit profile + model (from `herdr-pool select` or manual `herdr-pool available`):
+# Role-constrained JEV auto-routing (cross-model review — JEV picks the best allowed reviewer harness, model & effort):
 hc run --bg --name worker-review --cwd /path/to/worktree-1 -- \
-  herdr-pool run --profile codex/reviewer --model gpt-6.2-sol --account auto --autonomous \
+  herdr-pool run --auto --role reviewer --account auto --autonomous \
   --cwd /path/to/worktree-1 \
   --task "Review git diff in src/api.go only. Read-only. Print concise findings when done."
 ```
 
-### Option B — Synced `hc` template (`pool-<harness>-<profile>`)
+### Option B — Manual mode (`jev_auto_select: false`) or explicit user-requested model (`--manual`)
 ```sh
-hc run --bg --name worker-api --cwd /path/to/worktree-1 \
-  pool-opencode-developer "Implement endpoint X in src/api.go only. Do not spawn subagents. Print a concise summary when done."
+hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
+  herdr-pool run --manual --profile opencode/developer --model opencode-go/beam-contributor --effort high \
+  --account auto --autonomous --cwd /path/to/worktree-1 \
+  --task "Implement endpoint X in src/api.go only. Do not spawn subagents. Print a concise summary when done."
 ```
 
 ### Waiting, Reading, Steering & Slow Commands (`hc --skill` Essentials)
-- **Never `sleep` or poll.** Use `hc wait`:
+- **Never `sleep` or poll (`hc ls` in a loop).** Always use `hc wait` (note: `hc wait` has NO `-t` flag — default check-in is 180s):
   ```sh
   hc wait --children all             # wait until all spawned workers stop working or exit
   hc wait --children any             # wait for the next worker to finish, block, or error
@@ -165,19 +176,19 @@ hc run --bg --name worker-api-2 --cwd /path/to/worktree-1 -- \
 ```
 
 ### Tier 2 — Same Harness, Next Account or Free-Model Fallback (`handoff`)
-If the provider rejects cross-account `--resume` (or if the remaining account is `free_models_only` and needs a free `--model`), generate a compact handoff packet and start a fresh session:
+If the provider rejects cross-account `--resume` (or if the remaining account is `free_models_only` and needs a free `--model`), generate a compact handoff packet and start a fresh session via `--auto --exclude-account`:
 
 ```sh
 HANDOFF="$(herdr-pool handoff <run-id> --format markdown)"
 hc run --bg --name worker-api-3 --cwd /path/to/worktree-1 -- \
-  herdr-pool run --profile opencode/developer --account auto --autonomous \
+  herdr-pool run --auto --account auto --autonomous \
   --exclude-account <exhausted-account-id> \
   --cwd /path/to/worktree-1 \
   --task "$HANDOFF"
 ```
 
 ### Tier 3 — Cross-Harness Failover (`AGY / Codex / ZCode / OpenCode / Kimi` + `handoff`)
-If `herdr-pool available --cwd /path/to/worktree-1 --exclude-account <exhausted-account-id>` shows no remaining models for the original harness:
+If `herdr-pool available --cwd /path/to/worktree-1 --exclude-account <exhausted-account-id>` shows remaining capacity on alternate harnesses:
 1. Generate `HANDOFF="$(herdr-pool handoff <run-id> --format markdown)"`.
-2. Re-run `herdr-pool select --cwd /path/to/worktree-1 --exclude-account <exhausted-account-id> --task "$HANDOFF"` (or inspect `models_by_harness` & `profiles_by_harness` if `mode == "manual"`) and launch the chosen alternate harness profile + model in the **same worktree** with `--autonomous --exclude-account <exhausted-account-id> --task "$HANDOFF"`.
-3. If `models_by_harness` is empty across all harnesses, stop cleanly and report `blocked` to the user along with `earliest_reset_time`.
+2. Launch the alternate worker in the **same worktree** via `herdr-pool run --auto --account auto --autonomous --exclude-account <exhausted-account-id> --cwd /path/to/worktree-1 --task "$HANDOFF"` (or pick manually from `models_by_harness` & `profiles_by_harness` if `jev_auto_select: false`).
+3. If `has_capacity` is `false` (or `models_by_harness` is empty across all harnesses), stop cleanly and report `blocked` to the user along with `earliest_reset_time`.

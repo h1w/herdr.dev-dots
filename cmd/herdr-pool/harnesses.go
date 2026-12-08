@@ -42,17 +42,19 @@ type SandboxLayout struct {
 }
 
 type SandboxBuildCtx struct {
-	RealHome     string
-	ProfileDir   string
-	SystemPrompt string
-	VaultPath    string
-	SessionDir   string
-	EditProfile  bool
-	Autonomous   bool
-	Model        string
-	Effort       string
-	BinPath      string
-	TrustedPaths []string
+	RealHome        string
+	ProfileDir      string
+	SystemPrompt    string
+	VaultPath       string
+	SessionDir      string
+	EditProfile     bool
+	Autonomous      bool
+	Model           string
+	Effort          string
+	BinPath         string
+	TrustedPaths    []string
+	HindsightBankID string
+	NetworkMode     string
 }
 
 type LaunchOpts struct {
@@ -741,6 +743,9 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 				_, _, _ = copyFileWithMode(srcPath, filepath.Join(cfgStateDir, name), 0o600)
 			}
 		}
+		if ctx.HindsightBankID != "" {
+			scopeHindsightInJSONMCPConfig(filepath.Join(cfgStateDir, "mcp_config.json"), ctx.HindsightBankID, ctx.NetworkMode, []string{"mcpServers"})
+		}
 		layout.Mounts = append(layout.Mounts, SandboxMount{
 			Src:      cfgStateDir,
 			Dst:      agyConfigDst,
@@ -815,6 +820,9 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 			})
 		} else {
 			injectCodexTrustedProjects(runCfg, ctx.TrustedPaths)
+			if ctx.HindsightBankID != "" {
+				scopeHindsightInCodexTOML(runCfg, ctx.HindsightBankID, ctx.NetworkMode)
+			}
 		}
 	}
 

@@ -18,21 +18,25 @@ import (
 )
 
 type SessionMeta struct {
-	RunID        string `json:"run_id"`
-	Harness      string `json:"harness"`
-	Profile      string `json:"profile"`
-	AccountID    string `json:"account_id"`
-	Model        string `json:"model,omitempty"`
-	Effort       string `json:"effort,omitempty"`
-	SpaceKey     string `json:"space_key"`
-	Cwd          string `json:"cwd"`
-	Task         string `json:"task,omitempty"`
-	NetworkMode  string `json:"network_mode"`
-	SandboxProxy string `json:"sandbox_proxy"`
-	EditProfile  bool   `json:"edit_profile,omitempty"`
-	StartedAt    string `json:"started_at"`
-	EndedAt      string `json:"ended_at,omitempty"`
-	ExitCode     *int   `json:"exit_code,omitempty"`
+	RunID         string `json:"run_id"`
+	Harness       string `json:"harness"`
+	Profile       string `json:"profile"`
+	AccountID     string `json:"account_id"`
+	Model         string `json:"model,omitempty"`
+	Effort        string `json:"effort,omitempty"`
+	JevSelected   bool   `json:"jev_selected,omitempty"`
+	JevProvider   string `json:"jev_provider,omitempty"`
+	JevModel      string `json:"jev_model,omitempty"`
+	HindsightBank string `json:"hindsight_bank,omitempty"`
+	SpaceKey      string `json:"space_key"`
+	Cwd           string `json:"cwd"`
+	Task          string `json:"task,omitempty"`
+	NetworkMode   string `json:"network_mode"`
+	SandboxProxy  string `json:"sandbox_proxy"`
+	EditProfile   bool   `json:"edit_profile,omitempty"`
+	StartedAt     string `json:"started_at"`
+	EndedAt       string `json:"ended_at,omitempty"`
+	ExitCode      *int   `json:"exit_code,omitempty"`
 }
 
 func (p Paths) SessionDir(runID string) string {
@@ -410,6 +414,23 @@ func buildBwrapArgs(
 	return args
 }
 
+// validateJevRunPolicy enforces JEV auto-selection on delegated task runs when the Space
+// has jev_auto_select enabled, preventing orchestrators from bypassing JEV by hardcoding
+// --profile/--model. Interactive tabs (no --task), --edit-profile, --resume (Tier 1 failover),
+// Spaces with jev_auto_select=false, and explicit --manual overrides remain allowed.
+func validateJevRunPolicy(policy ResolvedSpacePolicy, spaceKey string, useAutoJev, manualOverride, editProfile, resume bool, task string) error {
+	if !policy.JevAutoSelect || useAutoJev || manualOverride || editProfile || resume {
+		return nil
+	}
+	if strings.TrimSpace(task) == "" {
+		return nil
+	}
+	return fmt.Errorf(
+		"JEV auto-selection is enabled for Space %s: do not hardcode --profile/--model for delegated tasks. Re-run with `--auto` (optionally with `--role <name>` or `--harness <id>`) so JEV selects the optimal profile, model, and effort, or pass `--manual` only if the user explicitly requested a specific harness/model",
+		spaceKey,
+	)
+}
+
 func cmdRun(p Paths, args []string) {
 	// Split args before and after "--"
 	var flagArgs []string
@@ -427,8 +448,10 @@ func cmdRun(p Paths, args []string) {
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>, or 'auto' for JEV auto-selection)")
-	roleFlag := fs.String("role", "", "role profile name (e.g. developer, reviewer) to auto-route across allowed harnesses by --model and quota strategy")
+	roleFlag := fs.String("role", "", "role profile name (e.g. developer, reviewer); combinable with --auto to constrain JEV, or used with --manual/--model")
+	harnessFlag := fs.String("harness", "", "optional harness filter when using --auto ("+supportedHarnessIDs()+")")
 	autoFlag := fs.Bool("auto", false, "let JEV automatically select profile and model from Space catalog (requires JEV auto-select enabled)")
+	manualFlag := fs.Bool("manual", false, "allow explicit --profile/--role for delegated --task runs even when Space JEV auto-selection is enabled")
 	accountFlag := fs.String("account", "auto", "account ID or 'auto'")
 	excludeFlag := fs.String("exclude-account", "", "comma-separated account IDs to exclude")
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
@@ -446,6 +469,12 @@ func cmdRun(p Paths, args []string) {
 
 	profileStr := strings.TrimSpace(*profileFlag)
 	roleStr := strings.TrimSpace(*roleFlag)
+	harnessFilter := strings.ToLower(strings.TrimSpace(*harnessFlag))
+	if harnessFilter != "" {
+		if _, _, ok := findHarnessSpec(harnessFilter); !ok {
+			fatal("unsupported harness %q", harnessFilter)
+		}
+	}
 	modelQuery := strings.TrimSpace(*modelFlag)
 	effortQuery := strings.ToLower(strings.TrimSpace(*effortFlag))
 	useAutoJev := *autoFlag || strings.EqualFold(profileStr, "auto")
@@ -453,12 +482,15 @@ func cmdRun(p Paths, args []string) {
 		profileStr = ""
 	}
 	if !useAutoJev && profileStr == "" && roleStr == "" {
-		fatal("usage: herdr-pool run (--profile <%s>/<name> | --role <name> | --auto) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--task \"...\"]", supportedHarnessPipe())
+		fatal("usage: herdr-pool run (--auto [--role <name>] [--harness <%s>] | --profile <%s>/<name> | --role <name>) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--manual] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe())
 	}
-	if useAutoJev && (profileStr != "" || roleStr != "") {
-		fatal("cannot combine --auto with explicit --profile or --role")
+	if useAutoJev && profileStr != "" {
+		fatal("cannot combine --auto with explicit --profile (use --auto [--role <name>] [--harness <id>] instead)")
 	}
-	if profileStr != "" && roleStr != "" {
+	if !useAutoJev && harnessFilter != "" {
+		fatal("--harness filter is only supported with --auto")
+	}
+	if !useAutoJev && profileStr != "" && roleStr != "" {
 		fatal("specify either --profile or --role, not both")
 	}
 	if *editProfileFlag && (roleStr != "" || useAutoJev) {
@@ -507,6 +539,12 @@ func cmdRun(p Paths, args []string) {
 		exclude[id] = true
 	}
 
+	var (
+		jevSelected bool
+		jevProvider string
+		jevModel    string
+	)
+
 	// If --auto / --profile auto was requested, run JEV selection BEFORE acquiring the registry flock.
 	if useAutoJev {
 		taskText := strings.TrimSpace(*taskFlag)
@@ -528,7 +566,7 @@ func cmdRun(p Paths, args []string) {
 		preSnaps := fetchAllQuotaSnapshots(preSt)
 		preLeases := pruneAndListLeases(p)
 		preLeaseCounts := countLeasesByAccount(preLeases)
-		catalog := buildOrchestratorCatalog(preReg, preSt, preSnaps, prePolicy, "", "", exclude, preLeaseCounts)
+		catalog := buildOrchestratorCatalog(preReg, preSt, preSnaps, prePolicy, harnessFilter, roleStr, exclude, preLeaseCounts)
 		backend, berr := resolveJevBackend(p, preReg)
 		if berr != nil {
 			fatal("JEV backend unavailable: %v", berr)
@@ -555,6 +593,11 @@ func cmdRun(p Paths, args []string) {
 		if effortQuery == "" && sel.Effort != "" {
 			effortQuery = sel.Effort
 		}
+		jevSelected = true
+		jevProvider = sel.JevProvider
+		jevModel = sel.JevModel
+		// Profile was resolved by JEV; prevent manual --role fallback routing inside withLock.
+		roleStr = ""
 	}
 
 	var (
@@ -583,6 +626,9 @@ func cmdRun(p Paths, args []string) {
 			return lerr
 		}
 		policy = resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+		if err := validateJevRunPolicy(policy, ws.SpaceKey, useAutoJev, *manualFlag, *editProfileFlag, *resumeFlag, *taskFlag); err != nil {
+			return err
+		}
 		accReq := strings.TrimSpace(*accountFlag)
 
 		// If --role was given without --profile, auto-route harness + account by --model and Space quota policy
@@ -892,22 +938,39 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
+	// Auto-create & scope Hindsight memory bank for this Space (single-bank mode /mcp/<bankID>/)
+	hindsightBankID := ""
+	effectiveSystemPrompt := profInfo.SystemPrompt
+	if !*editProfileFlag {
+		if hsBaseHTTP, hasHindsight := profileHasHindsightMCP(harness, profInfo.Path); hasHindsight {
+			hindsightBankID = spaceHindsightBankID(ws.SpaceKey)
+			hsCtx, hsCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = ensureHindsightBank(hsCtx, hsBaseHTTP, hindsightBankID, ws.SpaceKey)
+			hsCancel()
+			effectiveSystemPrompt = appendHindsightPromptHint(effectiveSystemPrompt, hindsightBankID)
+		}
+	}
+
 	// Prepare session directory & metadata
 	sessionDir := p.SessionDir(runID)
 	meta := SessionMeta{
-		RunID:        runID,
-		Harness:      harness,
-		Profile:      profInfo.ID,
-		AccountID:    chosenAcc.ID,
-		Model:        effectiveModel,
-		Effort:       effortQuery,
-		SpaceKey:     ws.SpaceKey,
-		Cwd:          ws.Cwd,
-		Task:         strings.TrimSpace(*taskFlag),
-		NetworkMode:  netMode,
-		SandboxProxy: sandboxProxy,
-		EditProfile:  *editProfileFlag,
-		StartedAt:    time.Now().UTC().Format(time.RFC3339),
+		RunID:         runID,
+		Harness:       harness,
+		Profile:       profInfo.ID,
+		AccountID:     chosenAcc.ID,
+		Model:         effectiveModel,
+		Effort:        effortQuery,
+		JevSelected:   jevSelected,
+		JevProvider:   jevProvider,
+		JevModel:      jevModel,
+		HindsightBank: hindsightBankID,
+		SpaceKey:      ws.SpaceKey,
+		Cwd:           ws.Cwd,
+		Task:          strings.TrimSpace(*taskFlag),
+		NetworkMode:   netMode,
+		SandboxProxy:  sandboxProxy,
+		EditProfile:   *editProfileFlag,
+		StartedAt:     time.Now().UTC().Format(time.RFC3339),
 	}
 	if err := saveSessionMeta(sessionDir, meta); err != nil {
 		fatal("save session meta: %v", err)
@@ -915,17 +978,19 @@ func cmdRun(p Paths, args []string) {
 
 	// Build harness-specific sandbox layout (copies OAuth & editable config files to avoid EBUSY)
 	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
-		RealHome:     realHome,
-		ProfileDir:   profInfo.Path,
-		SystemPrompt: profInfo.SystemPrompt,
-		VaultPath:    chosenAcc.VaultPath,
-		SessionDir:   sessionDir,
-		EditProfile:  *editProfileFlag,
-		Autonomous:   *autonomousFlag,
-		Model:        effectiveModel,
-		Effort:       effortQuery,
-		BinPath:      binPath,
-		TrustedPaths: []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
+		RealHome:        realHome,
+		ProfileDir:      profInfo.Path,
+		SystemPrompt:    effectiveSystemPrompt,
+		VaultPath:       chosenAcc.VaultPath,
+		SessionDir:      sessionDir,
+		EditProfile:     *editProfileFlag,
+		Autonomous:      *autonomousFlag,
+		Model:           effectiveModel,
+		Effort:          effortQuery,
+		BinPath:         binPath,
+		TrustedPaths:    []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
+		HindsightBankID: hindsightBankID,
+		NetworkMode:     netMode,
 	})
 	if err != nil {
 		fatal("prepare sandbox layout: %v", err)
@@ -1045,6 +1110,9 @@ func cmdRun(p Paths, args []string) {
 		"HERDR_POOL_ACCOUNT=" + chosenAcc.ID,
 		"HERDR_POOL_SPACE=" + ws.SpaceKey,
 	}
+	if hindsightBankID != "" {
+		envVars = append(envVars, "HERDR_HINDSIGHT_BANK="+hindsightBankID)
+	}
 	if ct := os.Getenv("COLORTERM"); ct != "" {
 		envVars = append(envVars, "COLORTERM="+ct)
 	}
@@ -1069,7 +1137,7 @@ func cmdRun(p Paths, args []string) {
 		InteractiveTTY: interactiveTTY,
 		Model:          effectiveModel,
 		Effort:         effortQuery,
-		SystemPrompt:   profInfo.SystemPrompt,
+		SystemPrompt:   effectiveSystemPrompt,
 		Task:           *taskFlag,
 		ExtraArgs:      extraArgs,
 	})
