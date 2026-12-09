@@ -168,3 +168,109 @@ func TestOrchestratorBwrapArgsExposePoolAndHCWhileIsolatingHome(t *testing.T) {
 		}
 	}
 }
+
+func TestOrchestratorStateBySpaceAndHarness(t *testing.T) {
+	p := Paths{DataDir: t.TempDir()}
+	for _, spec := range harnessSpecs {
+		t.Run(spec.Meta.ID, func(t *testing.T) {
+			harness := spec.Meta.ID
+			shared := orchestratorStateRoot(p, "space-one", "/repo", harness)
+			moved := orchestratorStateRoot(p, "space-one", "/different-cwd", harness)
+			other := orchestratorStateRoot(p, "space-two", "/repo", harness)
+			fallback := orchestratorStateRoot(p, "", "/repo", harness)
+			if shared != moved || shared == other || shared == fallback || filepath.Base(shared) != harness {
+				t.Fatal("orchestrator state must follow the Space ID and remain separate per harness")
+			}
+
+			base := t.TempDir()
+			ctx := SandboxBuildCtx{
+				RealHome:              filepath.Join(base, "home"),
+				ProfileDir:            filepath.Join(base, "profile"),
+				VaultPath:             filepath.Join(base, "vault-a"),
+				BinPath:               "/usr/bin/true",
+				OrchestratorStateRoot: shared,
+			}
+			build := func(run, root string) *SandboxLayout {
+				t.Helper()
+				ctx.SessionDir = filepath.Join(base, run)
+				ctx.OrchestratorStateRoot = root
+				layout, err := spec.BuildSandboxLayout(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return layout
+			}
+			first := build("first", shared)
+			// The harness can write transcripts, indexes, SQLite sidecars, and
+			// unknown future runtime files into this writable directory.
+			marker := filepath.Join(first.StateDir, "test-history")
+			if err := os.WriteFile(marker, []byte("history"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			authPath := map[string]string{
+				"agy":      "antigravity-oauth-token",
+				"codex":    "auth.json",
+				"zcode":    "v2/credentials.json",
+				"opencode": "auth.json",
+				"kimi":     "credentials/kimi-code.json",
+			}[harness]
+			if err := os.WriteFile(filepath.Join(first.StateDir, authPath), []byte("old account"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			ctx.VaultPath = filepath.Join(base, "vault-b")
+			second := build("reopened", moved)
+			if second.StateDir != first.StateDir {
+				t.Fatalf("reopened state is %s, expected %s", second.StateDir, first.StateDir)
+			}
+			if got, err := os.ReadFile(filepath.Join(second.StateDir, "test-history")); err != nil || string(got) != "history" {
+				t.Fatalf("history did not survive reopening: %q, %v", got, err)
+			}
+			if _, err := os.Stat(filepath.Join(second.StateDir, authPath)); !os.IsNotExist(err) {
+				t.Fatalf("previous account credentials carried over: %v", err)
+			}
+			isolated := []*SandboxLayout{build("other-space", other), build("worker", ""), build("worker2", "")}
+			for _, layout := range isolated {
+				if _, err := os.Stat(filepath.Join(layout.StateDir, "test-history")); !os.IsNotExist(err) {
+					t.Fatalf("shared history leaked into %s: %v", layout.StateDir, err)
+				}
+			}
+			if isolated[1].StateDir == isolated[2].StateDir {
+				t.Fatal("worker state is not per-run")
+			}
+			if harness == "agy" {
+				for _, layout := range []*SandboxLayout{first, second} {
+					found := false
+					for _, m := range layout.Mounts {
+						found = found || (m.Src == filepath.Join(shared, "agy-projects") &&
+							m.Dst == filepath.Join(ctx.RealHome, ".gemini", "config", "projects") && !m.ReadOnly)
+					}
+					if !found {
+						t.Fatal("AGY projects are not mounted persistently")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestOrchestratorStateLock(t *testing.T) {
+	root := t.TempDir()
+	first, err := lockOrchestratorState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duplicate, err := lockOrchestratorState(root); err == nil {
+		duplicate.Close()
+		first.Close()
+		t.Fatal("second launch acquired the same state while the first was running")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := lockOrchestratorState(root)
+	if err != nil {
+		t.Fatalf("could not reopen state after exit: %v", err)
+	}
+	reopened.Close()
+}

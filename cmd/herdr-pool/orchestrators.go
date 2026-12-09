@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -17,6 +19,36 @@ const (
 	orchestratorProfileName = "orchestrator"
 	orchestratorSkillName   = "herdr-pool-orchestrator"
 )
+
+// A Herdr Space ID is independent of the current pane, repository, and folder.
+// Direct CLI launches without an ID use the resolved Space path instead.
+func orchestratorStateRoot(p Paths, spaceID, spaceKey, harness string) string {
+	identity := "id:" + spaceID
+	if spaceID == "" {
+		identity = "path:" + spaceKey
+	}
+	return filepath.Join(p.DataDir, "orchestrator-state", fmt.Sprintf("%x", sha256.Sum256([]byte(identity))), harness)
+}
+
+// The runtime home contains credentials and config staged for the current launch.
+// Keep a single writer per Space and harness until the final vault sync completes.
+func lockOrchestratorState(root string) (*os.File, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(root, ".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("this harness already has a running orchestrator in this Space")
+		}
+		return nil, err
+	}
+	return f, nil
+}
 
 const defaultOrchestratorSystemPrompt = `You are an Engineering Team Lead and Orchestrator operating inside an isolated Herdr Pool sandbox.
 Your role is to plan architecture, break complex requests into clean scoped tasks, and delegate implementation, investigation, testing, and cross-model code reviews to isolated sandboxed worker agents using the herdr-pool-orchestrator skill (hc --skill + herdr-pool).

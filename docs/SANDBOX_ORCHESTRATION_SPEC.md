@@ -268,7 +268,9 @@ Every `bwrap` invocation uses:
 > **CRITICAL LINUX CORNER CASE (`EBUSY`):**  
 > Never use a single-file `--bind` for files that tools update via atomic `write(.tmp)` + `rename()` (like `auth.json`, `antigravity-oauth-token`, `settings.json`, `config.toml`). On Linux, `rename()` over a file bind-mount fails with `EBUSY`.
 
-Therefore, each run gets an isolated writable session state dir (`~/.local/share/herdr-pool/sessions/<run-id>/state/`), and files are layered as follows:
+Built-in orchestrators reuse one writable runtime home per Herdr Space ID and harness in `orchestrator-state/<space-hash>/<harness>/` under the pool data directory. Direct CLI launches without a Space ID use the resolved Space path. Launch metadata still lives in `sessions/<run-id>/`. The pool locks the shared runtime home until the process exits and vault sync finishes, and restages account and profile files on each launch.
+
+Each worker run gets an isolated writable session state dir (`~/.local/share/herdr-pool/sessions/<run-id>/state/`), and files are layered as follows:
 
 #### For `agy` (`$HOME` = real home path inside `--tmpfs <realHome>`)
 | Path inside Sandbox | Normal Agent Mode | `--edit-profile` Mode |

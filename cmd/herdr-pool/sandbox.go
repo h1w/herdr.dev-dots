@@ -806,8 +806,9 @@ func cmdRun(p Paths, args []string) {
 	excludeFlag := fs.String("exclude-account", "", "comma-separated account IDs to exclude")
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
 	spaceFlag := fs.String("space", "", "explicit space folder path")
+	spaceIDFlag := fs.String("space-id", "", "Herdr Space ID for persistent orchestrator state")
 	sessionIDFlag := fs.String("session-id", "", "reuse an existing session ID (for --resume)")
-	resumeFlag := fs.Bool("resume", false, "resume the most recent session in this session-id")
+	resumeFlag := fs.Bool("resume", false, "resume the most recent harness session in this Space (or worker session-id)")
 	editProfileFlag := fs.Bool("edit-profile", false, "mount profile config dirs rw for interactive setup")
 	autonomousFlag := fs.Bool("autonomous", true, "run without interactive tool-approval prompts (YOLO mode; default true inside bwrap sandbox)")
 	modelFlag := fs.String("model", "", "override model for this run (defaults to profile config; used for cross-harness routing with --role)")
@@ -838,6 +839,9 @@ func cmdRun(p Paths, args []string) {
 			fatal("--orchestrator cannot be combined with --auto, --profile, --role, or --harness")
 		}
 	} else {
+		if strings.TrimSpace(*spaceIDFlag) != "" {
+			fatal("--space-id requires --orchestrator")
+		}
 		if !useAutoJev && profileStr == "" && roleStr == "" {
 			fatal("usage: herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <%s>/<name> | --role <name>) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--manual] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe(), supportedHarnessPipe())
 		}
@@ -888,6 +892,16 @@ func cmdRun(p Paths, args []string) {
 	ws, err := resolveWorkspace(*cwdFlag, *spaceFlag)
 	if err != nil {
 		fatal("%v", err)
+	}
+
+	var orchestratorRoot string
+	if isOrchestrator {
+		orchestratorRoot = orchestratorStateRoot(p, strings.TrimSpace(*spaceIDFlag), ws.SpaceKey, harness)
+		lock, err := lockOrchestratorState(orchestratorRoot)
+		if err != nil {
+			fatal("open orchestrator state: %v", err)
+		}
+		defer lock.Close()
 	}
 
 	realHome, err := os.UserHomeDir()
@@ -1418,19 +1432,20 @@ func cmdRun(p Paths, args []string) {
 
 	// Build harness-specific sandbox layout (copies OAuth & editable config files to avoid EBUSY)
 	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
-		RealHome:        realHome,
-		ProfileDir:      profInfo.Path,
-		SystemPrompt:    effectiveSystemPrompt,
-		VaultPath:       chosenAcc.VaultPath,
-		SessionDir:      sessionDir,
-		EditProfile:     *editProfileFlag,
-		Autonomous:      *autonomousFlag,
-		Model:           effectiveModel,
-		Effort:          effortQuery,
-		BinPath:         binPath,
-		TrustedPaths:    []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
-		HindsightBankID: hindsightBankID,
-		NetworkMode:     netMode,
+		RealHome:              realHome,
+		ProfileDir:            profInfo.Path,
+		SystemPrompt:          effectiveSystemPrompt,
+		VaultPath:             chosenAcc.VaultPath,
+		SessionDir:            sessionDir,
+		OrchestratorStateRoot: orchestratorRoot,
+		EditProfile:           *editProfileFlag,
+		Autonomous:            *autonomousFlag,
+		Model:                 effectiveModel,
+		Effort:                effortQuery,
+		BinPath:               binPath,
+		TrustedPaths:          []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
+		HindsightBankID:       hindsightBankID,
+		NetworkMode:           netMode,
 	})
 	if err != nil {
 		fatal("prepare sandbox layout: %v", err)
@@ -1660,7 +1675,9 @@ func cmdRun(p Paths, args []string) {
 
 	if oscApp != "" {
 		stopSync := make(chan struct{})
+		syncDone := make(chan struct{})
 		code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, func() {
+			defer close(syncDone)
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -1677,6 +1694,7 @@ func cmdRun(p Paths, args []string) {
 			cleanupPrivateEnv()
 			fatal("start sandbox: %v", runErr)
 		}
+		<-syncDone
 		exitCode = code
 	} else {
 		cmd.Stdin = os.Stdin
@@ -1692,8 +1710,10 @@ func cmdRun(p Paths, args []string) {
 		sigCh := make(chan os.Signal, 4)
 		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 		stopSync := make(chan struct{})
+		syncDone := make(chan struct{})
 
 		go func() {
+			defer close(syncDone)
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
 			for {
@@ -1713,6 +1733,7 @@ func cmdRun(p Paths, args []string) {
 		waitErr := cmd.Wait()
 		close(stopSync)
 		signal.Stop(sigCh)
+		<-syncDone
 
 		if waitErr != nil {
 			var exitErr *exec.ExitError

@@ -641,7 +641,10 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initZcodeProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	stateDir := filepath.Join(ctx.SessionDir, "state", "zcode")
+	stateDir, err := ctx.runtimeStateDir("zcode", "cli/config.json", "v2/provider_config.json", "v2/credential-secret", "v2/credentials.json", "AGENTS.md")
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Join(stateDir, "cli"), 0o700); err != nil {
 		return nil, err
 	}
@@ -941,7 +944,10 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initOpencodeProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	dataStateDir := filepath.Join(ctx.SessionDir, "state", "opencode-data")
+	dataStateDir, err := ctx.runtimeStateDir("opencode-data", "auth.json")
+	if err != nil {
+		return nil, err
+	}
 	cfgStateDir := filepath.Join(ctx.SessionDir, "state", "opencode-cfg")
 	if err := os.MkdirAll(dataStateDir, 0o700); err != nil {
 		return nil, err
@@ -1221,7 +1227,10 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initKimiProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	stateDir := filepath.Join(ctx.SessionDir, "state", "kimi-code")
+	stateDir, err := ctx.runtimeStateDir("kimi-code", "credentials/kimi-code.json", "config.toml", "mcp.json", "AGENTS.md")
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Join(stateDir, "credentials"), 0o700); err != nil {
 		return nil, err
 	}

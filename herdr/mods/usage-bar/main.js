@@ -20,10 +20,14 @@ import {
   writeTextFile,
 } from "herdr";
 
-function activeSpaceFolder() {
+function activeSpace() {
+  const sp = spaces() ?? [];
+  return sp.find((s) => s.active) || sp[0];
+}
+
+function activeSpaceFolder(active) {
   try {
-    const sp = spaces() ?? [];
-    const active = sp.find((s) => s.active) || sp[0];
+    active ??= activeSpace();
     if (!active) return home();
     const ps = panes() ?? [];
     const tabIds = new Set((active.tabs ?? []).map((tb) => tb.id));
@@ -2191,7 +2195,8 @@ export default class UsageBar extends View {
     const harness = typeof harnessOrProfile === "string" ? harnessOrProfile : harnessOrProfile?.harness;
     if (!harness) return;
     const accId = explicitAccId || "auto";
-    const folder = activeSpaceFolder();
+    const space = activeSpace();
+    const folder = activeSpaceFolder(space);
     let accLabel = explicitAccLabel;
     if (!accLabel && accId !== "auto") {
       const found = (this.accounts ?? []).find((a) => a.id === accId);
@@ -2208,6 +2213,7 @@ export default class UsageBar extends View {
       "--cwd",
       folder,
     ];
+    if (space?.id) argv.push("--space-id", space.id);
     run("tab.new", {
       name: accLabel
         ? `${harnessBadgeLabel(harness)} · Orchestrator (${accLabel})`

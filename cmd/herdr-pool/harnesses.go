@@ -45,19 +45,36 @@ type SandboxLayout struct {
 }
 
 type SandboxBuildCtx struct {
-	RealHome        string
-	ProfileDir      string
-	SystemPrompt    string
-	VaultPath       string
-	SessionDir      string
-	EditProfile     bool
-	Autonomous      bool
-	Model           string
-	Effort          string
-	BinPath         string
-	TrustedPaths    []string
-	HindsightBankID string
-	NetworkMode     string
+	RealHome              string
+	ProfileDir            string
+	SystemPrompt          string
+	VaultPath             string
+	SessionDir            string
+	OrchestratorStateRoot string
+	EditProfile           bool
+	Autonomous            bool
+	Model                 string
+	Effort                string
+	BinPath               string
+	TrustedPaths          []string
+	HindsightBankID       string
+	NetworkMode           string
+}
+
+// Workers retain their per-run state. Orchestrators reuse their runtime
+// directories, but never start with the previous launch's staged credentials
+// or profile files (including when the new account has no vault file yet).
+func (ctx SandboxBuildCtx) runtimeStateDir(name string, restage ...string) (string, error) {
+	if ctx.OrchestratorStateRoot == "" {
+		return filepath.Join(ctx.SessionDir, "state", name), nil
+	}
+	dir := filepath.Join(ctx.OrchestratorStateRoot, name)
+	for _, rel := range restage {
+		if err := os.Remove(filepath.Join(dir, rel)); err != nil && !os.IsNotExist(err) {
+			return "", fmt.Errorf("clear previous launch's %s: %w", rel, err)
+		}
+	}
+	return dir, nil
 }
 
 type LaunchOpts struct {
@@ -616,7 +633,10 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initAgyProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	stateDir := filepath.Join(ctx.SessionDir, "state", "agy-cli")
+	stateDir, err := ctx.runtimeStateDir("agy-cli", "settings.json", "antigravity-oauth-token")
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -729,6 +749,16 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		layout.Mounts = append(layout.Mounts, childMounts...)
 	}
 
+	if ctx.OrchestratorStateRoot != "" {
+		projects := filepath.Join(ctx.OrchestratorStateRoot, "agy-projects")
+		if err := os.MkdirAll(projects, 0o700); err != nil {
+			return nil, err
+		}
+		layout.Mounts = append(layout.Mounts, SandboxMount{
+			Src: projects, Dst: filepath.Join(agyConfigDst, "projects"),
+		})
+	}
+
 	// Inject profile system prompt as standalone always-on global rule ($HOME/.gemini/GEMINI.md)
 	if prompt := strings.TrimSpace(ctx.SystemPrompt); prompt != "" {
 		promptPath := filepath.Join(ctx.SessionDir, "state", "agy-profile-prompt.md")
@@ -769,7 +799,10 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initCodexProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	stateDir := filepath.Join(ctx.SessionDir, "state", "codex")
+	stateDir, err := ctx.runtimeStateDir("codex", "config.toml", "AGENTS.md", "auth.json")
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
