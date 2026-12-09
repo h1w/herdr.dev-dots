@@ -57,12 +57,25 @@ function networkModeLabel(v) {
   return "Default";
 }
 
+function proxyCountryLabel(country) {
+  const code = String(country || "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) return code;
+  const flag = String.fromCodePoint(...Array.from(code, (letter) => 0x1f1e6 + letter.charCodeAt(0) - 65));
+  return `${flag} ${code}`;
+}
+
+function proxyAddressLabel(proxy) {
+  const country = proxyCountryLabel(proxy.country);
+  const address = proxy.exit_ip || `${proxy.host}:${proxy.port}`;
+  return [country, address].filter(Boolean).join(" ");
+}
+
 function sandboxProxyLabel(v, proxies) {
   if (!v || v === "same_as_account") return "Same as account";
   if (v === "direct") return "Direct";
   if (v === "inherit") return "Default";
   const pr = (proxies ?? []).find((x) => x.id === v);
-  if (pr) return pr.label || `${pr.host}:${pr.port}`;
+  if (pr) return proxyAddressLabel(pr);
   return v;
 }
 
@@ -344,6 +357,12 @@ function makeDisabledModelSet(list) {
     }
   }
   return set;
+}
+
+function globalDisabledModelSet(account, models) {
+  if (!Array.isArray(account?.enabled_models)) return makeDisabledModelSet(account?.disabled_models);
+  const enabled = makeDisabledModelSet(account.enabled_models);
+  return makeDisabledModelSet(models.filter((m) => !enabled.has(m._fid.toLowerCase())).map((m) => m._fid));
 }
 
 function isModelDisabledInSet(disabledSet, harness, m, fid) {
@@ -1095,6 +1114,7 @@ export default class UsageBar extends View {
             this.jevTesting ||
             this.jevTypesafeKeyFocused ||
             this.jevOpencodeKeyFocused ||
+            this.addHarnessMenu ||
             this.proxyPickerAccountId ||
             this.editingProxyId ||
             this.savingProxyEdit ||
@@ -1784,8 +1804,8 @@ export default class UsageBar extends View {
     cx.notify();
 
     const flagArg = enableAll
-      ? "--disabled-models=none"
-      : `--disabled-models=${allModelIds.length ? allModelIds.join(",") : "none"}`;
+      ? `--enable-model=${allModelIds.join(",")}`
+      : "--enabled-models=";
     cx.spawn(async (cx) => {
       try {
         const st = await runPool(["set", account.id, flagArg]);
@@ -1922,7 +1942,8 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["set", this.account.id, "--disabled-models=none"]);
+        const models = catalogModelsForAccount(this.account, this.snapshot);
+        const st = await runPool(["set", this.account.id, `--enable-model=${models.map((m) => m._fid).join(",")}`]);
         const updated = (st.accounts ?? []).find((a) => a.id === this.account.id);
         if (updated) this.account = updated;
         run("usage-bar.sync");
@@ -4333,7 +4354,7 @@ export default class UsageBar extends View {
                           .font_medium()
                           .text_color(t.muted)
                           .flex_none()
-                          .child(pr.country)
+                          .child(proxyCountryLabel(pr.country))
                       )
                     )
                 )
@@ -4732,22 +4753,19 @@ export default class UsageBar extends View {
   }
 
   renderAccountProxyPicker(t, acc) {
-    const proxies = Array.isArray(this.proxies) ? this.proxies : [];
-    const assigned = acc.proxy_id ? proxies.find((p) => p.id === acc.proxy_id) : null;
-    const isOpen = this.proxyPickerAccountId === acc.id;
-    const assignedChecking = assigned ? this.checkingProxyIds.has(assigned.id) : false;
-    const assignedInd = assigned ? proxyIndicator(assigned, assignedChecking) : null;
+    return this.renderProxyPicker(t, acc.id, acc.label, acc.proxy_id || "", false,
+      (cx, value) => this.assignAccountProxy(cx, acc, value));
+  }
 
-    let triggerLabel = "Direct";
-    let triggerTooltip = "Direct connection (click to select a SOCKS5 proxy)";
-    if (assigned) {
-      if (assigned.exit_ip) {
-        triggerLabel = assigned.country ? `${assigned.country} ${assigned.exit_ip}` : assigned.exit_ip;
-      } else {
-        triggerLabel = `${assigned.host}:${assigned.port}`;
-      }
-      triggerTooltip = `Proxy: ${assigned.host}:${assigned.port} · ${assignedInd.tooltip}`;
-    }
+  renderProxyPicker(t, id, label, value, isProfile, assign) {
+    const proxies = Array.isArray(this.proxies) ? this.proxies : [];
+    const assigned = proxies.find((p) => p.id === value);
+    const isOpen = (isProfile ? this.profileProxyPickerId : this.proxyPickerAccountId) === id;
+    const assignedInd = assigned ? proxyIndicator(assigned, this.checkingProxyIds.has(assigned.id)) : null;
+    const triggerLabel = assigned ? proxyAddressLabel(assigned)
+      : isProfile ? sandboxProxyLabel(value, proxies) : "Direct";
+    const triggerTooltip = assigned ? `Proxy: ${assigned.host}:${assigned.port} · ${assignedInd.tooltip}` : triggerLabel;
+    const pickerKey = `${isProfile ? "profile" : "account"}-${id}`;
 
     const triggerBtn = h_flex()
       .h(24)
@@ -4780,54 +4798,53 @@ export default class UsageBar extends View {
           .text_size(10.5)
           .font_medium()
           .text_color(assigned ? t.foreground : t.muted)
-          .max_w(122)
-          .overflow_hidden()
           .child(triggerLabel)
       )
       .child(div().text_size(9.5).text_color(t.dim).child("▾"));
 
     const anyChecking = this.checkingProxyIds.size > 0;
-    const isDirectSelected = !acc.proxy_id;
-
-    const directOption = h_flex()
-      .id(`proxy-opt-${acc.id}-direct`)
-      .px(9)
-      .py(7)
-      .gap(8)
-      .items_center()
-      .rounded(6)
-      .border_1()
-      .border_color(isDirectSelected ? t.accent : t.border)
-      .bg(isDirectSelected ? t.selected : t.surface)
-      .hover((s) => s.bg(isDirectSelected ? t.selected : t.hover))
-      .cursor_pointer()
-      .on_click((_e, cx) => this.assignAccountProxy(cx, acc, ""))
-      .child(
-        div()
-          .size(8)
-          .rounded_full()
-          .border_1()
-          .border_color(isDirectSelected ? t.accent : t.dim)
-          .flex_none()
-      )
-      .child(
-        v_flex()
-          .flex_1()
-          .gap(1)
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Direct (no proxy)"))
-          .child(div().text_size(10).text_color(t.dim).child("Use host network directly"))
-      )
-      .when(isDirectSelected, (el) =>
-        el.child(div().text_size(12).font_semibold().text_color(t.accent).child("✓"))
-      );
+    const specialOption = (optionValue, title, detail) => {
+      const isDirectSelected = value === optionValue;
+      return h_flex()
+        .id(`proxy-opt-${pickerKey}-${optionValue || "direct"}`)
+        .px(9)
+        .py(7)
+        .gap(8)
+        .items_center()
+        .rounded(6)
+        .border_1()
+        .border_color(isDirectSelected ? t.accent : t.border)
+        .bg(isDirectSelected ? t.selected : t.surface)
+        .hover((s) => s.bg(isDirectSelected ? t.selected : t.hover))
+        .cursor_pointer()
+        .on_click((_e, cx) => assign(cx, optionValue))
+        .child(
+          div()
+            .size(8)
+            .rounded_full()
+            .border_1()
+            .border_color(isDirectSelected ? t.accent : t.dim)
+            .flex_none()
+        )
+        .child(
+          v_flex()
+            .flex_1()
+            .gap(1)
+            .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(title))
+            .child(div().text_size(10).text_color(t.dim).child(detail))
+        )
+        .when(isDirectSelected, (el) =>
+          el.child(div().text_size(12).font_semibold().text_color(t.accent).child("✓"))
+        );
+    };
 
     const renderProxyOption = (pr) => {
-      const isSelected = acc.proxy_id === pr.id;
+      const isSelected = value === pr.id;
       const isChecking = this.checkingProxyIds.has(pr.id);
       const ind = proxyIndicator(pr, isChecking);
       const hostPort = `${pr.host}:${pr.port}`;
       const others = this.accounts
-        .filter((a) => a.proxy_id === pr.id && a.id !== acc.id)
+        .filter((a) => a.proxy_id === pr.id && (isProfile || a.id !== id))
         .map((a) => a.label);
       const primaryTitle = pr.exit_ip || hostPort;
       const subParts = [];
@@ -4838,7 +4855,7 @@ export default class UsageBar extends View {
       const subtitle = subParts.join(" · ") || "SOCKS5 proxy";
 
       return h_flex()
-        .id(`proxy-opt-${acc.id}-${pr.id}`)
+        .id(`proxy-opt-${pickerKey}-${pr.id}`)
         .px(9)
         .py(7)
         .gap(8)
@@ -4850,7 +4867,7 @@ export default class UsageBar extends View {
         .hover((s) => s.bg(isSelected ? t.selected : t.hover))
         .cursor_pointer()
         .tooltip(ind.tooltip)
-        .on_click((_e, cx) => this.assignAccountProxy(cx, acc, pr.id))
+        .on_click((_e, cx) => assign(cx, pr.id))
         .child(div().size(8).rounded_full().bg(ind.color).flex_none())
         .child(
           v_flex()
@@ -4881,7 +4898,7 @@ export default class UsageBar extends View {
                       .text_size(9.5)
                       .font_medium()
                       .text_color(t.muted)
-                      .child(pr.country)
+                      .child(proxyCountryLabel(pr.country))
                   )
                 )
                 .when(Boolean(pr.has_auth), (el) =>
@@ -4948,12 +4965,12 @@ export default class UsageBar extends View {
               .text_size(11.5)
               .font_semibold()
               .text_color(t.foreground)
-              .child(`Proxy · ${acc.label}`)
+              .child(`Proxy · ${label}`)
           )
           .when(proxies.length > 0, (el) =>
             el.child(
               h_flex()
-                .id(`proxy-picker-recheck-${acc.id}`)
+                .id(`proxy-picker-recheck-${pickerKey}`)
                 .px(6)
                 .py(2)
                 .rounded(4)
@@ -4972,7 +4989,9 @@ export default class UsageBar extends View {
             )
           )
       )
-      .child(directOption)
+      .when(isProfile, (el) => el.child(specialOption("same_as_account", "Same as account (default)", "Use the selected account’s proxy")))
+      .child(specialOption(isProfile ? "direct" : "", "Direct (no proxy)",
+        isProfile ? "Sandbox connects directly; harness keeps the account proxy" : "Use host network directly"))
       .when(proxies.length === 0, (el) =>
         el.child(
           div()
@@ -4988,7 +5007,7 @@ export default class UsageBar extends View {
       .when(proxies.length > 0, (el) =>
         el.child(
           v_flex()
-            .id(`proxy-picker-list-${acc.id}`)
+            .id(`proxy-picker-list-${pickerKey}`)
             .gap(4)
             .max_h(240)
             .overflow_y_scroll()
@@ -4996,17 +5015,52 @@ export default class UsageBar extends View {
         )
       );
 
-    return Popover.new(`proxy-popover-${acc.id}`)
+    return Popover.new(`proxy-popover-${pickerKey}`)
       .anchor("top_right")
       .open(isOpen)
       .overlay_closable(true)
       .on_open_change((open, cx) => {
         if (this.busy && open) return;
-        this.proxyPickerAccountId = open ? acc.id : null;
+        if (isProfile) {
+          this.profileProxyPickerId = open ? id : null;
+          if (open) this.profileAccPickerId = null;
+        } else {
+          this.proxyPickerAccountId = open ? id : null;
+        }
         cx.notify();
       })
       .trigger(triggerBtn)
       .content(popoverContent);
+  }
+
+  renderAddHarnessMenu(t, kind, add) {
+    const id = `add-${kind}`;
+    const open = this.addHarnessMenu === kind;
+    return Popover.new(`${id}-menu`)
+      .anchor("bottom_left")
+      .open(open)
+      .overlay_closable(true)
+      .on_open_change((next, cx) => {
+        if (this.busy && next) return;
+        this.addHarnessMenu = next ? kind : null;
+        cx.notify();
+      })
+      .trigger(h_flex().id(id).h(28).px(11).items_center().rounded(6).bg(t.solid)
+        .text_color(t.solid_foreground).text_size(11.5).font_medium()
+        .when(this.busy, (el) => el.opacity(0.5))
+        .when(!this.busy, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)))
+        .child(`+ Add ${kind} ▾`))
+      .content(v_flex().w(180).p(6).gap(2).rounded(7).bg(t.popover)
+        .border_1().border_color(t.border).shadow_lg()
+        .children(this.harnesses.map((h) => h_flex().id(`${id}-${h.id}`)
+          .px(8).py(6).rounded(4).text_size(11.5).text_color(t.foreground)
+          .when(!this.busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => {
+              this.addHarnessMenu = null;
+              add(cx, h.id);
+              cx.notify();
+            }))
+          .child(h.label))));
   }
 
   renderProfilesTab(t, actionBtn) {
@@ -5136,108 +5190,9 @@ export default class UsageBar extends View {
       const isEditing = this.editingProfile?.id === pr.id;
       const matchingAccs = this.accounts.filter((a) => a.harness === pr.harness);
       const isAccOpen = this.profileAccPickerId === pr.id;
-      const isProxyOpen = this.profileProxyPickerId === pr.id;
-      const prProxy = pr.sandbox_proxy || "same_as_account";
-      const prProxyEntry = (this.proxies ?? []).find((x) => x.id === prProxy);
-      const prProxyDot = prProxyEntry ? proxyIndicator(prProxyEntry, this.checkingProxyIds.has(prProxyEntry.id)).color : null;
       const preview = promptPreview(pr.system_prompt);
-
-      const profileProxyPopover = Popover.new(`prof-proxy-pop-${pr.id}`)
-        .open(isProxyOpen)
-        .on_open_change((open, cx) => {
-          this.profileProxyPickerId = open ? pr.id : null;
-          if (open) this.profileAccPickerId = null;
-          cx.notify();
-        })
-        .anchor("bottom_right")
-        .trigger(
-          h_flex()
-            .id(`prof-proxy-btn-${pr.id}`)
-            .h(24)
-            .px(7)
-            .gap(4)
-            .items_center()
-            .flex_none()
-            .rounded(5)
-            .border_1()
-            .border_color(isProxyOpen ? t.accent : t.border)
-            .bg(t.background)
-            .text_size(10.5)
-            .text_color(prProxy === "same_as_account" ? t.muted : t.foreground)
-            .cursor_pointer()
-            .hover((s) => s.bg(t.hover).text_color(t.foreground))
-            .tooltip(`Sandbox internet proxy for ${pr.name}: ${sandboxProxyLabel(prProxy, this.proxies)}`)
-            .when(Boolean(prProxyDot), (el) => el.child(div().size(6).rounded_full().bg(prProxyDot).flex_none()))
-            .child(div().max_w(108).truncate().child(sandboxProxyLabel(prProxy, this.proxies)))
-            .child(div().text_size(9).text_color(t.dim).child("▾"))
-        )
-        .content(
-          v_flex()
-            .w(230)
-            .p(6)
-            .gap(2)
-            .rounded(7)
-            .bg(t.popover)
-            .border_1()
-            .border_color(t.border)
-            .child(
-              div()
-                .px(8)
-                .py(3)
-                .text_size(10)
-                .font_semibold()
-                .text_color(t.dim)
-                .child("Sandbox proxy (global for profile)")
-            )
-            .child(
-              h_flex()
-                .id(`prof-px-same-${pr.id}`)
-                .px(8)
-                .py(5)
-                .rounded(5)
-                .bg(prProxy === "same_as_account" ? t.selected : t.popover)
-                .text_size(11)
-                .text_color(t.foreground)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
-                .on_click((_e, cx) => this.assignProfileProxy(cx, pr, "same_as_account"))
-                .child("Same as account (default)")
-            )
-            .child(
-              h_flex()
-                .id(`prof-px-direct-${pr.id}`)
-                .px(8)
-                .py(5)
-                .rounded(5)
-                .bg(prProxy === "direct" ? t.selected : t.popover)
-                .text_size(11)
-                .text_color(t.foreground)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover))
-                .on_click((_e, cx) => this.assignProfileProxy(cx, pr, "direct"))
-                .child("Direct (split harness proxy)")
-            )
-            .children(
-              (this.proxies ?? []).map((px) => {
-                const ind = proxyIndicator(px, this.checkingProxyIds.has(px.id));
-                return h_flex()
-                  .id(`prof-px-${pr.id}-${px.id}`)
-                  .px(8)
-                  .py(5)
-                  .gap(6)
-                  .items_center()
-                  .rounded(5)
-                  .bg(prProxy === px.id ? t.selected : t.popover)
-                  .text_size(11)
-                  .text_color(t.foreground)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => this.assignProfileProxy(cx, pr, px.id))
-                  .child(div().size(6).rounded_full().bg(ind.color).flex_none())
-                  .child(div().flex_1().truncate().child(px.label || `${px.host}:${px.port}`));
-              })
-            )
-        );
+      const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
+        (cx, value) => this.assignProfileProxy(cx, pr, value));
 
       const openAsPopover = Popover.new(`prof-acc-pop-${pr.id}`)
         .open(isAccOpen)
@@ -5653,13 +5608,7 @@ export default class UsageBar extends View {
           .gap(6)
           .items_center()
           .flex_wrap()
-          .children(
-            this.harnesses.map((h) =>
-              actionBtn(`add-prof-${h.id}`, `+ Add ${h.label} profile`, true, this.busy, (_e, cx) =>
-                this.startAddProfile(cx, h.id)
-              )
-            )
-          )
+          .child(this.renderAddHarnessMenu(t, "profile", (cx, harness) => this.startAddProfile(cx, harness)))
           .child(
             actionBtn("sync-hc-tpl-btn", "Sync hc templates", false, this.busy, (_e, cx) =>
               this.syncHcTemplates(cx)
@@ -8146,7 +8095,10 @@ export default class UsageBar extends View {
                           const accModels = catalogModelsForAccount(acc, snap);
                           const freeCount = accModels.filter((m) => m?.is_free === true).length;
                           const effDisSet = makeDisabledModelSet(this.policy?.effective_disabled_models?.[acc.id]);
-                          const globDisSet = makeDisabledModelSet(acc.disabled_models);
+                          const globDisSet = globalDisabledModelSet(acc, accModels);
+                          if (Array.isArray(acc.enabled_models)) {
+                            for (const id of globDisSet) effDisSet.add(id);
+                          }
                           const effDisEffortsMap = this.policy?.effective_disabled_efforts?.[acc.id] ?? {};
                           const globDisEffortsMap = acc.disabled_efforts ?? {};
                           const accOv = raw.account_model_overrides?.[acc.id];
@@ -8356,10 +8308,12 @@ export default class UsageBar extends View {
                                                         `sp-chk-mod-${acc.id}-${mIdx}`,
                                                         effEnabled,
                                                         m._fid,
-                                                        differsFromGlobal
+                                                        !globEnabled && Array.isArray(acc.enabled_models)
+                                                          ? "Enable this model globally in account settings first"
+                                                          : differsFromGlobal
                                                           ? `Space override (global default: ${globEnabled ? "enabled" : "disabled"})`
                                                           : `Inheriting global (${globEnabled ? "enabled" : "disabled"})`,
-                                                        this.spBusy,
+                                                        this.spBusy || (!globEnabled && Array.isArray(acc.enabled_models)),
                                                         (_e, cx) =>
                                                           this.saveSpacePolicy(cx, [
                                                             `--account-model=${acc.id}:${m._fid}=${effEnabled ? "disabled" : "enabled"}`,
@@ -8608,7 +8562,7 @@ export default class UsageBar extends View {
       }
 
       const accModels = catalogModelsForAccount(acc, snap);
-      const disSet = makeDisabledModelSet(acc.disabled_models);
+      const disSet = globalDisabledModelSet(acc, accModels);
       const enabledModelCount = accModels.filter((m) => !isModelDisabledInSet(disSet, acc.harness, m, m._fid)).length;
       const isModelsOpen = this.expandedAccountModelsId === acc.id;
 
@@ -9175,6 +9129,7 @@ export default class UsageBar extends View {
         .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
           this.settingsTab = tabKey;
+          this.addHarnessMenu = null;
           this.proxyPickerAccountId = null;
           this.profileAccPickerId = null;
           this.profileProxyPickerId = null;
@@ -9206,13 +9161,7 @@ export default class UsageBar extends View {
           .gap(6)
           .items_center()
           .flex_wrap()
-          .children(
-            this.harnesses.map((h) =>
-              actionBtn(`add-${h.id}-btn`, `+ Add ${h.label}`, true, this.busy, (_e, cx) =>
-                this.addAccount(cx, h.id)
-              )
-            )
-          )
+          .child(this.renderAddHarnessMenu(t, "account", (cx, harness) => this.addAccount(cx, harness)))
           .child(
             actionBtn("import-oauth-btn", "↑ Import OAuth", false, this.busy, () =>
               this.openImportDialog({ harness: "agy" })
@@ -9288,10 +9237,11 @@ export default class UsageBar extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.orProxyPickerId) {
+          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.orProxyPickerId) {
             this.proxyPickerAccountId = null;
             this.profileAccPickerId = null;
             this.profileProxyPickerId = null;
+            this.addHarnessMenu = null;
             this.orProxyPickerId = null;
             cx.notify();
           } else if (this.editingProxyId) {
@@ -10063,7 +10013,7 @@ export default class UsageBar extends View {
   renderPopupModels(t, snap) {
     const harness = String(this.account?.harness || snap?.harness || "");
     const allModels = catalogModelsForAccount(this.account, snap);
-    const disabledSet = makeDisabledModelSet(this.account?.disabled_models);
+    const disabledSet = globalDisabledModelSet(this.account, allModels);
     const disabledCount = allModels.filter((m) => isModelDisabledInSet(disabledSet, harness, m, m._fid)).length;
     const filterOpts = modelFilterOptions(harness, allModels);
     const filter = filterOpts.some((o) => o.key === this.popupModelsFilter) ? this.popupModelsFilter : "all";
@@ -10423,75 +10373,86 @@ export default class UsageBar extends View {
       .when(status !== "ok" || (activeTab === "limits" && groups.length === 0), (el) => el.child(div().flex_1()))
       .child(
         (() => {
+          const proxyMeta = this.account?.proxy_id
+            ? ["Proxy", proxyCountryLabel(this.account.proxy_country),
+                this.account.proxy_exit_ip || this.account.proxy_host || this.account.proxy_id,
+                this.account.proxy_ping_ms ? `(${this.account.proxy_ping_ms} ms)` : ""].filter(Boolean).join(" ")
+            : "";
           const footerMeta = [
             containerName,
-            this.account?.proxy_id
-              ? `Proxy ${this.account.proxy_exit_ip || this.account.proxy_host || this.account.proxy_id}${this.account.proxy_ping_ms ? ` (${this.account.proxy_ping_ms}ms)` : ""}`
-              : "",
             this.account?.allow_herdr ? "Herdr ON" : "Herdr OFF",
             snap.updated_at ? formatClock(snap.updated_at) : "",
           ]
             .filter(Boolean)
             .join(" · ");
-          return h_flex()
+          return v_flex()
             .w_full()
             .min_w(0)
-            .gap(8)
-            .items_center()
-            .justify_between()
+            .flex_shrink_0()
+            .gap(4)
             .pt(6)
             .border_t(1)
             .border_color(t.border)
-            .child(
-              div()
-                .flex_1()
-                .min_w(0)
-                .truncate()
-                .text_size(10.5)
-                .text_color(t.dim)
-                .tooltip(footerMeta)
-                .child(footerMeta)
-            )
+            .when(Boolean(proxyMeta), (el) => el.child(
+              div().w_full().text_size(10.5).text_color(t.foreground).child(proxyMeta)
+            ))
             .child(
               h_flex()
-                .gap(6)
+                .w_full()
+                .min_w(0)
+                .gap(8)
                 .items_center()
-                .flex_none()
-                .when(Boolean(this.account?.harness && this.account?.id), (el) =>
-                  el.child(
-                    h_flex()
-                      .id("usage-popup-launch-orch")
-                      .flex_none()
-                      .px(8)
-                      .py(3)
-                      .rounded(5)
-                      .bg(t.solid)
-                      .text_size(11)
-                      .font_medium()
-                      .text_color(t.solid_foreground)
-                      .hover((s) => s.opacity(0.88))
-                      .cursor_pointer()
-                      .tooltip(`Launch sandboxed ${harnessBadgeLabel(this.account?.harness)} Orchestrator using ${name} in active Space`)
-                      .on_click(() => this.openOrchestratorInTab(this.account.harness, this.account.id, name))
-                      .child("⚡ Orchestrator")
-                  )
+                .justify_between()
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .text_size(10.5)
+                    .text_color(t.dim)
+                    .tooltip(footerMeta)
+                    .child(footerMeta)
                 )
                 .child(
                   h_flex()
-                    .id("usage-popup-refresh")
+                    .gap(6)
+                    .items_center()
                     .flex_none()
-                    .px(8)
-                    .py(3)
-                    .rounded(5)
-                    .bg(t.surface)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(11)
-                    .text_color(this.refreshing ? t.accent : t.foreground)
-                    .hover((s) => s.bg(t.hover))
-                    .cursor_pointer()
-                    .on_click((_e, cx) => this.refreshPopup(cx, true))
-                    .child(this.refreshing ? "Refreshing…" : "Refresh now")
+                    .when(Boolean(this.account?.harness && this.account?.id), (el) =>
+                      el.child(
+                        h_flex()
+                          .id("usage-popup-launch-orch")
+                          .flex_none()
+                          .px(8)
+                          .py(3)
+                          .rounded(5)
+                          .bg(t.solid)
+                          .text_size(11)
+                          .font_medium()
+                          .text_color(t.solid_foreground)
+                          .hover((s) => s.opacity(0.88))
+                          .cursor_pointer()
+                          .tooltip(`Launch sandboxed ${harnessBadgeLabel(this.account?.harness)} Orchestrator using ${name} in active Space`)
+                          .on_click(() => this.openOrchestratorInTab(this.account.harness, this.account.id, name))
+                          .child("⚡ Orchestrator")
+                      )
+                    )
+                    .child(
+                      h_flex()
+                        .id("usage-popup-refresh")
+                        .flex_none()
+                        .px(8)
+                        .py(3)
+                        .rounded(5)
+                        .bg(t.surface)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(11)
+                        .text_color(this.refreshing ? t.accent : t.foreground)
+                        .hover((s) => s.bg(t.hover))
+                        .cursor_pointer()
+                        .on_click((_e, cx) => this.refreshPopup(cx, true))
+                        .child(this.refreshing ? "Refreshing…" : "Refresh now")
+                    )
                 )
             );
         })()
@@ -10578,7 +10539,7 @@ export default class UsageBar extends View {
 
       const groups = status === "ok" ? extractSnapshotGroups(snap, acc.harness) : [];
       const accModels = catalogModelsForAccount(acc, snap);
-      const disSet = makeDisabledModelSet(acc.disabled_models);
+      const disSet = globalDisabledModelSet(acc, accModels);
       const enabledModelCount = accModels.filter((m) => !isModelDisabledInSet(disSet, acc.harness, m, m._fid)).length;
       const isModelsOpen = this.limitsExpandedAccountModelsId === acc.id;
       const limitsFilterOpts = modelFilterOptions(acc.harness, accModels);

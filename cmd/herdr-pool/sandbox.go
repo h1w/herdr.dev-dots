@@ -1170,7 +1170,7 @@ func cmdRun(p Paths, args []string) {
 				leaseCounts := countLeasesByAccount(leases)
 				var ranked []RankedAccount
 				var earliestReset string
-				if !isOrchestrator && !*editProfileFlag && modelQuery != "" {
+				if !*editProfileFlag && modelQuery != "" {
 					ranked, _, earliestReset = rankCandidatesForModelWithEffort(reg, st, snaps, policy, harness, "", modelQuery, effortQuery, exclude, leaseCounts)
 				} else {
 					ranked, _, earliestReset = rankAccountsForHarness(reg, st, snaps, policy, harness, exclude, leaseCounts)
@@ -1239,7 +1239,7 @@ func cmdRun(p Paths, args []string) {
 					if !allowed {
 						return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
 					}
-					if modelQuery != "" && isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery) {
+					if _, strict := policy.GlobalEnabledModels[chosenAcc.ID]; !strict && modelQuery != "" && isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery) {
 						return fmt.Errorf("model %q is disabled on account %q by policy", modelQuery, chosenAcc.ID)
 					}
 					if modelQuery != "" && effortQuery != "" && isEffortDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery, effortQuery) {
@@ -1249,6 +1249,35 @@ func cmdRun(p Paths, args []string) {
 						snaps := fetchAllQuotaSnapshots(st)
 						chosenSnap, hasChosenSnap = snaps[chosenAcc.ID]
 					}
+				}
+			}
+		}
+
+		if enabled, strict := policy.GlobalEnabledModels[chosenAcc.ID]; strict && !*editProfileFlag && chosenRanked == nil {
+			chosenSnap, hasChosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
+			if modelQuery != "" {
+				raw := modelQuery
+				if m, fid, matched := matchAccountModel(harness, chosenSnap, modelQuery); matched {
+					modelQuery, raw = fid, m.ID
+				}
+				if isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, raw) {
+					return fmt.Errorf("model %q is disabled on account %q by policy", modelQuery, chosenAcc.ID)
+				}
+			} else {
+				models := make([]string, 0, len(enabled))
+				for _, id := range enabled {
+					if !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, id, id) {
+						models = append(models, id)
+					}
+				}
+				profileModel := strings.TrimSpace(profInfo.DefaultModel)
+				if profileModel != "" && !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, profileModel, profileModel) {
+					modelQuery = profileModel
+				} else {
+					modelQuery = chooseFallbackFreeModel(models)
+				}
+				if modelQuery == "" {
+					return fmt.Errorf("no enabled model on account %q; enable a model in account settings", chosenAcc.ID)
 				}
 			}
 		}
@@ -1295,7 +1324,7 @@ func cmdRun(p Paths, args []string) {
 			if !defaultIsFree {
 				effectiveModel = chooseFallbackFreeModel(chosenRanked.FreeModels)
 			}
-		} else if len(chosenRanked.AvailableModels) > 0 && len(policy.EffectiveDisabledModels[chosenAcc.ID]) > 0 {
+		} else if _, strict := policy.GlobalEnabledModels[chosenAcc.ID]; len(chosenRanked.AvailableModels) > 0 && (strict || len(policy.EffectiveDisabledModels[chosenAcc.ID]) > 0) {
 			// Corner case: the chosen account has per-account disabled models (e.g. only Luna enabled on codex-2).
 			// If the profile's default model is empty or disabled on this account, force an enabled model so the
 			// harness CLI never falls back to its built-in disabled default.

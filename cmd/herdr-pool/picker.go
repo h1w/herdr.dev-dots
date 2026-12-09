@@ -125,7 +125,22 @@ func isDecisionOnlyModel(m ModelInfoSnap) bool {
 	return strings.HasPrefix(id, "jev-") || strings.Contains(id, "/jev-")
 }
 
+func isModelIDGloballyAllowed(enabled []string, modelID string) bool {
+	if enabled == nil {
+		return true // Legacy policy without an allowlist.
+	}
+	for _, id := range enabled {
+		if strings.EqualFold(strings.TrimSpace(id), strings.TrimSpace(modelID)) {
+			return true
+		}
+	}
+	return false
+}
+
 func isModelIDDisabledOnAccount(policy ResolvedSpacePolicy, accID, harness, formattedID, rawID string) bool {
+	if enabled, strict := policy.GlobalEnabledModels[accID]; strict && !isModelIDGloballyAllowed(enabled, formattedID) {
+		return true
+	}
 	if len(policy.EffectiveDisabledModels) == 0 {
 		return false
 	}
@@ -774,7 +789,7 @@ func rankAccountsForHarness(
 		}
 
 		usableModels := extractUsableModelsForAccount(acc.Harness, acc.ID, snap, policy, freeModelsOnly)
-		if countAgentCatalogModels(acc.Harness, snap) > 0 && len(usableModels) == 0 {
+		if _, strict := policy.GlobalEnabledModels[acc.ID]; len(usableModels) == 0 && (strict || countAgentCatalogModels(acc.Harness, snap) > 0) {
 			// Corner case: account is online with quota, but all its usable models are disabled by policy (or their specific quota pools are exhausted).
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:   acc.ID,

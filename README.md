@@ -70,6 +70,18 @@ herdr-pool pick agy      # returns highest-quota allow_herdr account + vault_pat
 herdr-pool pick codex
 ```
 
+### Account models
+
+Use **Settings → Accounts → Models** to enable models for an account. New
+accounts and new provider models default to off. **Enable all** applies only
+to the models currently listed. A Space can further restrict those models,
+but cannot enable a model that is off globally.
+
+On upgrade from the old denylist format, enable the models you want to keep
+using. The old format did not record explicit opt-ins. For scripts, use
+`herdr-pool set <account-id> --enable-model=<id>` or replace the list with
+`--enabled-models=<id,...>`. An empty `--enabled-models=` disables all models.
+
 ## Auto-start after host reboot
 
 Herdr automatically runs `herdr-pool reconcile` on startup. To also auto-start containers before opening Herdr:

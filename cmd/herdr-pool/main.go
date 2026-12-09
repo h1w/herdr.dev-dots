@@ -45,13 +45,14 @@ func harnessRank(id string) int {
 }
 
 type Account struct {
-	ID             string   `json:"id"`
-	Harness        string   `json:"harness"`
-	Number         int      `json:"number"`
-	Label          string   `json:"label"`
-	ShowUsage      bool     `json:"show_usage"`
-	AllowHerdr     bool     `json:"allow_herdr"`
+	ID              string              `json:"id"`
+	Harness         string              `json:"harness"`
+	Number          int                 `json:"number"`
+	Label           string              `json:"label"`
+	ShowUsage       bool                `json:"show_usage"`
+	AllowHerdr      bool                `json:"allow_herdr"`
 	ProxyID         string              `json:"proxy_id,omitempty"`
+	EnabledModels   []string            `json:"enabled_models"`
 	DisabledModels  []string            `json:"disabled_models,omitempty"`
 	DisabledEfforts map[string][]string `json:"disabled_efforts,omitempty"`
 	CreatedAt       string              `json:"created_at"`
@@ -106,25 +107,26 @@ type ContainerStatus struct {
 }
 
 type AccountStatus struct {
-	ID             string   `json:"id"`
-	Harness        string   `json:"harness"`
-	Number         int      `json:"number"`
-	Label          string   `json:"label"`
-	ShowUsage      bool     `json:"show_usage"`
-	AllowHerdr     bool     `json:"allow_herdr"`
-	Active         bool     `json:"active"`
-	VaultPath      string   `json:"vault_path"`
-	Container      string   `json:"container,omitempty"`
-	Port           int      `json:"port,omitempty"`
-	BaseURL        string   `json:"base_url,omitempty"`
-	UsageURL       string   `json:"usage_url,omitempty"`
-	ProxyID        string   `json:"proxy_id,omitempty"`
-	ProxyLabel     string   `json:"proxy_label,omitempty"`
-	ProxyHost      string   `json:"proxy_host,omitempty"`
-	ProxyStatus    string   `json:"proxy_status,omitempty"`
-	ProxyExitIP    string   `json:"proxy_exit_ip,omitempty"`
-	ProxyCountry   string   `json:"proxy_country,omitempty"`
+	ID              string              `json:"id"`
+	Harness         string              `json:"harness"`
+	Number          int                 `json:"number"`
+	Label           string              `json:"label"`
+	ShowUsage       bool                `json:"show_usage"`
+	AllowHerdr      bool                `json:"allow_herdr"`
+	Active          bool                `json:"active"`
+	VaultPath       string              `json:"vault_path"`
+	Container       string              `json:"container,omitempty"`
+	Port            int                 `json:"port,omitempty"`
+	BaseURL         string              `json:"base_url,omitempty"`
+	UsageURL        string              `json:"usage_url,omitempty"`
+	ProxyID         string              `json:"proxy_id,omitempty"`
+	ProxyLabel      string              `json:"proxy_label,omitempty"`
+	ProxyHost       string              `json:"proxy_host,omitempty"`
+	ProxyStatus     string              `json:"proxy_status,omitempty"`
+	ProxyExitIP     string              `json:"proxy_exit_ip,omitempty"`
+	ProxyCountry    string              `json:"proxy_country,omitempty"`
 	ProxyPingMs     int                 `json:"proxy_ping_ms,omitempty"`
+	EnabledModels   []string            `json:"enabled_models"`
 	DisabledModels  []string            `json:"disabled_models,omitempty"`
 	DisabledEfforts map[string][]string `json:"disabled_efforts,omitempty"`
 }
@@ -299,6 +301,10 @@ func loadRegistry(p Paths) (Registry, error) {
 		reg.Spaces = map[string]SpacePolicy{}
 	}
 	reg.Defaults = normalizeGlobalDefaults(reg.Defaults, reg.Proxies)
+	for i := range reg.Accounts {
+		reg.Accounts[i].EnabledModels = cleanModelIDList(reg.Accounts[i].EnabledModels)
+		reg.Accounts[i].DisabledModels = nil
+	}
 	sortAccounts(reg.Accounts)
 	return reg, nil
 }
@@ -627,15 +633,15 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 	accounts := make([]AccountStatus, 0, len(sorted))
 	for _, a := range sorted {
 		as := AccountStatus{
-			ID:             a.ID,
-			Harness:        a.Harness,
-			Number:         a.Number,
-			Label:          a.Label,
-			ShowUsage:      a.ShowUsage,
-			AllowHerdr:     a.AllowHerdr,
-			Active:         a.IsActive(),
+			ID:              a.ID,
+			Harness:         a.Harness,
+			Number:          a.Number,
+			Label:           a.Label,
+			ShowUsage:       a.ShowUsage,
+			AllowHerdr:      a.AllowHerdr,
+			Active:          a.IsActive(),
 			VaultPath:       p.VaultPath(a.ID),
-			DisabledModels:  cleanModelIDList(a.DisabledModels),
+			EnabledModels:   cleanModelIDList(a.EnabledModels),
 			DisabledEfforts: cleanEffortMap(a.DisabledEfforts),
 		}
 		if a.ProxyID != "" {
@@ -794,13 +800,14 @@ func cmdAdd(p Paths, args []string) {
 			label = fmt.Sprintf("%s %d", meta.Prefix, num)
 		}
 		acc := Account{
-			ID:         id,
-			Harness:    meta.ID,
-			Number:     num,
-			Label:      label,
-			ShowUsage:  *showUsage,
-			AllowHerdr: *allowHerdr,
-			CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+			EnabledModels: []string{},
+			ID:            id,
+			Harness:       meta.ID,
+			Number:        num,
+			Label:         label,
+			ShowUsage:     *showUsage,
+			AllowHerdr:    *allowHerdr,
+			CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 		}
 		if err := os.MkdirAll(p.VaultPath(id), 0o700); err != nil {
 			return err
@@ -903,7 +910,7 @@ func cmdRemove(p Paths, args []string) {
 
 func cmdSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>] [--disable-model=<id,...>] [--enable-model=<id,...>] [--disabled-models=<csv|none>]")
+		fatal("usage: herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>] [--disable-model=<id,...>] [--enable-model=<id,...>] [--enabled-models=<csv>]")
 	}
 	targetID := strings.TrimSpace(args[0])
 	fs := flag.NewFlagSet("set", flag.ExitOnError)
@@ -913,16 +920,16 @@ func cmdSet(p Paths, args []string) {
 	proxyStr := fs.String("proxy", "", "proxy ID from pool, or none/direct to clear")
 	disableModelStr := fs.String("disable-model", "", "comma-separated model IDs to disable globally on this account")
 	enableModelStr := fs.String("enable-model", "", "comma-separated model IDs to re-enable globally on this account")
-	disabledModelsStr := fs.String("disabled-models", "", "replace full global disabled model list (comma-separated, or 'none' to enable all)")
+	enabledModelsStr := fs.String("enabled-models", "", "replace the account model allowlist (comma-separated; empty disables all)")
 	disableEffortStr := fs.String("disable-effort", "", "comma-separated <model-id>:<effort> pairs to disable globally on this account")
 	enableEffortStr := fs.String("enable-effort", "", "comma-separated <model-id>:<effort> pairs to re-enable globally on this account")
 	resetEffortsStr := fs.String("reset-model-efforts", "", "model ID whose disabled efforts to clear (or 'all')")
 	_ = fs.Parse(args[1:])
 
-	disabledModelsSet := false
+	enabledModelsSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "disabled-models" {
-			disabledModelsSet = true
+		if f.Name == "enabled-models" {
+			enabledModelsSet = true
 		}
 	})
 
@@ -973,35 +980,27 @@ func cmdSet(p Paths, args []string) {
 				reg.Accounts[idx].ProxyID = pv
 			}
 		}
-		if disabledModelsSet {
-			raw := strings.TrimSpace(*disabledModelsStr)
-			if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
-				reg.Accounts[idx].DisabledModels = nil
-			} else {
-				reg.Accounts[idx].DisabledModels = cleanModelIDList(splitCSV(raw))
-			}
-		}
-		if strings.TrimSpace(*disableModelStr) != "" {
-			next := append([]string(nil), reg.Accounts[idx].DisabledModels...)
-			next = append(next, splitCSV(*disableModelStr)...)
-			reg.Accounts[idx].DisabledModels = cleanModelIDList(next)
+		models := reg.Accounts[idx].EnabledModels
+		if enabledModelsSet {
+			models = splitCSV(*enabledModelsStr)
 		}
 		if strings.TrimSpace(*enableModelStr) != "" {
-			rmSet := make(map[string]bool)
-			for _, m := range splitCSV(*enableModelStr) {
-				rmSet[strings.ToLower(strings.TrimSpace(m))] = true
+			models = append(models, splitCSV(*enableModelStr)...)
+		}
+		if strings.TrimSpace(*disableModelStr) != "" {
+			remove := make(map[string]bool)
+			for _, m := range splitCSV(*disableModelStr) {
+				remove[strings.ToLower(strings.TrimSpace(m))] = true
 			}
-			var kept []string
-			for _, m := range reg.Accounts[idx].DisabledModels {
-				if !rmSet[strings.ToLower(strings.TrimSpace(m))] {
+			kept := make([]string, 0, len(models))
+			for _, m := range models {
+				if !remove[strings.ToLower(strings.TrimSpace(m))] {
 					kept = append(kept, m)
 				}
 			}
-			reg.Accounts[idx].DisabledModels = cleanModelIDList(kept)
+			models = kept
 		}
-		if len(reg.Accounts[idx].DisabledModels) == 0 {
-			reg.Accounts[idx].DisabledModels = nil
-		}
+		reg.Accounts[idx].EnabledModels = cleanModelIDList(models)
 		if strings.TrimSpace(*resetEffortsStr) != "" {
 			raw := strings.TrimSpace(*resetEffortsStr)
 			if strings.EqualFold(raw, "all") {
@@ -1144,13 +1143,14 @@ func cmdMigrateVolume(p Paths, args []string) {
 			return fmt.Errorf("copy volume data: %w", err)
 		}
 		reg.Accounts = append(reg.Accounts, Account{
-			ID:         id,
-			Harness:    meta.ID,
-			Number:     num,
-			Label:      label,
-			ShowUsage:  true,
-			AllowHerdr: true,
-			CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+			EnabledModels: []string{},
+			ID:            id,
+			Harness:       meta.ID,
+			Number:        num,
+			Label:         label,
+			ShowUsage:     true,
+			AllowHerdr:    true,
+			CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 		})
 		if err := saveRegistry(p, reg); err != nil {
 			return err
@@ -1336,13 +1336,14 @@ func cmdImport(p Paths, args []string) {
 			return err
 		}
 		reg.Accounts = append(reg.Accounts, Account{
-			ID:         id,
-			Harness:    meta.ID,
-			Number:     num,
-			Label:      label,
-			ShowUsage:  *showUsage,
-			AllowHerdr: *allowHerdr,
-			CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+			EnabledModels: []string{},
+			ID:            id,
+			Harness:       meta.ID,
+			Number:        num,
+			Label:         label,
+			ShowUsage:     *showUsage,
+			AllowHerdr:    *allowHerdr,
+			CreatedAt:     time.Now().UTC().Format(time.RFC3339),
 		})
 		if err := saveRegistry(p, reg); err != nil {
 			return err

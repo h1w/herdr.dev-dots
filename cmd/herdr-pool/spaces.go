@@ -30,12 +30,12 @@ const (
 )
 
 type JevConfig struct {
-	Provider    string `json:"provider,omitempty"`          // "auto" | "typesafe" | "opencode_zen" | "opencode_go"
-	Model       string `json:"model,omitempty"`             // "" (auto) or explicit model ID (e.g. "jev-1.13-free", "jev-1.14", "jev-1.14.0")
-	TypesafeKey string `json:"typesafe_api_key,omitempty"`  // stored in accounts.json (0600); stripped in public JSON
-	OpencodeKey string `json:"opencode_api_key,omitempty"`  // optional direct OpenCode Zen/Go key; stripped in public JSON
-	AccountID   string `json:"account_id,omitempty"`        // optional specific opencode-* account ID ("" = auto)
-	ProxyID     string `json:"proxy_id,omitempty"`          // ""/"auto" | "direct" | "<proxy-id>"
+	Provider    string `json:"provider,omitempty"`         // "auto" | "typesafe" | "opencode_zen" | "opencode_go"
+	Model       string `json:"model,omitempty"`            // "" (auto) or explicit model ID (e.g. "jev-1.13-free", "jev-1.14", "jev-1.14.0")
+	TypesafeKey string `json:"typesafe_api_key,omitempty"` // stored in accounts.json (0600); stripped in public JSON
+	OpencodeKey string `json:"opencode_api_key,omitempty"` // optional direct OpenCode Zen/Go key; stripped in public JSON
+	AccountID   string `json:"account_id,omitempty"`       // optional specific opencode-* account ID ("" = auto)
+	ProxyID     string `json:"proxy_id,omitempty"`         // ""/"auto" | "direct" | "<proxy-id>"
 	// Computed/sanitized fields populated only in public API output (never persisted):
 	HasTypesafeKey    bool   `json:"has_typesafe_key,omitempty"`
 	TypesafeKeyMasked string `json:"typesafe_key_masked,omitempty"`
@@ -77,8 +77,8 @@ type SpacePolicy struct {
 	AllowedProfiles       []string                      `json:"allowed_profiles,omitempty"`         // used when UseDefaultProfiles == false
 	UseDefaultAccounts    bool                          `json:"use_default_accounts"`               // true => all allow_herdr accounts
 	AllowedAccounts       []string                      `json:"allowed_accounts,omitempty"`         // used when UseDefaultAccounts == false
-	AccountModelOverrides map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"` // per-account model enable/disable overrides
-	ModelNotes            map[string]string             `json:"model_notes,omitempty"`             // per-Space model routing notes (<harness>:<model-id> -> note or "__clear__")
+	AccountModelOverrides map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`  // per-account model enable/disable overrides
+	ModelNotes            map[string]string             `json:"model_notes,omitempty"`              // per-Space model routing notes (<harness>:<model-id> -> note or "__clear__")
 	ExtraROPaths          []string                      `json:"extra_ro_paths,omitempty"`
 	ExtraRWPaths          []string                      `json:"extra_rw_paths,omitempty"`
 }
@@ -94,21 +94,22 @@ type WorkspaceResolution struct {
 }
 
 type ResolvedSpacePolicy struct {
-	SpaceKey                string              `json:"space_key"`
-	InheritedFrom           string              `json:"inherited_from,omitempty"`
-	Label                   string              `json:"label"`
-	HasOverrides            bool                `json:"has_overrides"`
-	AccountStrategy         string              `json:"account_strategy"`
-	NetworkMode             string              `json:"network_mode"`
-	SandboxProxy            string              `json:"sandbox_proxy"`
-	EffectiveProfileProxies map[string]string   `json:"effective_profile_proxies"`
-	MinQuotaPct             int                 `json:"min_quota_pct"`
-	KeepFreeModelAccounts   bool                `json:"keep_free_model_accounts"`
-	JevAutoSelect           bool                `json:"jev_auto_select"`
-	UseDefaultProfiles      bool                `json:"use_default_profiles"`
-	AllowedProfiles         []string            `json:"allowed_profiles"`
+	SpaceKey                 string                         `json:"space_key"`
+	InheritedFrom            string                         `json:"inherited_from,omitempty"`
+	Label                    string                         `json:"label"`
+	HasOverrides             bool                           `json:"has_overrides"`
+	AccountStrategy          string                         `json:"account_strategy"`
+	NetworkMode              string                         `json:"network_mode"`
+	SandboxProxy             string                         `json:"sandbox_proxy"`
+	EffectiveProfileProxies  map[string]string              `json:"effective_profile_proxies"`
+	MinQuotaPct              int                            `json:"min_quota_pct"`
+	KeepFreeModelAccounts    bool                           `json:"keep_free_model_accounts"`
+	JevAutoSelect            bool                           `json:"jev_auto_select"`
+	UseDefaultProfiles       bool                           `json:"use_default_profiles"`
+	AllowedProfiles          []string                       `json:"allowed_profiles"`
 	UseDefaultAccounts       bool                           `json:"use_default_accounts"`
 	AllowedAccounts          []string                       `json:"allowed_accounts"`
+	GlobalEnabledModels      map[string][]string            `json:"global_enabled_models,omitempty"`
 	EffectiveDisabledModels  map[string][]string            `json:"effective_disabled_models,omitempty"`
 	EffectiveDisabledEfforts map[string]map[string][]string `json:"effective_disabled_efforts,omitempty"`
 	EffectiveModelNotes      map[string]string              `json:"effective_model_notes,omitempty"`
@@ -453,8 +454,10 @@ func resolveEffectiveDisabledModels(accounts []Account, overrides map[string]Acc
 			}
 		}
 		if ov, ok := overrides[acc.ID]; ok {
-			for _, mid := range ov.EnabledModels {
-				delete(set, strings.ToLower(strings.TrimSpace(mid)))
+			if acc.EnabledModels == nil {
+				for _, mid := range ov.EnabledModels {
+					delete(set, strings.ToLower(strings.TrimSpace(mid)))
+				}
 			}
 			for _, mid := range ov.DisabledModels {
 				s := strings.TrimSpace(mid)
@@ -918,6 +921,12 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 	}
 
 	effDisabledModels := resolveEffectiveDisabledModels(reg.Accounts, sp.AccountModelOverrides)
+	globalEnabledModels := make(map[string][]string)
+	for _, acc := range reg.Accounts {
+		if acc.EnabledModels != nil {
+			globalEnabledModels[acc.ID] = acc.EnabledModels
+		}
+	}
 	effDisabledEfforts := resolveEffectiveDisabledEfforts(reg.Accounts, sp.AccountModelOverrides)
 	effModelNotes := resolveEffectiveModelNotes(defs.ModelNotes, sp.ModelNotes)
 
@@ -937,6 +946,7 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		AllowedProfiles:          allowedProfiles,
 		UseDefaultAccounts:       sp.UseDefaultAccounts,
 		AllowedAccounts:          allowedAccounts,
+		GlobalEnabledModels:      globalEnabledModels,
 		EffectiveDisabledModels:  effDisabledModels,
 		EffectiveDisabledEfforts: effDisabledEfforts,
 		EffectiveModelNotes:      effModelNotes,
@@ -1522,11 +1532,13 @@ func cmdSpaceSet(p Paths, args []string) {
 					}
 					return out
 				}
-				globallyDisabled := false
-				for _, gd := range acc.DisabledModels {
-					if strings.ToLower(strings.TrimSpace(gd)) == midLow {
-						globallyDisabled = true
-						break
+				globallyDisabled := !isModelIDGloballyAllowed(acc.EnabledModels, mid)
+				if acc.EnabledModels == nil {
+					for _, gd := range acc.DisabledModels {
+						if strings.EqualFold(strings.TrimSpace(gd), mid) {
+							globallyDisabled = true
+							break
+						}
 					}
 				}
 				ov.DisabledModels = removeFrom(ov.DisabledModels, midLow)
@@ -1539,6 +1551,9 @@ func cmdSpaceSet(p Paths, args []string) {
 						ov.DisabledModels = append(ov.DisabledModels, mid)
 					}
 				case "enabled", "enable", "true", "1", "on":
+					if globallyDisabled && acc.EnabledModels != nil {
+						return fmt.Errorf("enable model %q globally on account %q first", mid, aid)
+					}
 					if globallyDisabled {
 						ov.EnabledModels = append(ov.EnabledModels, mid)
 					}
