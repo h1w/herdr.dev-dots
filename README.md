@@ -29,6 +29,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
 - **Sandboxed Orchestration (`bwrap` + Split-Proxy + Handoff)**:
   - Launches isolated per-agent Bubblewrap (`bwrap`) sandboxes with read-only host tools, auto-mounted Space + Herdr worktrees (`~/.herdr/worktrees/<repo>`), copy-in/sync-back OAuth (no `EBUSY`), PID lease tracking, pure-Go HTTP CONNECT + SOCKS5h split-proxy router, and 3-tier failover/handoff (`--resume` + `herdr-pool handoff`).
   - Orchestrator skill: [skills/herdr-pool-orchestrator/SKILL.md](skills/herdr-pool-orchestrator/SKILL.md).
+  - Built-in orchestrators reuse host Git credential-store/cache settings, the SSH agent, and GitHub CLI auth. Run `gh auth login` on the host for GitHub HTTPS or load your key into the host SSH agent for SSH. Worker sandboxes do not inherit this access.
   - Architecture & extensibility docs: [docs/SANDBOX_ORCHESTRATION_SPEC.md](docs/SANDBOX_ORCHESTRATION_SPEC.md) and [docs/ADDING_NEW_HARNESS.md](docs/ADDING_NEW_HARNESS.md).
 
 ## Quick Setup

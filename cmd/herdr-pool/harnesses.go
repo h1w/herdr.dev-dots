@@ -41,6 +41,7 @@ type SandboxLayout struct {
 	LaunchBin      string // Path to binary inside sandbox
 	StateDir       string
 	IsOrchestrator bool
+	PrivateEnvFD   bool
 }
 
 type SandboxBuildCtx struct {

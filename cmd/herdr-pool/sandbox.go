@@ -552,7 +552,9 @@ func buildBwrapArgs(
 		filepath.Join(realHome, ".pyenv"),
 		filepath.Join(realHome, ".bun"),
 		filepath.Join(realHome, ".gitconfig"),
-		filepath.Join(realHome, ".config", "git"),
+		filepath.Join(realHome, ".config", "git", "config"),
+		filepath.Join(realHome, ".config", "git", "ignore"),
+		filepath.Join(realHome, ".config", "git", "attributes"),
 	}
 	for _, d := range userToolDirs {
 		args = append(args, "--ro-bind-try", d, d)
@@ -657,6 +659,9 @@ func buildBwrapArgs(
 	}
 	for _, pair := range dedupEnv {
 		args = append(args, "--setenv", pair[0], pair[1])
+	}
+	if layout.PrivateEnvFD {
+		args = append(args, "--args", "3")
 	}
 
 	args = append(args, "--chdir", ws.Cwd, "--")
@@ -992,17 +997,17 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	var (
-		reg          Registry
-		profInfo     ProfileInfo
-		policy       ResolvedSpacePolicy
+		reg           Registry
+		profInfo      ProfileInfo
+		policy        ResolvedSpacePolicy
 		chosenAcc     AccountStatus
 		chosenRanked  *RankedAccount
 		chosenSnap    AccountQuotaSnap
 		hasChosenSnap bool
 		chosenProxy   string
-		netMode      string
-		sandboxProxy string
-		binPath      string
+		netMode       string
+		sandboxProxy  string
+		binPath       string
 	)
 
 	// Atomically validate policy, pick harness/profile/account, and acquire lease under flock
@@ -1557,20 +1562,44 @@ func cmdRun(p Paths, args []string) {
 
 	// For built-in system orchestrators, additionally expose hc/herdr-app sockets, herdr-pool state,
 	// worktrees root, and the canonical orchestrator skill while keeping real host $HOME isolated.
+	var privateEnv string
 	if isOrchestrator {
 		layout.IsOrchestrator = true
 		orchSpec := collectOrchestratorSandboxSpec(realHome, p, os.Getenv)
 		layout.TmpfsDirs = append(layout.TmpfsDirs, orchSpec.TmpfsDirs...)
 		layout.Mounts = append(layout.Mounts, orchSpec.Mounts...)
 		envVars = append(envVars, orchSpec.Env...)
+		gitAuth := collectOrchestratorGitAuth(realHome, os.Getenv)
+		layout.Mounts = append(layout.Mounts, gitAuth.Mounts...)
+		envVars = append(envVars, gitAuth.Env...)
+		tokens := orchestratorGHTokens(os.Getenv, hostGitHubToken)
+		if len(tokens) != 0 {
+			privateEnv, err = privateBwrapEnv(tokens)
+			if err != nil {
+				fatal("prepare GitHub CLI credentials: %v", err)
+			}
+			layout.PrivateEnvFD = true
+			// Use gh as a fallback for GitHub HTTPS if the host helper did not
+			// provide a credential. Other Git hosts keep their usual helpers.
+			envVars = append(envVars, "GIT_CONFIG_COUNT=1",
+				"GIT_CONFIG_KEY_0=credential.https://github.com.helper",
+				"GIT_CONFIG_VALUE_0=!gh auth git-credential")
+		}
 	}
 
 	bwrapArgs := buildBwrapArgs(realHome, p, ws, netMode, layout, extraRO, extraRW, envVars, launchArgv)
+	launcher := bwrapLauncher(privateEnv, bwrapArgs)
+	cleanupPrivateEnv := func() {
+		if privateEnv != "" {
+			_ = os.Remove(privateEnv)
+		}
+	}
 
 	var cmd *exec.Cmd
 	if netMode == NetModeIsolated {
 		pastaPath, perr := exec.LookPath("pasta")
 		if perr != nil {
+			cleanupPrivateEnv()
 			fatal("isolated network mode requires 'pasta' in PATH: %v", perr)
 		}
 		pastaArgs := append([]string{
@@ -1579,12 +1608,13 @@ func cmdRun(p Paths, args []string) {
 			"--no-map-gw",
 			"--map-host-loopback", "169.254.1.2",
 			"--",
-			"bwrap",
-		}, bwrapArgs...)
+		}, launcher...)
 		cmd = exec.Command(pastaPath, pastaArgs...)
 	} else {
-		cmd = exec.Command("bwrap", bwrapArgs...)
+		cmd = exec.Command(launcher[0], launcher[1:]...)
 	}
+	// Only the orchestrator receives these, through its private bwrap args.
+	cmd.Env = withoutGHTokens(os.Environ())
 
 	exitCode := 0
 	oscApp := ""
@@ -1615,6 +1645,7 @@ func cmdRun(p Paths, args []string) {
 		})
 		close(stopSync)
 		if runErr != nil {
+			cleanupPrivateEnv()
 			fatal("start sandbox: %v", runErr)
 		}
 		exitCode = code
@@ -1624,6 +1655,7 @@ func cmdRun(p Paths, args []string) {
 		cmd.Stderr = os.Stderr
 
 		if err := cmd.Start(); err != nil {
+			cleanupPrivateEnv()
 			fatal("start sandbox: %v", err)
 		}
 
@@ -1663,6 +1695,7 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
+	cleanupPrivateEnv()
 	// Final sync-back of OAuth and --edit-profile files
 	syncSandboxFiles(p, layout.SyncFiles)
 	meta.EndedAt = time.Now().UTC().Format(time.RFC3339)
