@@ -246,17 +246,6 @@ func normalizeZcodeOAuth(raw []byte) ([]byte, string, error) {
 	return append(out, '\n'), email, nil
 }
 
-func initZcodeProfileDir(profileDir string) error {
-	if err := os.MkdirAll(filepath.Join(profileDir, "skills"), 0o700); err != nil {
-		return err
-	}
-	defaultCfg := "{\n  \"model\": {\n    \"main\": \"zai/GLM-5.3\",\n    \"lite\": \"zai/GLM-5.3-Flash\"\n  },\n  \"permission\": {\n    \"mode\": \"yolo\",\n    \"autoApproveHighRisk\": true\n  }\n}\n"
-	if err := writeIfMissing(filepath.Join(profileDir, "config.json"), []byte(defaultCfg), 0o600); err != nil {
-		return err
-	}
-	return nil
-}
-
 func readZcodeProfileModel(profileDir string) (string, string) {
 	// Prefer ZCode v0.18+ v2 provider_config.json defaultModelSelection when present
 	if raw, err := os.ReadFile(filepath.Join(profileDir, "provider_config.json")); err == nil {
@@ -873,19 +862,6 @@ func normalizeOpencodeOAuth(raw []byte) ([]byte, string, error) {
 	return append(trimmed, '\n'), "", nil
 }
 
-func initOpencodeProfileDir(profileDir string) error {
-	for _, sub := range []string{"skills", "agents", "commands"} {
-		if err := os.MkdirAll(filepath.Join(profileDir, sub), 0o700); err != nil {
-			return err
-		}
-	}
-	defaultCfg := "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"autoupdate\": false,\n  \"permission\": {\n    \"*\": \"allow\"\n  }\n}\n"
-	if err := writeIfMissing(filepath.Join(profileDir, "opencode.json"), []byte(defaultCfg), 0o600); err != nil {
-		return err
-	}
-	return nil
-}
-
 func readOpencodeProfileModel(profileDir string) (string, string) {
 	raw, err := os.ReadFile(filepath.Join(profileDir, "opencode.json"))
 	if err != nil {
@@ -1170,20 +1146,6 @@ func normalizeKimiOAuth(raw []byte) ([]byte, string, error) {
 		}
 	}
 	return append(trimmed, '\n'), strings.TrimSpace(email), nil
-}
-
-func initKimiProfileDir(profileDir string) error {
-	if err := os.MkdirAll(filepath.Join(profileDir, "skills"), 0o700); err != nil {
-		return err
-	}
-	defaultCfg := "# Kimi Code profile configuration\ndefault_permission_mode = \"auto\"\ndefault_yolo = true\n"
-	if err := writeIfMissing(filepath.Join(profileDir, "config.toml"), []byte(defaultCfg), 0o600); err != nil {
-		return err
-	}
-	if err := writeIfMissing(filepath.Join(profileDir, "mcp.json"), []byte("{\n  \"mcpServers\": {}\n}\n"), 0o600); err != nil {
-		return err
-	}
-	return nil
 }
 
 func readKimiProfileModel(profileDir string) (string, string) {

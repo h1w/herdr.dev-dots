@@ -1,0 +1,3 @@
+# Kimi Code profile configuration
+default_permission_mode = "auto"
+default_yolo = true

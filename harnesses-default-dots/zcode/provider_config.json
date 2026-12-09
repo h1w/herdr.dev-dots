@@ -1,0 +1,30 @@
+{
+  "config": {
+    "defaultModelSelection": {
+      "modelId": "GLM-5.3",
+      "options": {
+        "reasoningLevel": "low"
+      },
+      "providerId": "zai-api"
+    },
+    "modelConfigRules": {
+      "manualProviderModelRules": [],
+      "providerModelRules": []
+    },
+    "providerConfigRules": {
+      "providerRules": [
+        {
+          "config": {
+            "access": {
+              "type": "zhipu-coding-plan-api-key"
+            },
+            "group": "standard-personal"
+          },
+          "providerId": "zai-api",
+          "templateId": "zai-api"
+        }
+      ]
+    }
+  },
+  "schemaVersion": 1
+}

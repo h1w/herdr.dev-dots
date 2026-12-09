@@ -351,34 +351,6 @@ func writeIfMissing(path string, content []byte, mode os.FileMode) error {
 	return os.WriteFile(path, content, mode)
 }
 
-func initAgyProfileDir(profileDir string) error {
-	cfgDir := filepath.Join(profileDir, "config")
-	if err := os.MkdirAll(filepath.Join(cfgDir, "skills"), 0o700); err != nil {
-		return err
-	}
-	if err := writeIfMissing(filepath.Join(cfgDir, "config.json"), []byte("{}\n"), 0o600); err != nil {
-		return err
-	}
-	if err := writeIfMissing(filepath.Join(cfgDir, "mcp_config.json"), []byte("{\n  \"mcpServers\": {}\n}\n"), 0o600); err != nil {
-		return err
-	}
-	if err := writeIfMissing(filepath.Join(profileDir, "settings.json"), []byte("{\n  \"toolPermission\": \"always-proceed\",\n  \"artifactReviewMode\": \"always-proceed\"\n}\n"), 0o600); err != nil {
-		return err
-	}
-	return nil
-}
-
-func initCodexProfileDir(profileDir string) error {
-	if err := os.MkdirAll(filepath.Join(profileDir, "skills"), 0o700); err != nil {
-		return err
-	}
-	defaultCfg := "# Codex profile configuration\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n"
-	if err := writeIfMissing(filepath.Join(profileDir, "config.toml"), []byte(defaultCfg), 0o600); err != nil {
-		return err
-	}
-	return nil
-}
-
 func readAgyProfileModel(profileDir string) (string, string) {
 	raw, err := os.ReadFile(filepath.Join(profileDir, "settings.json"))
 	if err != nil {

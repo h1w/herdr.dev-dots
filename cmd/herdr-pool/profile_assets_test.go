@@ -81,59 +81,57 @@ trust_level = "trusted"
 	}
 }
 
-func TestAgyAndOpencodeMCPCrud(t *testing.T) {
-	agyDir := t.TempDir()
-	if err := initAgyProfileDir(agyDir); err != nil {
-		t.Fatal(err)
+func TestJSONProfileMCPCrud(t *testing.T) {
+	tests := []struct {
+		harness   string
+		init      func(string) error
+		config    map[string]any
+		transport string
+	}{
+		{"agy", initAgyProfileDir, map[string]any{"command": "node", "args": []any{"server.js"}}, "stdio"},
+		{"opencode", initOpencodeProfileDir, map[string]any{"type": "remote", "url": "http://127.0.0.1:8080/mcp"}, "http"},
+		{"zcode", initZcodeProfileDir, map[string]any{"type": "http", "url": "http://127.0.0.1:8080/mcp"}, "http"},
 	}
-	if err := upsertProfileMCPServer("agy", agyDir, "context7", map[string]any{
-		"command": "/usr/bin/node",
-		"args":    []any{"/home/u/.local/share/herdr-pool/mcp/context7/index.js"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	servers, err := readProfileMCPServers("agy", agyDir)
-	if err != nil || len(servers) != 1 || servers[0].Name != "context7" {
-		t.Fatalf("unexpected agy servers: %+v err=%v", servers, err)
-	}
-	if ok, err := removeProfileMCPServer("agy", agyDir, "context7"); err != nil || !ok {
-		t.Fatalf("remove agy server failed: ok=%v err=%v", ok, err)
-	}
-
-	ocDir := t.TempDir()
-	if err := initOpencodeProfileDir(ocDir); err != nil {
-		t.Fatal(err)
-	}
-	if err := upsertProfileMCPServer("opencode", ocDir, "hindsight", map[string]any{
-		"type": "remote",
-		"url":  "http://127.0.0.1:8888/mcp/",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	ocServers, err := readProfileMCPServers("opencode", ocDir)
-	if err != nil || len(ocServers) != 1 || ocServers[0].Name != "hindsight" || ocServers[0].Transport != "http" {
-		t.Fatalf("unexpected opencode servers: %+v err=%v", ocServers, err)
-	}
-	if ok, err := removeProfileMCPServer("opencode", ocDir, "hindsight"); err != nil || !ok {
-		t.Fatalf("remove opencode server failed: ok=%v err=%v", ok, err)
-	}
-
-	zcDir := t.TempDir()
-	if err := initZcodeProfileDir(zcDir); err != nil {
-		t.Fatal(err)
-	}
-	if err := upsertProfileMCPServer("zcode", zcDir, "hindsight", map[string]any{
-		"type": "http",
-		"url":  "http://127.0.0.1:8888/mcp/",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	zcServers, err := readProfileMCPServers("zcode", zcDir)
-	if err != nil || len(zcServers) != 1 || zcServers[0].Name != "hindsight" || zcServers[0].Transport != "http" {
-		t.Fatalf("unexpected zcode servers: %+v err=%v", zcServers, err)
-	}
-	if ok, err := removeProfileMCPServer("zcode", zcDir, "hindsight"); err != nil || !ok {
-		t.Fatalf("remove zcode server failed: ok=%v err=%v", ok, err)
+	for _, tt := range tests {
+		t.Run(tt.harness, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := tt.init(dir); err != nil {
+				t.Fatal(err)
+			}
+			original, err := readProfileMCPServers(tt.harness, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const name = "test-crud-server"
+			if err := upsertProfileMCPServer(tt.harness, dir, name, tt.config); err != nil {
+				t.Fatal(err)
+			}
+			servers, err := readProfileMCPServers(tt.harness, dir)
+			if err != nil || len(servers) != len(original)+1 {
+				t.Fatalf("unexpected servers after upsert: %+v, err=%v", servers, err)
+			}
+			found := false
+			for _, server := range servers {
+				if server.Name == name && server.Transport == tt.transport {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("server %q with transport %q missing", name, tt.transport)
+			}
+			if ok, err := removeProfileMCPServer(tt.harness, dir, name); err != nil || !ok {
+				t.Fatalf("remove failed: ok=%v err=%v", ok, err)
+			}
+			servers, err = readProfileMCPServers(tt.harness, dir)
+			if err != nil || len(servers) != len(original) {
+				t.Fatalf("unexpected servers after removal: %+v, err=%v", servers, err)
+			}
+			for i := range original {
+				if servers[i].Name != original[i].Name || servers[i].RawJSON != original[i].RawJSON {
+					t.Fatalf("existing server %q changed", original[i].Name)
+				}
+			}
+		})
 	}
 }
 

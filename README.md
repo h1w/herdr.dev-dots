@@ -44,6 +44,15 @@ podman build -t localhost/usage-streamer:latest .
 herdr-pool reconcile
 ```
 
+Starter profiles are defined in [`harnesses-default-dots/`](harnesses-default-dots/).
+Edit the files there and rebuild `herdr-pool` to change the defaults. The binary
+embeds the files, so it does not need the checkout at runtime. Profile
+initialization copies only missing files and leaves existing settings intact.
+
+The AGY, Codex, OpenCode, and ZCode defaults come from the local `developer`
+profiles. Kimi uses its starter config. New profiles have no MCP servers
+configured.
+
 ## CLI Commands (`herdr-pool`)
 
 ```bash
@@ -70,7 +79,7 @@ systemctl --user enable --now podman-restart.service
 
 ## Hindsight Persistent Memory + `opencode-router` (`podman-compose`)
 
-All sandboxed agent profiles are pre-wired to `http://127.0.0.1:8888/mcp/` for persistent cross-session memory ([compose/hindsight/podman-compose.yml](compose/hindsight/podman-compose.yml)). Out of the box, Hindsight routes LLM calls through the built-in pure-Go `opencode-router` sidecar ([cmd/opencode-router/](cmd/opencode-router/)), which automatically loads all `opencode` accounts & per-account SOCKS5 proxies from `herdr-pool` and fails over across a ranked pool of free OpenCode models on `429` / `5xx` / timeouts:
+To enable persistent cross-session memory, add `http://127.0.0.1:8888/mcp/` as an MCP server in the desired profile ([compose/hindsight/podman-compose.yml](compose/hindsight/podman-compose.yml)). Hindsight routes LLM calls through the built-in pure-Go `opencode-router` sidecar ([cmd/opencode-router/](cmd/opencode-router/)), which automatically loads all `opencode` accounts & per-account SOCKS5 proxies from `herdr-pool` and fails over across a ranked pool of free OpenCode models on `429` / `5xx` / timeouts:
 
 ```bash
 herdr-hindsight start     # builds opencode-router if needed + starts podman-compose stack

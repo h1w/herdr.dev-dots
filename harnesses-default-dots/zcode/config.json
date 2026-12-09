@@ -1,0 +1,10 @@
+{
+  "model": {
+    "lite": "zai/GLM-5.3-Flash",
+    "main": "zai/GLM-5.3"
+  },
+  "permission": {
+    "autoApproveHighRisk": true,
+    "mode": "yolo"
+  }
+}
