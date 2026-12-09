@@ -983,7 +983,7 @@ func cmdSelect(p Paths, args []string) {
 
 func cmdJev(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool jev <status|test>")
+		fatal("usage: herdr-pool jev <status|test|models>")
 	}
 	reg, err := loadRegistry(p)
 	if err != nil {
@@ -992,6 +992,8 @@ func cmdJev(p Paths, args []string) {
 	switch args[0] {
 	case "status":
 		printJSON(buildJevStatusReport(p, reg))
+	case "models":
+		refreshJevCatalog(p, reg)
 	case "test":
 		rep := buildJevStatusReport(p, reg)
 		backend, err := resolveJevBackend(p, reg)
@@ -1045,6 +1047,6 @@ func cmdJev(p Paths, args []string) {
 			"status":     rep,
 		})
 	default:
-		fatal("unknown jev subcommand %q (expected: status, test)", args[0])
+		fatal("unknown jev subcommand %q (expected: status, test, models)", args[0])
 	}
 }

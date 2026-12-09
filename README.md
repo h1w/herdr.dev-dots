@@ -83,6 +83,11 @@ accounts and new provider models default to off. **Enable all** applies only
 to the models currently listed. A Space can further restrict those models,
 but cannot enable a model that is off globally.
 
+Use **Refresh models** in an account's model list, Space policy, or Limits
+view to fetch the latest catalog from the provider. Refreshing does not
+change model selections, effort settings, or notes. The JEV Router model
+picker can also refresh its System One catalog from the active provider.
+
 On upgrade from the old denylist format, enable the models you want to keep
 using. The old format did not record explicit opt-ins. For scripts, use
 `herdr-pool set <account-id> --enable-model=<id>` or replace the list with

@@ -14,6 +14,7 @@ import {
   run,
   setShared,
   settings,
+  shared,
   spaces,
   theme,
   window,
@@ -359,6 +360,14 @@ function catalogModelsForAccount(acc, snap) {
   return out;
 }
 
+function canRefreshAccountModels(acc) {
+  return acc?.provider === "openrouter" || Boolean(acc?.id && acc?.base_url);
+}
+
+function modelCatalogKey(acc) {
+  return acc?.provider === "openrouter" ? "openrouter" : acc?.id;
+}
+
 function makeDisabledModelSet(list) {
   const set = new Set();
   if (Array.isArray(list)) {
@@ -668,6 +677,7 @@ export default class UsageBar extends View {
     this.view = p.view ?? "bar";
     this.overlayId = p.overlay ?? null;
     this.modelsScrollHandle = null;
+    this.refreshingModelCatalogs = new Set();
     this.proxyListScrollHandle = null;
 
     if (this.view === "auth") {
@@ -2823,28 +2833,74 @@ export default class UsageBar extends View {
     this.updateAPIKeys(cx, provider, () => runPool(["api-keys", provider, action, key.id, ...flags]));
   }
 
-  refreshOpenRouterModels(cx, expandId = null) {
-    if (this.busy || this.apiKeyBusy) return;
-    this.busy = true;
-    this.busyLabel = "Refreshing OpenRouter models…";
-    this.apiKeyErrors.openrouter = "";
+  jevModelCatalogKey() {
+    const cfg = this.defaults?.jev_config ?? {};
+    return JSON.stringify([cfg.provider || "auto", cfg.account_id || "", cfg.proxy_id || "auto"]);
+  }
+
+  refreshJevModels(cx) {
+    const catalogKey = this.jevModelCatalogKey();
+    const key = `jev:${catalogKey}`;
+    if (this.refreshingModelCatalogs.has(key)) return;
+    this.refreshingModelCatalogs.add(key);
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await runPool(["api-keys", "openrouter", "models"]);
-        const status = await runPool(["status"]);
-        if (Array.isArray(status.accounts)) this.accounts = status.accounts;
-        if (expandId) {
-          this.expandedAccountModelsId = expandId;
-          this.settingsModelsFilter = "all";
-          this.settingsModelSearch.set_value("");
+        const catalog = await runPool(["jev", "models"]);
+        if (!Array.isArray(catalog.models) || catalog.models.length === 0) {
+          throw new Error("Provider returned no System One models.");
+        }
+        if (catalogKey !== this.jevModelCatalogKey()) return;
+        setShared("usage-bar.jevModelCatalog", { catalogKey, ...catalog });
+        notify({ title: "JEV models refreshed", body: `${catalog.models.length} models`, level: "success" });
+      } catch (err) {
+        notify({ title: "Could not refresh JEV models", body: String(err?.message || err), level: "error" });
+      } finally {
+        this.refreshingModelCatalogs.delete(key);
+        cx.notify();
+      }
+    });
+  }
+
+  refreshAccountModels(cx, acc) {
+    const key = modelCatalogKey(acc);
+    if (!canRefreshAccountModels(acc) || this.refreshingModelCatalogs.has(key)) return;
+    this.refreshingModelCatalogs.add(key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        if (acc.provider === "openrouter") {
+          await runPool(["api-keys", "openrouter", "models"]);
+          const status = await runPool(["status"]);
+          const catalogs = new Map((status.accounts ?? [])
+            .filter((a) => a.provider === "openrouter")
+            .map((a) => [a.id, a.catalog_models]));
+          const update = (a) => catalogs.has(a?.id) ? { ...a, catalog_models: catalogs.get(a.id) } : a;
+          if (this.accounts) this.accounts = this.accounts.map(update);
+          if (this.view === "popup") this.account = update(this.account);
+        } else {
+          const url = `${acc.base_url}/models/refresh?account=${encodeURIComponent(acc.id)}`;
+          const res = await fetch(url, { method: "POST" });
+          const data = await res.json().catch(() => null);
+          if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+          if (data?.account_id !== acc.id || !Array.isArray(data.models)) {
+            throw new Error("Usage streamer returned an invalid model catalog.");
+          }
+          const update = (snap) => ({
+            ...snap, models: data.models, models_updated_at: data.models_updated_at, models_error: "",
+          });
+          if (this.view === "popup") {
+            this.snapshot = update(this.snapshot);
+          } else {
+            this.snapshots = { ...this.snapshots, [acc.id]: update(this.snapshots[acc.id]) };
+          }
         }
         run("usage-bar.sync");
+        notify({ title: "Models refreshed", body: acc.label || "OpenRouter", level: "success" });
       } catch (err) {
-        this.apiKeyErrors.openrouter = String(err?.message || err);
+        notify({ title: "Could not refresh models", body: String(err?.message || err), level: "error" });
       } finally {
-        this.busy = false;
-        this.busyLabel = "";
+        this.refreshingModelCatalogs.delete(key);
         cx.notify();
       }
     });
@@ -6724,8 +6780,7 @@ export default class UsageBar extends View {
             .child(shared ? `${label} (${keys.length})` : `${label} API Keys`))
           .child(div().text_size(10).text_color(t.muted).child(message))
           .when(shared && provider === "openrouter", (el) => el.child(
-            actionBtn("openrouter-catalog-refresh", "↻ Catalog", false, this.busy || this.apiKeyBusy,
-              (_e, cx) => this.refreshOpenRouterModels(cx)).tooltip("Refresh models from OpenRouter")
+            this.renderAccountModelRefresh(t, "openrouter-catalog-refresh", { provider: "openrouter" })
           ))
       )
       .when(!shared && selected.length > 0 && !override, (el) =>
@@ -7275,7 +7330,7 @@ export default class UsageBar extends View {
         )
         .child(label);
 
-    const modelPresets =
+    const fallbackModelPresets =
       curProvider === "typesafe"
         ? [
             { id: "", label: "Auto (jev-1.14.0)" },
@@ -7294,6 +7349,17 @@ export default class UsageBar extends View {
             { id: "jev-1.14", label: "jev-1.14" },
             { id: "jev-1.13", label: "jev-1.13" },
           ];
+
+    const catalogKey = this.jevModelCatalogKey();
+    const liveCatalog = shared("usage-bar.jevModelCatalog");
+    const modelPresets = liveCatalog?.catalogKey === catalogKey &&
+      (!rep.effective_provider || liveCatalog.provider === rep.effective_provider) &&
+      Array.isArray(liveCatalog.models)
+      ? [fallbackModelPresets[0], ...liveCatalog.models.map((m) => ({ id: m.id, label: m.name || m.id }))]
+      : fallbackModelPresets;
+    if (curModel && !modelPresets.some((m) => m.id === curModel)) {
+      modelPresets.push({ id: curModel, label: `${curModel} (selected)` });
+    }
 
     const statusDotColor = rep.ready ? PROXY_COLORS.green : PROXY_COLORS.red;
     const statusSummary = rep.ready
@@ -7423,6 +7489,8 @@ export default class UsageBar extends View {
                   )
                 )
               )
+              .child(this.renderModelRefreshButton(t, "jev-model-refresh", `jev:${catalogKey}`,
+                (_e, cx) => this.refreshJevModels(cx), "Fetch System One models from the active JEV provider"))
           )
           .when(opencodeAccounts.length > 0, (el) =>
             el.child(
@@ -8173,7 +8241,7 @@ export default class UsageBar extends View {
                                     .truncate()
                                     .child(detail)
                                 )
-                                .when(accModels.length > 0, (el) =>
+                                .when(accModels.length > 0 || canRefreshAccountModels(acc), (el) =>
                                   el.child(
                                     h_flex()
                                       .id(`sp-acc-models-btn-${acc.id}`)
@@ -8196,12 +8264,12 @@ export default class UsageBar extends View {
                                         this.spModelsFilter = "all";
                                         cx.notify();
                                       })
-                                      .child(`Models ${enabledCount}/${accModels.length}${hasModelOv ? " *" : ""}`)
+                                      .child(`Models${accModels.length ? ` ${enabledCount}/${accModels.length}` : ""}${hasModelOv ? " *" : ""}`)
                                       .child(div().text_size(8.5).text_color(t.dim).child(isModelsOpen ? "▴" : "▾"))
                                   )
                                 )
                             )
-                            .when(isModelsOpen && accModels.length > 0, (el) => {
+                            .when(isModelsOpen, (el) => {
                               const spFilterOpts = modelFilterOptions(acc.harness, accModels);
                               const spActiveFilter = spFilterOpts.some((o) => o.key === this.spModelsFilter)
                                 ? this.spModelsFilter
@@ -8221,7 +8289,7 @@ export default class UsageBar extends View {
                                       .justify_between()
                                       .gap(6)
                                       .child(
-                                        div()
+                                        div().min_w(0).flex_1()
                                           .text_size(10)
                                           .text_color(t.dim)
                                           .child(`Space model toggles for ${acc.label} (${enabledCount}/${accModels.length} enabled)`)
@@ -8231,6 +8299,10 @@ export default class UsageBar extends View {
                                           .gap(4)
                                           .items_center()
                                           .flex_none()
+                                          .when(canRefreshAccountModels(acc), (e2) =>
+                                            e2.child(this.renderAccountModelRefresh(t, `sp-mod-refresh-${acc.id}`, acc))
+                                          )
+                                          .when(accModels.length > 0, (e2) => e2
                                           .child(
                                             segBtn(`sp-acc-mod-allon-${acc.id}`, "All on", false, (_e, cx) =>
                                               this.setAccountAllModelsSpace(
@@ -8251,6 +8323,7 @@ export default class UsageBar extends View {
                                               )
                                             )
                                           )
+                                          )
                                           .when(hasModelOv, (e2) =>
                                             e2.child(
                                               segBtn(`sp-acc-mod-reset-${acc.id}`, "Use global", false, (_e, cx) =>
@@ -8259,6 +8332,9 @@ export default class UsageBar extends View {
                                             )
                                           )
                                       )
+                                  )
+                                  .when(accModels.length === 0, (e2) =>
+                                    e2.child(div().text_size(10.5).text_color(t.dim).child("No models reported yet."))
                                   )
                                   .when(spFilterOpts.length > 0, (fEl) =>
                                     fEl.child(
@@ -8528,6 +8604,23 @@ export default class UsageBar extends View {
       );
   }
 
+  renderModelRefreshButton(t, id, key, onClick, tooltip) {
+    const refreshing = this.refreshingModelCatalogs.has(key);
+    return h_flex()
+      .id(id).h(20).px(6).items_center().flex_none().rounded(4).border_1()
+      .border_color(t.border).bg(t.surface).text_size(9.5).text_color(t.muted)
+      .tooltip(tooltip)
+      .when(refreshing, (el) => el.opacity(0.65))
+      .when(!refreshing, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(onClick))
+      .child(refreshing ? "Refreshing…" : "Refresh models");
+  }
+
+  renderAccountModelRefresh(t, id, acc) {
+    return this.renderModelRefreshButton(t, id, modelCatalogKey(acc),
+      (_e, cx) => this.refreshAccountModels(cx, acc),
+      "Fetch the latest model list from the provider without changing model selections");
+  }
+
   renderModelsToggle(t, acc, models) {
     const open = this.expandedAccountModelsId === acc.id;
     const disabled = globalDisabledModelSet(acc, models);
@@ -8538,12 +8631,8 @@ export default class UsageBar extends View {
       .border_color(open || enabled < models.length ? t.accent : t.border)
       .bg(open ? t.selected : t.background).text_size(10).text_color(t.foreground)
       .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(models.length ? `Global enabled models for ${acc.label}` : "Refresh the OpenRouter catalog")
+      .tooltip(`Manage available models for ${acc.label}`)
       .on_click((_e, cx) => {
-        if (!models.length && acc.provider === "openrouter") {
-          this.refreshOpenRouterModels(cx, acc.id);
-          return;
-        }
         this.expandedAccountModelsId = open ? null : acc.id;
         this.settingsModelsFilter = "all";
         this.settingsModelSearch?.set_value("");
@@ -8576,7 +8665,7 @@ export default class UsageBar extends View {
             .justify_between()
             .gap(6)
             .child(
-              div()
+              div().min_w(0).flex_1()
                 .text_size(10)
                 .text_color(t.dim)
                 .child(`Global models on ${acc.label} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
@@ -8584,6 +8673,11 @@ export default class UsageBar extends View {
             .child(
               h_flex()
                 .gap(5)
+                .flex_none()
+                .when(canRefreshAccountModels(acc), (el) =>
+                  el.child(this.renderAccountModelRefresh(t, `settings-mod-refresh-${acc.id}`, acc))
+                )
+                .when(accModels.length > 0, (el) => el
                 .child(
                   h_flex()
                     .id(`settings-acc-mod-allon-${acc.id}`)
@@ -8625,7 +8719,11 @@ export default class UsageBar extends View {
                     )
                     .child("All off")
                 )
+                )
             )
+        )
+        .when(accModels.length === 0, (el) =>
+          el.child(div().text_size(10.5).text_color(t.dim).child("No models reported yet."))
         )
         .when(acc.provider === "openrouter", (el) => el.child(
           Input.new(this.settingsModelSearch).w_full().h(24).px(7).rounded(4)
@@ -8852,6 +8950,9 @@ export default class UsageBar extends View {
     const renderRow = (acc) => {
       const snap = this.snapshots[acc.id];
       const status = !acc.active ? "idle" : snap?.status || "loading";
+      const verificationURL = acc.harness === "agy" && status === "error" &&
+        typeof snap?.verification_url === "string" && /^https:\/\/accounts\.google\.com\//i.test(snap.verification_url)
+        ? snap.verification_url : "";
       const limits = primaryLimits(snap);
       const isConfirming = this.confirmDeleteId === acc.id;
 
@@ -8942,7 +9043,7 @@ export default class UsageBar extends View {
             .items_center()
             .flex_none()
             .child(this.renderAccountProxyPicker(t, acc))
-            .when(accModels.length > 0, (el) => el.child(this.renderModelsToggle(t, acc, accModels)))
+            .when(accModels.length > 0 || canRefreshAccountModels(acc), (el) => el.child(this.renderModelsToggle(t, acc, accModels)))
             .child(
               this.renderCheckbox(
                 t,
@@ -9088,7 +9189,7 @@ export default class UsageBar extends View {
         .border_1()
         .border_color(errorDetail ? PROXY_COLORS.red : t.border)
         .child(mainRow)
-        .when(isModelsOpen && accModels.length > 0, (el) => el.child(this.renderGlobalModelEditor(t, acc, accModels)))
+        .when(isModelsOpen, (el) => el.child(this.renderGlobalModelEditor(t, acc, accModels)))
         .when(Boolean(errorDetail), (el) =>
           el.child(
             h_flex()
@@ -9115,6 +9216,32 @@ export default class UsageBar extends View {
                         .child(errorDetail)
                     )
                   )
+              )
+              .when(Boolean(verificationURL), (row) =>
+                row.child(
+                  h_flex()
+                    .id(`settings-err-verify-${acc.id}`)
+                    .px(6)
+                    .py(2)
+                    .rounded(4)
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.input)
+                    .text_size(9.5)
+                    .text_color(t.foreground)
+                    .flex_none()
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover))
+                    .tooltip("Open Antigravity account verification in your browser")
+                    .on_click((_e, cx) => cx.spawn(async () => {
+                      try {
+                        const result = await exec("xdg-open", [verificationURL], { timeout: 10000 });
+                        if (result.code === 0) return;
+                      } catch (_e) {}
+                      notify({ title: "Could not open the verification link", level: "info" });
+                    }))
+                    .child("Verify account")
+                )
               )
               .child(
                 h_flex()
@@ -10079,13 +10206,8 @@ export default class UsageBar extends View {
         .when(Boolean(snap?.models_error), (el) =>
           el.child(div().text_size(10.5).text_color(t.muted).child(snap.models_error))
         )
-        .when(!snap?.models_error, (el) =>
-          el.child(
-            div()
-              .text_size(10.5)
-              .text_color(t.dim)
-              .child("Click Refresh now to fetch the model catalog for this account.")
-          )
+        .when(canRefreshAccountModels(this.account), (el) =>
+          el.child(h_flex().child(this.renderAccountModelRefresh(t, "popup-mod-refresh", this.account)))
         );
     }
 
@@ -10131,7 +10253,7 @@ export default class UsageBar extends View {
       .flex_1()
       .min_h(0)
       .gap(6)
-      .when(filterOpts.length > 0 || disabledCount > 0, (el) =>
+      .when(filterOpts.length > 0 || disabledCount > 0 || canRefreshAccountModels(this.account), (el) =>
         el.child(
           h_flex()
             .gap(4)
@@ -10141,6 +10263,9 @@ export default class UsageBar extends View {
               e2.children(filterOpts.map((opt) => filterPill(opt.key, opt.label)))
             )
             .child(div().flex_1())
+            .when(canRefreshAccountModels(this.account), (e2) =>
+              e2.child(this.renderAccountModelRefresh(t, "popup-mod-refresh", this.account))
+            )
             .when(disabledCount > 0, (e2) =>
               e2.child(
                 h_flex()
@@ -10649,7 +10774,7 @@ export default class UsageBar extends View {
                       .child(`Proxy: ${acc.proxy_label || acc.proxy_host || acc.proxy_id}`)
                   )
                 )
-                .when(accModels.length > 0, (el) =>
+                .when(accModels.length > 0 || canRefreshAccountModels(acc), (el) =>
                   el.child(
                     h_flex()
                       .id(`limits-acc-models-btn-${acc.id}`)
@@ -10673,7 +10798,7 @@ export default class UsageBar extends View {
                         this.limitsModelsFilter = "all";
                         cx.notify();
                       })
-                      .child(`Models ${enabledModelCount}/${accModels.length}`)
+                      .child(accModels.length ? `Models ${enabledModelCount}/${accModels.length}` : "Models")
                       .child(div().text_size(8.5).text_color(t.dim).child(isModelsOpen ? "▴" : "▾"))
                   )
                 )
@@ -10805,7 +10930,7 @@ export default class UsageBar extends View {
               )
           )
         )
-        .when(isModelsOpen && accModels.length > 0, (el) =>
+        .when(isModelsOpen, (el) =>
           el.child(
             v_flex()
               .w_full()
@@ -10867,6 +10992,11 @@ export default class UsageBar extends View {
                     h_flex()
                       .gap(5)
                       .items_center()
+                      .flex_none()
+                      .when(canRefreshAccountModels(acc), (e2) =>
+                        e2.child(this.renderAccountModelRefresh(t, `limits-mod-refresh-${acc.id}`, acc))
+                      )
+                      .when(accModels.length > 0, (e2) => e2
                       .child(
                         h_flex()
                           .id(`limits-acc-mod-allon-${acc.id}`)
@@ -10908,7 +11038,11 @@ export default class UsageBar extends View {
                           )
                           .child("All off")
                       )
+                      )
                   )
+              )
+              .when(accModels.length === 0, (e2) =>
+                e2.child(div().text_size(10.5).text_color(t.dim).child("No models reported yet."))
               )
               .child(
                 this.nestedScrollBox(

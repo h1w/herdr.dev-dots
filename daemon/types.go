@@ -76,6 +76,7 @@ type UsageSnapshot struct {
 	PlanType        string        `json:"plan_type,omitempty"`
 	Status          string        `json:"status"` // "loading" | "ok" | "unauthenticated" | "error"
 	Error           string        `json:"error,omitempty"`
+	VerificationURL string        `json:"verification_url,omitempty"`
 	UpdatedAt       string        `json:"updated_at,omitempty"`
 	Limits          LimitsSummary `json:"limits"`
 	Groups          []UsageGroup  `json:"groups,omitempty"`

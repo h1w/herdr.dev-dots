@@ -105,10 +105,11 @@ func (m *SlotMonitor) attachModelsLocked(snap *UsageSnapshot) {
 	}
 }
 
-func (m *SlotMonitor) maybeRefreshModels(ctx context.Context, force bool) {
+// The caller holds refreshMu so manual and scheduled refreshes cannot race.
+func (m *SlotMonitor) maybeRefreshModels(ctx context.Context, force bool) error {
 	mf, ok := m.driver.(ModelFetcher)
 	if !ok {
-		return
+		return errors.New("this harness does not provide a model catalog")
 	}
 	m.mu.RLock()
 	hasModels := len(m.models) > 0
@@ -122,26 +123,28 @@ func (m *SlotMonitor) maybeRefreshModels(ctx context.Context, force bool) {
 	now := time.Now()
 	if !force {
 		if hasModels && now.Sub(lastTry) < ttl {
-			return
+			return nil
 		}
 		if !hasModels && !lastTry.IsZero() && now.Sub(lastTry) < time.Minute {
-			return
+			return nil
 		}
 	}
 
 	mCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	models, err := mf.FetchModels(mCtx)
+	if err == nil && len(models) == 0 {
+		err = errors.New("provider returned no models")
+	}
 
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.modelsLastAttempt = time.Now()
 	if err == nil {
 		m.models = models
 		m.modelsUpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		m.modelsErr = ""
-		if m.snapshot.Status == "ok" {
-			m.attachModelsLocked(&m.snapshot)
-		}
+		m.attachModelsLocked(&m.snapshot)
 	} else {
 		log.Printf("[%s] models fetch error: %v", m.cfg.ID, err)
 		m.modelsErr = truncate(err.Error(), 240)
@@ -149,7 +152,19 @@ func (m *SlotMonitor) maybeRefreshModels(ctx context.Context, force bool) {
 			m.snapshot.ModelsError = m.modelsErr
 		}
 	}
-	m.mu.Unlock()
+	return err
+}
+
+func (m *SlotMonitor) forceRefreshModels(ctx context.Context) (UsageSnapshot, error) {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return UsageSnapshot{}, err
+	}
+	if err := m.maybeRefreshModels(ctx, true); err != nil {
+		return UsageSnapshot{}, err
+	}
+	return m.Get(), nil
 }
 
 func (m *SlotMonitor) SetSnapshot(snap UsageSnapshot) {
@@ -254,8 +269,9 @@ func (m *SlotMonitor) Refresh(ctx context.Context, force bool) UsageSnapshot {
 
 	// Keep last known good limits across brief transient network glitches or 429s
 	// instead of flashing red "err" in the footer during a brief VPN hiccup.
+	// Surface a verification link immediately since it needs user action.
 	const maxKeepGoodErrors = 5
-	if !force && cur.Status == "ok" && next.Status == "error" && errCount < maxKeepGoodErrors {
+	if !force && cur.Status == "ok" && next.Status == "error" && next.VerificationURL == "" && errCount < maxKeepGoodErrors {
 		log.Printf("[%s] transient poll error (%d/%d), keeping last good snapshot (backoff %s): %s",
 			m.cfg.ID, errCount, maxKeepGoodErrors, nextBackoff.Round(time.Second), next.Error)
 		m.mu.Lock()
@@ -271,6 +287,7 @@ func (m *SlotMonitor) Refresh(ctx context.Context, force bool) UsageSnapshot {
 	m.mu.Lock()
 	m.consecutiveErrors = errCount
 	m.backoffUntil = until
+	m.attachModelsLocked(&next)
 	m.snapshot = next
 	m.lastAttempt = time.Now()
 	m.mu.Unlock()
@@ -374,6 +391,37 @@ func setCORS(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 }
 
+func refreshModelsHandler(byID map[string]*SlotMonitor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		setCORS(w)
+		switch r.Method {
+		case http.MethodOptions:
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case http.MethodPost:
+		default:
+			w.Header().Set("Allow", "POST, OPTIONS")
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "use POST"})
+			return
+		}
+		mon := byID[strings.TrimSpace(r.URL.Query().Get("account"))]
+		if mon == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "account slot not found in this container"})
+			return
+		}
+		snap, err := mon.forceRefreshModels(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": truncate(err.Error(), 240)})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"account_id":        snap.AccountID,
+			"models":            snap.Models,
+			"models_updated_at": snap.ModelsUpdatedAt,
+		})
+	}
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -419,6 +467,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/models/refresh", refreshModelsHandler(byID))
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		setCORS(w)
@@ -582,7 +631,7 @@ func main() {
 		}
 		mon.SetSnapshot(snap)
 		if snap.Status == "ok" {
-			go mon.maybeRefreshModels(context.Background(), true)
+			go mon.forceRefreshModels(context.Background())
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":   "ok",

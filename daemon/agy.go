@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,9 +66,10 @@ func openPTY(rows, cols uint16) (*os.File, *os.File, error) {
 }
 
 var (
-	reOSC8URL  = regexp.MustCompile(`\x1b\]8;[^;]*;(https://accounts\.google\.com/[^\x07\x1b]+)`)
-	reANSI     = regexp.MustCompile(`\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])`)
-	rePlainURL = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/auth\?[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
+	reOSC8URL          = regexp.MustCompile(`\x1b\]8;[^;]*;(https://accounts\.google\.com/[^\x07\x1b]+)`)
+	reANSI             = regexp.MustCompile(`\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])`)
+	rePlainURL         = regexp.MustCompile(`https://accounts\.google\.com/o/oauth2/auth\?[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+`)
+	reAgyValidationURL = regexp.MustCompile(`"validation_url"\s*:\s*("(?:[^"\\]|\\.)*")`)
 )
 
 func extractAgyOAuthURL(raw []byte) string {
@@ -306,9 +309,10 @@ func (d *AgyDriver) FetchUsage(parent context.Context) UsageSnapshot {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
+	startedAt := time.Now()
 	err := cmd.Run()
 	now := time.Now().UTC().Format(time.RFC3339)
-	d.pruneLogs()
+	logs := d.pruneLogs()
 
 	combined := strings.TrimSpace(stdout.String() + "\n" + stderr.String())
 	if err != nil {
@@ -325,6 +329,11 @@ func (d *AgyDriver) FetchUsage(parent context.Context) UsageSnapshot {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
 			snap.Status = "error"
 			snap.Error = "timeout running agy usage"
+		case strings.Contains(lower, "eligibility check failed") &&
+			strings.Contains(lower, "verify your account to continue"):
+			snap.Status = "error"
+			snap.Error = truncate(firstLine(combined), 400)
+			snap.VerificationURL = agyVerificationURL(logs, startedAt)
 		case isTransientNetworkText(lower):
 			snap.Status = "error"
 			snap.Error = truncate(firstLine(combined), 400)
@@ -489,36 +498,74 @@ func extractAgyLimits(rawGroups []agyGroup) (LimitsSummary, []UsageGroup) {
 	return out, groups
 }
 
-func (d *AgyDriver) pruneLogs() {
+type agyLogFile struct {
+	path string
+	mod  time.Time
+	size int64
+}
+
+func agyVerificationURL(logs []agyLogFile, startedAt time.Time) string {
+	const maxLogBytes = 1 << 20
+	for _, entry := range logs {
+		// Ignore logs from before this poll (the vault may have held a different account).
+		if entry.mod.Before(startedAt) || !strings.HasSuffix(entry.path, ".log") {
+			continue
+		}
+		f, err := os.Open(entry.path)
+		if err != nil {
+			continue
+		}
+		// The verification response is logged during this command, near the end.
+		size := min(entry.size, maxLogBytes)
+		raw, err := io.ReadAll(io.NewSectionReader(f, entry.size-size, size))
+		_ = f.Close()
+		if err != nil {
+			continue
+		}
+		matches := reAgyValidationURL.FindAllSubmatch(raw, -1)
+		for i := len(matches) - 1; i >= 0; i-- {
+			var link string
+			if json.Unmarshal(matches[i][1], &link) != nil {
+				continue
+			}
+			u, err := url.Parse(link)
+			if err == nil && u.Scheme == "https" && strings.EqualFold(u.Host, "accounts.google.com") && u.User == nil && strings.HasPrefix(u.Path, "/") {
+				return link
+			}
+		}
+	}
+	return ""
+}
+
+func (d *AgyDriver) pruneLogs() []agyLogFile {
 	logDir := filepath.Join(d.slot.Home, ".gemini", "antigravity-cli", "log")
 	entries, err := os.ReadDir(logDir)
-	if err != nil || len(entries) <= 2 {
-		return
+	if err != nil {
+		return nil
 	}
-	type fileItem struct {
-		path string
-		mod  time.Time
-	}
-	var files []fileItem
+	var files []agyLogFile
 	for _, e := range entries {
-		if e.IsDir() {
+		if !e.Type().IsRegular() {
 			continue
 		}
 		info, err := e.Info()
 		if err != nil {
 			continue
 		}
-		files = append(files, fileItem{
+		files = append(files, agyLogFile{
 			path: filepath.Join(logDir, e.Name()),
 			mod:  info.ModTime(),
+			size: info.Size(),
 		})
 	}
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].mod.After(files[j].mod)
 	})
-	for i := 2; i < len(files); i++ {
-		_ = os.Remove(files[i].path)
+	keep := min(2, len(files))
+	for _, entry := range files[keep:] {
+		_ = os.Remove(entry.path)
 	}
+	return files[:keep]
 }
 
 func (d *AgyDriver) CancelAuth() {
