@@ -1116,6 +1116,13 @@ func cmdRun(p Paths, args []string) {
 			if lerr != nil {
 				return lerr
 			}
+			savedModel, savedEffort := readOrchestratorModelDefaults(orchestratorRoot, harness)
+			if savedModel != "" {
+				profInfo.DefaultModel = savedModel
+				profInfo.ReasoningEffort = savedEffort
+			} else if savedEffort != "" {
+				profInfo.ReasoningEffort = savedEffort
+			}
 		} else {
 			profInfo, lerr = loadProfileInfo(p, harness, profName)
 			if lerr != nil {
@@ -1284,7 +1291,7 @@ func cmdRun(p Paths, args []string) {
 						models = append(models, id)
 					}
 				}
-				profileModel := strings.TrimSpace(profInfo.DefaultModel)
+				profileModel := profileModelForAccount(profInfo, chosenSnap)
 				if profileModel != "" && !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, profileModel, profileModel) {
 					modelQuery = profileModel
 				} else {
@@ -1327,7 +1334,7 @@ func cmdRun(p Paths, args []string) {
 	} else if !*editProfileFlag && effectiveModel == "" && chosenRanked != nil {
 		if chosenRanked.FreeModelsOnly && len(chosenRanked.FreeModels) > 0 {
 			defaultIsFree := false
-			if profModel := strings.TrimSpace(profInfo.DefaultModel); profModel != "" {
+			if profModel := profileModelForAccount(profInfo, chosenSnap); profModel != "" {
 				for _, fm := range chosenRanked.FreeModels {
 					if strings.EqualFold(fm, profModel) {
 						defaultIsFree = true
@@ -1342,7 +1349,7 @@ func cmdRun(p Paths, args []string) {
 			// Corner case: the chosen account has per-account disabled models (e.g. only Luna enabled on codex-2).
 			// If the profile's default model is empty or disabled on this account, force an enabled model so the
 			// harness CLI never falls back to its built-in disabled default.
-			profModel := strings.TrimSpace(profInfo.DefaultModel)
+			profModel := profileModelForAccount(profInfo, chosenSnap)
 			defaultAllowed := false
 			if profModel != "" && !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, profModel, profModel) {
 				for _, am := range chosenRanked.AvailableModels {
@@ -1363,7 +1370,7 @@ func cmdRun(p Paths, args []string) {
 	if !*editProfileFlag && effortQuery == "" && hasChosenSnap && len(policy.EffectiveDisabledEfforts[chosenAcc.ID]) > 0 {
 		targetModel := effectiveModel
 		if targetModel == "" {
-			targetModel = strings.TrimSpace(profInfo.DefaultModel)
+			targetModel = profileModelForAccount(profInfo, chosenSnap)
 		}
 		if targetModel != "" {
 			if modInfo, fid, matched := matchAccountModel(harness, chosenSnap, targetModel); matched && len(modInfo.ReasoningLevels) > 0 {

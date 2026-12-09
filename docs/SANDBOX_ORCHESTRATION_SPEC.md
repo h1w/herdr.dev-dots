@@ -270,6 +270,10 @@ Every `bwrap` invocation uses:
 
 Built-in orchestrators reuse one writable runtime home per Herdr Space ID and harness in `orchestrator-state/<space-hash>/<harness>/` under the pool data directory. Direct CLI launches without a Space ID use the resolved Space path. Launch metadata still lives in `sessions/<run-id>/`. The pool locks the shared runtime home until the process exits and vault sync finishes, and restages account and profile files on each launch.
 
+On reopening an orchestrator, the pool restores AGY's model label (which includes the reasoning variant), Codex's model and effort, ZCode's default provider/model selection and its reasoning option, OpenCode's TUI model history and variants, or Kimi's model and thinking defaults. Only the relevant fields carry forward when a profile config is restaged. Native choices explicitly made for one session only stay with that session.
+
+The profile prompt uses the harness's global instruction channel: AGY loads `~/.gemini/GEMINI.md`, Codex gets `developer_instructions`, ZCode and OpenCode load their global `AGENTS.md`, and Kimi Code loads `$KIMI_CODE_HOME/SYSTEM.md`. A generated Kimi template includes the built-in prompt so workspace instructions and skills still work.
+
 Each worker run gets an isolated writable session state dir (`~/.local/share/herdr-pool/sessions/<run-id>/state/`), and files are layered as follows:
 
 #### For `agy` (`$HOME` = real home path inside `--tmpfs <realHome>`)

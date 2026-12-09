@@ -411,7 +411,7 @@ func ensureZcodeCredentialSecret(vaultSecretPath, runSecretPath string) error {
 // stageZcodeV2ProviderConfig writes ~/.zcode/v2/provider_config.json (schemaVersion 1)
 // using ZCode v0.18+'s built-in "zai-api" / "bigmodel-api" Coding Plan template so ZCode
 // boots authenticated with GLM-5.3 / GLM-5.3-Flash without requiring an OS keyring or /login.
-func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgPath, apiKey, baseURL, modelOverride string) error {
+func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgPath, apiKey, baseURL, modelOverride, effortOverride string, previous zcodeModelPreference) error {
 	tmplID := zcodeTemplateIDForBaseURL(baseURL)
 	var doc map[string]any
 
@@ -507,6 +507,21 @@ func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgP
 			"providerId": provID,
 			"modelId":    modID,
 		}
+		if previous.ModelID != "" && effortOverride == "" {
+			savedProvider, savedModel := parseZcodeModelSelection(previous.model(), tmplID)
+			if savedProvider == provID && savedModel == modID {
+				effortOverride = previous.effort()
+			}
+		}
+	} else if previous.ModelID != "" {
+		provID, modID := parseZcodeModelSelection(previous.model(), tmplID)
+		cfg["defaultModelSelection"] = map[string]any{
+			"providerId": provID,
+			"modelId":    modID,
+		}
+		if effortOverride == "" {
+			effortOverride = previous.effort()
+		}
 	} else {
 		sel, _ := cfg["defaultModelSelection"].(map[string]any)
 		curProv, _ := sel["providerId"].(string)
@@ -521,6 +536,11 @@ func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgP
 			}
 		}
 	}
+	if effortOverride != "" {
+		if sel, ok := cfg["defaultModelSelection"].(map[string]any); ok {
+			sel["options"] = map[string]any{"reasoningLevel": effortOverride}
+		}
+	}
 
 	if err := os.MkdirAll(filepath.Dir(runProviderCfgPath), 0o700); err != nil {
 		return err
@@ -529,7 +549,7 @@ func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgP
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(runProviderCfgPath, append(out, '\n'), 0o600)
+	return writeTextFileAtomic(runProviderCfgPath, string(out)+"\n", 0o600)
 }
 
 // stripZcodeSecrets removes any apiKey / token fields before syncing config.json back to a profile.
@@ -613,8 +633,12 @@ func mergeZcodeConfigWithVault(profCfgPath, vaultCfgPath, vaultCredsPath, dstCfg
 		tmplID := zcodeTemplateIDForBaseURL(baseURL)
 		provID, modID := parseZcodeModelSelection(modelOverride, tmplID)
 		cliProv := "zai"
-		if provID == zcodeTemplateBigModelID {
+		switch provID {
+		case zcodeTemplateZaiID:
+		case zcodeTemplateBigModelID:
 			cliProv = "bigmodel"
+		default:
+			cliProv = provID
 		}
 		modMap, _ := merged["model"].(map[string]any)
 		if modMap == nil {
@@ -641,7 +665,8 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initZcodeProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	stateDir, err := ctx.runtimeStateDir("zcode", "cli/config.json", "v2/provider_config.json", "v2/credential-secret", "v2/credentials.json", "AGENTS.md")
+	previous := readZcodeRuntimeModel(ctx.OrchestratorStateRoot)
+	stateDir, err := ctx.runtimeStateDir("zcode", "cli/config.json", "v2/credential-secret", "v2/credentials.json", "AGENTS.md")
 	if err != nil {
 		return nil, err
 	}
@@ -663,7 +688,11 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	vaultCreds := filepath.Join(ctx.VaultPath, ".zcode", "v2", "credentials.json")
 	runCfg := filepath.Join(stateDir, "cli", "config.json")
 
-	apiKey, baseURL, err := mergeZcodeConfigWithVault(profCfg, vaultCfg, vaultCreds, runCfg, ctx.Model)
+	model := ctx.Model
+	if model == "" {
+		model = previous.model()
+	}
+	apiKey, baseURL, err := mergeZcodeConfigWithVault(profCfg, vaultCfg, vaultCreds, runCfg, model)
 	if err != nil {
 		return nil, fmt.Errorf("stage zcode config: %w", err)
 	}
@@ -728,7 +757,7 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Stage v2/provider_config.json (schemaVersion 1) for ZCode v0.18+ Coding Plan API key & model selection
 	profProviderCfg := filepath.Join(ctx.ProfileDir, "provider_config.json")
 	runProviderCfg := filepath.Join(stateDir, "v2", "provider_config.json")
-	if err := stageZcodeV2ProviderConfig(profProviderCfg, ctx.ProfileDir, runProviderCfg, apiKey, baseURL, ctx.Model); err != nil {
+	if err := stageZcodeV2ProviderConfig(profProviderCfg, ctx.ProfileDir, runProviderCfg, apiKey, baseURL, ctx.Model, ctx.Effort, previous); err != nil {
 		return nil, fmt.Errorf("stage zcode v2 provider config: %w", err)
 	}
 	if ctx.EditProfile {
@@ -874,8 +903,17 @@ func readOpencodeProfileModel(profileDir string) (string, string) {
 	if json.Unmarshal(raw, &obj) != nil || obj == nil {
 		return "", ""
 	}
-	model, _ := obj["model"].(string)
-	return strings.TrimSpace(model), ""
+	switch model := obj["model"].(type) {
+	case string:
+		id, variant, _ := strings.Cut(strings.TrimSpace(model), "#")
+		return id, variant
+	case map[string]any:
+		provider, id := stringValue(model, "providerID"), stringValue(model, "model")
+		if provider != "" && id != "" {
+			return provider + "/" + id, stringValue(model, "variant")
+		}
+	}
+	return "", ""
 }
 
 func extractOpencodeKeysFromFile(path string) (goKey string, zenKey string) {
@@ -930,6 +968,13 @@ func stageOpencodeConfig(profCfgPath, runCfgPath, modelOverride string, editProf
 		obj = map[string]any{}
 	}
 	obj["model"] = modelOverride
+	// The CLI --model flag accepts provider/model#variant. The v2 TUI
+	// reads model variants from an object in opencode.json.
+	id, variant, _ := strings.Cut(modelOverride, "#")
+	provider, model, _ := strings.Cut(id, "/")
+	if provider != "" && model != "" && variant != "" {
+		obj["model"] = map[string]string{"providerID": provider, "model": model, "variant": variant}
+	}
 	out, err := json.MarshalIndent(obj, "", "  ")
 	if err != nil {
 		return hash, modNano, err
@@ -975,8 +1020,27 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// and stage effective model override for TUI & headless runs without mutating the profile.
 	profCfg := filepath.Join(ctx.ProfileDir, "opencode.json")
 	runCfg := filepath.Join(cfgStateDir, "opencode.json")
-	stagedModel := formatOpencodeModelWithEffort(ctx.Model, ctx.Effort)
-	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, stagedModel, ctx.EditProfile); err == nil {
+	model, effort := ctx.Model, ctx.Effort
+	if ctx.OrchestratorStateRoot != "" {
+		uiState := filepath.Join(ctx.OrchestratorStateRoot, opencodeTUIState)
+		if err := os.MkdirAll(uiState, 0o700); err != nil {
+			return nil, err
+		}
+		layout.Mounts = append(layout.Mounts, SandboxMount{
+			Src: uiState, Dst: filepath.Join(ctx.RealHome, ".local", "state", "opencode"),
+		})
+		if model == "" {
+			var savedEffort string
+			model, savedEffort = readOpencodeRuntimeModel(ctx.OrchestratorStateRoot)
+			if effort == "" {
+				effort = savedEffort
+			}
+		}
+	}
+	stagedModel := formatOpencodeModelWithEffort(model, effort)
+	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, stagedModel, ctx.EditProfile); err != nil {
+		return nil, fmt.Errorf("stage opencode config: %w", err)
+	} else {
 		if ctx.EditProfile {
 			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
 				SandboxPath: runCfg,
@@ -1063,7 +1127,7 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 		if opts.Autonomous {
 			args = append(args, "--auto")
 		}
-		if m := strings.TrimSpace(opts.Model); m != "" {
+		if m := formatOpencodeModelWithEffort(opts.Model, opts.Effort); m != "" {
 			args = append(args, "--model", m)
 		}
 		if opts.Resume {
@@ -1227,7 +1291,8 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initKimiProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	stateDir, err := ctx.runtimeStateDir("kimi-code", "credentials/kimi-code.json", "config.toml", "mcp.json", "AGENTS.md")
+	previousConfig := readOrchestratorConfig(ctx.OrchestratorStateRoot, "kimi")
+	stateDir, err := ctx.runtimeStateDir("kimi-code", "credentials/kimi-code.json", "mcp.json", "AGENTS.md", "SYSTEM.md")
 	if err != nil {
 		return nil, err
 	}
@@ -1288,7 +1353,18 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Copy config.toml & mcp.json into writable stateDir
 	profCfg := filepath.Join(ctx.ProfileDir, "config.toml")
 	runCfg := filepath.Join(stateDir, "config.toml")
-	if hash, modNano, err := copyFileWithMode(profCfg, runCfg, 0o600); err == nil {
+	if ctx.Effort != "" {
+		if previousConfig == nil {
+			previousConfig = map[string]any{}
+		}
+		setConfigValue(previousConfig, "thinking.enabled", ctx.Effort != "none" && ctx.Effort != "off")
+		if ctx.Effort != "none" && ctx.Effort != "off" {
+			setConfigValue(previousConfig, "thinking.effort", ctx.Effort)
+		}
+	}
+	if hash, modNano, err := stageModelConfig(profCfg, runCfg, "kimi", previousConfig); err != nil {
+		return nil, fmt.Errorf("stage kimi config: %w", err)
+	} else {
 		if ctx.EditProfile {
 			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
 				SandboxPath: runCfg,
@@ -1319,10 +1395,24 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		}
 	}
 
-	// Optional AGENTS.md + profile system prompt injection
+	// Keep AGENTS.md as workspace guidance. Kimi loads SYSTEM.md into the
+	// main agent's system prompt, including for new sessions in the same TUI.
 	profAgents := filepath.Join(ctx.ProfileDir, "AGENTS.md")
 	runAgents := filepath.Join(stateDir, "AGENTS.md")
-	if sf, err := stageAgentsPromptFile(profAgents, runAgents, ctx.SystemPrompt, ctx.EditProfile); err != nil {
+	if sf, err := stageAgentsPromptFile(profAgents, runAgents, "", ctx.EditProfile); err != nil {
+		return nil, fmt.Errorf("stage kimi AGENTS.md: %w", err)
+	} else if sf != nil {
+		layout.SyncFiles = append(layout.SyncFiles, *sf)
+	}
+	profSystem := filepath.Join(ctx.ProfileDir, "SYSTEM.md")
+	runSystem := filepath.Join(stateDir, "SYSTEM.md")
+	prompt := strings.TrimSpace(ctx.SystemPrompt)
+	if prompt != "" {
+		if raw, err := os.ReadFile(profSystem); (err == nil || os.IsNotExist(err)) && len(bytes.TrimSpace(raw)) == 0 {
+			prompt += "\n\n${base_prompt}"
+		}
+	}
+	if sf, err := stageAgentsPromptFile(profSystem, runSystem, prompt, ctx.EditProfile); err != nil {
 		return nil, fmt.Errorf("stage kimi system prompt: %w", err)
 	} else if sf != nil {
 		layout.SyncFiles = append(layout.SyncFiles, *sf)
@@ -1343,7 +1433,7 @@ func buildKimiLaunchArgs(opts LaunchOpts) []string {
 	if opts.Autonomous {
 		args = append(args, "--auto")
 	}
-	if m := formatOpencodeModelWithEffort(opts.Model, opts.Effort); m != "" {
+	if m := strings.TrimSpace(opts.Model); m != "" {
 		args = append(args, "--model", m)
 	}
 	if opts.Resume {

@@ -565,11 +565,18 @@ func stripInjectedProfilePrompt(raw []byte) ([]byte, error) {
 func stageAgentsPromptFile(profAgents, runAgents, systemPrompt string, editProfile bool) (*SyncFileSpec, error) {
 	prompt := strings.TrimSpace(systemPrompt)
 	origRaw, origErr := os.ReadFile(profAgents)
+	if origErr != nil && !os.IsNotExist(origErr) {
+		return nil, origErr
+	}
 	hasProf := origErr == nil
 
 	if prompt == "" {
 		if hasProf {
-			if hash, modNano, cerr := copyFileWithMode(profAgents, runAgents, 0o600); cerr == nil && editProfile {
+			hash, modNano, err := copyFileWithMode(profAgents, runAgents, 0o600)
+			if err != nil {
+				return nil, err
+			}
+			if editProfile {
 				return &SyncFileSpec{
 					SandboxPath: runAgents,
 					TargetPath:  profAgents,
@@ -633,7 +640,8 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initAgyProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	stateDir, err := ctx.runtimeStateDir("agy-cli", "settings.json", "antigravity-oauth-token")
+	previousConfig := readOrchestratorConfig(ctx.OrchestratorStateRoot, "agy")
+	stateDir, err := ctx.runtimeStateDir("agy-cli", "antigravity-oauth-token")
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +661,9 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Copy settings.json into writable stateDir (avoid EBUSY on atomic rename)
 	profSettings := filepath.Join(ctx.ProfileDir, "settings.json")
 	runSettings := filepath.Join(stateDir, "settings.json")
-	if _, _, err := copyFileWithMode(profSettings, runSettings, 0o600); err == nil {
+	if _, _, err := stageModelConfig(profSettings, runSettings, "agy", previousConfig); err != nil {
+		return nil, fmt.Errorf("stage agy settings: %w", err)
+	} else {
 		// Pre-trust the active Space / worktree so AGY never blocks on workspace trust prompts
 		injectAgyTrustedWorkspaces(runSettings, ctx.TrustedPaths)
 		if ctx.EditProfile {
@@ -785,6 +795,9 @@ func buildAgyLaunchArgs(opts LaunchOpts) []string {
 	if strings.TrimSpace(opts.Model) != "" {
 		args = append(args, "--model", strings.TrimSpace(opts.Model))
 	}
+	if effort := strings.TrimSpace(opts.Effort); effort != "" {
+		args = append(args, "--effort", effort)
+	}
 	if opts.Resume {
 		args = append(args, "--continue")
 	}
@@ -799,7 +812,8 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initCodexProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
 	}
-	stateDir, err := ctx.runtimeStateDir("codex", "config.toml", "AGENTS.md", "auth.json")
+	previousConfig := readOrchestratorConfig(ctx.OrchestratorStateRoot, "codex")
+	stateDir, err := ctx.runtimeStateDir("codex", "AGENTS.md", "auth.json")
 	if err != nil {
 		return nil, err
 	}
@@ -817,7 +831,9 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Copy config.toml into writable stateDir (avoid EBUSY on atomic rename)
 	profCfg := filepath.Join(ctx.ProfileDir, "config.toml")
 	runCfg := filepath.Join(stateDir, "config.toml")
-	if hash, modNano, err := copyFileWithMode(profCfg, runCfg, 0o600); err == nil {
+	if hash, modNano, err := stageModelConfig(profCfg, runCfg, "codex", previousConfig); err != nil {
+		return nil, fmt.Errorf("stage codex config: %w", err)
+	} else {
 		if ctx.EditProfile {
 			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
 				SandboxPath: runCfg,

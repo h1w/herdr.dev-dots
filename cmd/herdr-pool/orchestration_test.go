@@ -796,7 +796,8 @@ func TestSystemPromptInjectionAllHarnesses(t *testing.T) {
 		t.Fatalf("expected codex args to contain %q, got: %#v", wantCodexArg, codexArgs)
 	}
 
-	// 3. ZCode, OpenCode, Kimi: staged into AGENTS.md and stripped on --edit-profile sync-back
+	// 3. ZCode and OpenCode use global AGENTS.md. Kimi uses the native
+	// SYSTEM.md template and retains its separate global AGENTS.md.
 	for _, tc := range []struct {
 		name      string
 		initFn    func(string) error
@@ -805,14 +806,14 @@ func TestSystemPromptInjectionAllHarnesses(t *testing.T) {
 	}{
 		{"zcode", initZcodeProfileDir, buildZcodeSandboxLayout, filepath.Join("state", "zcode", "AGENTS.md")},
 		{"opencode", initOpencodeProfileDir, buildOpencodeSandboxLayout, filepath.Join("state", "opencode-cfg", "AGENTS.md")},
-		{"kimi", initKimiProfileDir, buildKimiSandboxLayout, filepath.Join("state", "kimi-code", "AGENTS.md")},
+		{"kimi", initKimiProfileDir, buildKimiSandboxLayout, filepath.Join("state", "kimi-code", "SYSTEM.md")},
 	} {
 		profDir := p.ProfileDir(tc.name, "sp-test")
 		if err := tc.initFn(profDir); err != nil {
 			t.Fatalf("%s init: %v", tc.name, err)
 		}
-		// Pre-existing custom AGENTS.md inside profile
-		profAgents := filepath.Join(profDir, "AGENTS.md")
+		// Pre-existing native instructions inside the profile.
+		profAgents := filepath.Join(profDir, filepath.Base(tc.agentsRel))
 		if err := os.WriteFile(profAgents, []byte("Custom profile rule\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
