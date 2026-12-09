@@ -985,6 +985,44 @@ func stageOpencodeConfig(profCfgPath, runCfgPath, modelOverride string, editProf
 	return hash, modNano, nil
 }
 
+// Configure the built-in OpenRouter provider in the staged config without
+// modifying the source profile or OpenCode's persistent credential store.
+func stageOpenRouterConfig(path string, model ModelInfoSnap) error {
+	modelID, ok := strings.CutPrefix(model.ID, "openrouter/")
+	if !ok || modelID == "" {
+		return errors.New("invalid OpenRouter model")
+	}
+	cfg, err := readJSONMapFile(path)
+	if err != nil {
+		return err
+	}
+	object := func(parent map[string]any, key string) map[string]any {
+		o, _ := parent[key].(map[string]any)
+		if o == nil {
+			o = map[string]any{}
+			parent[key] = o
+		}
+		return o
+	}
+	provider := object(object(cfg, "providers"), "openrouter")
+	// OpenCode v2 imports legacy auth.json only on the first database
+	// migration. Take the key from the private environment for every launch
+	// so it works with both fresh and previously migrated databases.
+	object(provider, "settings")["apiKey"] = "{env:" + openRouterKeys.Env + "}"
+	models := object(provider, "models")
+	if _, exists := models[modelID]; !exists {
+		modelCfg := map[string]any{"name": model.Name}
+		if model.Name == "" {
+			modelCfg["name"] = modelID
+		}
+		if model.ContextWindow > 0 {
+			modelCfg["limit"] = map[string]int64{"context": model.ContextWindow}
+		}
+		models[modelID] = modelCfg
+	}
+	return writeJSONMapFileAtomic(path, cfg, 0o600)
+}
+
 func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initOpencodeProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
@@ -1054,6 +1092,12 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		}
 	}
 
+	if ctx.OpenRouterModel.ID != "" {
+		if err := stageOpenRouterConfig(runCfg, ctx.OpenRouterModel); err != nil {
+			return nil, fmt.Errorf("stage OpenRouter config: %w", err)
+		}
+	}
+
 	// Optional AGENTS.md + profile system prompt injection
 	profAgents := filepath.Join(ctx.ProfileDir, "AGENTS.md")
 	runAgents := filepath.Join(cfgStateDir, "AGENTS.md")
@@ -1063,38 +1107,42 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		layout.SyncFiles = append(layout.SyncFiles, *sf)
 	}
 
-	// Stage single account auth.json into writable dataStateDir + vault sync-back
-	vaultAuth := filepath.Join(ctx.VaultPath, ".local", "share", "opencode", "auth.json")
-	runAuth := filepath.Join(dataStateDir, "auth.json")
-	if _, err := os.Stat(vaultAuth); err == nil {
-		hash, modNano, err := copyFileWithMode(vaultAuth, runAuth, 0o600)
-		if err != nil {
-			return nil, fmt.Errorf("stage opencode auth.json: %w", err)
+	// Only OAuth accounts stage or sync auth.json. OpenRouter uses the
+	// per-launch provider setting without importing into persistent SQLite.
+	if ctx.OpenRouterModel.ID == "" {
+		// Stage single account auth.json into writable dataStateDir + vault sync-back
+		vaultAuth := filepath.Join(ctx.VaultPath, ".local", "share", "opencode", "auth.json")
+		runAuth := filepath.Join(dataStateDir, "auth.json")
+		if _, err := os.Stat(vaultAuth); err == nil {
+			hash, modNano, err := copyFileWithMode(vaultAuth, runAuth, 0o600)
+			if err != nil {
+				return nil, fmt.Errorf("stage opencode auth.json: %w", err)
+			}
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runAuth,
+				TargetPath:  vaultAuth,
+				Mode:        0o600,
+				IsOAuth:     true,
+				Harness:     "opencode",
+				OrigHash:    hash,
+				OrigModNano: modNano,
+			})
+			goKey, zenKey := extractOpencodeKeysFromFile(runAuth)
+			if goKey != "" {
+				layout.ExtraEnv = append(layout.ExtraEnv, "OPENCODE_GO_API_KEY="+goKey)
+			}
+			if zenKey != "" {
+				layout.ExtraEnv = append(layout.ExtraEnv, "OPENCODE_API_KEY="+zenKey)
+			}
+		} else {
+			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+				SandboxPath: runAuth,
+				TargetPath:  vaultAuth,
+				Mode:        0o600,
+				IsOAuth:     true,
+				Harness:     "opencode",
+			})
 		}
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runAuth,
-			TargetPath:  vaultAuth,
-			Mode:        0o600,
-			IsOAuth:     true,
-			Harness:     "opencode",
-			OrigHash:    hash,
-			OrigModNano: modNano,
-		})
-		goKey, zenKey := extractOpencodeKeysFromFile(runAuth)
-		if goKey != "" {
-			layout.ExtraEnv = append(layout.ExtraEnv, "OPENCODE_GO_API_KEY="+goKey)
-		}
-		if zenKey != "" {
-			layout.ExtraEnv = append(layout.ExtraEnv, "OPENCODE_API_KEY="+zenKey)
-		}
-	} else {
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runAuth,
-			TargetPath:  vaultAuth,
-			Mode:        0o600,
-			IsOAuth:     true,
-			Harness:     "opencode",
-		})
 	}
 
 	layout.Mounts = append(layout.Mounts,

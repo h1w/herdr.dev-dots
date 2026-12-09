@@ -52,7 +52,10 @@ case "$cmd" in
     podman build -t localhost/herdr-opencode-router:latest \
       -f "${REPO_DIR}/compose/hindsight/Containerfile.router" \
       "${REPO_DIR}"
-    podman-compose -f "$COMPOSE_FILE" up -d
+    # Compose force-recreate also replaces running dependents. Remove only
+    # the sidecar explicitly, then start missing containers without replacing others.
+    podman rm --force --ignore --time 3 hindsight-opencode-router
+    podman-compose -f "$COMPOSE_FILE" up -d --no-recreate --no-build
     ;;
   logs)
     shift || true

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,31 +30,34 @@ const (
 )
 
 type JevResolvedBackend struct {
-	Provider    string `json:"provider"`     // "typesafe" | "opencode_zen" | "opencode_go"
-	Endpoint    string `json:"endpoint"`     // full POST URL
-	Model       string `json:"model"`        // model ID sent to System One API
-	Source      string `json:"source"`       // human-readable credential source (never raw secret)
-	AccountID   string `json:"account_id,omitempty"`
-	ProxyID     string `json:"proxy_id,omitempty"`
-	apiKey      string // unexported: never serialized
-	proxyURL    string // unexported: never serialized
+	Provider  string `json:"provider"` // "typesafe" | "opencode_zen" | "opencode_go"
+	Endpoint  string `json:"endpoint"` // full POST URL
+	Model     string `json:"model"`    // model ID sent to System One API
+	Source    string `json:"source"`   // human-readable credential source (never raw secret)
+	AccountID string `json:"account_id,omitempty"`
+	ProxyID   string `json:"proxy_id,omitempty"`
+	apiKey    string // unexported: never serialized
+	proxyURL  string // unexported: never serialized
+	fallbacks []JevResolvedBackend
 }
 
 type JevStatusReport struct {
-	GlobalEnabled     bool   `json:"global_enabled"`
-	ConfiguredMode    string `json:"configured_provider"`
-	ConfiguredModel   string `json:"configured_model,omitempty"`
-	ConfiguredAccount string `json:"configured_account_id,omitempty"`
-	ConfiguredProxy   string `json:"configured_proxy_id,omitempty"`
-	HasTypesafeKey    bool   `json:"has_typesafe_key"`
-	TypesafeKeyMasked string `json:"typesafe_key_masked,omitempty"`
-	HasOpencodeKey    bool   `json:"has_opencode_key"`
-	OpencodeKeyMasked string `json:"opencode_key_masked,omitempty"`
-	Ready             bool   `json:"ready"`
-	EffectiveProvider string `json:"effective_provider,omitempty"`
-	EffectiveModel    string `json:"effective_model,omitempty"`
-	Source            string `json:"source,omitempty"`
-	Error             string `json:"error,omitempty"`
+	GlobalEnabled     bool         `json:"global_enabled"`
+	ConfiguredMode    string       `json:"configured_provider"`
+	ConfiguredModel   string       `json:"configured_model,omitempty"`
+	ConfiguredAccount string       `json:"configured_account_id,omitempty"`
+	ConfiguredProxy   string       `json:"configured_proxy_id,omitempty"`
+	TypesafeSource    string       `json:"typesafe_source,omitempty"`
+	TypesafeKeys      []APIKeyView `json:"typesafe_keys"`
+	HasTypesafeKey    bool         `json:"has_typesafe_key"`
+	TypesafeKeyMasked string       `json:"typesafe_key_masked,omitempty"`
+	HasOpencodeKey    bool         `json:"has_opencode_key"`
+	OpencodeKeyMasked string       `json:"opencode_key_masked,omitempty"`
+	Ready             bool         `json:"ready"`
+	EffectiveProvider string       `json:"effective_provider,omitempty"`
+	EffectiveModel    string       `json:"effective_model,omitempty"`
+	Source            string       `json:"source,omitempty"`
+	Error             string       `json:"error,omitempty"`
 }
 
 type JevSystemOneQuestion struct {
@@ -79,6 +83,7 @@ type JevSystemOneAnswer struct {
 type JevSystemOneResponse struct {
 	Model   string                        `json:"model"`
 	Answers map[string]JevSystemOneAnswer `json:"answers"`
+	source  string
 	Error   *struct {
 		Type    string `json:"type"`
 		Message string `json:"message"`
@@ -179,34 +184,33 @@ func resolveJevBackend(p Paths, reg Registry) (JevResolvedBackend, error) {
 	defs := normalizeGlobalDefaults(reg.Defaults, reg.Proxies)
 	cfg := defs.JevConfig
 
-	tsKey := strings.TrimSpace(cfg.TypesafeKey)
-	if tsKey == "" {
-		tsKey = strings.TrimSpace(os.Getenv("TYPESAFE_API_KEY"))
-	}
 	ocKeyDirect := strings.TrimSpace(cfg.OpencodeKey)
 
-	buildTypesafe := func() (JevResolvedBackend, error) {
-		if tsKey == "" {
-			return JevResolvedBackend{}, errors.New("Typesafe API key is not configured (set via Settings → Profiles/JEV or herdr-pool config set --jev-typesafe-key=...)")
-		}
+	buildTypesafe := func(keys []APIKeyEntry, source string) JevResolvedBackend {
 		model := strings.TrimSpace(cfg.Model)
 		if model == "" {
 			model = defaultTypesafeJevModel
 		}
-		pxID, pxURL := resolveJevProxyURL(reg, cfg, "")
-		src := "Typesafe API key (Settings)"
-		if strings.TrimSpace(cfg.TypesafeKey) == "" {
-			src = "TYPESAFE_API_KEY env"
+		backends := make([]JevResolvedBackend, 0, len(keys))
+		for _, k := range keys {
+			pxID, pxURL := resolveJevProxyURL(reg, cfg, k.ProxyID)
+			label := strings.TrimSpace(k.Label)
+			if label == "" {
+				label = strings.ToUpper(k.ID)
+			}
+			backends = append(backends, JevResolvedBackend{
+				Provider: JevProviderTypesafe,
+				Endpoint: defaultTypesafeSystemOneURL,
+				Model:    model,
+				Source:   label + " (" + source + ")",
+				ProxyID:  pxID,
+				apiKey:   strings.TrimSpace(k.APIKey),
+				proxyURL: pxURL,
+			})
 		}
-		return JevResolvedBackend{
-			Provider: JevProviderTypesafe,
-			Endpoint: defaultTypesafeSystemOneURL,
-			Model:    model,
-			Source:   src,
-			ProxyID:  pxID,
-			apiKey:   tsKey,
-			proxyURL: pxURL,
-		}, nil
+		first := backends[0]
+		first.fallbacks = backends[1:]
+		return first
 	}
 
 	buildOpencode := func(provider string) (JevResolvedBackend, error) {
@@ -258,22 +262,31 @@ func resolveJevBackend(p Paths, reg Registry) (JevResolvedBackend, error) {
 	}
 
 	switch cfg.Provider {
-	case JevProviderTypesafe:
-		return buildTypesafe()
 	case JevProviderOpencodeZen:
 		return buildOpencode(JevProviderOpencodeZen)
 	case JevProviderOpencodeGo:
 		return buildOpencode(JevProviderOpencodeGo)
-	default: // JevProviderAuto
-		if tsKey != "" {
-			return buildTypesafe()
-		}
-		// Auto-prefer OpenCode Zen (free jev-1.13-free by default) if an OpenCode key or account exists.
-		if b, err := buildOpencode(JevProviderOpencodeZen); err == nil {
-			return b, nil
-		}
-		return JevResolvedBackend{}, errors.New("JEV is not configured: paste a Typesafe API key in Settings or connect an OpenCode account (for free jev-1.13-free via OpenCode Zen)")
 	}
+
+	keyCfg, err := loadAPIKeyConfig(p, typesafeKeys, cfg.TypesafeKey)
+	if err != nil {
+		return JevResolvedBackend{}, err
+	}
+	keys, source := keyCfg.effective(typesafeKeys)
+	if len(keys) > 0 {
+		return buildTypesafe(keys, source), nil
+	}
+	if cfg.Provider == JevProviderTypesafe {
+		if keyCfg.OverrideEnabled {
+			return JevResolvedBackend{}, errors.New("JEV TypeSafe override is on but has no enabled keys")
+		}
+		return JevResolvedBackend{}, errors.New("add a TypeSafe API key in Settings → Accounts → API Keys")
+	}
+	// Auto-prefer OpenCode Zen when no TypeSafe credential is available.
+	if b, err := buildOpencode(JevProviderOpencodeZen); err == nil {
+		return b, nil
+	}
+	return JevResolvedBackend{}, errors.New("JEV is not configured: add a TypeSafe API key in Accounts or connect an OpenCode account")
 }
 
 func makeJevHTTPClient(proxyURL string, timeout time.Duration) *http.Client {
@@ -301,7 +314,52 @@ func makeJevHTTPClient(proxyURL string, timeout time.Duration) *http.Client {
 	}
 }
 
+type jevHTTPError struct {
+	text   string
+	status int
+}
+
+func (e *jevHTTPError) Error() string { return e.text }
+
+func canRetryJev(err error) bool {
+	var status *jevHTTPError
+	if errors.As(err, &status) {
+		switch status.status {
+		case 401, 402, 403, 429:
+			return true
+		}
+		return status.status >= 500
+	}
+	var networkErr *url.Error
+	return errors.As(err, &networkErr)
+}
+
 func callJevSystemOne(ctx context.Context, backend JevResolvedBackend, reqBody JevSystemOneRequest) (JevSystemOneResponse, error) {
+	if len(backend.fallbacks) == 0 {
+		return callJevWithCredential(ctx, backend, reqBody)
+	}
+	var err error
+	for i, candidate := range append([]JevResolvedBackend{backend}, backend.fallbacks...) {
+		if ctx.Err() != nil {
+			return JevSystemOneResponse{}, ctx.Err()
+		}
+		attemptCtx := ctx
+		cancel := func() {}
+		remaining := len(backend.fallbacks) + 1 - i
+		if deadline, ok := ctx.Deadline(); ok && remaining > 1 {
+			attemptCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(remaining))
+		}
+		var response JevSystemOneResponse
+		response, err = callJevWithCredential(attemptCtx, candidate, reqBody)
+		cancel()
+		if err == nil || !canRetryJev(err) {
+			return response, err
+		}
+	}
+	return JevSystemOneResponse{}, err
+}
+
+func callJevWithCredential(ctx context.Context, backend JevResolvedBackend, reqBody JevSystemOneRequest) (JevSystemOneResponse, error) {
 	if strings.TrimSpace(reqBody.Model) == "" {
 		reqBody.Model = backend.Model
 	}
@@ -338,14 +396,18 @@ func callJevSystemOne(ctx context.Context, backend JevResolvedBackend, reqBody J
 		if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
 			msg = parsed.Error.Message
 		}
+		if backend.apiKey != "" {
+			msg = strings.ReplaceAll(msg, backend.apiKey, "[redacted]")
+		}
 		if len(msg) > 300 {
 			msg = msg[:300] + "…"
 		}
-		return JevSystemOneResponse{}, fmt.Errorf("JEV %s HTTP %d: %s", backend.Provider, resp.StatusCode, msg)
+		return JevSystemOneResponse{}, &jevHTTPError{text: fmt.Sprintf("JEV %s HTTP %d: %s", backend.Provider, resp.StatusCode, msg), status: resp.StatusCode}
 	}
 	if parsed.Answers == nil {
 		return JevSystemOneResponse{}, fmt.Errorf("JEV %s returned empty answers payload", backend.Provider)
 	}
+	parsed.source = backend.Source
 	return parsed, nil
 }
 
@@ -816,10 +878,17 @@ func buildJevStatusReport(p Paths, reg Registry) JevStatusReport {
 		ConfiguredModel:   pub.JevConfig.Model,
 		ConfiguredAccount: pub.JevConfig.AccountID,
 		ConfiguredProxy:   pub.JevConfig.ProxyID,
-		HasTypesafeKey:    pub.JevConfig.HasTypesafeKey,
-		TypesafeKeyMasked: pub.JevConfig.TypesafeKeyMasked,
 		HasOpencodeKey:    pub.JevConfig.HasOpencodeKey,
 		OpencodeKeyMasked: pub.JevConfig.OpencodeKeyMasked,
+	}
+	if cfg, err := loadAPIKeyConfig(p, typesafeKeys, defs.JevConfig.TypesafeKey); err == nil {
+		keys, source := cfg.effective(typesafeKeys)
+		rep.TypesafeSource = source
+		rep.TypesafeKeys = apiKeyViews(keys, reg.Proxies)
+		if len(keys) > 0 {
+			rep.HasTypesafeKey = true
+			rep.TypesafeKeyMasked = maskSecretKey(keys[0].APIKey)
+		}
 	}
 	backend, err := resolveJevBackend(p, reg)
 	if err != nil {
@@ -969,7 +1038,7 @@ func cmdJev(p Paths, args []string) {
 			"ok":         true,
 			"provider":   backend.Provider,
 			"model":      resp.Model,
-			"source":     backend.Source,
+			"source":     resp.source,
 			"choice":     ans.Choice,
 			"confidence": ans.Confidence,
 			"latency_ms": latency,

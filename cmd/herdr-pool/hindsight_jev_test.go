@@ -344,9 +344,9 @@ func TestJevEnforcementAndAvailablePayload(t *testing.T) {
 
 func TestModelNotesResolutionAndJevPriority(t *testing.T) {
 	globalNotes := map[string]string{
-		"codex:gpt-6.2-sol":    "Use ONLY for complex architecture and deep debugging",
-		"agy:gemini-4-neon":    "Use ONLY for quick small edits",
-		"zcode:zai/glm-5.3":    "General backup model",
+		"codex:gpt-6.2-sol": "Use ONLY for complex architecture and deep debugging",
+		"agy:gemini-4-neon": "Use ONLY for quick small edits",
+		"zcode:zai/glm-5.3": "General backup model",
 	}
 	spaceNotes := map[string]string{
 		"codex:gpt-6.2-sol": "Use ONLY for code review in this Space",
@@ -382,5 +382,34 @@ func TestModelNotesResolutionAndJevPriority(t *testing.T) {
 	modCrit, _ := buildModelCriteria(cat, "")
 	if !strings.HasPrefix(modCrit["codex::gpt-6.2-sol"], "PRIORITY USER RULE: Use ONLY for code review | ") {
 		t.Fatalf("expected model criterion to lead with PRIORITY USER RULE, got %q", modCrit["codex::gpt-6.2-sol"])
+	}
+}
+
+func TestHindsightDefaultForEverySystemOrchestrator(t *testing.T) {
+	for _, spec := range harnessSpecs {
+		harness := spec.Meta.ID
+		t.Run(harness, func(t *testing.T) {
+			p := Paths{OrchestratorsDir: t.TempDir()}
+			dir, err := ensureOrchestratorDir(p, harness)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if base, ok := profileHasHindsightMCP(harness, dir); !ok || base != defaultHindsightBaseURL {
+				t.Fatalf("expected built-in Hindsight MCP endpoint, got %q", base)
+			}
+			servers, err := readProfileMCPServers(harness, dir)
+			if err != nil || len(servers) != 1 || servers[0].Name != "hindsight" {
+				t.Fatalf("unexpected MCP configuration: %v, %v", servers, err)
+			}
+			if removed, err := removeProfileMCPServer(harness, dir, "hindsight"); err != nil || !removed {
+				t.Fatalf("remove profile MCP server: %v", err)
+			}
+			if _, err := ensureOrchestratorDir(p, harness); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := profileHasHindsightMCP(harness, dir); ok {
+				t.Fatal("initial setup overwrote an intentional later edit")
+			}
+		})
 	}
 }

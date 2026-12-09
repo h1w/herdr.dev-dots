@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -1200,7 +1201,7 @@ func cmdRun(p Paths, args []string) {
 					if isOrchestrator || *editProfileFlag {
 						// For orchestrators or --edit-profile, fall back to first existing account of this harness
 						for _, a := range st.Accounts {
-							if a.Harness == harness && !exclude[a.ID] {
+							if a.Harness == harness && a.Provider != openRouterProvider && !exclude[a.ID] {
 								chosenAcc = a
 								break
 							}
@@ -1274,6 +1275,27 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
+		if chosenAcc.Provider == openRouterProvider {
+			if *editProfileFlag || !chosenAcc.AllowHerdr || !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
+				return fmt.Errorf("OpenRouter key %q is not enabled for Herdr in this Space", chosenAcc.ID)
+			}
+			if modelQuery != "" {
+				var matched bool
+				for _, m := range chosenAcc.CatalogModels {
+					if strings.EqualFold(m.ID, modelQuery) {
+						modelQuery, matched = m.ID, true
+						if effortQuery != "" && isEffortDisabledOnAccount(policy, chosenAcc.ID, harness, m.ID, m.ID, effortQuery) {
+							return fmt.Errorf("effort %q is disabled for model %q on account %q by policy", effortQuery, m.ID, chosenAcc.ID)
+						}
+						break
+					}
+				}
+				if !matched {
+					return fmt.Errorf("OpenRouter model %q is not in the local catalog", modelQuery)
+				}
+			}
+		}
+
 		if enabled, strict := policy.GlobalEnabledModels[chosenAcc.ID]; strict && !*editProfileFlag && chosenRanked == nil {
 			chosenSnap, hasChosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
 			if modelQuery != "" {
@@ -1286,13 +1308,18 @@ func cmdRun(p Paths, args []string) {
 				}
 			} else {
 				models := make([]string, 0, len(enabled))
-				for _, id := range enabled {
-					if !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, id, id) {
-						models = append(models, id)
+				if chosenAcc.Provider == openRouterProvider {
+					models = extractUsableModelsForAccount(harness, chosenAcc.ID, chosenSnap, policy, false)
+				} else {
+					for _, id := range enabled {
+						if !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, id, id) {
+							models = append(models, id)
+						}
 					}
 				}
 				profileModel := profileModelForAccount(profInfo, chosenSnap)
-				if profileModel != "" && !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, profileModel, profileModel) {
+				if profileModel != "" && !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, profileModel, profileModel) &&
+					(chosenAcc.Provider != openRouterProvider || slices.Contains(models, profileModel)) {
 					modelQuery = profileModel
 				} else {
 					modelQuery = chooseFallbackFreeModel(models)
@@ -1359,7 +1386,9 @@ func cmdRun(p Paths, args []string) {
 					}
 				}
 			}
-			if !defaultAllowed {
+			if defaultAllowed && chosenAcc.Provider == openRouterProvider {
+				effectiveModel = profModel
+			} else if !defaultAllowed {
 				effectiveModel = chooseFallbackFreeModel(chosenRanked.AvailableModels)
 			}
 		}
@@ -1401,13 +1430,17 @@ func cmdRun(p Paths, args []string) {
 	// Auto-create & scope Hindsight memory bank for this Space (single-bank mode /mcp/<bankID>/)
 	hindsightBankID := ""
 	effectiveSystemPrompt := profInfo.SystemPrompt
-	if !*editProfileFlag {
+	if !*editProfileFlag && netMode != NetModeOffline {
 		if hsBaseHTTP, hasHindsight := profileHasHindsightMCP(harness, profInfo.Path); hasHindsight {
 			hindsightBankID = spaceHindsightBankID(ws.SpaceKey)
 			hsCtx, hsCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = ensureHindsightBank(hsCtx, hsBaseHTTP, hindsightBankID, ws.SpaceKey)
+			err := ensureHindsightBank(hsCtx, hsBaseHTTP, hindsightBankID, ws.SpaceKey)
 			hsCancel()
-			effectiveSystemPrompt = appendHindsightPromptHint(effectiveSystemPrompt, hindsightBankID)
+			if err == nil {
+				effectiveSystemPrompt = appendHindsightPromptHint(effectiveSystemPrompt, hindsightBankID)
+			} else {
+				fmt.Fprintf(os.Stderr, "herdr-pool: Hindsight bank not ready: %v\n", err)
+			}
 		}
 	}
 
@@ -1437,8 +1470,30 @@ func cmdRun(p Paths, args []string) {
 		fatal("save session meta: %v", err)
 	}
 
+	var openRouterKey string
+	var openRouterModel ModelInfoSnap
+	if chosenAcc.Provider == openRouterProvider {
+		for _, model := range chosenAcc.CatalogModels {
+			if strings.EqualFold(model.ID, effectiveModel) {
+				openRouterModel = model
+				break
+			}
+		}
+		if openRouterModel.ID == "" {
+			fatal("choose an enabled OpenRouter model from the local catalog")
+		}
+		var err error
+		openRouterKey, err = readSavedAPIKey(p, openRouterKeys, chosenAcc.ID, false)
+		if err != nil {
+			fatal("load selected OpenRouter credential: %v", err)
+		}
+		if !validAPIKey(openRouterKey) {
+			fatal("invalid saved OpenRouter credential")
+		}
+	}
 	// Build harness-specific sandbox layout (copies OAuth & editable config files to avoid EBUSY)
 	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
+		OpenRouterModel:       openRouterModel,
 		RealHome:              realHome,
 		ProfileDir:            profInfo.Path,
 		SystemPrompt:          effectiveSystemPrompt,
@@ -1613,7 +1668,10 @@ func cmdRun(p Paths, args []string) {
 
 	// For built-in system orchestrators, additionally expose hc/herdr-app sockets, herdr-pool state,
 	// worktrees root, and the canonical orchestrator skill while keeping real host $HOME isolated.
-	var privateEnv string
+	var privateValues []string
+	if openRouterKey != "" {
+		privateValues = append(privateValues, openRouterKeys.Env+"="+openRouterKey)
+	}
 	if isOrchestrator {
 		layout.IsOrchestrator = true
 		orchSpec := collectOrchestratorSandboxSpec(realHome, p, os.Getenv)
@@ -1625,11 +1683,7 @@ func cmdRun(p Paths, args []string) {
 		envVars = append(envVars, gitAuth.Env...)
 		tokens := orchestratorGHTokens(os.Getenv, hostGitHubToken)
 		if len(tokens) != 0 {
-			privateEnv, err = privateBwrapEnv(tokens)
-			if err != nil {
-				fatal("prepare GitHub CLI credentials: %v", err)
-			}
-			layout.PrivateEnvFD = true
+			privateValues = append(privateValues, tokens...)
 			// Use gh as a fallback for GitHub HTTPS if the host helper did not
 			// provide a credential. Other Git hosts keep their usual helpers.
 			envVars = append(envVars, "GIT_CONFIG_COUNT=1",
@@ -1638,6 +1692,11 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
+	privateEnv, err := privateBwrapEnv(privateValues)
+	if err != nil {
+		fatal("prepare private sandbox environment: %v", err)
+	}
+	layout.PrivateEnvFD = privateEnv != ""
 	bwrapArgs := buildBwrapArgs(realHome, p, ws, netMode, layout, extraRO, extraRW, envVars, launchArgv)
 	launcher := bwrapLauncher(privateEnv, bwrapArgs)
 	cleanupPrivateEnv := func() {

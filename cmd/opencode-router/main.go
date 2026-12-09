@@ -39,9 +39,10 @@ func (m ModelTarget) Key() string {
 }
 
 // Default ranked free chat LLM pool:
-//   Tier 1: OpenCode Go Plus free models (price=0, monthly_usage=null, fast, 1M-4M ctx)
-//   Tier 2: OpenCode Zen free API models (official opencode.ai/zen/v1 endpoint)
-//   Tier 3: OpenRouter :free fallbacks (1M/262k ctx, structured JSON / reasoning)
+//
+//	Tier 1: OpenCode Go Plus free models (price=0, monthly_usage=null, fast, 1M-4M ctx)
+//	Tier 2: OpenCode Zen free API models (official opencode.ai/zen/v1 endpoint)
+//	Tier 3: OpenRouter :free fallbacks (1M/262k ctx, structured JSON / reasoning)
 var defaultChatPool = []ModelTarget{
 	// Tier 1 — OpenCode Go Plus free
 	{Endpoint: "go", Model: "beam-contributor", Tier: 1, Label: "T1 · Beam 501B MoE (Go free, 1M ctx, JSON)"},
@@ -170,20 +171,21 @@ type Router struct {
 	enableOpencodeGo  bool
 	enableOpencodeZen bool
 	enableOpenRouter  bool
+	openRouterSource  string
 	chatPool          []ModelTarget
-	embedPool      []ModelTarget
-	clientsByProxy map[string]*http.Client
-	cooldowns      map[string]cooldownEntry // key: accountID + "|" + endpoint + ":" + model
-	accRR          uint64
-	orRR           uint64
-	mStats         map[string]*modelStats
-	aStats         map[string]*accountStats
-	lastSuccessAcc string
-	lastSuccessMod string
-	lastSuccessAt  time.Time
-	totalRequests  int64
-	totalFallbacks int64
-	totalFailures  int64
+	embedPool         []ModelTarget
+	clientsByProxy    map[string]*http.Client
+	cooldowns         map[string]cooldownEntry // key: accountID + "|" + endpoint + ":" + model
+	accRR             uint64
+	orRR              uint64
+	mStats            map[string]*modelStats
+	aStats            map[string]*accountStats
+	lastSuccessAcc    string
+	lastSuccessMod    string
+	lastSuccessAt     time.Time
+	totalRequests     int64
+	totalFallbacks    int64
+	totalFailures     int64
 }
 
 func NewRouter(configDir, dataDir string, rewriteLoopback bool) *Router {
@@ -252,14 +254,18 @@ func parseModelSpecList(raw string) []ModelTarget {
 	return out
 }
 
+type diskOpenRouterKey struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	APIKey  string `json:"api_key"`
+	ProxyID string `json:"proxy_id"`
+	Enabled bool   `json:"enabled"`
+}
+
 type diskOpenRouterConfig struct {
-	Keys []struct {
-		ID      string `json:"id"`
-		Label   string `json:"label"`
-		APIKey  string `json:"api_key"`
-		ProxyID string `json:"proxy_id"`
-		Enabled bool   `json:"enabled"`
-	} `json:"keys"`
+	Keys            []diskOpenRouterKey `json:"keys"`
+	OverrideKeys    []diskOpenRouterKey `json:"override_keys"`
+	OverrideEnabled bool                `json:"override_enabled"`
 }
 
 func maskKey(raw string) string {
@@ -401,13 +407,19 @@ func (r *Router) reloadIfStale(force bool) {
 		return accs[i].Number < accs[j].Number
 	})
 
-	// Load OpenRouter keys from ~/.config/herdr-pool/openrouter.json (+ optional OPENROUTER_API_KEY env)
+	// Load the shared OpenRouter keys or the Hindsight-only override set.
 	var orAccs []OpenRouterAccount
+	orSource := "shared"
 	orPath := filepath.Join(r.configDir, "openrouter.json")
 	if raw, err := os.ReadFile(orPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
 		var orCfg diskOpenRouterConfig
 		if json.Unmarshal(raw, &orCfg) == nil {
-			for _, k := range orCfg.Keys {
+			keys := orCfg.Keys
+			if orCfg.OverrideEnabled {
+				keys = orCfg.OverrideKeys
+				orSource = "override"
+			}
+			for _, k := range keys {
 				apiKey := strings.TrimSpace(k.APIKey)
 				if apiKey == "" || !k.Enabled {
 					continue
@@ -428,9 +440,14 @@ func (r *Router) reloadIfStale(force bool) {
 					Enabled:   true,
 				})
 			}
+		} else {
+			orSource = "error"
 		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		orSource = "error"
 	}
-	if envOR := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); envOR != "" && len(orAccs) == 0 {
+	if envOR := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")); envOR != "" && len(orAccs) == 0 && orSource == "shared" {
+		orSource = "env"
 		orAccs = append(orAccs, OpenRouterAccount{
 			ID:        "or-env",
 			Label:     "OpenRouter (env)",
@@ -472,6 +489,7 @@ func (r *Router) reloadIfStale(force bool) {
 	defer r.mu.Unlock()
 	r.accounts = accs
 	r.orAccounts = orAccs
+	r.openRouterSource = orSource
 	r.enableOpencodeGo = enGo
 	r.enableOpencodeZen = enZen
 	r.enableOpenRouter = enOR
@@ -729,12 +747,18 @@ func (r *Router) executeFailover(
 	r.mu.Unlock()
 
 	sessionID := "ses_" + randomHex(12)
+	// Keep one OpenRouter key set for the whole request, even if a config reload
+	// switches between shared and override mode while it is in flight.
+	orCreds := r.credentialsForEndpoint("openrouter")
 
 	// Two passes: Pass 0 skips cooled-down pairs; Pass 1 (last resort) tries cooled-down pairs if EVERYTHING is in cooldown.
 	for pass := 0; pass < 2; pass++ {
 		triedAnyInPass := false
 		for _, target := range pool {
-			creds := r.credentialsForEndpoint(target.Endpoint)
+			creds := orCreds
+			if target.Endpoint != "openrouter" {
+				creds = r.credentialsForEndpoint(target.Endpoint)
+			}
 			for _, cred := range creds {
 				// Never blame remaining models if the caller already disconnected/canceled
 				if ctx.Err() != nil {
@@ -843,6 +867,9 @@ func (r *Router) executeFailover(
 				}
 
 				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 8192))
+				if cred.Provider == "openrouter" {
+					errBody = bytes.ReplaceAll(errBody, []byte(cred.APIKey), []byte("[redacted]"))
+				}
 				_ = upResp.Body.Close()
 				attemptCancel()
 
@@ -1133,6 +1160,7 @@ func (r *Router) buildStatus() map[string]any {
 		"last_model":          r.lastSuccessMod,
 		"accounts":            accList,
 		"openrouter_accounts": orList,
+		"openrouter_source":   r.openRouterSource,
 		"chat_pool":           buildPoolView(r.chatPool),
 		"embedding_pool":      buildPoolView(r.embedPool),
 	}

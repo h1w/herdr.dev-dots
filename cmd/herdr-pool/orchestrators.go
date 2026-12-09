@@ -157,7 +157,60 @@ func ensureOrchestratorDir(p Paths, harness string) (string, error) {
 		}
 	}
 	ensureOrchestratorSkillLinked(p, spec.Meta.ID, dir)
+	if err := ensureOrchestratorHindsight(spec.Meta.ID, dir); err != nil {
+		return "", fmt.Errorf("configure Hindsight for %s: %w", spec.Meta.ID, err)
+	}
 	return dir, nil
+}
+
+// Seed the installed Hindsight stack in system profiles, including profiles
+// created before it was a default. Preserve customized servers and later edits.
+func ensureOrchestratorHindsight(harness, dir string) error {
+	marker := filepath.Join(dir, ".hindsight-default-v1")
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := os.OpenFile(marker+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	servers, err := readProfileMCPServers(harness, dir)
+	if err != nil {
+		return err
+	}
+	for _, server := range servers {
+		if strings.EqualFold(server.Name, "hindsight") {
+			return os.WriteFile(marker, nil, 0o600)
+		}
+	}
+
+	url := defaultHindsightBaseURL + "/mcp/"
+	cfg := map[string]any{"url": url}
+	switch harness {
+	case "agy":
+		cfg = map[string]any{"serverUrl": url}
+	case "opencode":
+		cfg["type"], cfg["oauth"], cfg["codemode"] = "remote", false, false
+	case "zcode":
+		cfg["type"] = "http"
+	case "kimi":
+		cfg["transport"] = "http"
+	}
+	if err := upsertProfileMCPServer(harness, dir, "hindsight", cfg); err != nil {
+		return err
+	}
+	return os.WriteFile(marker, nil, 0o600)
 }
 
 func loadOrchestratorInfo(p Paths, harness string) (ProfileInfo, error) {

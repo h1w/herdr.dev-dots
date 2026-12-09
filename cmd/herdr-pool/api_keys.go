@@ -1,0 +1,406 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+)
+
+type apiKeyProvider struct {
+	ID, Label, Prefix, Env string
+}
+
+var (
+	openRouterKeys = apiKeyProvider{"openrouter", "OpenRouter", "or", "OPENROUTER_API_KEY"}
+	typesafeKeys   = apiKeyProvider{"typesafe", "TypeSafe", "ts", "TYPESAFE_API_KEY"}
+)
+
+type APIKeyEntry struct {
+	ID              string              `json:"id"`
+	Label           string              `json:"label,omitempty"`
+	APIKey          string              `json:"api_key"`
+	ProxyID         string              `json:"proxy_id,omitempty"`
+	Enabled         bool                `json:"enabled"`
+	CreatedAt       string              `json:"created_at,omitempty"`
+	AllowHerdr      bool                `json:"allow_herdr,omitempty"`
+	EnabledModels   []string            `json:"enabled_models,omitempty"`
+	DisabledEfforts map[string][]string `json:"disabled_efforts,omitempty"`
+}
+
+type APIKeyConfig struct {
+	Keys            []APIKeyEntry `json:"keys"`
+	OverrideKeys    []APIKeyEntry `json:"override_keys,omitempty"`
+	OverrideEnabled bool          `json:"override_enabled,omitempty"`
+	NextID          int           `json:"next_id,omitempty"`
+	LegacyImported  bool          `json:"legacy_imported,omitempty"`
+}
+
+type APIKeyView struct {
+	ID         string `json:"id"`
+	Label      string `json:"label"`
+	KeyMasked  string `json:"key_masked"`
+	ProxyID    string `json:"proxy_id,omitempty"`
+	ProxyHost  string `json:"proxy_host,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	CreatedAt  string `json:"created_at,omitempty"`
+	AllowHerdr bool   `json:"allow_herdr,omitempty"`
+}
+
+type APIKeyConfigView struct {
+	Keys            []APIKeyView `json:"keys"`
+	OverrideKeys    []APIKeyView `json:"override_keys"`
+	OverrideEnabled bool         `json:"override_enabled"`
+	Added           *APIKeyView  `json:"added,omitempty"`
+	Path            string       `json:"path,omitempty"`
+}
+
+func maskSecretKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) <= 8 {
+		if len(s) <= 2 {
+			return "••••"
+		}
+		return s[:2] + "••••"
+	}
+	pref := s[:6]
+	if strings.HasPrefix(s, "sk-or-v1-") && len(s) > 13 {
+		pref = "sk-or-v1-"
+	}
+	return pref + "••••" + s[len(s)-4:]
+}
+
+func loadAPIKeyConfig(p Paths, provider apiKeyProvider, legacy string) (APIKeyConfig, error) {
+	fileName := provider.ID + ".json"
+	raw, err := os.ReadFile(filepath.Join(p.ConfigDir, fileName))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return APIKeyConfig{}, err
+	}
+	var cfg APIKeyConfig
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return APIKeyConfig{}, fmt.Errorf("parse %s: %w", fileName, err)
+		}
+	}
+	// Keep routing without a write on reads. The first Accounts read/edit persists
+	// this import under the registry lock and clears the old location.
+	if legacy = strings.TrimSpace(legacy); provider == typesafeKeys && legacy != "" && !cfg.LegacyImported {
+		if !slices.ContainsFunc(cfg.Keys, func(k APIKeyEntry) bool { return k.APIKey == legacy }) {
+			newKey := cfg.add(provider, false, legacy, "", "")
+			cfg.Keys = append([]APIKeyEntry{newKey}, cfg.Keys[:len(cfg.Keys)-1]...)
+		}
+		cfg.LegacyImported = true
+	}
+	return cfg, nil
+}
+
+func saveAPIKeyConfig(p Paths, provider apiKeyProvider, cfg APIKeyConfig) error {
+	if cfg.Keys == nil {
+		cfg.Keys = []APIKeyEntry{}
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(p.ConfigDir, provider.ID+".json")
+	f, err := os.CreateTemp(p.ConfigDir, "."+provider.ID+"-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(append(b, '\n'))
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), dst)
+}
+
+func (cfg APIKeyConfig) effective(provider apiKeyProvider) ([]APIKeyEntry, string) {
+	keys, source := cfg.Keys, "shared"
+	if cfg.OverrideEnabled {
+		keys, source = cfg.OverrideKeys, "override"
+	}
+	active := make([]APIKeyEntry, 0, len(keys))
+	for _, k := range keys {
+		if k.Enabled && strings.TrimSpace(k.APIKey) != "" {
+			active = append(active, k)
+		}
+	}
+	if len(active) == 0 && !cfg.OverrideEnabled {
+		if key := strings.TrimSpace(os.Getenv(provider.Env)); key != "" {
+			return []APIKeyEntry{{ID: provider.Prefix + "-env", Label: provider.Env, APIKey: key, Enabled: true}}, "env"
+		}
+	}
+	return active, source
+}
+
+func apiKeyViews(keys []APIKeyEntry, proxies []ProxyEntry) []APIKeyView {
+	out := make([]APIKeyView, 0, len(keys))
+	for _, k := range keys {
+		label := strings.TrimSpace(k.Label)
+		if label == "" {
+			label = strings.ToUpper(k.ID)
+		}
+		var host string
+		if proxy, _, ok := findProxyByID(proxies, k.ProxyID); ok {
+			host = fmt.Sprintf("%s:%d", proxy.Host, proxy.Port)
+		}
+		out = append(out, APIKeyView{k.ID, label, maskSecretKey(k.APIKey), k.ProxyID, host, k.Enabled, k.CreatedAt, k.AllowHerdr})
+	}
+	return out
+}
+
+func (cfg *APIKeyConfig) add(provider apiKeyProvider, override bool, raw, label, proxy string) APIKeyEntry {
+	// Never recycle an account ID used by the router's cooldowns and statistics.
+	id := max(cfg.NextID, 1)
+	for _, keys := range [][]APIKeyEntry{cfg.Keys, cfg.OverrideKeys} {
+		for _, k := range keys {
+			_, n, _ := strings.Cut(k.ID, "-")
+			if num, err := strconv.Atoi(n); err == nil {
+				id = max(id, num+1)
+			}
+		}
+	}
+	cfg.NextID = id + 1
+	if label == "" {
+		label = fmt.Sprintf("%s %d", provider.Label, id)
+	}
+	key := APIKeyEntry{
+		ID: fmt.Sprintf("%s-%d", provider.Prefix, id), Label: label, APIKey: raw,
+		ProxyID: proxy, Enabled: true, CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if override {
+		cfg.OverrideKeys = append(cfg.OverrideKeys, key)
+	} else {
+		cfg.Keys = append(cfg.Keys, key)
+	}
+	return key
+}
+
+func validAPIKey(raw string) bool {
+	return raw != "" && !strings.ContainsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) })
+}
+
+func clearLegacyTypesafeKey(p Paths, reg *Registry, provider apiKeyProvider) error {
+	if provider != typesafeKeys || reg.Defaults.JevConfig.TypesafeKey == "" {
+		return nil
+	}
+	reg.Defaults.JevConfig.TypesafeKey = ""
+	return saveRegistry(p, *reg)
+}
+
+func applyAPIKeyProxy(reg Registry, flagValue string) (string, error) {
+	value := strings.TrimSpace(flagValue)
+	switch value {
+	case "", "none", "direct", "-":
+		return "", nil
+	}
+	if _, _, ok := findProxyByID(reg.Proxies, value); !ok {
+		return "", fmt.Errorf("proxy %q not found in pool", value)
+	}
+	return value, nil
+}
+
+func cmdAPIKeys(p Paths, args []string) {
+	if len(args) < 2 {
+		fatal("usage: herdr-pool api-keys <openrouter|typesafe> <list|add|set|remove|override|reveal> ...")
+	}
+	provider := openRouterKeys
+	switch args[0] {
+	case "openrouter":
+	case "typesafe":
+		provider = typesafeKeys
+	default:
+		fatal("unknown API key provider %q", args[0])
+	}
+	action, rest := args[1], args[2:]
+	if provider == openRouterKeys && action == "models" {
+		if len(rest) != 0 {
+			fatal("usage: herdr-pool api-keys openrouter models")
+		}
+		cmdRefreshOpenRouterCatalog(p)
+		return
+	}
+	switch action {
+	case "ls":
+		action = "list"
+	case "rm", "delete":
+		action = "remove"
+	case "list", "add", "set", "remove", "override", "reveal":
+	default:
+		fatal("unknown API key action %q", action)
+	}
+
+	fs := flag.NewFlagSet("api-keys "+provider.ID+" "+action, flag.ExitOnError)
+	var id, raw, label, proxy, enabled, filename string
+	var override, stdin bool
+	switch action {
+	case "set", "remove", "reveal":
+		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
+			fatal("API key ID is required")
+		}
+		id, rest = rest[0], rest[1:]
+		fs.BoolVar(&override, "override", false, "target the service override keys instead of Accounts keys")
+	}
+	switch action {
+	case "add":
+		// Preserve the original 'router openrouter add <key> [flags]' form.
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			raw, rest = rest[0], rest[1:]
+		}
+		fs.BoolVar(&override, "override", false, "add and enable a key in the service override")
+		fs.BoolVar(&stdin, "stdin", false, "read the key from stdin")
+		fs.StringVar(&filename, "file", "", "read the key from a file")
+	case "set", "override":
+		fs.StringVar(&enabled, "enabled", "", "true or false")
+	}
+	if action == "add" || action == "set" {
+		fs.StringVar(&label, "label", "", "display label")
+		fs.StringVar(&proxy, "proxy", "", "proxy ID or 'none'")
+	}
+	_ = fs.Parse(rest)
+	if fs.NArg() != 0 {
+		fatal("unexpected API key arguments")
+	}
+	if action == "reveal" {
+		key, err := readSavedAPIKey(p, provider, id, override)
+		if err != nil {
+			fatal("%v", err)
+		}
+		// Only an explicit reveal may return a secret, for example to the app's clipboard action.
+		printJSON(map[string]string{"api_key": key})
+		return
+	}
+	if action == "add" {
+		var data []byte
+		var err error
+		switch {
+		case stdin && (filename != "" || raw != ""), filename != "" && raw != "":
+			fatal("supply exactly one API key source")
+		case stdin:
+			data, err = io.ReadAll(os.Stdin)
+		case filename != "":
+			data, err = os.ReadFile(filename)
+		}
+		if err != nil {
+			fatal("read API key: %v", err)
+		}
+		if stdin || filename != "" {
+			raw = string(data)
+		}
+		raw = strings.TrimSpace(raw)
+		if !validAPIKey(raw) {
+			fatal("a valid %s API key is required", provider.Label)
+		}
+	}
+
+	var view APIKeyConfigView
+	err := p.withLock(func() error {
+		reg, err := loadRegistry(p)
+		if err != nil {
+			return err
+		}
+		legacy := reg.Defaults.JevConfig.TypesafeKey
+		cfg, err := loadAPIKeyConfig(p, provider, legacy)
+		if err != nil {
+			return err
+		}
+		keys := &cfg.Keys
+		if override {
+			keys = &cfg.OverrideKeys
+		}
+		switch action {
+		case "add":
+			if slices.ContainsFunc(*keys, func(k APIKeyEntry) bool { return k.APIKey == raw }) {
+				return fmt.Errorf("this %s API key is already in this set", provider.Label)
+			}
+			proxyID, err := applyAPIKeyProxy(reg, proxy)
+			if err != nil {
+				return err
+			}
+			newKey := cfg.add(provider, override, raw, strings.TrimSpace(label), proxyID)
+			if override {
+				cfg.OverrideEnabled = true
+			}
+			view.Added = &apiKeyViews([]APIKeyEntry{newKey}, reg.Proxies)[0]
+		case "set", "remove":
+			i := slices.IndexFunc(*keys, func(k APIKeyEntry) bool { return k.ID == id })
+			if i < 0 {
+				return fmt.Errorf("%s API key %q not found in this set", provider.Label, id)
+			}
+			if action == "remove" {
+				*keys = slices.Delete(*keys, i, i+1)
+				break
+			}
+			k := &(*keys)[i]
+			if v := strings.TrimSpace(label); v != "" {
+				k.Label = v
+			}
+			if proxy != "" {
+				k.ProxyID, err = applyAPIKeyProxy(reg, proxy)
+				if err != nil {
+					return err
+				}
+			}
+			if enabled != "" {
+				k.Enabled, err = strconv.ParseBool(enabled)
+				if err != nil {
+					return fmt.Errorf("invalid --enabled: %w", err)
+				}
+			}
+		case "override":
+			cfg.OverrideEnabled, err = strconv.ParseBool(enabled)
+			if err != nil {
+				return errors.New("override requires --enabled=true or --enabled=false")
+			}
+		}
+		if action != "list" || (provider == typesafeKeys && legacy != "") {
+			if err := saveAPIKeyConfig(p, provider, cfg); err != nil {
+				return err
+			}
+			if err := clearLegacyTypesafeKey(p, &reg, provider); err != nil {
+				return err
+			}
+		}
+		view.Keys = apiKeyViews(cfg.Keys, reg.Proxies)
+		view.OverrideKeys = apiKeyViews(cfg.OverrideKeys, reg.Proxies)
+		view.OverrideEnabled = cfg.OverrideEnabled
+		view.Path = filepath.Join(p.ConfigDir, provider.ID+".json")
+		return nil
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	printJSON(view)
+}
+
+func readSavedAPIKey(p Paths, provider apiKeyProvider, id string, override bool) (string, error) {
+	reg, err := loadRegistry(p)
+	if err != nil {
+		return "", err
+	}
+	cfg, err := loadAPIKeyConfig(p, provider, reg.Defaults.JevConfig.TypesafeKey)
+	if err != nil {
+		return "", err
+	}
+	keys := cfg.Keys
+	if override {
+		keys = cfg.OverrideKeys
+	}
+	for _, k := range keys {
+		if k.ID == id && k.APIKey != "" {
+			return k.APIKey, nil
+		}
+	}
+	return "", fmt.Errorf("%s API key %q not found in this set", provider.Label, id)
+}

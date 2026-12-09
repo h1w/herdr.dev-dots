@@ -388,8 +388,8 @@ func TestRouterThreeConditionReadinessGate(t *testing.T) {
 	}
 
 	// 3. Condition C: enabled OpenRouter key -> allowed even with OpenCode Go disabled!
-	_ = saveOpenRouterConfig(p, OpenRouterConfig{
-		Keys: []OpenRouterKeyEntry{{ID: "or-1", Label: "OpenRouter 1", APIKey: "sk-or-v1-abc123456", Enabled: true}},
+	_ = saveAPIKeyConfig(p, openRouterKeys, APIKeyConfig{
+		Keys: []APIKeyEntry{{ID: "or-1", Label: "OpenRouter 1", APIKey: "sk-or-v1-abc123456", Enabled: true}},
 	})
 	rd, _ = computeRouterReadiness(p, reg, envFile)
 	if !rd.CanStart || !rd.OpenRouterReady || rd.OpencodeGoReady {

@@ -20,8 +20,9 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
     - **OpenCode:** paste OpenCode Go / Zen API key (or import multi-provider BYOK `auth.json`).
     - **Kimi Code:** OAuth 2.0 Device Flow (opens browser verification link with user code → click Complete sign-in, or paste `sk-kimi-...` API key).
 - **Herdr Mods & Layout** (`herdr/mods/usage-bar/`, `herdr/mods/pool-side/`, `herdr/layouts/main-usage.json`):
-  - Leftmost `⚙` Settings button opens the **3-tab Herdr Pool dialog** (`Accounts` | `Proxy Pools` | `Profiles`):
+  - Leftmost `⚙` Settings button opens the **Herdr Pool dialog** (`Accounts` | `Proxy Pools` | `Profiles` | `JEV Router` | `Hindsight`):
     - **Accounts**: `+ Add AGY / CODEX / ZCODE / OPENCODE / KIMI`, `↑ Import OAuth`, `↻ Repair containers`, per-account **Proxy picker popover**, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
+    - **API Keys**, below the OAuth list in **Accounts**, manages shared OpenRouter and TypeSafe keys. Each key can be enabled or disabled and assigned a proxy.
     - **Proxy Pools (SOCKS5)**: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
     - **Profiles**: manage harness profiles in `~/.config/herdr-pool/harnesses/<harness>/<name>/`, global orchestration defaults (`Smallest first` / `Largest first`, `Host` / `Isolated (pasta)` / `Offline`, `Sandbox internet proxy`), `Open in tab` (`--edit-profile` interactive sandbox), `Folder`, `Delete`, and `Sync hc templates`.
   - **Per-Space Policy (`⚙` in `pool-side` sidebar)**: appears on every main Space (`!tree`, never nested worktrees) to override account strategy, network mode, sandbox proxy, allowed profiles, and allowed accounts per repo. Worktrees inherit their parent Space policy automatically.
@@ -94,13 +95,46 @@ Herdr automatically runs `herdr-pool reconcile` on startup. To also auto-start c
 systemctl --user enable --now podman-restart.service
 ```
 
+## Shared API Keys
+
+**Accounts → API Keys** holds the shared OpenRouter and TypeSafe keys. Existing
+OpenRouter keys stay in the shared list. The legacy JEV TypeSafe settings key
+is moved into that list for TypeSafe when it is first opened or edited. Key
+files (`openrouter.json` and `typesafe.json` under `~/.config/herdr-pool/`) are
+written with mode `0600`. The app and status commands show only masked keys.
+Click a masked key in Accounts or an override list to copy the full key.
+
+For shared OpenRouter keys, **Herdr** opts the key into agent launches through
+OpenCode. The separate **Hindsight** switch only controls memory routing.
+Open **Models** to opt models in per key and add global routing notes. **Space
+Policy → Allowed Accounts** can restrict those keys and models further and
+override notes. The model catalog comes from OpenRouter. Use **↻ Catalog** to
+refresh it. TypeSafe remains a JEV credential only.
+
+JEV uses enabled TypeSafe keys and can try the same JEV model with another key.
+Hindsight rotates enabled OpenRouter keys and tries another key for the same
+model before trying a lower-ranked model. Each service can use its own override
+set instead. An enabled override never borrows the shared keys for that provider,
+even when the override is empty or all its keys are disabled. Turning it off
+restores the shared set without deleting the overrides.
+
+From the CLI, use `herdr-pool api-keys <openrouter|typesafe> list`. To add a key,
+pipe it into `herdr-pool api-keys <provider> add --stdin` (add `--override` for
+a service-only key). Run `herdr-pool api-keys <provider> override --enabled=false`
+to switch back to the shared keys.
+
 ## Hindsight Persistent Memory + `opencode-router` (`podman-compose`)
 
 To enable persistent cross-session memory, add `http://127.0.0.1:8888/mcp/` as an MCP server in the desired profile ([compose/hindsight/podman-compose.yml](compose/hindsight/podman-compose.yml)). Hindsight routes LLM calls through the built-in pure-Go `opencode-router` sidecar ([cmd/opencode-router/](cmd/opencode-router/)), which automatically loads all `opencode` accounts & per-account SOCKS5 proxies from `herdr-pool` and fails over across a ranked pool of free OpenCode models on `429` / `5xx` / timeouts:
 
+Built-in AGY, Codex, ZCode, OpenCode, and Kimi orchestrator profiles already
+include this Hindsight MCP. Each launch uses its Space's dedicated memory bank.
+Reopen a running orchestrator to pick up the profile change.
+
 ```bash
 herdr-hindsight start     # builds opencode-router if needed + starts podman-compose stack
 herdr-hindsight status
+herdr-hindsight rebuild   # update the router image and recreate its sidecar
 herdr-hindsight stop
 # or directly:
 podman-compose -f compose/hindsight/podman-compose.yml up -d

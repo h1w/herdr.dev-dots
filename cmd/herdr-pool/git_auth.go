@@ -104,7 +104,7 @@ func privateBwrapEnv(env []string) (string, error) {
 	if len(env) == 0 {
 		return "", nil
 	}
-	f, err := os.CreateTemp("", "herdr-pool-git-auth-*")
+	f, err := os.CreateTemp("", "herdr-pool-private-env-*")
 	if err != nil {
 		return "", err
 	}
@@ -135,7 +135,7 @@ func bwrapLauncher(privateEnv string, args []string) []string {
 rm -- "$1" || exit 1
 shift
 exec bwrap "$@"`
-	return append([]string{"/bin/sh", "-c", script, "herdr-pool-git-auth", privateEnv}, args...)
+	return append([]string{"/bin/sh", "-c", script, "herdr-pool-private-env", privateEnv}, args...)
 }
 
 func withoutGHTokens(env []string) []string {

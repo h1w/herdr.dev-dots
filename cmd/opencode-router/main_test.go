@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -294,5 +295,99 @@ func TestProviderToggleDisablesOpenCodeGoAndUsesOpenRouterOnly(t *testing.T) {
 	}
 	if resp.Header.Get("X-Herdr-Account") != "or-1" {
 		t.Fatalf("expected X-Herdr-Account=or-1, got %q", resp.Header.Get("X-Herdr-Account"))
+	}
+}
+
+func TestOpenRouterKeyScopesAndSameModelFailover(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "env-fallback")
+	type hit struct{ key, model string }
+	hits := make(chan hit, 12)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body struct{ Model string }
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		key := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		hits <- hit{key, body.Model}
+		if key == "shared-limited" {
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[]}`))
+	}))
+	defer server.Close()
+
+	r := setupTestRouter(t, server.URL, server.URL, 0)
+	r.openRouterBaseURL = server.URL
+	r.chatPool = []ModelTarget{{Endpoint: "openrouter", Model: "first:free"}, {Endpoint: "openrouter", Model: "second:free"}}
+	file := filepath.Join(r.configDir, "openrouter.json")
+	cfg := diskOpenRouterConfig{
+		Keys: []diskOpenRouterKey{
+			{ID: "or-1", APIKey: "shared-limited", Enabled: true},
+			{ID: "or-2", APIKey: "shared-ready", Enabled: true},
+		},
+		OverrideKeys: []diskOpenRouterKey{
+			{ID: "or-3", APIKey: "override-only", Enabled: true},
+		},
+	}
+	proxy := httptest.NewServer(r.Handler())
+	defer proxy.Close()
+
+	reload := func(source string) {
+		t.Helper()
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.Post(proxy.URL+"/admin/reload", "application/json", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var status struct {
+			Source string `json:"openrouter_source"`
+		}
+		if err := json.NewDecoder(res.Body).Decode(&status); err != nil || status.Source != source {
+			t.Fatalf("reload did not activate %s: %s, error %v", source, status.Source, err)
+		}
+	}
+	request := func(code int, account string) {
+		t.Helper()
+		res, err := http.Post(proxy.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"opencode-free-pool","messages":[{"role":"user","content":"test"}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != code || res.Header.Get("X-Herdr-Account") != account {
+			t.Fatalf("request returned HTTP %d on account %q, want %d on %q", res.StatusCode, res.Header.Get("X-Herdr-Account"), code, account)
+		}
+	}
+	reload("shared")
+	request(http.StatusOK, "or-2")
+	cfg.OverrideEnabled = true
+	reload("override")
+	request(http.StatusOK, "or-3")
+	cfg.OverrideKeys[0].Enabled = false
+	reload("override")
+	request(http.StatusServiceUnavailable, "")
+	cfg.OverrideEnabled = false
+	reload("shared")
+	request(http.StatusOK, "or-2")
+
+	want := []hit{
+		{"shared-limited", "first:free"}, {"shared-ready", "first:free"},
+		{"override-only", "first:free"}, {"shared-ready", "first:free"},
+	}
+	close(hits)
+	var got []hit
+	for h := range hits {
+		got = append(got, h)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("routing attempts got %+v, want %+v", got, want)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -32,7 +33,7 @@ const (
 type JevConfig struct {
 	Provider    string `json:"provider,omitempty"`         // "auto" | "typesafe" | "opencode_zen" | "opencode_go"
 	Model       string `json:"model,omitempty"`            // "" (auto) or explicit model ID (e.g. "jev-1.13-free", "jev-1.14", "jev-1.14.0")
-	TypesafeKey string `json:"typesafe_api_key,omitempty"` // stored in accounts.json (0600); stripped in public JSON
+	TypesafeKey string `json:"typesafe_api_key,omitempty"` // legacy shared key, migrated to typesafe.json (never public)
 	OpencodeKey string `json:"opencode_api_key,omitempty"` // optional direct OpenCode Zen/Go key; stripped in public JSON
 	AccountID   string `json:"account_id,omitempty"`       // optional specific opencode-* account ID ("" = auto)
 	ProxyID     string `json:"proxy_id,omitempty"`         // ""/"auto" | "direct" | "<proxy-id>"
@@ -875,12 +876,12 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 	}
 
 	accountExists := map[string]bool{}
-	for _, a := range reg.Accounts {
-		accountExists[a.ID] = true
+	for _, a := range reg.routingAccounts() {
+		accountExists[a.ID] = a.Provider != openRouterProvider || a.AllowHerdr
 	}
 	var allowedAccounts []string
 	if sp.UseDefaultAccounts {
-		for _, a := range reg.Accounts {
+		for _, a := range reg.routingAccounts() {
 			if a.AllowHerdr {
 				allowedAccounts = append(allowedAccounts, a.ID)
 			}
@@ -920,14 +921,14 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		effJevAuto = false
 	}
 
-	effDisabledModels := resolveEffectiveDisabledModels(reg.Accounts, sp.AccountModelOverrides)
+	effDisabledModels := resolveEffectiveDisabledModels(reg.routingAccounts(), sp.AccountModelOverrides)
 	globalEnabledModels := make(map[string][]string)
-	for _, acc := range reg.Accounts {
+	for _, acc := range reg.routingAccounts() {
 		if acc.EnabledModels != nil {
 			globalEnabledModels[acc.ID] = acc.EnabledModels
 		}
 	}
-	effDisabledEfforts := resolveEffectiveDisabledEfforts(reg.Accounts, sp.AccountModelOverrides)
+	effDisabledEfforts := resolveEffectiveDisabledEfforts(reg.routingAccounts(), sp.AccountModelOverrides)
 	effModelNotes := resolveEffectiveModelNotes(defs.ModelNotes, sp.ModelNotes)
 
 	return ResolvedSpacePolicy{
@@ -1036,7 +1037,7 @@ func cmdConfigSet(p Paths, args []string) {
 	jevAutoFlag := fs.String("jev-auto-select", "", "enable JEV automatic profile+model selection globally (true or false)")
 	jevProviderFlag := fs.String("jev-provider", "", "JEV backend provider: auto, typesafe, opencode_zen, opencode_go")
 	jevModelFlag := fs.String("jev-model", "", "JEV model ID (or 'auto' for provider default)")
-	jevTypesafeKeyFlag := fs.String("jev-typesafe-key", "", "Typesafe API key for JEV (or 'none' to clear)")
+	jevTypesafeKeyFlag := fs.String("jev-typesafe-key", "", "replace the JEV TypeSafe override with one key (or 'none' to clear it)")
 	jevOpencodeKeyFlag := fs.String("jev-opencode-key", "", "optional OpenCode Zen/Go API key for JEV (or 'none' to clear)")
 	jevAccountFlag := fs.String("jev-account", "", "optional opencode account ID to use for JEV (or 'auto')")
 	jevProxyFlag := fs.String("jev-proxy", "", "proxy for JEV requests: auto, direct, or <proxy-id>")
@@ -1133,14 +1134,6 @@ func cmdConfigSet(p Paths, args []string) {
 				defs.JevConfig.Model = raw
 			}
 		}
-		if jevTypesafeKeySet {
-			raw := strings.TrimSpace(*jevTypesafeKeyFlag)
-			if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
-				defs.JevConfig.TypesafeKey = ""
-			} else {
-				defs.JevConfig.TypesafeKey = raw
-			}
-		}
 		if jevOpencodeKeySet {
 			raw := strings.TrimSpace(*jevOpencodeKeyFlag)
 			if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
@@ -1188,6 +1181,25 @@ func cmdConfigSet(p Paths, args []string) {
 			} else {
 				defs.ExtraRWPaths = cleanPathList(splitCSV(raw))
 			}
+		}
+		if jevTypesafeKeySet {
+			cfg, err := loadAPIKeyConfig(p, typesafeKeys, defs.JevConfig.TypesafeKey)
+			if err != nil {
+				return err
+			}
+			raw := strings.TrimSpace(*jevTypesafeKeyFlag)
+			cfg.OverrideKeys = nil
+			cfg.OverrideEnabled = raw != "" && !strings.EqualFold(raw, "none") && raw != "-"
+			if cfg.OverrideEnabled {
+				if !validAPIKey(raw) {
+					return errors.New("a valid TypeSafe API key is required")
+				}
+				cfg.add(typesafeKeys, true, raw, "", "")
+			}
+			if err := saveAPIKeyConfig(p, typesafeKeys, cfg); err != nil {
+				return err
+			}
+			defs.JevConfig.TypesafeKey = ""
 		}
 		reg.Defaults = defs
 		if err := saveRegistry(p, reg); err != nil {
@@ -1501,7 +1513,7 @@ func cmdSpaceSet(p Paths, args []string) {
 				sp.AccountModelOverrides = map[string]AccountModelPolicy{}
 			}
 			accByID := make(map[string]Account, len(reg.Accounts))
-			for _, a := range reg.Accounts {
+			for _, a := range reg.routingAccounts() {
 				accByID[a.ID] = a
 			}
 			for _, item := range splitCSV(*accountModelFlag) {
@@ -1573,7 +1585,7 @@ func cmdSpaceSet(p Paths, args []string) {
 				sp.AccountModelOverrides = map[string]AccountModelPolicy{}
 			}
 			accByID := make(map[string]Account, len(reg.Accounts))
-			for _, a := range reg.Accounts {
+			for _, a := range reg.routingAccounts() {
 				accByID[a.ID] = a
 			}
 			for _, item := range splitCSV(*accountEffortFlag) {

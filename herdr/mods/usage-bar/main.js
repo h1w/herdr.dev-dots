@@ -270,6 +270,11 @@ function modelTierBadge(harness, m) {
   if (h === "opencode") {
     const grp = String(m?.group || "").trim().toLowerCase();
     const fid = String(m?._fid || m?.id || "").trim().toLowerCase();
+    if (grp === "openrouter" || fid.startsWith("openrouter/")) {
+      return isFree
+        ? { key: "or_free", label: "OR FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
+        : { key: "or", label: "OR", bg: "#a855f722", border: "#a855f766", fg: "#c084fc" };
+    }
     const isGo = grp === "opencode go" || fid.startsWith("opencode-go/");
     if (isGo) {
       return isFree
@@ -306,7 +311,7 @@ function modelFilterOptions(harness, models) {
   const list = Array.isArray(models) ? models : [];
   const h = String(harness || "").toLowerCase();
   if (h === "opencode") {
-    const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0 };
+    const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0, or: 0, or_free: 0 };
     for (const m of list) {
       const b = modelTierBadge(h, m);
       if (b && counts[b.key] !== undefined) counts[b.key]++;
@@ -316,6 +321,8 @@ function modelFilterOptions(harness, models) {
     if (counts.go_free > 0) opts.push({ key: "go_free", label: `Go Free (${counts.go_free})` });
     if (counts.zen > 0) opts.push({ key: "zen", label: `Zen (${counts.zen})` });
     if (counts.zen_free > 0) opts.push({ key: "zen_free", label: `Zen Free (${counts.zen_free})` });
+    if (counts.or > 0) opts.push({ key: "or", label: `OpenRouter (${counts.or})` });
+    if (counts.or_free > 0) opts.push({ key: "or_free", label: `OpenRouter Free (${counts.or_free})` });
     return opts.length > 2 ? opts : [];
   }
   const freeCount = list.filter((m) => m?.is_free === true).length;
@@ -336,7 +343,7 @@ function filterModelsByKey(harness, models, filterKey) {
 }
 
 function catalogModelsForAccount(acc, snap) {
-  const list = Array.isArray(snap?.models) ? snap.models : [];
+  const list = acc?.catalog_models ?? (Array.isArray(snap?.models) ? snap.models : []);
   const harness = String(acc?.harness || snap?.harness || "").toLowerCase();
   const seen = new Set();
   const out = [];
@@ -615,6 +622,15 @@ async function fetchAllSnapshots(containers, accounts, forceRefresh) {
   const byName = new Map(results.map((r) => [r.name, r]));
 
   for (const acc of accounts ?? []) {
+    if (acc.provider === "openrouter") {
+      out[acc.id] = {
+        account_id: acc.id, account_name: acc.label, harness: acc.harness,
+        status: acc.catalog_models?.length ? "ok" : "No model catalog",
+        models: acc.catalog_models ?? [],
+        plan_type: "OpenRouter",
+      };
+      continue;
+    }
     if (!acc.active || !acc.container) {
       out[acc.id] = {
         account_id: acc.id,
@@ -898,6 +914,8 @@ export default class UsageBar extends View {
       this.confirmDeleteProfileId = null;
       this.copiedErrorId = null;
       this.expandedAccountModelsId = null;
+      this.settingsModelSearch = InputState.new({ placeholder: "Find an OpenRouter model…" });
+      this.settingsModelSearch.on("change", (_e, cx) => cx.notify());
       this.editingModelNoteKey = null;
       this.editingModelNoteTarget = null;
       this.modelNoteValue = "";
@@ -925,25 +943,6 @@ export default class UsageBar extends View {
       this.jevTestResult = null;
       this.jevError = "";
       this.jevNotice = "";
-      this.jevTypesafeKeyValue = "";
-      this.jevTypesafeKeyFocused = false;
-      this.jevTypesafeKeyInput = InputState.new({
-        placeholder: "Paste Typesafe API key (optional — or use OpenCode Zen/Go)",
-      });
-      this.jevTypesafeKeyInput.on("change", (_e, cx) => {
-        this.jevTypesafeKeyValue = this.jevTypesafeKeyInput.value();
-        cx.notify();
-      });
-      this.jevTypesafeKeyInput.on("submit", (_e, cx) => this.saveJevTypesafeKey(cx));
-      this.jevTypesafeKeyInput.on("focus", (_e, cx) => {
-        this.jevTypesafeKeyFocused = true;
-        cx.notify();
-      });
-      this.jevTypesafeKeyInput.on("blur", (_e, cx) => {
-        this.jevTypesafeKeyFocused = false;
-        cx.notify();
-      });
-
       this.jevOpencodeKeyValue = "";
       this.jevOpencodeKeyFocused = false;
       this.jevOpencodeKeyInput = InputState.new({
@@ -1045,27 +1044,32 @@ export default class UsageBar extends View {
       this.hsRouterStatus = null;
       this.hsReadiness = null;
       this.hsTestResult = null;
-      this.hsOpenRouterKeys = [];
-      this.orKeyValue = "";
-      this.orKeyFocused = false;
-      this.orProxyPickerId = null;
-      this.orConfirmDeleteId = null;
-      this.orKeyInput = InputState.new({
-        placeholder: "Paste OpenRouter API key (sk-or-v1-…) for Tier 2 & 3 free fallbacks",
-      });
-      this.orKeyInput.on("change", (_e, cx) => {
-        this.orKeyValue = this.orKeyInput.value();
-        cx.notify();
-      });
-      this.orKeyInput.on("submit", (_e, cx) => this.addOpenRouterKey(cx));
-      this.orKeyInput.on("focus", (_e, cx) => {
-        this.orKeyFocused = true;
-        cx.notify();
-      });
-      this.orKeyInput.on("blur", (_e, cx) => {
-        this.orKeyFocused = false;
-        cx.notify();
-      });
+      this.apiKeyConfigs = {};
+      this.apiKeyErrors = {};
+      this.apiKeyBusy = false;
+      this.apiKeyForms = {};
+      this.apiKeyProxyPickerId = null;
+      this.apiKeyConfirmDeleteId = null;
+      this.copyingAPIKeyId = null;
+      this.copiedAPIKeyId = null;
+      for (const provider of ["openrouter", "typesafe"]) {
+        for (const scope of ["shared", "override"]) {
+          const label = provider === "openrouter" ? "OpenRouter" : "TypeSafe";
+          const placeholder = `Paste ${label} ${scope === "override" ? "override key" : "API key"}`;
+          const form = { input: InputState.new({ placeholder }), focused: false };
+          form.input.set_masked(true);
+          form.input.on("submit", (_e, cx) => this.addAPIKey(cx, provider, scope));
+          form.input.on("focus", (_e, cx) => {
+            form.focused = true;
+            cx.notify();
+          });
+          form.input.on("blur", (_e, cx) => {
+            form.focused = false;
+            cx.notify();
+          });
+          this.apiKeyForms[`${provider}-${scope}`] = form;
+        }
+      }
       this.profilePromptValue = "";
       this.profileNameFocused = false;
       this.profilePromptFocused = false;
@@ -1108,6 +1112,7 @@ export default class UsageBar extends View {
 
       if (!checking()) {
         this.reloadSettings(cx, false);
+        this.refreshAPIKeyConfigs(cx);
         this.refreshHindsightStatus(cx);
         this.refreshJevStatus(cx);
         cx.timer.every(5000, (cx) => {
@@ -1116,7 +1121,8 @@ export default class UsageBar extends View {
             this.busy ||
             this.hsBusy ||
             this.jevTesting ||
-            this.jevTypesafeKeyFocused ||
+            this.apiKeyBusy ||
+            Object.values(this.apiKeyForms).some((form) => form.focused) ||
             this.jevOpencodeKeyFocused ||
             this.addHarnessMenu ||
             this.proxyPickerAccountId ||
@@ -1124,7 +1130,7 @@ export default class UsageBar extends View {
             this.savingProxyEdit ||
             this.profileAccPickerId ||
             this.profileProxyPickerId ||
-            this.orProxyPickerId ||
+            this.apiKeyProxyPickerId ||
             this.addingProfileHarness ||
             this.editingProfile
           ) {
@@ -1333,14 +1339,9 @@ export default class UsageBar extends View {
         this.profilePromptInput.release();
       } catch (_e) {}
     }
-    if (this.orKeyInput) {
+    for (const form of Object.values(this.apiKeyForms ?? {})) {
       try {
-        this.orKeyInput.release();
-      } catch (_e) {}
-    }
-    if (this.jevTypesafeKeyInput) {
-      try {
-        this.jevTypesafeKeyInput.release();
+        form.input.release();
       } catch (_e) {}
     }
     if (this.jevOpencodeKeyInput) {
@@ -1350,6 +1351,7 @@ export default class UsageBar extends View {
     }
     for (const st of [
       this.modelNoteInput,
+      this.settingsModelSearch,
       this.peNameInput,
       this.pePromptInput,
       this.peExtraROInput,
@@ -1722,18 +1724,6 @@ export default class UsageBar extends View {
         cx.notify();
       }
     });
-  }
-
-  saveJevTypesafeKey(cx) {
-    const val = (this.jevTypesafeKeyInput?.value() ?? this.jevTypesafeKeyValue ?? "").trim();
-    if (!val) {
-      this.jevError = "Paste a Typesafe API key first, or click Clear to remove the saved key.";
-      cx.notify();
-      return;
-    }
-    this.jevTypesafeKeyValue = "";
-    this.jevTypesafeKeyInput?.set_value("");
-    this.saveJevConfig(cx, [`--jev-typesafe-key=${val}`], "Typesafe API key saved.");
   }
 
   saveJevOpencodeKey(cx) {
@@ -2185,7 +2175,8 @@ export default class UsageBar extends View {
 
   selectedAccountForProfile(profile) {
     const chosen = this.profileAccountChoice?.[profile.id];
-    const matching = this.accounts.filter((a) => a.harness === profile.harness);
+    const matching = this.accounts.filter((a) => a.harness === profile.harness &&
+      a.provider !== "openrouter");
     if (chosen && matching.some((a) => a.id === chosen)) return chosen;
     const authed = matching.find((a) => this.snapshots[a.id]?.status === "ok");
     return authed?.id || matching[0]?.id || "auto";
@@ -2663,9 +2654,6 @@ export default class UsageBar extends View {
         const rd = await runPool(["router", "status"]);
         if (rd && typeof rd === "object") {
           this.hsReadiness = rd;
-          if (Array.isArray(rd.openrouter_keys)) {
-            this.hsOpenRouterKeys = rd.openrouter_keys;
-          }
         }
       } catch (_e) {}
 
@@ -2704,7 +2692,6 @@ export default class UsageBar extends View {
       const rd = await runPool(["router", "status"]);
       if (rd && typeof rd === "object") {
         this.hsReadiness = rd;
-        if (Array.isArray(rd.openrouter_keys)) this.hsOpenRouterKeys = rd.openrouter_keys;
       }
       await this.reloadOpencodeRouterLive();
       // If all 3 LLM sources are now inactive while Hindsight is running, stop Hindsight automatically
@@ -2730,7 +2717,6 @@ export default class UsageBar extends View {
         const rd = await runPool(["router", "set", `--${sourceFlag}=${nextVal ? "true" : "false"}`]);
         if (rd && typeof rd === "object") {
           this.hsReadiness = rd;
-          if (Array.isArray(rd.openrouter_keys)) this.hsOpenRouterKeys = rd.openrouter_keys;
         }
         await this.enforceHindsightGateAfterChange(cx);
       } catch (err) {
@@ -2743,120 +2729,152 @@ export default class UsageBar extends View {
     });
   }
 
-  addOpenRouterKey(cx) {
-    if (this.hsBusy) return;
-    const rawKey = (this.orKeyInput?.value() ?? this.orKeyValue ?? "").trim();
-    if (!rawKey) {
-      this.hsError = "Paste an OpenRouter API key (sk-or-v1-…).";
-      this.orKeyInput?.focus();
+  refreshAPIKeyConfigs(cx) {
+    if (this.apiKeyBusy) return;
+    cx.spawn(async (cx) => {
+      await Promise.all(["openrouter", "typesafe"].map(async (provider) => {
+        try {
+          const cfg = await runPool(["api-keys", provider, "list"]);
+          if (!this.apiKeyBusy) {
+            if (!this.apiKeyConfigs[provider]) this.apiKeyErrors[provider] = "";
+            this.apiKeyConfigs[provider] = cfg;
+          }
+        } catch (err) {
+          if (!this.apiKeyConfigs[provider] && !this.apiKeyBusy) {
+            this.apiKeyErrors[provider] = String(err?.message || err);
+          }
+        }
+      }));
       cx.notify();
-      return;
-    }
-    this.hsBusy = true;
-    this.hsBusyLabel = "Adding OpenRouter key…";
-    this.hsError = "";
-    this.hsNotice = "";
-    this.orConfirmDeleteId = null;
+    });
+  }
+
+  updateAPIKeys(cx, provider, update) {
+    if (this.apiKeyBusy) return;
+    this.apiKeyBusy = true;
+    this.apiKeyErrors[provider] = "";
+    this.apiKeyConfirmDeleteId = null;
+    this.apiKeyProxyPickerId = null;
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const args = ["router", "openrouter", "add", rawKey];
-        // Default to first healthy proxy if user has proxies configured
-        const defProxy = (this.proxies ?? []).find((x) => x.status === "ok")?.id || this.proxies?.[0]?.id;
-        if (defProxy) args.push(`--proxy=${defProxy}`);
-        const res = await runPool(args);
-        if (Array.isArray(res?.keys)) this.hsOpenRouterKeys = res.keys;
-        this.orKeyValue = "";
-        this.orKeyInput?.set_value("");
-        await this.enforceHindsightGateAfterChange(cx);
-        this.hsNotice = `Added ${res?.added?.label || "OpenRouter key"} · Tier 2 & 3 free fallbacks active`;
+        this.apiKeyConfigs[provider] = await update();
+        if (provider === "openrouter") {
+          const status = await runPool(["status"]);
+          if (Array.isArray(status.accounts)) this.accounts = status.accounts;
+          await this.enforceHindsightGateAfterChange(cx);
+          run("usage-bar.sync");
+        } else {
+          this.jevStatus = await runPool(["jev", "status"]);
+        }
       } catch (err) {
-        this.hsError = String(err?.message || err);
+        this.apiKeyErrors[provider] = String(err?.message || err);
       } finally {
-        this.hsBusy = false;
-        this.hsBusyLabel = "";
+        this.apiKeyBusy = false;
         cx.notify();
       }
     });
   }
 
-  toggleOpenRouterKey(cx, keyEntry) {
-    if (this.hsBusy || !keyEntry) return;
-    this.hsBusy = true;
-    this.hsBusyLabel = `Updating ${keyEntry.label}…`;
-    this.hsError = "";
-    this.hsNotice = "";
-    this.orConfirmDeleteId = null;
-    cx.notify();
+  addAPIKey(cx, provider, scope) {
+    if (this.apiKeyBusy) return;
+    const form = this.apiKeyForms[`${provider}-${scope}`];
+    const raw = form.input.value().trim();
+    if (!raw) {
+      this.apiKeyErrors[provider] = "Paste an API key first.";
+      form.input.focus();
+      cx.notify();
+      return;
+    }
+    this.updateAPIKeys(cx, provider, async () => {
+      const temp = await exec("mktemp", ["-d"], { timeout: 5000 });
+      const dir = (temp.stdout || "").trim();
+      if (temp.code !== 0 || !dir.startsWith("/")) throw new Error("Could not create a private API key input file.");
+      const path = `${dir}/key`;
+      try {
+        // exec does not support stdin. Stage the secret in a 0700 directory
+        // made by mktemp so it never appears in process arguments.
+        await writeTextFile(path, raw, null);
+        const args = ["api-keys", provider, "add", "--file", path];
+        if (scope === "override") args.push("--override");
+        if (provider === "openrouter") {
+          const proxy = (this.proxies ?? []).find((p) => p.status === "ok") ?? this.proxies?.[0];
+          if (proxy) args.push(`--proxy=${proxy.id}`);
+        }
+        const cfg = await runPool(args);
+        form.input.set_value("");
+        return cfg;
+      } finally {
+        await exec("rm", ["-f", "--", path], { timeout: 5000 }).catch(() => {});
+        await exec("rmdir", ["--", dir], { timeout: 5000 }).catch(() => {});
+      }
+    });
+  }
 
+  editAPIKey(cx, provider, scope, key, action, ...flags) {
+    if (this.apiKeyBusy) return;
+    if (action === "remove" && this.apiKeyConfirmDeleteId !== key.id) {
+      this.apiKeyConfirmDeleteId = key.id;
+      cx.notify();
+      return;
+    }
+    if (scope === "override") flags.push("--override");
+    this.updateAPIKeys(cx, provider, () => runPool(["api-keys", provider, action, key.id, ...flags]));
+  }
+
+  refreshOpenRouterModels(cx, expandId = null) {
+    if (this.busy || this.apiKeyBusy) return;
+    this.busy = true;
+    this.busyLabel = "Refreshing OpenRouter models…";
+    this.apiKeyErrors.openrouter = "";
+    cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["router", "openrouter", "set", keyEntry.id, `--enabled=${!keyEntry.enabled}`]);
-        if (Array.isArray(res?.keys)) this.hsOpenRouterKeys = res.keys;
-        await this.enforceHindsightGateAfterChange(cx);
+        await runPool(["api-keys", "openrouter", "models"]);
+        const status = await runPool(["status"]);
+        if (Array.isArray(status.accounts)) this.accounts = status.accounts;
+        if (expandId) {
+          this.expandedAccountModelsId = expandId;
+          this.settingsModelsFilter = "all";
+          this.settingsModelSearch.set_value("");
+        }
+        run("usage-bar.sync");
       } catch (err) {
-        this.hsError = String(err?.message || err);
+        this.apiKeyErrors.openrouter = String(err?.message || err);
       } finally {
-        this.hsBusy = false;
-        this.hsBusyLabel = "";
+        this.busy = false;
+        this.busyLabel = "";
         cx.notify();
       }
     });
   }
 
-  assignOpenRouterKeyProxy(cx, keyEntry, proxyId) {
-    this.orProxyPickerId = null;
-    if (this.hsBusy || !keyEntry) {
-      cx.notify();
-      return;
-    }
-    this.hsBusy = true;
-    this.hsBusyLabel = `Updating proxy for ${keyEntry.label}…`;
-    this.hsError = "";
-    this.hsNotice = "";
+  copyAPIKey(cx, provider, scope, key) {
+    if (this.copyingAPIKeyId) return;
+    this.copyingAPIKeyId = key.id;
+    this.copiedAPIKeyId = null;
+    this.apiKeyErrors[provider] = "";
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["router", "openrouter", "set", keyEntry.id, `--proxy=${proxyId || "none"}`]);
-        if (Array.isArray(res?.keys)) this.hsOpenRouterKeys = res.keys;
-        await this.reloadOpencodeRouterLive();
-      } catch (err) {
-        this.hsError = String(err?.message || err);
+        const args = ["api-keys", provider, "reveal", key.id];
+        if (scope === "override") args.push("--override");
+        const { api_key: secret } = await runPool(args);
+        if (typeof secret !== "string" || !secret) throw new Error("Missing API key");
+        cx.write_to_clipboard(secret);
+        this.copiedAPIKeyId = key.id;
+        cx.timer.after(2000, (cx) => {
+          if (this.copiedAPIKeyId === key.id) {
+            this.copiedAPIKeyId = null;
+            cx.notify();
+          }
+        });
+      } catch (_err) {
+        this.apiKeyErrors[provider] = "Could not copy the API key.";
       } finally {
-        this.hsBusy = false;
-        this.hsBusyLabel = "";
-        cx.notify();
-      }
-    });
-  }
-
-  deleteOpenRouterKey(cx, keyEntry) {
-    if (this.hsBusy || !keyEntry) return;
-    if (this.orConfirmDeleteId !== keyEntry.id) {
-      this.orConfirmDeleteId = keyEntry.id;
-      cx.notify();
-      return;
-    }
-    this.orConfirmDeleteId = null;
-    this.hsBusy = true;
-    this.hsBusyLabel = `Removing ${keyEntry.label}…`;
-    this.hsError = "";
-    this.hsNotice = "";
-    cx.notify();
-
-    cx.spawn(async (cx) => {
-      try {
-        const res = await runPool(["router", "openrouter", "remove", keyEntry.id]);
-        if (Array.isArray(res?.keys)) this.hsOpenRouterKeys = res.keys;
-        await this.enforceHindsightGateAfterChange(cx);
-        if (!this.hsNotice) this.hsNotice = `Removed ${keyEntry.label}`;
-      } catch (err) {
-        this.hsError = String(err?.message || err);
-      } finally {
-        this.hsBusy = false;
-        this.hsBusyLabel = "";
+        this.copyingAPIKeyId = null;
         cx.notify();
       }
     });
@@ -5194,7 +5212,8 @@ export default class UsageBar extends View {
       const isOrch = Boolean(pr.orchestrator);
       const isConfirming = !isOrch && this.confirmDeleteProfileId === pr.id;
       const isEditing = this.editingProfile?.id === pr.id;
-      const matchingAccs = this.accounts.filter((a) => a.harness === pr.harness);
+      const matchingAccs = this.accounts.filter((a) => a.harness === pr.harness &&
+        (a.provider !== "openrouter" || (isOrch && a.allow_herdr && a.enabled_models?.length)));
       const isAccOpen = this.profileAccPickerId === pr.id;
       const preview = promptPreview(pr.system_prompt);
       const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
@@ -6499,6 +6518,253 @@ export default class UsageBar extends View {
       );
   }
 
+  renderProxyAddressBadge(t, entry, editing = false, open = false) {
+    const proxy = (this.proxies ?? []).find((p) => p.id === entry.proxy_id);
+    const indicator = proxy ? proxyIndicator(proxy, this.checkingProxyIds.has(proxy.id)) : null;
+    const label = proxy ? proxyAddressLabel(proxy) : entry.proxy_host || entry.proxy_id || "Direct";
+    const tooltip = proxy ? `Proxy: ${proxy.host}:${proxy.port} · ${indicator.tooltip}` : label;
+    return h_flex()
+      .h(24)
+      .px(7)
+      .gap(5)
+      .items_center()
+      .flex_none()
+      .rounded(5)
+      .border_1()
+      .border_color(open ? t.accent : proxy ? t.input : t.border)
+      .bg(open ? t.selected : t.raised)
+      .text_size(10.5)
+      .font_medium()
+      .text_color(entry.proxy_id || entry.proxy_host ? t.foreground : t.muted)
+      .tooltip(tooltip)
+      .when(Boolean(indicator), (el) => el.child(div().size(7).rounded_full().bg(indicator.color).flex_none()))
+      .child(label)
+      .when(editing, (el) =>
+        el.cursor_pointer().hover((s) => s.bg(t.hover))
+          .child(div().text_size(9.5).text_color(t.dim).child("▾"))
+      );
+  }
+
+  renderAPIKeyRow(t, provider, scope, k, liveById) {
+    const live = liveById?.get(k.id);
+    const isConfirming = this.apiKeyConfirmDeleteId === k.id;
+    const isPxOpen = this.apiKeyProxyPickerId === k.id;
+    const acc = provider === "openrouter" && scope === "shared"
+      ? this.accounts.find((account) => account.id === k.id && account.provider === "openrouter")
+        ?? { id: k.id, label: k.label, harness: "opencode", provider: "openrouter", allow_herdr: k.allow_herdr }
+      : null;
+    const accModels = acc ? catalogModelsForAccount(acc, this.snapshots[acc.id]) : [];
+    const modelsOpen = acc && this.expandedAccountModelsId === acc.id;
+    const copying = this.copyingAPIKeyId === k.id;
+    const copied = this.copiedAPIKeyId === k.id;
+
+    const pxPopover = Popover.new(`api-key-px-pop-${k.id}`)
+      .open(isPxOpen)
+      .on_open_change((open, cx) => {
+        this.apiKeyProxyPickerId = open ? k.id : null;
+        cx.notify();
+      })
+      .anchor("bottom_right")
+      .trigger(this.renderProxyAddressBadge(t, k, true, isPxOpen).id(`api-key-px-btn-${k.id}`))
+      .content(
+        v_flex()
+          .w(250)
+          .p(6)
+          .gap(2)
+          .rounded(7)
+          .bg(t.popover)
+          .border_1()
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .id(`api-key-px-direct-${k.id}`)
+              .px(8)
+              .py(5)
+              .rounded(5)
+              .bg(!k.proxy_id ? t.selected : t.popover)
+              .text_size(11)
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.editAPIKey(cx, provider, scope, k, "set", "--proxy=none"))
+              .child("Direct (no proxy)")
+          )
+          .children(
+            (this.proxies ?? []).map((px) => {
+              const ind = proxyIndicator(px, this.checkingProxyIds.has(px.id));
+              return h_flex()
+                .id(`api-key-px-opt-${k.id}-${px.id}`)
+                .px(8)
+                .py(5)
+                .gap(6)
+                .items_center()
+                .rounded(5)
+                .bg(k.proxy_id === px.id ? t.selected : t.popover)
+                .text_size(11)
+                .text_color(t.foreground)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .tooltip(ind.tooltip)
+                .on_click((_e, cx) => this.editAPIKey(cx, provider, scope, k, "set", `--proxy=${px.id}`))
+                .child(div().size(6).rounded_full().bg(ind.color).flex_none())
+                .child(div().flex_1().truncate().child(proxyAddressLabel(px)));
+            })
+          )
+      );
+
+    const row = h_flex()
+      .id(`api-key-${k.id}`)
+      .w_full()
+      .flex_shrink_0()
+      .px(8)
+      .py(6)
+      .gap(8)
+      .items_center()
+      .rounded(5)
+      .bg(t.background)
+      .child(
+        this.renderCheckbox(
+          t,
+          `api-key-chk-${k.id}`,
+          acc ? Boolean(acc.allow_herdr) : Boolean(k.enabled),
+          acc ? "Herdr" : "",
+          acc ? "Allow Herdr agents to use this key via OpenCode" : "Enable or disable this API key",
+          this.apiKeyBusy || this.busy,
+          (_e, cx) => acc ? this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
+            : this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
+        )
+      )
+      .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(k.label || k.id))
+      .child(
+        div()
+          .id(`api-key-copy-${k.id}`)
+          .px(5)
+          .py(1)
+          .rounded(4)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .text_size(9.5)
+          .text_color(copied ? t.accent : t.muted)
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .tooltip("Copy full API key")
+          .on_click((_e, cx) => this.copyAPIKey(cx, provider, scope, k))
+          .child(copying ? "Copying…" : copied ? "Copied" : k.key_masked || "••••")
+      )
+      .child(div().flex_1())
+      .when(Boolean(live), (e2) =>
+        e2.child(
+          div()
+            .text_size(10)
+            .text_color(t.muted)
+            .child(`ok ${live.successes ?? 0} · err ${live.errors ?? 0} · 429 ${live.rate_limits ?? 0}`)
+        )
+      )
+      .when(Boolean(acc), (el) => el
+        .child(this.renderModelsToggle(t, acc, accModels))
+        .child(this.renderCheckbox(
+          t, `api-key-hindsight-${k.id}`, Boolean(k.enabled), "Hindsight",
+          "Allow Hindsight to use this shared key independently of Herdr", this.apiKeyBusy || this.busy,
+          (_e, cx) => this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
+        ))
+      )
+      .child(pxPopover)
+      .child(
+        h_flex()
+          .id(`api-key-del-${k.id}`)
+          .h(22)
+          .px(7)
+          .items_center()
+          .flex_none()
+          .rounded(5)
+          .border_1()
+          .border_color(isConfirming ? t.blocked : t.border)
+          .bg(isConfirming ? t.blocked : t.raised)
+          .text_color(isConfirming ? t.solid_foreground : t.dim)
+          .text_size(10)
+          .font_medium()
+          .cursor_pointer()
+          .hover((s) =>
+            isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+          )
+          .on_click((_e, cx) => this.editAPIKey(cx, provider, scope, k, "remove"))
+          .child(isConfirming ? "Confirm?" : "×")
+      );
+    return v_flex().w_full().gap(4).child(row)
+      .when(Boolean(modelsOpen), (el) => el.child(this.renderGlobalModelEditor(t, acc, accModels)));
+  }
+
+  renderAPIKeyCard(t, actionBtn, provider, scope, status = null) {
+    const shared = scope === "shared";
+    const view = this.apiKeyConfigs[provider] ?? {};
+    const keys = (shared ? view.keys : view.override_keys) ?? [];
+    const override = Boolean(view.override_enabled);
+    const error = this.apiKeyErrors[provider];
+    const form = this.apiKeyForms[`${provider}-${scope}`];
+    const label = provider === "openrouter" ? "OpenRouter" : "TypeSafe";
+    const service = provider === "openrouter" ? "Hindsight" : "JEV";
+    const id = `${provider}-${scope}-api-key`;
+    const mode = status?.source === "env"
+      ? "Environment fallback"
+      : override ? `${service} override` : "Shared keys from Accounts";
+    const selected = status?.keys ?? (override ? [] : view.keys?.filter((key) => key.enabled)) ?? [];
+    const message = shared
+      ? (override ? `${service} override is on` : `Shared with ${service}`)
+      : `${mode}${status?.inactive ? ` · ${status.inactive}` : ""}`;
+    const liveById = provider === "openrouter"
+      ? new Map((this.hsRouterStatus?.openrouter_accounts ?? []).map((entry) => [entry.id, entry]))
+      : undefined;
+
+    return v_flex()
+      .w_full().flex_shrink_0().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
+      .child(
+        h_flex().w_full().items_center().justify_between().gap(8)
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground)
+            .child(shared ? `${label} (${keys.length})` : `${label} API Keys`))
+          .child(div().text_size(10).text_color(t.muted).child(message))
+          .when(shared && provider === "openrouter", (el) => el.child(
+            actionBtn("openrouter-catalog-refresh", "↻ Catalog", false, this.busy || this.apiKeyBusy,
+              (_e, cx) => this.refreshOpenRouterModels(cx)).tooltip("Refresh models from OpenRouter")
+          ))
+      )
+      .when(!shared && selected.length > 0 && !override, (el) =>
+        el.child(h_flex().w_full().gap(5).flex_wrap().children(selected.map((key) =>
+          div().px(5).py(2).rounded(4).bg(t.background).border_1().border_color(t.border)
+            .text_size(10).text_color(t.muted).child(`${key.label || key.id} · ${key.key_masked}`)
+        )))
+      )
+      .when(!shared && override && !keys.some((key) => key.enabled), (el) =>
+        el.child(div().text_size(10.5).text_color(t.blocked)
+          .child("No enabled override keys. Shared keys will not be used."))
+      )
+      .when(!shared && !override && status && selected.length === 0, (el) =>
+        el.child(div().text_size(10.5).text_color(t.dim).child("No enabled shared keys. Add one in Accounts or set an override here."))
+      )
+      .when(!shared && (keys.length > 0 || override), (el) => el.child(
+        this.renderCheckbox(t, `${id}-toggle`, override, `Use ${service} override`,
+          "Replace the shared key set for this service only", this.apiKeyBusy,
+          (_e, cx) => this.updateAPIKeys(cx, provider, () =>
+            runPool(["api-keys", provider, "override", `--enabled=${!override}`])))
+      ))
+      .child(
+        h_flex().w_full().gap(6).items_center()
+          .child(Input.new(form.input).flex_1().min_w(0).h(26).px(8).rounded(6).border_1()
+            .border_color(form.focused ? t.accent : t.input).bg(t.background).text_color(t.foreground).text_size(11))
+          .child(actionBtn(`${id}-add`, !shared && !override ? "Add & use override" : "+ Add key", true, this.apiKeyBusy,
+            (_e, cx) => this.addAPIKey(cx, provider, scope)))
+      )
+      .when(Boolean(error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(error)))
+      .children(keys.map((key) => this.renderAPIKeyRow(t, provider, scope, key, liveById)));
+  }
+
+  renderSharedAPIKeys(t, actionBtn) {
+    return v_flex().w_full().flex_shrink_0().pt(10).gap(7).border_t(1).border_color(t.border)
+      .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("API Keys"))
+      .child(this.renderAPIKeyCard(t, actionBtn, "openrouter", "shared"))
+      .child(this.renderAPIKeyCard(t, actionBtn, "typesafe", "shared"));
+  }
+
   renderHindsightTab(t, actionBtn) {
     const hsState = this.hsContainerStatus?.hindsight_container || "stopped";
     const rtState = this.hsContainerStatus?.router_container || "stopped";
@@ -6511,8 +6777,7 @@ export default class UsageBar extends View {
     const rtOnline = Boolean(rt && rt.status === "ok");
     const hsOnline = Boolean(this.hsHealthOk);
     const accounts = Array.isArray(rt?.accounts) ? rt.accounts : [];
-    const orLiveById = new Map((Array.isArray(rt?.openrouter_accounts) ? rt.openrouter_accounts : []).map((x) => [x.id, x]));
-    const orKeys = Array.isArray(this.hsOpenRouterKeys) ? this.hsOpenRouterKeys : [];
+    const orKeys = rt?.openrouter_accounts ?? rd?.openrouter_keys ?? [];
     const chatPool = Array.isArray(rt?.chat_pool) ? rt.chat_pool : [];
     const attempts = Array.isArray(this.hsTestResult?.attempts) ? this.hsTestResult.attempts : [];
 
@@ -6730,18 +6995,7 @@ export default class UsageBar extends View {
               .rounded(5)
               .bg(t.background)
               .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(a.label || a.id))
-              .child(
-                div()
-                  .px(5)
-                  .py(1)
-                  .rounded(4)
-                  .bg(t.surface)
-                  .border_1()
-                  .border_color(t.border)
-                  .text_size(9.5)
-                  .text_color(t.dim)
-                  .child(a.proxy_host ? `proxy ${a.proxy_host}` : "direct")
-              )
+              .child(this.renderProxyAddressBadge(t, a))
               .child(div().flex_1())
               .child(
                 div()
@@ -6750,206 +7004,6 @@ export default class UsageBar extends View {
                   .child(`ok ${a.successes ?? 0} · err ${a.errors ?? 0} · 429 ${a.rate_limits ?? 0}`)
               )
           )
-        )
-      );
-
-    const openRouterCard = v_flex()
-      .w_full()
-      .flex_shrink_0()
-      .p(10)
-      .gap(7)
-      .rounded(7)
-      .bg(t.surface)
-      .border_1()
-      .border_color(t.border)
-      .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`OpenRouter Free Fallback Keys (${orKeys.length})`))
-          .child(div().text_size(10).text_color(t.dim).child("Stored 0600 in ~/.config/herdr-pool/openrouter.json"))
-      )
-      .child(
-        h_flex()
-          .w_full()
-          .gap(6)
-          .items_center()
-          .child(
-            Input.new(this.orKeyInput)
-              .flex_1()
-              .min_w(0)
-              .h(26)
-              .px(8)
-              .rounded(6)
-              .border_1()
-              .border_color(this.orKeyFocused ? t.accent : t.input)
-              .bg(t.background)
-              .text_color(t.foreground)
-              .text_size(11)
-          )
-          .child(
-            actionBtn("hs-or-add-btn", "+ Add key", true, this.hsBusy, (_e, cx) =>
-              this.addOpenRouterKey(cx)
-            )
-          )
-      )
-      .when(orKeys.length === 0, (el) =>
-        el.child(
-          div()
-            .text_size(10.5)
-            .text_color(t.dim)
-            .child("Optional: paste a free OpenRouter API key above to activate 8 Tier 2 & Tier 3 :free fallback models.")
-        )
-      )
-      .when(orKeys.length > 0, (el) =>
-        el.children(
-          orKeys.map((k) => {
-            const live = orLiveById.get(k.id);
-            const isConfirming = this.orConfirmDeleteId === k.id;
-            const isPxOpen = this.orProxyPickerId === k.id;
-            const pxEntry = (this.proxies ?? []).find((x) => x.id === k.proxy_id);
-            const pxDot = pxEntry ? proxyIndicator(pxEntry, this.checkingProxyIds.has(pxEntry.id)).color : null;
-            const pxLabel = pxEntry ? pxEntry.label || `${pxEntry.host}:${pxEntry.port}` : "Direct";
-
-            const pxPopover = Popover.new(`or-px-pop-${k.id}`)
-              .open(isPxOpen)
-              .on_open_change((open, cx) => {
-                this.orProxyPickerId = open ? k.id : null;
-                cx.notify();
-              })
-              .anchor("bottom_right")
-              .trigger(
-                h_flex()
-                  .id(`or-px-btn-${k.id}`)
-                  .h(22)
-                  .px(7)
-                  .gap(4)
-                  .items_center()
-                  .flex_none()
-                  .rounded(5)
-                  .border_1()
-                  .border_color(isPxOpen ? t.accent : t.border)
-                  .bg(t.surface)
-                  .text_size(10)
-                  .text_color(k.proxy_id ? t.foreground : t.muted)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .when(Boolean(pxDot), (e2) => e2.child(div().size(6).rounded_full().bg(pxDot).flex_none()))
-                  .child(div().max_w(105).truncate().child(pxLabel))
-                  .child(div().text_size(9).text_color(t.dim).child("▾"))
-              )
-              .content(
-                v_flex()
-                  .w(210)
-                  .p(6)
-                  .gap(2)
-                  .rounded(7)
-                  .bg(t.popover)
-                  .border_1()
-                  .border_color(t.border)
-                  .child(
-                    h_flex()
-                      .id(`or-px-direct-${k.id}`)
-                      .px(8)
-                      .py(5)
-                      .rounded(5)
-                      .bg(!k.proxy_id ? t.selected : t.popover)
-                      .text_size(11)
-                      .text_color(t.foreground)
-                      .cursor_pointer()
-                      .hover((s) => s.bg(t.hover))
-                      .on_click((_e, cx) => this.assignOpenRouterKeyProxy(cx, k, ""))
-                      .child("Direct (no proxy)")
-                  )
-                  .children(
-                    (this.proxies ?? []).map((px) => {
-                      const ind = proxyIndicator(px, this.checkingProxyIds.has(px.id));
-                      return h_flex()
-                        .id(`or-px-opt-${k.id}-${px.id}`)
-                        .px(8)
-                        .py(5)
-                        .gap(6)
-                        .items_center()
-                        .rounded(5)
-                        .bg(k.proxy_id === px.id ? t.selected : t.popover)
-                        .text_size(11)
-                        .text_color(t.foreground)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(t.hover))
-                        .on_click((_e, cx) => this.assignOpenRouterKeyProxy(cx, k, px.id))
-                        .child(div().size(6).rounded_full().bg(ind.color).flex_none())
-                        .child(div().flex_1().truncate().child(px.label || `${px.host}:${px.port}`));
-                    })
-                  )
-              );
-
-            return h_flex()
-              .id(`hs-or-${k.id}`)
-              .w_full()
-              .flex_shrink_0()
-              .px(8)
-              .py(6)
-              .gap(8)
-              .items_center()
-              .rounded(5)
-              .bg(t.background)
-              .child(
-                this.renderCheckbox(
-                  t,
-                  `hs-or-chk-${k.id}`,
-                  Boolean(k.enabled),
-                  "",
-                  "Enable/disable this OpenRouter key",
-                  this.hsBusy,
-                  (_e, cx) => this.toggleOpenRouterKey(cx, k)
-                )
-              )
-              .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(k.label || k.id))
-              .child(
-                div()
-                  .px(5)
-                  .py(1)
-                  .rounded(4)
-                  .bg(t.surface)
-                  .border_1()
-                  .border_color(t.border)
-                  .text_size(9.5)
-                  .text_color(t.dim)
-                  .child(k.key_masked || "sk-or-••••")
-              )
-              .child(div().flex_1())
-              .when(Boolean(live), (e2) =>
-                e2.child(
-                  div()
-                    .text_size(10)
-                    .text_color(t.muted)
-                    .child(`ok ${live.successes ?? 0} · err ${live.errors ?? 0} · 429 ${live.rate_limits ?? 0}`)
-                )
-              )
-              .child(pxPopover)
-              .child(
-                h_flex()
-                  .id(`hs-or-del-${k.id}`)
-                  .h(22)
-                  .px(7)
-                  .items_center()
-                  .flex_none()
-                  .rounded(5)
-                  .border_1()
-                  .border_color(isConfirming ? t.blocked : t.border)
-                  .bg(isConfirming ? t.blocked : t.raised)
-                  .text_color(isConfirming ? t.solid_foreground : t.dim)
-                  .text_size(10)
-                  .font_medium()
-                  .cursor_pointer()
-                  .hover((s) =>
-                    isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
-                  )
-                  .on_click((_e, cx) => this.deleteOpenRouterKey(cx, k))
-                  .child(isConfirming ? "Confirm?" : "×")
-              );
-          })
         )
       );
 
@@ -7182,7 +7236,11 @@ export default class UsageBar extends View {
               .pb(4)
               .child(stackCard)
               .child(accountsCard)
-              .child(openRouterCard)
+              .child(this.renderAPIKeyCard(t, actionBtn, "openrouter", "override", rd || rt ? {
+                source: rt?.openrouter_source ?? rd?.openrouter_source,
+                keys: orKeys,
+                inactive: enOR ? "" : "OpenRouter disabled",
+              } : null))
               .child(poolCard)
               .when(Boolean(traceCard), (el) => el.child(traceCard))
           )
@@ -7198,7 +7256,7 @@ export default class UsageBar extends View {
     const curModel = cfg.model || "";
     const curAccount = cfg.account_id || "";
     const curProxy = cfg.proxy_id || "auto";
-    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode");
+    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && a.provider !== "openrouter");
 
     const segBtn = (id, label, active, onClick) =>
       h_flex()
@@ -7389,7 +7447,7 @@ export default class UsageBar extends View {
               .items_center()
               .flex_wrap()
               .child(div().w(90).flex_none().text_size(11).text_color(t.dim).child("Proxy:"))
-              .child(segBtn("jev-px-auto", "Auto (account)", curProxy === "auto", (_e, cx) => this.saveJevConfig(cx, ["--jev-proxy=auto"])))
+              .child(segBtn("jev-px-auto", "Auto (key/account)", curProxy === "auto", (_e, cx) => this.saveJevConfig(cx, ["--jev-proxy=auto"])))
               .child(segBtn("jev-px-direct", "Direct", curProxy === "direct", (_e, cx) => this.saveJevConfig(cx, ["--jev-proxy=direct"])))
               .children(
                 (this.proxies ?? []).map((px) =>
@@ -7400,57 +7458,11 @@ export default class UsageBar extends View {
               )
           )
       )
-      .child(
-        v_flex()
-          .w_full()
-          .flex_shrink_0()
-          .p(10)
-          .gap(8)
-          .rounded(7)
-          .bg(t.surface)
-          .border_1()
-          .border_color(t.border)
-          .child(
-            h_flex()
-              .w_full()
-              .items_center()
-              .justify_between()
-              .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Typesafe API Key (api.typesafe.ai)"))
-              .child(
-                div()
-                  .text_size(10)
-                  .text_color(cfg.has_typesafe_key ? PROXY_COLORS.green : t.dim)
-                  .child(cfg.has_typesafe_key ? `Saved: ${cfg.typesafe_key_masked || "configured"}` : "Not set")
-              )
-          )
-          .child(
-            h_flex()
-              .w_full()
-              .gap(6)
-              .items_center()
-              .child(
-                Input.new(this.jevTypesafeKeyInput)
-                  .flex_1()
-                  .min_w(0)
-                  .h(26)
-                  .px(8)
-                  .rounded(6)
-                  .border_1()
-                  .border_color(this.jevTypesafeKeyFocused ? t.accent : t.input)
-                  .bg(t.background)
-                  .text_color(t.foreground)
-                  .text_size(11)
-              )
-              .child(actionBtn("jev-ts-save", "Save", true, this.busy, (_e, cx) => this.saveJevTypesafeKey(cx)))
-              .when(Boolean(cfg.has_typesafe_key), (el) =>
-                el.child(
-                  actionBtn("jev-ts-clear", "Clear", false, this.busy, (_e, cx) =>
-                    this.saveJevConfig(cx, ["--jev-typesafe-key=none"], "Typesafe API key cleared.")
-                  )
-                )
-              )
-          )
-      )
+      .child(this.renderAPIKeyCard(t, actionBtn, "typesafe", "override", this.jevStatus ? {
+        source: rep.typesafe_source,
+        keys: rep.typesafe_keys,
+        inactive: rep.effective_provider && rep.effective_provider !== "typesafe" ? "TypeSafe not active" : "",
+      } : null))
       .child(
         v_flex()
           .w_full()
@@ -7511,7 +7523,7 @@ export default class UsageBar extends View {
             div()
               .text_size(10)
               .text_color(t.dim)
-              .child("In Auto mode: uses Typesafe API if a Typesafe key is saved, otherwise uses OpenCode Zen jev-1.13-free (free) via your connected OpenCode account.")
+              .child("In Auto mode, JEV prefers enabled TypeSafe keys. If none are available, it uses OpenCode Zen.")
           )
       );
   }
@@ -8126,6 +8138,8 @@ export default class UsageBar extends View {
                           if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
                           if (freeCount > 0) qParts.push(`${freeCount} free`);
                           if (snap?.plan_type) qParts.push(snap.plan_type);
+                          const globallyOff = acc.provider === "openrouter" && !acc.allow_herdr;
+                          if (globallyOff) qParts.push("Herdr off globally");
                           const detail = qParts.join(" · ") || snap?.status || "";
 
                           return v_flex()
@@ -8146,7 +8160,7 @@ export default class UsageBar extends View {
                                     allowedAccSet.has(acc.id),
                                     acc.label,
                                     detail,
-                                    this.spBusy,
+                                    this.spBusy || globallyOff,
                                     (_e, cx) => toggleAccountAllowed(cx, acc.id)
                                   )
                                 )
@@ -8514,8 +8528,307 @@ export default class UsageBar extends View {
       );
   }
 
+  renderModelsToggle(t, acc, models) {
+    const open = this.expandedAccountModelsId === acc.id;
+    const disabled = globalDisabledModelSet(acc, models);
+    const enabled = models.filter((m) => !isModelDisabledInSet(disabled, acc.harness, m, m._fid)).length;
+    return h_flex()
+      .id(`settings-acc-models-${acc.id}`)
+      .h(24).px(7).gap(3).items_center().flex_none().rounded(5).border_1()
+      .border_color(open || enabled < models.length ? t.accent : t.border)
+      .bg(open ? t.selected : t.background).text_size(10).text_color(t.foreground)
+      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(models.length ? `Global enabled models for ${acc.label}` : "Refresh the OpenRouter catalog")
+      .on_click((_e, cx) => {
+        if (!models.length && acc.provider === "openrouter") {
+          this.refreshOpenRouterModels(cx, acc.id);
+          return;
+        }
+        this.expandedAccountModelsId = open ? null : acc.id;
+        this.settingsModelsFilter = "all";
+        this.settingsModelSearch?.set_value("");
+        cx.notify();
+      })
+      .child(models.length ? `Models ${enabled}/${models.length}` : "Models")
+      .child(div().text_size(8.5).text_color(t.dim).child(open ? "▴" : "▾"));
+  }
+
+  renderGlobalModelEditor(t, acc, accModels) {
+    const disSet = globalDisabledModelSet(acc, accModels);
+    const enabledModelCount = accModels.filter((m) => !isModelDisabledInSet(disSet, acc.harness, m, m._fid)).length;
+    const stFilterOpts = modelFilterOptions(acc.harness, accModels);
+    const stActiveFilter = stFilterOpts.some((o) => o.key === this.settingsModelsFilter)
+      ? this.settingsModelsFilter
+      : "all";
+    const search = acc.provider === "openrouter" ? this.settingsModelSearch.value().trim().toLowerCase() : "";
+    const stVisibleModels = filterModelsByKey(acc.harness, accModels, stActiveFilter)
+      .filter((m) => !search || `${m._fid} ${m.name || ""}`.toLowerCase().includes(search));
+    return v_flex()
+        .p(8)
+        .gap(5)
+        .rounded(5)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .child(
+          h_flex()
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .child(
+              div()
+                .text_size(10)
+                .text_color(t.dim)
+                .child(`Global models on ${acc.label} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
+            )
+            .child(
+              h_flex()
+                .gap(5)
+                .child(
+                  h_flex()
+                    .id(`settings-acc-mod-allon-${acc.id}`)
+                    .h(20)
+                    .px(6)
+                    .items_center()
+                    .rounded(4)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface)
+                    .text_size(9.5)
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.setAccountAllModelsGlobal(cx, acc, true, accModels.map((m) => m._fid)))
+                    .child("All on")
+                )
+                .child(
+                  h_flex()
+                    .id(`settings-acc-mod-alloff-${acc.id}`)
+                    .h(20)
+                    .px(6)
+                    .items_center()
+                    .rounded(4)
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.surface)
+                    .text_size(9.5)
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) =>
+                      this.setAccountAllModelsGlobal(
+                        cx,
+                        acc,
+                        false,
+                        accModels.map((m) => m._fid)
+                      )
+                    )
+                    .child("All off")
+                )
+            )
+        )
+        .when(acc.provider === "openrouter", (el) => el.child(
+          Input.new(this.settingsModelSearch).w_full().h(24).px(7).rounded(4)
+            .border_1().border_color(t.border).bg(t.surface).text_size(10.5)
+        ))
+        .when(stFilterOpts.length > 0, (fEl) =>
+          fEl.child(
+            h_flex()
+              .gap(4)
+              .items_center()
+              .flex_wrap()
+              .children(
+                stFilterOpts.map((opt) =>
+                  h_flex()
+                    .id(`settings-mod-filter-${acc.id}-${opt.key}`)
+                    .h(20)
+                    .px(6)
+                    .items_center()
+                    .rounded(4)
+                    .border_1()
+                    .border_color(stActiveFilter === opt.key ? t.accent : t.border)
+                    .bg(stActiveFilter === opt.key ? t.selected : t.surface)
+                    .text_size(9.5)
+                    .text_color(stActiveFilter === opt.key ? t.foreground : t.muted)
+                    .cursor_pointer()
+                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => {
+                      this.settingsModelsFilter = opt.key;
+                      cx.notify();
+                    })
+                    .child(opt.label)
+                )
+              )
+          )
+        )
+        .child(
+          this.nestedScrollBox(
+            `settings-acc-mod-scroll-${acc.id}`,
+            220,
+            v_flex()
+              .w_full()
+              .gap(3)
+              .children(
+                stVisibleModels.map((m, mIdx) => {
+                    const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
+                    const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
+                    const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
+                    const tierBadge = modelTierBadge(acc.harness, m);
+                    const globNote = lookupModelNote(this.defaults?.model_notes, acc.harness, m, m._fid);
+                    const noteRowKey = `glob::${acc.id}::${m._fid}`;
+                    const isEditingNote = this.editingModelNoteKey === noteRowKey;
+                    const noteBtn = (id, label, primary, onClick) =>
+                      h_flex()
+                        .id(id)
+                        .h(20)
+                        .px(7)
+                        .items_center()
+                        .rounded(4)
+                        .border_1()
+                        .border_color(primary ? t.solid : t.border)
+                        .bg(primary ? t.solid : t.background)
+                        .text_size(9.5)
+                        .text_color(primary ? t.solid_foreground : t.muted)
+                        .cursor_pointer()
+                        .hover((s) => (primary ? s.opacity(0.88) : s.bg(t.hover).text_color(t.foreground)))
+                        .on_click(onClick)
+                        .child(label);
+                    return v_flex()
+                      .id(`settings-acc-mod-${acc.id}-${m._fid}-${mIdx}`)
+                      .px(6)
+                      .py(4)
+                      .gap(4)
+                      .rounded(4)
+                      .bg(t.surface)
+                      .child(
+                        h_flex()
+                          .gap(6)
+                          .items_center()
+                          .child(
+                            this.renderCheckbox(
+                              t,
+                              `settings-chk-mod-${acc.id}-${mIdx}`,
+                              enabled,
+                              m._fid,
+                              enabled
+                                ? "Enabled globally on this account"
+                                : "Disabled globally on this account (will not be offered or launched)",
+                              this.busy,
+                              (_e, cx) => this.toggleAccountModelGlobal(cx, acc, m._fid, !enabled)
+                            )
+                          )
+                          .child(div().flex_1())
+                          .when(Boolean(tierBadge), (e3) => e3.child(renderTierBadgeEl(tierBadge)))
+                          .child(
+                            h_flex()
+                              .id(`settings-mod-note-btn-${acc.id}-${mIdx}`)
+                              .h(18)
+                              .px(5)
+                              .items_center()
+                              .rounded(3)
+                              .border_1()
+                              .border_color(isEditingNote || globNote ? t.accent : t.border)
+                              .bg(isEditingNote ? t.selected : t.background)
+                              .text_size(9)
+                              .text_color(isEditingNote || globNote ? t.accent : t.dim)
+                              .cursor_pointer()
+                              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                              .tooltip(
+                                globNote
+                                  ? `Priority routing note: ${globNote}`
+                                  : "Add priority routing note (prioritized by JEV or shown to Orchestrator)"
+                              )
+                              .on_click((_e, cx) =>
+                                isEditingNote
+                                  ? this.cancelEditModelNote(cx)
+                                  : this.startEditModelNote(cx, noteRowKey, acc.harness, m._fid, globNote)
+                              )
+                              .child(globNote ? "✎ Note" : "+ Note")
+                          )
+                      )
+                      .when(Boolean(globNote) && !isEditingNote, (e3) =>
+                        e3.child(
+                          div()
+                            .pl(24)
+                            .truncate()
+                            .text_size(9.5)
+                            .text_color(t.muted)
+                            .tooltip(globNote)
+                            .child(`Note: ${globNote}`)
+                        )
+                      )
+                      .when(isEditingNote, (e3) =>
+                        e3.child(
+                          v_flex()
+                            .pl(24)
+                            .pt(2)
+                            .gap(4)
+                            .child(
+                              Input.new(this.modelNoteInput)
+                                .w_full()
+                                .h(24)
+                                .px(7)
+                                .rounded(4)
+                                .border_1()
+                                .border_color(this.modelNoteFocused ? t.accent : t.input)
+                                .bg(t.background)
+                                .text_color(t.foreground)
+                                .text_size(10.5)
+                            )
+                            .child(
+                              h_flex()
+                                .gap(4)
+                                .items_center()
+                                .child(
+                                  noteBtn(`glob-note-save-${acc.id}-${mIdx}`, "Save", true, (_e, cx) =>
+                                    this.saveGlobalModelNote(cx, false)
+                                  )
+                                )
+                                .when(Boolean(globNote), (e4) =>
+                                  e4.child(
+                                    noteBtn(`glob-note-clr-${acc.id}-${mIdx}`, "Clear", false, (_e, cx) =>
+                                      this.saveGlobalModelNote(cx, true)
+                                    )
+                                  )
+                                )
+                                .child(
+                                  noteBtn(`glob-note-cancel-${acc.id}-${mIdx}`, "Cancel", false, (_e, cx) =>
+                                    this.cancelEditModelNote(cx)
+                                  )
+                                )
+                            )
+                        )
+                      )
+                      .when(lvls.length > 0 && enabled, (e3) =>
+                        e3.child(
+                          h_flex()
+                            .pl(24)
+                            .gap(5)
+                            .items_center()
+                            .child(div().text_size(9).text_color(t.dim).child("Effort:"))
+                            .child(
+                              this.renderEffortChips(
+                                t,
+                                `settings-eff-${acc.id}-${mIdx}`,
+                                lvls,
+                                disLvls,
+                                null,
+                                this.busy,
+                                (cx, lv, nextOn) => this.toggleAccountEffortGlobal(cx, acc, m._fid, lv, nextOn)
+                              )
+                            )
+                        )
+                      );
+                  }),
+                ),
+            this.modelsScrollHandle
+          )
+        );
+  }
+
   renderSettingsDialog(cx) {
     const t = theme();
+    const oauthAccounts = this.accounts.filter((account) => account.provider !== "openrouter");
     const cCount = this.containers.length;
     const cBadge = `${cCount} container${cCount === 1 ? "" : "s"}`;
 
@@ -8629,33 +8942,7 @@ export default class UsageBar extends View {
             .items_center()
             .flex_none()
             .child(this.renderAccountProxyPicker(t, acc))
-            .when(accModels.length > 0, (el) =>
-              el.child(
-                h_flex()
-                  .id(`settings-acc-models-${acc.id}`)
-                  .h(24)
-                  .px(7)
-                  .gap(3)
-                  .items_center()
-                  .flex_none()
-                  .rounded(5)
-                  .border_1()
-                  .border_color(isModelsOpen || enabledModelCount < accModels.length ? t.accent : t.border)
-                  .bg(isModelsOpen ? t.selected : t.background)
-                  .text_size(10)
-                  .text_color(enabledModelCount < accModels.length ? t.foreground : t.muted)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .tooltip(`Global enabled models for ${acc.label} (${enabledModelCount}/${accModels.length})`)
-                  .on_click((_e, cx) => {
-                    this.expandedAccountModelsId = isModelsOpen ? null : acc.id;
-                    this.settingsModelsFilter = "all";
-                    cx.notify();
-                  })
-                  .child(`Models ${enabledModelCount}/${accModels.length}`)
-                  .child(div().text_size(8.5).text_color(t.dim).child(isModelsOpen ? "▴" : "▾"))
-              )
-            )
+            .when(accModels.length > 0, (el) => el.child(this.renderModelsToggle(t, acc, accModels)))
             .child(
               this.renderCheckbox(
                 t,
@@ -8801,272 +9088,7 @@ export default class UsageBar extends View {
         .border_1()
         .border_color(errorDetail ? PROXY_COLORS.red : t.border)
         .child(mainRow)
-        .when(isModelsOpen && accModels.length > 0, (el) => {
-          const stFilterOpts = modelFilterOptions(acc.harness, accModels);
-          const stActiveFilter = stFilterOpts.some((o) => o.key === this.settingsModelsFilter)
-            ? this.settingsModelsFilter
-            : "all";
-          const stVisibleModels = filterModelsByKey(acc.harness, accModels, stActiveFilter);
-          return el.child(
-            v_flex()
-              .p(8)
-              .gap(5)
-              .rounded(5)
-              .bg(t.background)
-              .border_1()
-              .border_color(t.border)
-              .child(
-                h_flex()
-                  .items_center()
-                  .justify_between()
-                  .gap(6)
-                  .child(
-                    div()
-                      .text_size(10)
-                      .text_color(t.dim)
-                      .child(`Global models on ${acc.label} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
-                  )
-                  .child(
-                    h_flex()
-                      .gap(5)
-                      .child(
-                        h_flex()
-                          .id(`settings-acc-mod-allon-${acc.id}`)
-                          .h(20)
-                          .px(6)
-                          .items_center()
-                          .rounded(4)
-                          .border_1()
-                          .border_color(t.border)
-                          .bg(t.surface)
-                          .text_size(9.5)
-                          .text_color(t.muted)
-                          .cursor_pointer()
-                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                          .on_click((_e, cx) => this.setAccountAllModelsGlobal(cx, acc, true, []))
-                          .child("All on")
-                      )
-                      .child(
-                        h_flex()
-                          .id(`settings-acc-mod-alloff-${acc.id}`)
-                          .h(20)
-                          .px(6)
-                          .items_center()
-                          .rounded(4)
-                          .border_1()
-                          .border_color(t.border)
-                          .bg(t.surface)
-                          .text_size(9.5)
-                          .text_color(t.muted)
-                          .cursor_pointer()
-                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                          .on_click((_e, cx) =>
-                            this.setAccountAllModelsGlobal(
-                              cx,
-                              acc,
-                              false,
-                              accModels.map((m) => m._fid)
-                            )
-                          )
-                          .child("All off")
-                      )
-                  )
-              )
-              .when(stFilterOpts.length > 0, (fEl) =>
-                fEl.child(
-                  h_flex()
-                    .gap(4)
-                    .items_center()
-                    .flex_wrap()
-                    .children(
-                      stFilterOpts.map((opt) =>
-                        h_flex()
-                          .id(`settings-mod-filter-${acc.id}-${opt.key}`)
-                          .h(20)
-                          .px(6)
-                          .items_center()
-                          .rounded(4)
-                          .border_1()
-                          .border_color(stActiveFilter === opt.key ? t.accent : t.border)
-                          .bg(stActiveFilter === opt.key ? t.selected : t.surface)
-                          .text_size(9.5)
-                          .text_color(stActiveFilter === opt.key ? t.foreground : t.muted)
-                          .cursor_pointer()
-                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                          .on_click((_e, cx) => {
-                            this.settingsModelsFilter = opt.key;
-                            cx.notify();
-                          })
-                          .child(opt.label)
-                      )
-                    )
-                )
-              )
-              .child(
-                this.nestedScrollBox(
-                  `settings-acc-mod-scroll-${acc.id}`,
-                  220,
-                  v_flex()
-                    .w_full()
-                    .gap(3)
-                    .children(
-                      stVisibleModels.map((m, mIdx) => {
-                          const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
-                          const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
-                          const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
-                          const tierBadge = modelTierBadge(acc.harness, m);
-                          const globNote = lookupModelNote(this.defaults?.model_notes, acc.harness, m, m._fid);
-                          const noteRowKey = `glob::${acc.id}::${m._fid}`;
-                          const isEditingNote = this.editingModelNoteKey === noteRowKey;
-                          const noteBtn = (id, label, primary, onClick) =>
-                            h_flex()
-                              .id(id)
-                              .h(20)
-                              .px(7)
-                              .items_center()
-                              .rounded(4)
-                              .border_1()
-                              .border_color(primary ? t.solid : t.border)
-                              .bg(primary ? t.solid : t.background)
-                              .text_size(9.5)
-                              .text_color(primary ? t.solid_foreground : t.muted)
-                              .cursor_pointer()
-                              .hover((s) => (primary ? s.opacity(0.88) : s.bg(t.hover).text_color(t.foreground)))
-                              .on_click(onClick)
-                              .child(label);
-                          return v_flex()
-                            .id(`settings-acc-mod-${acc.id}-${m._fid}-${mIdx}`)
-                            .px(6)
-                            .py(4)
-                            .gap(4)
-                            .rounded(4)
-                            .bg(t.surface)
-                            .child(
-                              h_flex()
-                                .gap(6)
-                                .items_center()
-                                .child(
-                                  this.renderCheckbox(
-                                    t,
-                                    `settings-chk-mod-${acc.id}-${mIdx}`,
-                                    enabled,
-                                    m._fid,
-                                    enabled
-                                      ? "Enabled globally on this account"
-                                      : "Disabled globally on this account (will not be offered or launched)",
-                                    this.busy,
-                                    (_e, cx) => this.toggleAccountModelGlobal(cx, acc, m._fid, !enabled)
-                                  )
-                                )
-                                .child(div().flex_1())
-                                .when(Boolean(tierBadge), (e3) => e3.child(renderTierBadgeEl(tierBadge)))
-                                .child(
-                                  h_flex()
-                                    .id(`settings-mod-note-btn-${acc.id}-${mIdx}`)
-                                    .h(18)
-                                    .px(5)
-                                    .items_center()
-                                    .rounded(3)
-                                    .border_1()
-                                    .border_color(isEditingNote || globNote ? t.accent : t.border)
-                                    .bg(isEditingNote ? t.selected : t.background)
-                                    .text_size(9)
-                                    .text_color(isEditingNote || globNote ? t.accent : t.dim)
-                                    .cursor_pointer()
-                                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                                    .tooltip(
-                                      globNote
-                                        ? `Priority routing note: ${globNote}`
-                                        : "Add priority routing note (prioritized by JEV or shown to Orchestrator)"
-                                    )
-                                    .on_click((_e, cx) =>
-                                      isEditingNote
-                                        ? this.cancelEditModelNote(cx)
-                                        : this.startEditModelNote(cx, noteRowKey, acc.harness, m._fid, globNote)
-                                    )
-                                    .child(globNote ? "✎ Note" : "+ Note")
-                                )
-                            )
-                            .when(Boolean(globNote) && !isEditingNote, (e3) =>
-                              e3.child(
-                                div()
-                                  .pl(24)
-                                  .truncate()
-                                  .text_size(9.5)
-                                  .text_color(t.muted)
-                                  .tooltip(globNote)
-                                  .child(`Note: ${globNote}`)
-                              )
-                            )
-                            .when(isEditingNote, (e3) =>
-                              e3.child(
-                                v_flex()
-                                  .pl(24)
-                                  .pt(2)
-                                  .gap(4)
-                                  .child(
-                                    Input.new(this.modelNoteInput)
-                                      .w_full()
-                                      .h(24)
-                                      .px(7)
-                                      .rounded(4)
-                                      .border_1()
-                                      .border_color(this.modelNoteFocused ? t.accent : t.input)
-                                      .bg(t.background)
-                                      .text_color(t.foreground)
-                                      .text_size(10.5)
-                                  )
-                                  .child(
-                                    h_flex()
-                                      .gap(4)
-                                      .items_center()
-                                      .child(
-                                        noteBtn(`glob-note-save-${acc.id}-${mIdx}`, "Save", true, (_e, cx) =>
-                                          this.saveGlobalModelNote(cx, false)
-                                        )
-                                      )
-                                      .when(Boolean(globNote), (e4) =>
-                                        e4.child(
-                                          noteBtn(`glob-note-clr-${acc.id}-${mIdx}`, "Clear", false, (_e, cx) =>
-                                            this.saveGlobalModelNote(cx, true)
-                                          )
-                                        )
-                                      )
-                                      .child(
-                                        noteBtn(`glob-note-cancel-${acc.id}-${mIdx}`, "Cancel", false, (_e, cx) =>
-                                          this.cancelEditModelNote(cx)
-                                        )
-                                      )
-                                  )
-                              )
-                            )
-                            .when(lvls.length > 0 && enabled, (e3) =>
-                              e3.child(
-                                h_flex()
-                                  .pl(24)
-                                  .gap(5)
-                                  .items_center()
-                                  .child(div().text_size(9).text_color(t.dim).child("Effort:"))
-                                  .child(
-                                    this.renderEffortChips(
-                                      t,
-                                      `settings-eff-${acc.id}-${mIdx}`,
-                                      lvls,
-                                      disLvls,
-                                      null,
-                                      this.busy,
-                                      (cx, lv, nextOn) => this.toggleAccountEffortGlobal(cx, acc, m._fid, lv, nextOn)
-                                    )
-                                  )
-                              )
-                            );
-                        }),
-                      ),
-                  this.modelsScrollHandle
-                )
-              )
-          );
-        })
+        .when(isModelsOpen && accModels.length > 0, (el) => el.child(this.renderGlobalModelEditor(t, acc, accModels)))
         .when(Boolean(errorDetail), (el) =>
           el.child(
             h_flex()
@@ -9139,6 +9161,11 @@ export default class UsageBar extends View {
           this.proxyPickerAccountId = null;
           this.profileAccPickerId = null;
           this.profileProxyPickerId = null;
+          this.apiKeyProxyPickerId = null;
+          this.apiKeyConfirmDeleteId = null;
+          this.refreshAPIKeyConfigs(cx);
+          if (tabKey === "hindsight") this.refreshHindsightStatus(cx);
+          if (tabKey === "jev") this.refreshJevStatus(cx);
           cx.notify();
         })
         .child(title)
@@ -9211,7 +9238,7 @@ export default class UsageBar extends View {
               .w_full()
               .gap(6)
               .pb(4)
-              .when(this.accounts.length === 0, (el) =>
+              .when(oauthAccounts.length === 0, (el) =>
                 el.child(
                   v_flex()
                     .w_full()
@@ -9228,7 +9255,8 @@ export default class UsageBar extends View {
                     )
                 )
               )
-              .when(this.accounts.length > 0, (el) => el.children(this.accounts.map(renderRow)))
+              .when(oauthAccounts.length > 0, (el) => el.children(oauthAccounts.map(renderRow)))
+              .child(this.renderSharedAPIKeys(t, actionBtn))
           )
       );
 
@@ -9243,22 +9271,22 @@ export default class UsageBar extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.orProxyPickerId) {
+          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.apiKeyProxyPickerId) {
             this.proxyPickerAccountId = null;
             this.profileAccPickerId = null;
             this.profileProxyPickerId = null;
             this.addHarnessMenu = null;
-            this.orProxyPickerId = null;
+            this.apiKeyProxyPickerId = null;
             cx.notify();
           } else if (this.editingProxyId) {
             this.cancelEditProxy(cx);
           } else if (this.addingProfileHarness) {
             this.addingProfileHarness = null;
             cx.notify();
-          } else if (this.confirmDeleteId || this.confirmDeleteProfileId || this.orConfirmDeleteId) {
+          } else if (this.confirmDeleteId || this.confirmDeleteProfileId || this.apiKeyConfirmDeleteId) {
             this.confirmDeleteId = null;
             this.confirmDeleteProfileId = null;
-            this.orConfirmDeleteId = null;
+            this.apiKeyConfirmDeleteId = null;
             this.copiedErrorId = null;
             cx.notify();
           } else if (this.overlayId) {
@@ -9307,7 +9335,7 @@ export default class UsageBar extends View {
               .w_full()
               .gap(6)
               .items_center()
-              .child(tabBtn("accounts", "Accounts", this.accounts.length))
+              .child(tabBtn("accounts", "Accounts", oauthAccounts.length))
               .child(tabBtn("proxies", "Proxy Pools", this.proxies.length))
               .child(tabBtn("profiles", "Profiles", this.profiles.length))
               .child(tabBtn("jev", "JEV Router", this.defaults?.jev_auto_select !== false ? "ON" : "OFF"))
@@ -10492,6 +10520,7 @@ export default class UsageBar extends View {
       serviceMap.set(h.id, { id: h.id, label: harnessDisplayName(h.id), badge: harnessBadgeLabel(h.id), accounts: [] });
     }
     for (const acc of this.accounts ?? []) {
+      if (acc.provider === "openrouter") continue; // API keys are managed in Accounts, not usage streamers.
       if (!serviceMap.has(acc.harness)) {
         serviceMap.set(acc.harness, {
           id: acc.harness,
@@ -11332,7 +11361,10 @@ export default class UsageBar extends View {
           .overflow_y_scroll()
           .children(
             orchs.map((orch) => {
-              const matchingAccs = (this.accounts ?? []).filter((a) => a.harness === orch.harness);
+              const matchingAccs = (this.accounts ?? []).filter((a) =>
+                a.harness === orch.harness &&
+                (a.provider !== "openrouter" || (a.allow_herdr && a.enabled_models?.length))
+              );
               const hasAccs = matchingAccs.length > 0;
               const proxyLabel = sandboxProxyLabel(orch.sandbox_proxy || "same_as_account", this.proxies);
               return v_flex()
