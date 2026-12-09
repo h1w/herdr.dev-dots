@@ -2,6 +2,11 @@
   "place": "none",
   "palette": [
     {
+      "title": "Launch Orchestrator (Sandboxed Team Lead)",
+      "command": "usage-bar.orchestrator",
+      "words": "orchestrator team lead launch sandbox agy codex zcode opencode kimi"
+    },
+    {
       "title": "Show all accounts & limits overview",
       "command": "usage-bar.limits",
       "words": "limits overview accounts quota agy codex zcode opencode kimi"

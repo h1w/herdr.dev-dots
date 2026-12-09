@@ -35,6 +35,8 @@ type ProfileInfo struct {
 	DefaultModel    string   `json:"default_model,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 	Enabled         bool     `json:"enabled"`
+	System          bool     `json:"system,omitempty"`
+	Orchestrator    bool     `json:"orchestrator,omitempty"`
 	SandboxProxy    string   `json:"sandbox_proxy"`
 	ExtraROPaths    []string `json:"extra_ro_paths,omitempty"`
 	ExtraRWPaths    []string `json:"extra_rw_paths,omitempty"`

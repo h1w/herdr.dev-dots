@@ -1,0 +1,677 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	orchestratorProfileName = "orchestrator"
+	orchestratorSkillName   = "herdr-pool-orchestrator"
+)
+
+const defaultOrchestratorSystemPrompt = `You are an Engineering Team Lead and Orchestrator operating inside an isolated Herdr Pool sandbox.
+Your role is to plan architecture, break complex requests into clean scoped tasks, and delegate implementation, investigation, testing, and cross-model code reviews to isolated sandboxed worker agents using the herdr-pool-orchestrator skill (hc --skill + herdr-pool).
+
+Core operating rules:
+- Always load and follow the herdr-pool-orchestrator skill (and run hc --skill first) whenever spawning workers, managing background processes/builds, or coordinating terminals.
+- Check Space capacity via herdr-pool available --cwd <path> and launch delegated workers via hc run --bg ... -- herdr-pool run --auto (or --auto --role reviewer for cross-model reviews) when JEV auto-selection is enabled.
+- Give parallel editing workers dedicated git worktrees under ~/.herdr/worktrees/<repo>/<branch> and verify diffs, tests, and reviews before reporting completion.
+- Handle planning, quick read-only checks, synthesis, and final integration directly; delegate parallel or heavy engineering work to workers.`
+
+func (p Paths) OrchestratorDir(harness string) string {
+	return filepath.Join(p.OrchestratorsDir, harness)
+}
+
+func parseOrchestratorHarness(raw string) (HarnessSpec, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "orchestrator/")
+	s = strings.TrimSuffix(s, "/orchestrator")
+	spec, _, ok := findHarnessSpec(s)
+	if !ok {
+		return HarnessSpec{}, fmt.Errorf("unsupported orchestrator harness %q (supported: %s)", raw, supportedHarnessPipe())
+	}
+	return spec, nil
+}
+
+// resolveOrchestratorSkillSource locates the canonical herdr-pool-orchestrator skill directory.
+// Prefers ~/.config/herdr-pool/orchestrator-skill, falling back to the directory of ~/.config/herdr-pool/SKILL.md.
+func resolveOrchestratorSkillSource(p Paths) string {
+	if p.OrchestratorSkillDir != "" {
+		if st, err := os.Stat(filepath.Join(p.OrchestratorSkillDir, "SKILL.md")); err == nil && !st.IsDir() {
+			return p.OrchestratorSkillDir
+		}
+	}
+	skillMD := filepath.Join(p.ConfigDir, "SKILL.md")
+	if resolved, err := filepath.EvalSymlinks(skillMD); err == nil && resolved != "" {
+		dir := filepath.Dir(resolved)
+		if st, serr := os.Stat(filepath.Join(dir, "SKILL.md")); serr == nil && !st.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
+// ensureOrchestratorSkillLinked ensures the canonical herdr-pool-orchestrator skill is symlinked
+// inside the orchestrator profile's skills directory (never into host harness directories).
+func ensureOrchestratorSkillLinked(p Paths, harness, dir string) {
+	src := resolveOrchestratorSkillSource(p)
+	if src == "" {
+		return
+	}
+	// Keep ~/.config/herdr-pool/orchestrator-skill pointing to the resolved source if missing
+	linkTarget := src
+	if p.OrchestratorSkillDir != "" && src != p.OrchestratorSkillDir {
+		if _, err := os.Lstat(p.OrchestratorSkillDir); errors.Is(err, os.ErrNotExist) {
+			_ = os.Symlink(src, p.OrchestratorSkillDir)
+		}
+		if st, err := os.Stat(filepath.Join(p.OrchestratorSkillDir, "SKILL.md")); err == nil && !st.IsDir() {
+			linkTarget = p.OrchestratorSkillDir
+		}
+	}
+	skillsDir := profileSkillsDir(harness, dir)
+	if err := os.MkdirAll(skillsDir, 0o700); err != nil {
+		return
+	}
+	dst := filepath.Join(skillsDir, orchestratorSkillName)
+	if linfo, err := os.Lstat(dst); err == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			curTarget, _ := os.Readlink(dst)
+			if curTarget == linkTarget {
+				return
+			}
+			_ = os.Remove(dst)
+		} else {
+			// Preserve an explicit user-placed local directory/file
+			return
+		}
+	}
+	_ = os.Symlink(linkTarget, dst)
+}
+
+// ensureOrchestratorDir lazily initializes the built-in system orchestrator directory for a harness
+// completely outside ~/.config/herdr-pool/harnesses so worker discovery never sees it.
+func ensureOrchestratorDir(p Paths, harness string) (string, error) {
+	spec, _, ok := findHarnessSpec(harness)
+	if !ok {
+		return "", fmt.Errorf("unsupported harness %q", harness)
+	}
+	dir := p.OrchestratorDir(spec.Meta.ID)
+	metaFile := filepath.Join(dir, "profile.json")
+	if _, err := os.Stat(metaFile); errors.Is(err, os.ErrNotExist) {
+		if err := spec.InitProfileDir(dir); err != nil {
+			return "", fmt.Errorf("init orchestrator %s: %w", spec.Meta.ID, err)
+		}
+		meta := ProfileMeta{
+			Harness:      spec.Meta.ID,
+			Name:         orchestratorProfileName,
+			SystemPrompt: defaultOrchestratorSystemPrompt,
+			Enabled:      true,
+			SandboxProxy: SandboxProxySameAsAccount,
+			ExtraROPaths: []string{},
+			ExtraRWPaths: []string{},
+			CreatedAt:    time.Now().UTC().Format(time.RFC3339),
+		}
+		if err := saveProfileMeta(dir, meta); err != nil {
+			return "", err
+		}
+	}
+	ensureOrchestratorSkillLinked(p, spec.Meta.ID, dir)
+	return dir, nil
+}
+
+func loadOrchestratorInfo(p Paths, harness string) (ProfileInfo, error) {
+	spec, _, ok := findHarnessSpec(harness)
+	if !ok {
+		return ProfileInfo{}, fmt.Errorf("unsupported harness %q", harness)
+	}
+	dir, err := ensureOrchestratorDir(p, spec.Meta.ID)
+	if err != nil {
+		return ProfileInfo{}, err
+	}
+	meta := ProfileMeta{
+		Harness:      spec.Meta.ID,
+		Name:         orchestratorProfileName,
+		SystemPrompt: defaultOrchestratorSystemPrompt,
+		Enabled:      true,
+		SandboxProxy: SandboxProxySameAsAccount,
+	}
+	metaFile := filepath.Join(dir, "profile.json")
+	if raw, rerr := os.ReadFile(metaFile); rerr == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if jerr := json.Unmarshal(raw, &meta); jerr == nil {
+			meta.Harness = spec.Meta.ID
+			meta.Name = orchestratorProfileName
+			meta.Enabled = true
+		}
+	}
+	if strings.TrimSpace(meta.SandboxProxy) == "" {
+		meta.SandboxProxy = SandboxProxySameAsAccount
+	}
+	var defModel, defEffort string
+	if spec.ReadProfileModel != nil {
+		defModel, defEffort = spec.ReadProfileModel(dir)
+	}
+	mcpCount, skillCount := countProfileAssets(spec.Meta.ID, dir)
+	return ProfileInfo{
+		ID:              "orchestrator/" + spec.Meta.ID,
+		Harness:         spec.Meta.ID,
+		Name:            orchestratorProfileName,
+		SystemPrompt:    strings.TrimSpace(meta.SystemPrompt),
+		DefaultModel:    defModel,
+		ReasoningEffort: defEffort,
+		Enabled:         true,
+		System:          true,
+		Orchestrator:    true,
+		SandboxProxy:    strings.TrimSpace(meta.SandboxProxy),
+		ExtraROPaths:    cleanPathList(meta.ExtraROPaths),
+		ExtraRWPaths:    cleanPathList(meta.ExtraRWPaths),
+		MCPCount:        mcpCount,
+		SkillCount:      skillCount,
+		Path:            dir,
+		CreatedAt:       meta.CreatedAt,
+	}, nil
+}
+
+func listOrchestrators(p Paths) []ProfileInfo {
+	out := make([]ProfileInfo, 0, len(harnessSpecs))
+	for _, spec := range harnessSpecs {
+		info, err := loadOrchestratorInfo(p, spec.Meta.ID)
+		if err != nil {
+			continue
+		}
+		out = append(out, info)
+	}
+	return out
+}
+
+func buildOrchestratorInspection(p Paths, harness string) (ProfileInspection, error) {
+	info, err := loadOrchestratorInfo(p, harness)
+	if err != nil {
+		return ProfileInspection{}, err
+	}
+	mcpFile, mcpFmt := profileMCPFileSpec(info.Harness, info.Path)
+	skillsDir := profileSkillsDir(info.Harness, info.Path)
+	servers, err := readProfileMCPServers(info.Harness, info.Path)
+	if err != nil {
+		return ProfileInspection{}, err
+	}
+	skills, err := readProfileSkills(info.Harness, info.Path)
+	if err != nil {
+		return ProfileInspection{}, err
+	}
+	return ProfileInspection{
+		Profile:    info,
+		MCPFile:    mcpFile,
+		MCPFormat:  mcpFmt,
+		SkillsDir:  skillsDir,
+		MCPServers: servers,
+		Skills:     skills,
+	}, nil
+}
+
+func updateOrchestrator(p Paths, reg *Registry, harness string, opts ProfileUpdateOpts) (ProfileInfo, error) {
+	cur, err := loadOrchestratorInfo(p, harness)
+	if err != nil {
+		return ProfileInfo{}, err
+	}
+	meta := ProfileMeta{
+		Harness:      cur.Harness,
+		Name:         orchestratorProfileName,
+		SystemPrompt: cur.SystemPrompt,
+		Enabled:      true,
+		SandboxProxy: cur.SandboxProxy,
+		ExtraROPaths: cur.ExtraROPaths,
+		ExtraRWPaths: cur.ExtraRWPaths,
+		CreatedAt:    cur.CreatedAt,
+	}
+	if opts.SystemPromptSet {
+		meta.SystemPrompt = strings.TrimSpace(opts.SystemPrompt)
+	}
+	if opts.SandboxProxy != "" {
+		v, err := normalizeSandboxProxy(opts.SandboxProxy, reg.Proxies, false)
+		if err != nil {
+			return ProfileInfo{}, err
+		}
+		meta.SandboxProxy = v
+	}
+	if opts.ExtraROSet {
+		meta.ExtraROPaths = cleanPathList(opts.ExtraROPaths)
+	}
+	if opts.ExtraRWSet {
+		meta.ExtraRWPaths = cleanPathList(opts.ExtraRWPaths)
+	}
+	if err := saveProfileMeta(cur.Path, meta); err != nil {
+		return ProfileInfo{}, err
+	}
+	return loadOrchestratorInfo(p, cur.Harness)
+}
+
+// --- CLI handlers for `herdr-pool orchestrator ...` ---
+
+func cmdOrchestrator(p Paths, args []string) {
+	if len(args) < 1 {
+		fatal("usage: herdr-pool orchestrator <list|set|inspect|mcp|skill|path|reset-prompt> ...")
+	}
+	switch args[0] {
+	case "list", "ls":
+		cmdOrchestratorList(p)
+	case "set", "update":
+		cmdOrchestratorSet(p, args[1:])
+	case "inspect", "show":
+		cmdOrchestratorInspect(p, args[1:])
+	case "mcp":
+		cmdOrchestratorMCP(p, args[1:])
+	case "skill", "skills":
+		cmdOrchestratorSkill(p, args[1:])
+	case "path":
+		cmdOrchestratorPath(p, args[1:])
+	case "reset-prompt":
+		cmdOrchestratorResetPrompt(p, args[1:])
+	case "remove", "rm", "delete":
+		fatal("system orchestrator profiles cannot be deleted")
+	default:
+		fatal("unknown orchestrator subcommand %q (expected: list, set, inspect, mcp, skill, path, reset-prompt)", args[0])
+	}
+}
+
+func cmdOrchestratorList(p Paths) {
+	reg, err := loadRegistry(p)
+	if err != nil {
+		fatal("%v", err)
+	}
+	st, err := computeCurrentStatus(p, reg)
+	if err != nil {
+		fatal("%v", err)
+	}
+	printJSON(map[string]any{
+		"orchestrators": st.Orchestrators,
+		"harnesses":     st.Harnesses,
+	})
+}
+
+func cmdOrchestratorSet(p Paths, args []string) {
+	if len(args) < 1 {
+		fatal("usage: herdr-pool orchestrator set <harness> [--system-prompt \"...\"] [--sandbox-proxy=...] [--extra-ro=...] [--extra-rw=...]")
+	}
+	spec, err := parseOrchestratorHarness(args[0])
+	if err != nil {
+		fatal("%v", err)
+	}
+
+	fs := flag.NewFlagSet("orchestrator set", flag.ExitOnError)
+	promptFlag := fs.String("system-prompt", "", "system prompt applied inside the orchestrator harness")
+	proxyStr := fs.String("sandbox-proxy", "", "same_as_account, direct, or <proxy-id>")
+	extraROStr := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none' to clear)")
+	extraRWStr := fs.String("extra-rw", "", "comma-separated extra read-write host paths (or 'none' to clear)")
+	_ = fs.Parse(args[1:])
+
+	promptSet := false
+	extraROSet := false
+	extraRWSet := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "system-prompt":
+			promptSet = true
+		case "extra-ro":
+			extraROSet = true
+		case "extra-rw":
+			extraRWSet = true
+		}
+	})
+
+	opts := ProfileUpdateOpts{
+		SystemPromptSet: promptSet,
+		SystemPrompt:    *promptFlag,
+		SandboxProxy:    strings.TrimSpace(*proxyStr),
+		ExtraROSet:      extraROSet,
+		ExtraRWSet:      extraRWSet,
+	}
+	if extraROSet {
+		raw := strings.TrimSpace(*extraROStr)
+		if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
+			opts.ExtraROPaths = []string{}
+		} else {
+			opts.ExtraROPaths = cleanPathList(splitCSV(raw))
+		}
+	}
+	if extraRWSet {
+		raw := strings.TrimSpace(*extraRWStr)
+		if raw == "" || strings.EqualFold(raw, "none") || raw == "-" {
+			opts.ExtraRWPaths = []string{}
+		} else {
+			opts.ExtraRWPaths = cleanPathList(splitCSV(raw))
+		}
+	}
+
+	var updated ProfileInfo
+	var st PoolStatus
+	err = p.withLock(func() error {
+		reg, rerr := loadRegistry(p)
+		if rerr != nil {
+			return rerr
+		}
+		updated, rerr = updateOrchestrator(p, &reg, spec.Meta.ID, opts)
+		if rerr != nil {
+			return rerr
+		}
+		st, rerr = computeCurrentStatus(p, reg)
+		return rerr
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	printJSON(map[string]any{
+		"orchestrator":  updated,
+		"orchestrators": st.Orchestrators,
+		"profiles":      st.Profiles,
+		"defaults":      st.Defaults,
+		"harnesses":     st.Harnesses,
+		"accounts":      st.Accounts,
+		"containers":    st.Containers,
+		"proxies":       st.Proxies,
+		"spaces":        st.Spaces,
+	})
+}
+
+func cmdOrchestratorResetPrompt(p Paths, args []string) {
+	if len(args) < 1 {
+		fatal("usage: herdr-pool orchestrator reset-prompt <harness>")
+	}
+	spec, err := parseOrchestratorHarness(args[0])
+	if err != nil {
+		fatal("%v", err)
+	}
+	var updated ProfileInfo
+	var st PoolStatus
+	err = p.withLock(func() error {
+		reg, rerr := loadRegistry(p)
+		if rerr != nil {
+			return rerr
+		}
+		updated, rerr = updateOrchestrator(p, &reg, spec.Meta.ID, ProfileUpdateOpts{
+			SystemPromptSet: true,
+			SystemPrompt:    defaultOrchestratorSystemPrompt,
+		})
+		if rerr != nil {
+			return rerr
+		}
+		st, rerr = computeCurrentStatus(p, reg)
+		return rerr
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	printJSON(map[string]any{
+		"orchestrator":  updated,
+		"orchestrators": st.Orchestrators,
+	})
+}
+
+func cmdOrchestratorInspect(p Paths, args []string) {
+	if len(args) < 1 {
+		fatal("usage: herdr-pool orchestrator inspect <harness>")
+	}
+	spec, err := parseOrchestratorHarness(args[0])
+	if err != nil {
+		fatal("%v", err)
+	}
+	insp, err := buildOrchestratorInspection(p, spec.Meta.ID)
+	if err != nil {
+		fatal("%v", err)
+	}
+	printJSON(insp)
+}
+
+func cmdOrchestratorPath(p Paths, args []string) {
+	if len(args) < 1 {
+		fatal("usage: herdr-pool orchestrator path <harness>")
+	}
+	spec, err := parseOrchestratorHarness(args[0])
+	if err != nil {
+		fatal("%v", err)
+	}
+	info, err := loadOrchestratorInfo(p, spec.Meta.ID)
+	if err != nil {
+		fatal("%v", err)
+	}
+	printJSON(map[string]any{
+		"id":   info.ID,
+		"path": info.Path,
+	})
+}
+
+func cmdOrchestratorMCP(p Paths, args []string) {
+	if len(args) < 2 {
+		fatal("usage: herdr-pool orchestrator mcp <list|set|remove> <harness> ...")
+	}
+	sub := args[0]
+	spec, err := parseOrchestratorHarness(args[1])
+	if err != nil {
+		fatal("%v", err)
+	}
+	switch sub {
+	case "list", "ls":
+		insp, err := buildOrchestratorInspection(p, spec.Meta.ID)
+		if err != nil {
+			fatal("%v", err)
+		}
+		printJSON(map[string]any{
+			"profile_id":  insp.Profile.ID,
+			"mcp_file":    insp.MCPFile,
+			"mcp_format":  insp.MCPFormat,
+			"mcp_servers": insp.MCPServers,
+		})
+	case "set", "add", "update":
+		if len(args) < 3 {
+			fatal("usage: herdr-pool orchestrator mcp set <harness> <server-name> (--json '<json>' | --json-file <path>)")
+		}
+		serverName := strings.TrimSpace(args[2])
+		fs := flag.NewFlagSet("orchestrator mcp set", flag.ExitOnError)
+		jsonStr := fs.String("json", "", "JSON object for MCP server configuration (or '-' for stdin)")
+		jsonFile := fs.String("json-file", "", "path to file containing JSON object for MCP server configuration")
+		_ = fs.Parse(args[3:])
+
+		var rawBytes []byte
+		if strings.TrimSpace(*jsonFile) != "" {
+			rawBytes, err = os.ReadFile(expandHomePath(*jsonFile))
+			if err != nil {
+				fatal("read --json-file: %v", err)
+			}
+		} else if strings.TrimSpace(*jsonStr) == "-" {
+			rawBytes, err = io.ReadAll(os.Stdin)
+			if err != nil {
+				fatal("read stdin: %v", err)
+			}
+		} else if strings.TrimSpace(*jsonStr) != "" {
+			rawBytes = []byte(*jsonStr)
+		} else {
+			fatal("expected --json '<json>' or --json-file <path>")
+		}
+
+		var cfg map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(rawBytes), &cfg); err != nil || cfg == nil {
+			fatal("invalid MCP server JSON object: %v", err)
+		}
+
+		var insp ProfileInspection
+		var st PoolStatus
+		err = p.withLock(func() error {
+			info, lerr := loadOrchestratorInfo(p, spec.Meta.ID)
+			if lerr != nil {
+				return lerr
+			}
+			if uerr := upsertProfileMCPServer(spec.Meta.ID, info.Path, serverName, cfg); uerr != nil {
+				return uerr
+			}
+			insp, lerr = buildOrchestratorInspection(p, spec.Meta.ID)
+			if lerr != nil {
+				return lerr
+			}
+			reg, rerr := loadRegistry(p)
+			if rerr != nil {
+				return rerr
+			}
+			st, rerr = computeCurrentStatus(p, reg)
+			return rerr
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		printJSON(map[string]any{
+			"inspection":    insp,
+			"orchestrators": st.Orchestrators,
+		})
+	case "remove", "rm", "delete":
+		if len(args) < 3 {
+			fatal("usage: herdr-pool orchestrator mcp remove <harness> <server-name>")
+		}
+		serverName := strings.TrimSpace(args[2])
+		var insp ProfileInspection
+		var st PoolStatus
+		var removed bool
+		err = p.withLock(func() error {
+			info, lerr := loadOrchestratorInfo(p, spec.Meta.ID)
+			if lerr != nil {
+				return lerr
+			}
+			removed, lerr = removeProfileMCPServer(spec.Meta.ID, info.Path, serverName)
+			if lerr != nil {
+				return lerr
+			}
+			if !removed {
+				return fmt.Errorf("MCP server %q not found in %s", serverName, info.ID)
+			}
+			insp, lerr = buildOrchestratorInspection(p, spec.Meta.ID)
+			if lerr != nil {
+				return lerr
+			}
+			reg, rerr := loadRegistry(p)
+			if rerr != nil {
+				return rerr
+			}
+			st, rerr = computeCurrentStatus(p, reg)
+			return rerr
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		printJSON(map[string]any{
+			"removed":       serverName,
+			"inspection":    insp,
+			"orchestrators": st.Orchestrators,
+		})
+	default:
+		fatal("unknown orchestrator mcp subcommand %q (expected: list, set, remove)", sub)
+	}
+}
+
+func cmdOrchestratorSkill(p Paths, args []string) {
+	if len(args) < 2 {
+		fatal("usage: herdr-pool orchestrator skill <list|link|remove> <harness> ...")
+	}
+	sub := args[0]
+	spec, err := parseOrchestratorHarness(args[1])
+	if err != nil {
+		fatal("%v", err)
+	}
+	switch sub {
+	case "list", "ls":
+		insp, err := buildOrchestratorInspection(p, spec.Meta.ID)
+		if err != nil {
+			fatal("%v", err)
+		}
+		printJSON(map[string]any{
+			"profile_id": insp.Profile.ID,
+			"skills_dir": insp.SkillsDir,
+			"skills":     insp.Skills,
+		})
+	case "link", "add":
+		if len(args) < 3 {
+			fatal("usage: herdr-pool orchestrator skill link <harness> <source-skill-path> [--name <alias>]")
+		}
+		src := args[2]
+		fs := flag.NewFlagSet("orchestrator skill link", flag.ExitOnError)
+		aliasFlag := fs.String("name", "", "optional skill name inside orchestrator")
+		_ = fs.Parse(args[3:])
+
+		var insp ProfileInspection
+		var st PoolStatus
+		err = p.withLock(func() error {
+			info, lerr := loadOrchestratorInfo(p, spec.Meta.ID)
+			if lerr != nil {
+				return lerr
+			}
+			if lerr := linkProfileSkill(spec.Meta.ID, info.Path, src, *aliasFlag); lerr != nil {
+				return lerr
+			}
+			insp, lerr = buildOrchestratorInspection(p, spec.Meta.ID)
+			if lerr != nil {
+				return lerr
+			}
+			reg, rerr := loadRegistry(p)
+			if rerr != nil {
+				return rerr
+			}
+			st, rerr = computeCurrentStatus(p, reg)
+			return rerr
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		printJSON(map[string]any{
+			"inspection":    insp,
+			"orchestrators": st.Orchestrators,
+		})
+	case "remove", "rm", "delete":
+		if len(args) < 3 {
+			fatal("usage: herdr-pool orchestrator skill remove <harness> <skill-name>")
+		}
+		skillName := strings.TrimSpace(args[2])
+		if skillName == orchestratorSkillName {
+			fatal("cannot remove built-in skill %q from system orchestrator", orchestratorSkillName)
+		}
+		var insp ProfileInspection
+		var st PoolStatus
+		err = p.withLock(func() error {
+			info, lerr := loadOrchestratorInfo(p, spec.Meta.ID)
+			if lerr != nil {
+				return lerr
+			}
+			removed, rerr := removeProfileSkill(spec.Meta.ID, info.Path, skillName)
+			if rerr != nil {
+				return rerr
+			}
+			if !removed {
+				return fmt.Errorf("skill %q not found in %s", skillName, info.ID)
+			}
+			insp, lerr = buildOrchestratorInspection(p, spec.Meta.ID)
+			if lerr != nil {
+				return lerr
+			}
+			reg, rerr := loadRegistry(p)
+			if rerr != nil {
+				return rerr
+			}
+			st, rerr = computeCurrentStatus(p, reg)
+			return rerr
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		printJSON(map[string]any{
+			"removed":       skillName,
+			"inspection":    insp,
+			"orchestrators": st.Orchestrators,
+		})
+	default:
+		fatal("unknown orchestrator skill subcommand %q (expected: list, link, remove)", sub)
+	}
+}

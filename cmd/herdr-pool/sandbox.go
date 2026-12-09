@@ -21,6 +21,7 @@ type SessionMeta struct {
 	RunID         string `json:"run_id"`
 	Harness       string `json:"harness"`
 	Profile       string `json:"profile"`
+	Orchestrator  bool   `json:"orchestrator,omitempty"`
 	AccountID     string `json:"account_id"`
 	Model         string `json:"model,omitempty"`
 	Effort        string `json:"effort,omitempty"`
@@ -370,6 +371,109 @@ func collectDisplayClipboardSpec(realHome string, getenv func(string) string, x1
 	return spec
 }
 
+func collectOrchestratorSandboxSpec(realHome string, p Paths, getenv func(string) string) displayClipboardSpec {
+	var spec displayClipboardSpec
+	realHome = filepath.Clean(strings.TrimSpace(realHome))
+	seenMount := map[string]bool{}
+	addMount := func(src string, ro, try bool) {
+		src = filepath.Clean(strings.TrimSpace(src))
+		if src == "" || src == "/" || src == realHome || seenMount[src] {
+			return
+		}
+		if !try {
+			if _, err := os.Stat(src); err != nil {
+				return
+			}
+		}
+		seenMount[src] = true
+		spec.Mounts = append(spec.Mounts, SandboxMount{
+			Src:      src,
+			Dst:      src,
+			ReadOnly: ro,
+			Try:      try,
+		})
+	}
+
+	// Pool config & data (needed for herdr-pool available/select/sessions/handoff)
+	addMount(p.ConfigDir, false, false)
+	addMount(p.DataDir, false, false)
+
+	// Resolved canonical orchestrator skill dir so symlinks inside skills/ resolve in any Space.
+	// Never mount onto a symlink destination (bwrap rejects mounting over symlinks, and p.ConfigDir is already bound).
+	if skillSrc := resolveOrchestratorSkillSource(p); skillSrc != "" {
+		if resolved, err := filepath.EvalSymlinks(skillSrc); err == nil && resolved != "" {
+			resolved = filepath.Clean(resolved)
+			if resolved != p.ConfigDir && !strings.HasPrefix(resolved, p.ConfigDir+string(os.PathSeparator)) {
+				addMount(resolved, true, true)
+			}
+		}
+	}
+
+	// Herdr Core & Herdr App configs/sockets
+	addMount(filepath.Join(realHome, ".config", "herdr-core"), false, true)
+	herdrAppHome := strings.TrimSpace(getenv("HERDR_APP_HOME"))
+	if herdrAppHome == "" {
+		herdrAppHome = filepath.Join(realHome, ".config", "herdr-app")
+	}
+	addMount(herdrAppHome, false, true)
+
+	// Herdr worktrees root so orchestrators can create/remove worktrees for parallel workers
+	wtRoot := filepath.Join(realHome, ".herdr", "worktrees")
+	_ = os.MkdirAll(wtRoot, 0o755)
+	addMount(wtRoot, false, true)
+
+	// Mount only the herdr-core runtime socket directory inside private XDG_RUNTIME_DIR tmpfs
+	xdgRuntime := strings.TrimSpace(getenv("XDG_RUNTIME_DIR"))
+	if xdgRuntime != "" && filepath.IsAbs(xdgRuntime) {
+		xdgRuntime = filepath.Clean(xdgRuntime)
+		if xdgRuntime == "/" || xdgRuntime == "/tmp" || xdgRuntime == realHome {
+			xdgRuntime = ""
+		}
+	} else {
+		xdgRuntime = ""
+	}
+
+	needRuntimeTmpfs := false
+	hcSockDirs := []string{}
+	for _, k := range []string{"HC_TERMINAL_SOCKET", "HC_SOCKET"} {
+		if v := strings.TrimSpace(getenv(k)); v != "" && filepath.IsAbs(v) {
+			hcSockDirs = append(hcSockDirs, filepath.Dir(filepath.Clean(v)))
+		}
+	}
+	if xdgRuntime != "" {
+		hcSockDirs = append(hcSockDirs, filepath.Join(xdgRuntime, "herdr-core"))
+	}
+	for _, d := range hcSockDirs {
+		if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+			if xdgRuntime != "" && strings.HasPrefix(d, xdgRuntime+string(os.PathSeparator)) {
+				needRuntimeTmpfs = true
+			}
+			addMount(d, false, false)
+		}
+	}
+	if needRuntimeTmpfs && xdgRuntime != "" {
+		spec.TmpfsDirs = append(spec.TmpfsDirs, xdgRuntime)
+		spec.Env = append(spec.Env, "XDG_RUNTIME_DIR="+xdgRuntime)
+	}
+
+	spec.Env = append(spec.Env, "HERDR_POOL_ORCHESTRATOR=1")
+	for _, k := range []string{
+		"HC_TERMINAL_SOCKET",
+		"HC_TERMINAL_ID",
+		"HC_SCOPE",
+		"HC_SOCKET",
+		"HC_SESSION",
+		"HERDR_APP_HOME",
+		"HERDR_POOL_CONFIG_DIR",
+		"HERDR_POOL_DATA_DIR",
+	} {
+		if v := strings.TrimSpace(getenv(k)); v != "" {
+			spec.Env = append(spec.Env, k+"="+v)
+		}
+	}
+	return spec
+}
+
 func buildBwrapArgs(
 	realHome string,
 	p Paths,
@@ -460,10 +564,13 @@ func buildBwrapArgs(
 	if p.MCPDir != "" {
 		args = append(args, "--ro-bind-try", p.MCPDir, p.MCPDir)
 	}
-	// Mask herdr-pool binary inside sandbox so workers cannot invoke pool management
-	poolExe := filepath.Join(realHome, ".local", "bin", "herdr-pool")
-	if _, err := os.Stat(poolExe); err == nil {
-		args = append(args, "--ro-bind", "/dev/null", poolExe)
+	// Mask herdr-pool binary inside worker sandboxes so workers cannot invoke pool management.
+	// System orchestrator sandboxes intentionally keep herdr-pool accessible.
+	if !layout.IsOrchestrator {
+		poolExe := filepath.Join(realHome, ".local", "bin", "herdr-pool")
+		if _, err := os.Stat(poolExe); err == nil {
+			args = append(args, "--ro-bind", "/dev/null", poolExe)
+		}
 	}
 
 	// Extra read-only host paths (from global defaults, space policy, profile)
@@ -531,14 +638,25 @@ func buildBwrapArgs(
 		args = append(args, flagName, m.Src, m.Dst)
 	}
 
-	// Sanitized environment
+	// Sanitized environment (deduplicate keys, last wins)
 	args = append(args, "--clearenv")
+	seenEnv := make(map[string]int, len(envVars))
+	dedupEnv := make([][2]string, 0, len(envVars))
 	for _, kv := range envVars {
 		idx := strings.IndexByte(kv, '=')
 		if idx <= 0 {
 			continue
 		}
-		args = append(args, "--setenv", kv[:idx], kv[idx+1:])
+		k, v := kv[:idx], kv[idx+1:]
+		if pos, ok := seenEnv[k]; ok {
+			dedupEnv[pos][1] = v
+		} else {
+			seenEnv[k] = len(dedupEnv)
+			dedupEnv = append(dedupEnv, [2]string{k, v})
+		}
+	}
+	for _, pair := range dedupEnv {
+		args = append(args, "--setenv", pair[0], pair[1])
 	}
 
 	args = append(args, "--chdir", ws.Cwd, "--")
@@ -579,6 +697,7 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	orchestratorFlag := fs.String("orchestrator", "", "launch the built-in system orchestrator sandbox for a harness ("+supportedHarnessIDs()+")")
 	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>, or 'auto' for JEV auto-selection)")
 	roleFlag := fs.String("role", "", "role profile name (e.g. developer, reviewer); combinable with --auto to constrain JEV, or used with --manual/--model")
 	harnessFlag := fs.String("harness", "", "optional harness filter when using --auto ("+supportedHarnessIDs()+")")
@@ -599,6 +718,8 @@ func cmdRun(p Paths, args []string) {
 	taskFlag := fs.String("task", "", "initial interactive task prompt")
 	_ = fs.Parse(flagArgs)
 
+	orchestratorStr := strings.TrimSpace(*orchestratorFlag)
+	isOrchestrator := orchestratorStr != ""
 	profileStr := strings.TrimSpace(*profileFlag)
 	roleStr := strings.TrimSpace(*roleFlag)
 	harnessFilter := strings.ToLower(strings.TrimSpace(*harnessFlag))
@@ -613,20 +734,26 @@ func cmdRun(p Paths, args []string) {
 	if strings.EqualFold(profileStr, "auto") {
 		profileStr = ""
 	}
-	if !useAutoJev && profileStr == "" && roleStr == "" {
-		fatal("usage: herdr-pool run (--auto [--role <name>] [--harness <%s>] | --profile <%s>/<name> | --role <name>) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--manual] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe())
-	}
-	if useAutoJev && profileStr != "" {
-		fatal("cannot combine --auto with explicit --profile (use --auto [--role <name>] [--harness <id>] instead)")
-	}
-	if !useAutoJev && harnessFilter != "" {
-		fatal("--harness filter is only supported with --auto")
-	}
-	if !useAutoJev && profileStr != "" && roleStr != "" {
-		fatal("specify either --profile or --role, not both")
-	}
-	if *editProfileFlag && (roleStr != "" || useAutoJev) {
-		fatal("--edit-profile requires an explicit --profile <harness>/<name>")
+	if isOrchestrator {
+		if useAutoJev || profileStr != "" || roleStr != "" || harnessFilter != "" {
+			fatal("--orchestrator cannot be combined with --auto, --profile, --role, or --harness")
+		}
+	} else {
+		if !useAutoJev && profileStr == "" && roleStr == "" {
+			fatal("usage: herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <%s>/<name> | --role <name>) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--manual] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe(), supportedHarnessPipe())
+		}
+		if useAutoJev && profileStr != "" {
+			fatal("cannot combine --auto with explicit --profile (use --auto [--role <name>] [--harness <id>] instead)")
+		}
+		if !useAutoJev && harnessFilter != "" {
+			fatal("--harness filter is only supported with --auto")
+		}
+		if !useAutoJev && profileStr != "" && roleStr != "" {
+			fatal("specify either --profile or --role, not both")
+		}
+		if *editProfileFlag && (roleStr != "" || useAutoJev) {
+			fatal("--edit-profile requires an explicit --profile <harness>/<name>")
+		}
 	}
 
 	var (
@@ -634,7 +761,15 @@ func cmdRun(p Paths, args []string) {
 		profName string
 		spec     HarnessSpec
 	)
-	if profileStr != "" {
+	if isOrchestrator {
+		var oerr error
+		spec, oerr = parseOrchestratorHarness(orchestratorStr)
+		if oerr != nil {
+			fatal("%v", oerr)
+		}
+		harness = spec.Meta.ID
+		profName = orchestratorProfileName
+	} else if profileStr != "" {
 		var perr error
 		harness, profName, perr = parseProfileID(profileStr)
 		if perr != nil {
@@ -758,8 +893,10 @@ func cmdRun(p Paths, args []string) {
 			return lerr
 		}
 		policy = resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
-		if err := validateJevRunPolicy(policy, ws.SpaceKey, useAutoJev, *manualFlag, *editProfileFlag, *resumeFlag, *taskFlag); err != nil {
-			return err
+		if !isOrchestrator {
+			if err := validateJevRunPolicy(policy, ws.SpaceKey, useAutoJev, *manualFlag, *editProfileFlag, *resumeFlag, *taskFlag); err != nil {
+				return err
+			}
 		}
 		accReq := strings.TrimSpace(*accountFlag)
 
@@ -831,13 +968,20 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
-		profInfo, lerr = loadProfileInfo(p, harness, profName)
-		if lerr != nil {
-			return lerr
+		if isOrchestrator {
+			profInfo, lerr = loadOrchestratorInfo(p, harness)
+			if lerr != nil {
+				return lerr
+			}
+		} else {
+			profInfo, lerr = loadProfileInfo(p, harness, profName)
+			if lerr != nil {
+				return lerr
+			}
 		}
 
-		// Enforce profile policy in normal agent mode (allow editing any profile in --edit-profile)
-		if !*editProfileFlag {
+		// Enforce profile policy in normal worker mode (system orchestrators and --edit-profile bypass worker allowlist)
+		if !isOrchestrator && !*editProfileFlag {
 			allowed := false
 			for _, pid := range policy.AllowedProfiles {
 				if pid == profInfo.ID {
@@ -850,17 +994,22 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
-		// Resolve network mode with monotonicity check (CLI cannot weaken Space policy)
-		netMode = policy.NetworkMode
-		if *netFlag != "" {
-			reqNet, nerr := normalizeNetworkMode(*netFlag, false)
-			if nerr != nil {
-				return nerr
+		// Resolve network mode: orchestrators always use host loopback (--share-net) so herdr-pool / hc / Hindsight work;
+		// workers enforce Space network monotonicity.
+		if isOrchestrator {
+			netMode = NetModeHost
+		} else {
+			netMode = policy.NetworkMode
+			if *netFlag != "" {
+				reqNet, nerr := normalizeNetworkMode(*netFlag, false)
+				if nerr != nil {
+					return nerr
+				}
+				if !*editProfileFlag && networkModeRank(reqNet) < networkModeRank(policy.NetworkMode) {
+					return fmt.Errorf("cannot weaken Space network policy %q to %q", policy.NetworkMode, reqNet)
+				}
+				netMode = reqNet
 			}
-			if !*editProfileFlag && networkModeRank(reqNet) < networkModeRank(policy.NetworkMode) {
-				return fmt.Errorf("cannot weaken Space network policy %q to %q", policy.NetworkMode, reqNet)
-			}
-			netMode = reqNet
 		}
 
 		// Resolve sandbox proxy: CLI -> Space per-profile override -> Profile global setting -> same_as_account
@@ -892,14 +1041,14 @@ func cmdRun(p Paths, args []string) {
 				leaseCounts := countLeasesByAccount(leases)
 				var ranked []RankedAccount
 				var earliestReset string
-				if !*editProfileFlag && modelQuery != "" {
+				if !isOrchestrator && !*editProfileFlag && modelQuery != "" {
 					ranked, _, earliestReset = rankCandidatesForModelWithEffort(reg, st, snaps, policy, harness, "", modelQuery, effortQuery, exclude, leaseCounts)
 				} else {
 					ranked, _, earliestReset = rankAccountsForHarness(reg, st, snaps, policy, harness, exclude, leaseCounts)
 				}
 				if len(ranked) == 0 {
-					if *editProfileFlag {
-						// In --edit-profile, fall back to first existing account of this harness
+					if isOrchestrator || *editProfileFlag {
+						// For orchestrators or --edit-profile, fall back to first existing account of this harness
 						for _, a := range st.Accounts {
 							if a.Harness == harness && !exclude[a.ID] {
 								chosenAcc = a
@@ -950,7 +1099,7 @@ func cmdRun(p Paths, args []string) {
 				if !found {
 					return fmt.Errorf("account %q not found", accReq)
 				}
-				if !*editProfileFlag {
+				if !isOrchestrator && !*editProfileFlag {
 					allowed := false
 					for _, aid := range policy.AllowedAccounts {
 						if aid == chosenAcc.ID {
@@ -1089,6 +1238,7 @@ func cmdRun(p Paths, args []string) {
 		RunID:         runID,
 		Harness:       harness,
 		Profile:       profInfo.ID,
+		Orchestrator:  isOrchestrator,
 		AccountID:     chosenAcc.ID,
 		Model:         effectiveModel,
 		Effort:        effortQuery,
@@ -1280,6 +1430,16 @@ func cmdRun(p Paths, args []string) {
 	layout.TmpfsDirs = append(layout.TmpfsDirs, dispSpec.TmpfsDirs...)
 	layout.Mounts = append(layout.Mounts, dispSpec.Mounts...)
 	envVars = append(envVars, dispSpec.Env...)
+
+	// For built-in system orchestrators, additionally expose hc/herdr-app sockets, herdr-pool state,
+	// worktrees root, and the canonical orchestrator skill while keeping real host $HOME isolated.
+	if isOrchestrator {
+		layout.IsOrchestrator = true
+		orchSpec := collectOrchestratorSandboxSpec(realHome, p, os.Getenv)
+		layout.TmpfsDirs = append(layout.TmpfsDirs, orchSpec.TmpfsDirs...)
+		layout.Mounts = append(layout.Mounts, orchSpec.Mounts...)
+		envVars = append(envVars, orchSpec.Env...)
+	}
 
 	bwrapArgs := buildBwrapArgs(realHome, p, ws, netMode, layout, extraRO, extraRW, envVars, launchArgv)
 

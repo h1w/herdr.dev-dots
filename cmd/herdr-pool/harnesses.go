@@ -34,12 +34,13 @@ type SyncFileSpec struct {
 }
 
 type SandboxLayout struct {
-	TmpfsDirs  []string
-	Mounts     []SandboxMount
-	ExtraEnv   []string
-	SyncFiles  []SyncFileSpec
-	LaunchBin  string // Path to binary inside sandbox
-	StateDir   string
+	TmpfsDirs      []string
+	Mounts         []SandboxMount
+	ExtraEnv       []string
+	SyncFiles      []SyncFileSpec
+	LaunchBin      string // Path to binary inside sandbox
+	StateDir       string
+	IsOrchestrator bool
 }
 
 type SandboxBuildCtx struct {

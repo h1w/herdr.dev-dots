@@ -130,27 +130,30 @@ type AccountStatus struct {
 }
 
 type PoolStatus struct {
-	Harnesses    []HarnessMeta                  `json:"harnesses"`
-	Defaults     GlobalDefaults                 `json:"defaults"`
-	Containers   []ContainerStatus              `json:"containers"`
-	Accounts     []AccountStatus                `json:"accounts"`
-	Proxies      []ProxyEntry                   `json:"proxies"`
-	Profiles     []ProfileInfo                  `json:"profiles"`
-	Spaces       map[string]ResolvedSpacePolicy `json:"spaces"`
-	ActiveLeases []LeaseEntry                   `json:"active_leases"`
+	Harnesses     []HarnessMeta                  `json:"harnesses"`
+	Defaults      GlobalDefaults                 `json:"defaults"`
+	Containers    []ContainerStatus              `json:"containers"`
+	Accounts      []AccountStatus                `json:"accounts"`
+	Proxies       []ProxyEntry                   `json:"proxies"`
+	Profiles      []ProfileInfo                  `json:"profiles"`
+	Orchestrators []ProfileInfo                  `json:"orchestrators"`
+	Spaces        map[string]ResolvedSpacePolicy `json:"spaces"`
+	ActiveLeases  []LeaseEntry                   `json:"active_leases"`
 }
 
 type Paths struct {
-	ConfigDir       string
-	RegistryFile    string
-	LockFile        string
-	HarnessesDir    string
-	SharedSkillsDir string
-	DataDir         string
-	VaultsDir       string
-	MCPDir          string
-	LeasesDir       string
-	SessionsDir     string
+	ConfigDir            string
+	RegistryFile         string
+	LockFile             string
+	HarnessesDir         string
+	OrchestratorsDir     string
+	OrchestratorSkillDir string
+	SharedSkillsDir      string
+	DataDir              string
+	VaultsDir            string
+	MCPDir               string
+	LeasesDir            string
+	SessionsDir          string
 }
 
 func resolvePaths() (Paths, error) {
@@ -167,18 +170,20 @@ func resolvePaths() (Paths, error) {
 		dataDir = filepath.Join(home, ".local", "share", "herdr-pool")
 	}
 	p := Paths{
-		ConfigDir:       cfgDir,
-		RegistryFile:    filepath.Join(cfgDir, "accounts.json"),
-		LockFile:        filepath.Join(cfgDir, ".lock"),
-		HarnessesDir:    filepath.Join(cfgDir, "harnesses"),
-		SharedSkillsDir: filepath.Join(cfgDir, "shared-skills"),
-		DataDir:         dataDir,
-		VaultsDir:       filepath.Join(dataDir, "vaults"),
-		MCPDir:          filepath.Join(dataDir, "mcp"),
-		LeasesDir:       filepath.Join(dataDir, "leases"),
-		SessionsDir:     filepath.Join(dataDir, "sessions"),
+		ConfigDir:            cfgDir,
+		RegistryFile:         filepath.Join(cfgDir, "accounts.json"),
+		LockFile:             filepath.Join(cfgDir, ".lock"),
+		HarnessesDir:         filepath.Join(cfgDir, "harnesses"),
+		OrchestratorsDir:     filepath.Join(cfgDir, "orchestrators"),
+		OrchestratorSkillDir: filepath.Join(cfgDir, "orchestrator-skill"),
+		SharedSkillsDir:      filepath.Join(cfgDir, "shared-skills"),
+		DataDir:              dataDir,
+		VaultsDir:            filepath.Join(dataDir, "vaults"),
+		MCPDir:               filepath.Join(dataDir, "mcp"),
+		LeasesDir:            filepath.Join(dataDir, "leases"),
+		SessionsDir:          filepath.Join(dataDir, "sessions"),
 	}
-	for _, d := range []string{p.ConfigDir, p.HarnessesDir, p.SharedSkillsDir, p.VaultsDir, p.MCPDir, p.LeasesDir, p.SessionsDir} {
+	for _, d := range []string{p.ConfigDir, p.HarnessesDir, p.OrchestratorsDir, p.SharedSkillsDir, p.VaultsDir, p.MCPDir, p.LeasesDir, p.SessionsDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			return Paths{}, err
 		}
@@ -660,6 +665,10 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 	if profiles == nil {
 		profiles = []ProfileInfo{}
 	}
+	orchestrators := listOrchestrators(p)
+	if orchestrators == nil {
+		orchestrators = []ProfileInfo{}
+	}
 	resolvedSpaces := make(map[string]ResolvedSpacePolicy, len(reg.Spaces))
 	for k := range reg.Spaces {
 		resolvedSpaces[k] = resolveSpacePolicy(reg, profiles, k)
@@ -667,14 +676,15 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 	activeLeases := pruneAndListLeases(p)
 
 	return PoolStatus{
-		Harnesses:    allHarnessMetas(),
-		Defaults:     sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
-		Containers:   containers,
-		Accounts:     accounts,
-		Proxies:      proxies,
-		Profiles:     profiles,
-		Spaces:       resolvedSpaces,
-		ActiveLeases: activeLeases,
+		Harnesses:     allHarnessMetas(),
+		Defaults:      sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
+		Containers:    containers,
+		Accounts:      accounts,
+		Proxies:       proxies,
+		Profiles:      profiles,
+		Orchestrators: orchestrators,
+		Spaces:        resolvedSpaces,
+		ActiveLeases:  activeLeases,
 	}, nil
 }
 
@@ -1464,6 +1474,7 @@ Usage:
   herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
   herdr-pool proxy <list|add|edit|remove|check> ...
   herdr-pool profile <list|add|set|remove|path> ...
+  herdr-pool orchestrator <list|set|inspect|mcp|skill|path|reset-prompt> ...
   herdr-pool config <get|set> ...
   herdr-pool space <list|get|set|reset> ...
   herdr-pool available [--cwd <path>] [--space <path>] [--harness <%s>] [--full]
@@ -1471,12 +1482,12 @@ Usage:
   herdr-pool jev <status|test>
   herdr-pool hindsight <bank|ensure> [--cwd <path>] [--space <path>] [--url <base-url>]
   herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
-  herdr-pool run (--auto [--role <name>] [--harness <%s>] | --profile <harness/name> | --role <name>) [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--manual] [--task "..."]
+  herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <harness/name> | --role <name>) [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--manual] [--task "..."]
   herdr-pool sessions [--active]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
   herdr-pool migrate-volume <podman-volume> <%s> [--label NAME]
-`, hList, hList, hList, hList, hList, hList, hList)
+`, hList, hList, hList, hList, hList, hList, hList, hList)
 }
 
 func main() {
@@ -1509,6 +1520,8 @@ func main() {
 		cmdRouter(p, os.Args[2:])
 	case "profile", "profiles":
 		cmdProfile(p, os.Args[2:])
+	case "orchestrator", "orchestrators":
+		cmdOrchestrator(p, os.Args[2:])
 	case "config":
 		cmdConfig(p, os.Args[2:])
 	case "space", "spaces":

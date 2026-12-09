@@ -812,6 +812,7 @@ export default class UsageBar extends View {
       this.containers = Array.isArray(p.containers) ? p.containers : [];
       this.proxies = Array.isArray(p.proxies) ? p.proxies : [];
       this.profiles = Array.isArray(p.profiles) ? p.profiles : [];
+      this.orchestrators = Array.isArray(p.orchestrators) ? p.orchestrators : [];
       this.defaults = p.defaults ?? {
         account_strategy: "smallest_first",
         network_mode: "host",
@@ -1048,6 +1049,28 @@ export default class UsageBar extends View {
       return;
     }
 
+    if (this.view === "orchestrator-launcher") {
+      this.handle = cx.focus_handle();
+      this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0 ? p.harnesses : DEFAULT_HARNESSES;
+      this.accounts = Array.isArray(p.accounts) ? p.accounts : [];
+      this.containers = Array.isArray(p.containers) ? p.containers : [];
+      this.proxies = Array.isArray(p.proxies) ? p.proxies : [];
+      this.profiles = Array.isArray(p.profiles) ? p.profiles : [];
+      this.orchestrators = Array.isArray(p.orchestrators) ? p.orchestrators : [];
+      this.defaults = p.defaults ?? {
+        account_strategy: "smallest_first",
+        network_mode: "host",
+        sandbox_proxy: "same_as_account",
+      };
+      this.snapshots = p.snapshots ?? {};
+      this.orchLoading = false;
+      this.orchError = "";
+      if (!checking()) {
+        this.reloadOrchestratorLauncher(cx);
+      }
+      return;
+    }
+
     if (this.view === "limits") {
       this.handle = cx.focus_handle();
       this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0 ? p.harnesses : DEFAULT_HARNESSES;
@@ -1055,6 +1078,7 @@ export default class UsageBar extends View {
       this.containers = Array.isArray(p.containers) ? p.containers : [];
       this.proxies = Array.isArray(p.proxies) ? p.proxies : [];
       this.profiles = Array.isArray(p.profiles) ? p.profiles : [];
+      this.orchestrators = Array.isArray(p.orchestrators) ? p.orchestrators : [];
       this.defaults = p.defaults ?? {
         account_strategy: "smallest_first",
         network_mode: "host",
@@ -1112,6 +1136,7 @@ export default class UsageBar extends View {
     this.containers = [];
     this.proxies = [];
     this.profiles = [];
+    this.orchestrators = [];
     this.defaults = {
       account_strategy: "smallest_first",
       network_mode: "host",
@@ -1150,6 +1175,8 @@ export default class UsageBar extends View {
           this.openLimitsDialog();
         } else if (cmd === "profiles") {
           this.openSettingsDialog("profiles");
+        } else if (cmd === "orchestrator") {
+          this.openOrchestratorLauncher();
         } else if (cmd === "import") {
           this.openImportDialog({ harness: "agy" });
         }
@@ -1273,9 +1300,56 @@ export default class UsageBar extends View {
         containers: this.containers,
         proxies: this.proxies,
         profiles: this.profiles,
+        orchestrators: this.orchestrators,
         defaults: this.defaults,
         snapshots: this.snapshots,
       },
+    });
+  }
+
+  openOrchestratorLauncher() {
+    openOverlay({
+      mod: "usage-bar",
+      kind: "dialog",
+      width: 660,
+      height: 540,
+      props: {
+        view: "orchestrator-launcher",
+        harnesses: this.harnesses,
+        accounts: this.accounts,
+        containers: this.containers,
+        proxies: this.proxies,
+        profiles: this.profiles,
+        orchestrators: this.orchestrators,
+        defaults: this.defaults,
+        snapshots: this.snapshots,
+      },
+    });
+  }
+
+  reloadOrchestratorLauncher(cx) {
+    if (this.orchLoading) return;
+    this.orchLoading = true;
+    this.orchError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const st = await runPool(["status"]);
+        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
+        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
+        this.containers = Array.isArray(st.containers) ? st.containers : [];
+        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
+        if (Array.isArray(st.profiles)) this.profiles = st.profiles;
+        if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
+        if (st.defaults) this.defaults = st.defaults;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+      } catch (err) {
+        this.orchError = String(err?.message || err);
+      } finally {
+        this.orchLoading = false;
+        cx.notify();
+      }
     });
   }
 
@@ -1293,6 +1367,7 @@ export default class UsageBar extends View {
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         if (Array.isArray(st.proxies)) this.proxies = st.proxies;
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
+        if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.defaults) this.defaults = st.defaults;
         if (st.spaces) publishSpaceOverrides(st.spaces);
         this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, forceRefresh);
@@ -1320,6 +1395,7 @@ export default class UsageBar extends View {
         containers: this.containers,
         proxies: this.proxies,
         profiles: this.profiles,
+        orchestrators: this.orchestrators,
         defaults: this.defaults,
         snapshots: this.snapshots,
       },
@@ -1391,6 +1467,7 @@ export default class UsageBar extends View {
           this.containers = Array.isArray(st.containers) ? st.containers : [];
           this.proxies = Array.isArray(st.proxies) ? st.proxies : [];
           this.profiles = Array.isArray(st.profiles) ? st.profiles : [];
+          this.orchestrators = Array.isArray(st.orchestrators) ? st.orchestrators : [];
           if (st.defaults) this.defaults = st.defaults;
           if (st.spaces) publishSpaceOverrides(st.spaces);
           this.poolError = "";
@@ -1429,6 +1506,9 @@ export default class UsageBar extends View {
         if (Array.isArray(st.profiles)) {
           this.profiles = st.profiles;
         }
+        if (Array.isArray(st.orchestrators)) {
+          this.orchestrators = st.orchestrators;
+        }
         if (st.defaults) {
           this.defaults = st.defaults;
         }
@@ -1462,6 +1542,7 @@ export default class UsageBar extends View {
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         if (Array.isArray(st.proxies)) this.proxies = st.proxies;
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
+        if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.defaults) this.defaults = st.defaults;
         if (st.spaces) publishSpaceOverrides(st.spaces);
         this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, true);
@@ -1496,6 +1577,7 @@ export default class UsageBar extends View {
         const st = await runPool(["config", "set", `--${flagName}=${value}`]);
         if (st.defaults) this.defaults = st.defaults;
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
+        if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.spaces) publishSpaceOverrides(st.spaces);
         run("usage-bar.sync");
         if (flagName === "jev-auto-select") {
@@ -1800,8 +1882,13 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["profile", "set", profile.id, `--sandbox-proxy=${proxyVal}`]);
+        const isOrch = Boolean(profile.orchestrator);
+        const cmd = isOrch
+          ? ["orchestrator", "set", profile.harness, `--sandbox-proxy=${proxyVal}`]
+          : ["profile", "set", profile.id, `--sandbox-proxy=${proxyVal}`];
+        const res = await runPool(cmd);
         if (Array.isArray(res.profiles)) this.profiles = res.profiles;
+        if (Array.isArray(res.orchestrators)) this.orchestrators = res.orchestrators;
         if (res.spaces) publishSpaceOverrides(res.spaces);
         run("usage-bar.sync");
       } catch (err) {
@@ -2009,8 +2096,44 @@ export default class UsageBar extends View {
     return authed?.id || matching[0]?.id || "auto";
   }
 
+  openOrchestratorInTab(harnessOrProfile, explicitAccId = "auto", explicitAccLabel = "") {
+    const harness = typeof harnessOrProfile === "string" ? harnessOrProfile : harnessOrProfile?.harness;
+    if (!harness) return;
+    const accId = explicitAccId || "auto";
+    const folder = activeSpaceFolder();
+    let accLabel = explicitAccLabel;
+    if (!accLabel && accId !== "auto") {
+      const found = (this.accounts ?? []).find((a) => a.id === accId);
+      if (found?.label) accLabel = found.label;
+    }
+    const argv = [
+      poolBin(),
+      "run",
+      "--orchestrator",
+      harness,
+      "--autonomous",
+      "--account",
+      accId,
+      "--cwd",
+      folder,
+    ];
+    run("tab.new", {
+      name: accLabel
+        ? `${harnessBadgeLabel(harness)} · Orchestrator (${accLabel})`
+        : `${harnessBadgeLabel(harness)} · Orchestrator`,
+      folder,
+      argv,
+      focus: true,
+    });
+    if (this.overlayId) closeOverlay(this.overlayId);
+  }
+
   openProfileInTab(profile, explicitAccId = "auto") {
     if (!profile) return;
+    if (profile.orchestrator) {
+      this.openOrchestratorInTab(profile, explicitAccId);
+      return;
+    }
     const accId = explicitAccId || "auto";
     const folder = activeSpaceFolder();
     const argv = [
@@ -2087,10 +2210,11 @@ export default class UsageBar extends View {
     this.peError = "";
     cx.notify();
 
-    const targetId = this.peProfile.id;
+    const isOrch = Boolean(this.peProfile.orchestrator);
+    const targetId = isOrch ? this.peProfile.harness : this.peProfile.id;
     cx.spawn(async (cx) => {
       try {
-        const insp = await runPool(["profile", "inspect", targetId]);
+        const insp = await runPool(isOrch ? ["orchestrator", "inspect", targetId] : ["profile", "inspect", targetId]);
         this.peInspection = insp;
         if (insp?.profile) {
           this.peProfile = insp.profile;
@@ -2115,11 +2239,12 @@ export default class UsageBar extends View {
 
   saveProfileEditGeneral(cx) {
     if (this.peBusy || !this.peProfile?.id) return;
+    const isOrch = Boolean(this.peProfile.orchestrator);
     const name = (this.peNameInput?.value() ?? this.peNameValue ?? "").trim();
     const systemPrompt = (this.pePromptInput?.value() ?? this.pePromptValue ?? "").trim();
     const extraRO = (this.peExtraROInput?.value() ?? this.peExtraROValue ?? "").trim();
     const extraRW = (this.peExtraRWInput?.value() ?? this.peExtraRWValue ?? "").trim();
-    if (!name) {
+    if (!isOrch && !name) {
       this.peError = "Enter a profile name (lowercase letters, digits, - or _).";
       this.peNameInput?.focus();
       cx.notify();
@@ -2127,31 +2252,76 @@ export default class UsageBar extends View {
     }
 
     const oldId = this.peProfile.id;
+    const orchHarness = this.peProfile.harness;
     this.peBusy = true;
-    this.peBusyLabel = "Saving profile…";
+    this.peBusyLabel = isOrch ? "Saving orchestrator…" : "Saving profile…";
     this.peError = "";
     this.peNotice = "";
     cx.notify();
 
     cx.spawn(async (cx) => {
       try {
-        const args = [
-          "profile",
-          "set",
-          oldId,
-          `--name=${name}`,
-          `--system-prompt=${systemPrompt}`,
-          `--extra-ro=${extraRO || "none"}`,
-          `--extra-rw=${extraRW || "none"}`,
-        ];
+        const args = isOrch
+          ? [
+              "orchestrator",
+              "set",
+              orchHarness,
+              `--system-prompt=${systemPrompt}`,
+              `--extra-ro=${extraRO || "none"}`,
+              `--extra-rw=${extraRW || "none"}`,
+            ]
+          : [
+              "profile",
+              "set",
+              oldId,
+              `--name=${name}`,
+              `--system-prompt=${systemPrompt}`,
+              `--extra-ro=${extraRO || "none"}`,
+              `--extra-rw=${extraRW || "none"}`,
+            ];
         const res = await runPool(args);
-        if (res?.profile) {
+        if (isOrch && res?.orchestrator) {
+          this.peProfile = res.orchestrator;
+        } else if (res?.profile) {
           this.peProfile = res.profile;
         }
-        const insp = await runPool(["profile", "inspect", this.peProfile.id]);
+        const insp = await runPool(
+          isOrch ? ["orchestrator", "inspect", orchHarness] : ["profile", "inspect", this.peProfile.id]
+        );
         this.peInspection = insp;
         if (insp?.profile) this.peProfile = insp.profile;
         this.peNotice = `Saved ${this.peProfile.id}`;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.peError = String(err?.message || err);
+      } finally {
+        this.peBusy = false;
+        this.peBusyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  resetOrchestratorPrompt(cx) {
+    if (this.peBusy || !this.peProfile?.orchestrator) return;
+    const orchHarness = this.peProfile.harness;
+    this.peBusy = true;
+    this.peBusyLabel = "Restoring default Team Lead prompt…";
+    this.peError = "";
+    this.peNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        await runPool(["orchestrator", "reset-prompt", orchHarness]);
+        const insp = await runPool(["orchestrator", "inspect", orchHarness]);
+        this.peInspection = insp;
+        if (insp?.profile) {
+          this.peProfile = insp.profile;
+          this.pePromptValue = insp.profile.system_prompt || "";
+          this.pePromptInput?.set_value(this.pePromptValue);
+        }
+        this.peNotice = "Restored default Team Lead system prompt";
         run("usage-bar.sync");
       } catch (err) {
         this.peError = String(err?.message || err);
@@ -2269,7 +2439,8 @@ export default class UsageBar extends View {
     }
 
     const normalizedJson = JSON.stringify(parsed);
-    const profId = this.peProfile.id;
+    const isOrch = Boolean(this.peProfile.orchestrator);
+    const targetId = isOrch ? this.peProfile.harness : this.peProfile.id;
     this.peBusy = true;
     this.peBusyLabel = `Saving MCP "${srvName}"…`;
     this.peError = "";
@@ -2278,7 +2449,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["profile", "mcp", "set", profId, srvName, "--json", normalizedJson]);
+        const res = await runPool([isOrch ? "orchestrator" : "profile", "mcp", "set", targetId, srvName, "--json", normalizedJson]);
         if (res?.inspection) {
           this.peInspection = res.inspection;
           if (res.inspection.profile) this.peProfile = res.inspection.profile;
@@ -2307,7 +2478,8 @@ export default class UsageBar extends View {
       return;
     }
     this.peConfirmDeleteMcp = null;
-    const profId = this.peProfile.id;
+    const isOrch = Boolean(this.peProfile.orchestrator);
+    const targetId = isOrch ? this.peProfile.harness : this.peProfile.id;
     this.peBusy = true;
     this.peBusyLabel = `Deleting MCP "${srvName}"…`;
     this.peError = "";
@@ -2316,7 +2488,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["profile", "mcp", "remove", profId, srvName]);
+        const res = await runPool([isOrch ? "orchestrator" : "profile", "mcp", "remove", targetId, srvName]);
         if (res?.inspection) {
           this.peInspection = res.inspection;
           if (res.inspection.profile) this.peProfile = res.inspection.profile;
@@ -2338,6 +2510,11 @@ export default class UsageBar extends View {
 
   deleteProfileSkill(cx, skillName) {
     if (this.peBusy || !this.peProfile?.id || !skillName) return;
+    if (this.peProfile.orchestrator && skillName === "herdr-pool-orchestrator") {
+      this.peError = "Built-in herdr-pool-orchestrator skill cannot be removed from a system orchestrator.";
+      cx.notify();
+      return;
+    }
     if (this.peConfirmDeleteSkill !== skillName) {
       this.peConfirmDeleteSkill = skillName;
       this.peConfirmDeleteMcp = null;
@@ -2345,7 +2522,8 @@ export default class UsageBar extends View {
       return;
     }
     this.peConfirmDeleteSkill = null;
-    const profId = this.peProfile.id;
+    const isOrch = Boolean(this.peProfile.orchestrator);
+    const targetId = isOrch ? this.peProfile.harness : this.peProfile.id;
     this.peBusy = true;
     this.peBusyLabel = `Removing skill "${skillName}"…`;
     this.peError = "";
@@ -2354,7 +2532,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["profile", "skill", "remove", profId, skillName]);
+        const res = await runPool([isOrch ? "orchestrator" : "profile", "skill", "remove", targetId, skillName]);
         if (res?.inspection) {
           this.peInspection = res.inspection;
           if (res.inspection.profile) this.peProfile = res.inspection.profile;
@@ -3711,6 +3889,28 @@ export default class UsageBar extends View {
           .on_click(() => this.openLimitsDialog())
           .child("LIMITS")
       )
+      .child(
+        h_flex()
+          .id("usage-orchestrator-launch-btn")
+          .h(20)
+          .px(7)
+          .gap(4)
+          .items_center()
+          .justify_center()
+          .rounded(5)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.accent)
+          .text_size(10)
+          .font_semibold()
+          .text_color(t.accent)
+          .hover((s) => s.bg(t.selected).text_color(t.foreground))
+          .cursor_pointer()
+          .flex_none()
+          .tooltip("Quick-launch a sandboxed Team Lead Orchestrator (choose harness & account)")
+          .on_click(() => this.openOrchestratorLauncher())
+          .child("⚡ ORCHESTRATOR")
+      )
       .when(isOverflowing, (el) => el.child(scrollBtn("usage-bar-scroll-left", "‹", canScrollLeft, -1)))
       .child(
         h_flex()
@@ -4771,7 +4971,8 @@ export default class UsageBar extends View {
       );
 
     const renderProfileRow = (pr) => {
-      const isConfirming = this.confirmDeleteProfileId === pr.id;
+      const isOrch = Boolean(pr.orchestrator);
+      const isConfirming = !isOrch && this.confirmDeleteProfileId === pr.id;
       const isEditing = this.editingProfile?.id === pr.id;
       const matchingAccs = this.accounts.filter((a) => a.harness === pr.harness);
       const isAccOpen = this.profileAccPickerId === pr.id;
@@ -4919,7 +5120,7 @@ export default class UsageBar extends View {
                 .text_size(10)
                 .font_semibold()
                 .text_color(t.dim)
-                .child("Open setup tab as…")
+                .child(isOrch ? "Launch orchestrator as…" : "Open setup tab as…")
             )
             .child(
               h_flex()
@@ -4937,7 +5138,7 @@ export default class UsageBar extends View {
                   cx.notify();
                   this.openProfileInTab(pr, "auto");
                 })
-                .child("Auto (by strategy)")
+                .child(isOrch ? "Auto (best quota)" : "Auto (by strategy)")
             )
             .when(matchingAccs.length === 0, (el) =>
               el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No accounts yet"))
@@ -4981,7 +5182,11 @@ export default class UsageBar extends View {
             .font_medium()
             .cursor_pointer()
             .hover((s) => s.opacity(0.88))
-            .tooltip("Open this profile in a new Herdr sandbox tab using Auto strategy (--edit-profile)")
+            .tooltip(
+              isOrch
+                ? `Launch sandboxed ${harnessBadgeLabel(pr.harness)} Team Lead Orchestrator in active Space using Auto account`
+                : "Open this profile in a new Herdr sandbox tab using Auto strategy (--edit-profile)"
+            )
             .on_click(() => this.openProfileInTab(pr, "auto"))
             .child("Open tab")
         )
@@ -5000,16 +5205,36 @@ export default class UsageBar extends View {
         .rounded(7)
         .bg(t.surface)
         .border_1()
-        .border_color(isEditing ? t.accent : t.border)
-        .child(
-          this.renderCheckbox(
-            t,
-            `chk-prof-${pr.id}`,
-            Boolean(pr.enabled),
-            "",
-            "Enable this profile globally for Spaces using defaults",
-            this.busy,
-            (_e, cx) => this.toggleProfileEnabled(cx, pr)
+        .border_color(isEditing ? t.accent : isOrch ? t.accent : t.border)
+        .when(!isOrch, (el) =>
+          el.child(
+            this.renderCheckbox(
+              t,
+              `chk-prof-${pr.id}`,
+              Boolean(pr.enabled),
+              "",
+              "Enable this profile globally for Spaces using defaults",
+              this.busy,
+              (_e, cx) => this.toggleProfileEnabled(cx, pr)
+            )
+          )
+        )
+        .when(isOrch, (el) =>
+          el.child(
+            h_flex()
+              .w(18)
+              .h(18)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(4)
+              .bg(t.selected)
+              .border_1()
+              .border_color(t.accent)
+              .text_size(10)
+              .text_color(t.accent)
+              .tooltip("Built-in System Orchestrator — always isolated from worker pool & JEV (cannot be toggled or deleted)")
+              .child("⚡")
           )
         )
         .child(
@@ -5036,6 +5261,23 @@ export default class UsageBar extends View {
                     .text_color(t.dim)
                     .flex_none()
                     .child(harnessBadgeLabel(pr.harness))
+                )
+                .when(isOrch, (el) =>
+                  el.child(
+                    div()
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.selected)
+                      .border_1()
+                      .border_color(t.accent)
+                      .text_size(9.5)
+                      .font_semibold()
+                      .text_color(t.accent)
+                      .flex_none()
+                      .tooltip("System profile: never visible to worker pool, JEV router, or Space worker allowlists")
+                      .child("SYSTEM")
+                  )
                 )
                 .when((pr.mcp_count || 0) > 0, (el) =>
                   el.child(
@@ -5132,26 +5374,28 @@ export default class UsageBar extends View {
                 .on_click((_e, cx) => this.openProfileFolder(cx, pr))
                 .child("Dir")
             )
-            .child(
-              h_flex()
-                .id(`prof-del-${pr.id}`)
-                .h(24)
-                .px(8)
-                .items_center()
-                .flex_none()
-                .rounded(5)
-                .border_1()
-                .border_color(isConfirming ? t.blocked : t.border)
-                .bg(isConfirming ? t.blocked : t.raised)
-                .text_color(isConfirming ? t.solid_foreground : t.dim)
-                .text_size(11)
-                .font_medium()
-                .cursor_pointer()
-                .hover((s) =>
-                  isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
-                )
-                .on_click((_e, cx) => this.deleteProfile(cx, pr))
-                .child(isConfirming ? "Confirm?" : "×")
+            .when(!isOrch, (el) =>
+              el.child(
+                h_flex()
+                  .id(`prof-del-${pr.id}`)
+                  .h(24)
+                  .px(8)
+                  .items_center()
+                  .flex_none()
+                  .rounded(5)
+                  .border_1()
+                  .border_color(isConfirming ? t.blocked : t.border)
+                  .bg(isConfirming ? t.blocked : t.raised)
+                  .text_color(isConfirming ? t.solid_foreground : t.dim)
+                  .text_size(11)
+                  .font_medium()
+                  .cursor_pointer()
+                  .hover((s) =>
+                    isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+                  )
+                  .on_click((_e, cx) => this.deleteProfile(cx, pr))
+                  .child(isConfirming ? "Confirm?" : "×")
+              )
             )
         );
     };
@@ -5284,7 +5528,10 @@ export default class UsageBar extends View {
       )
       .child(
         (() => {
-          const presentHarnesses = [...new Set(this.profiles.map((x) => x.harness))];
+          const allOrchs = Array.isArray(this.orchestrators) ? this.orchestrators : [];
+          const presentHarnesses = [
+            ...new Set([...allOrchs.map((x) => x.harness), ...this.profiles.map((x) => x.harness)]),
+          ];
           if (presentHarnesses.length <= 1) return div().flex_shrink_0();
           const curFilter = this.profileHarnessFilter || "all";
           return h_flex()
@@ -5311,49 +5558,85 @@ export default class UsageBar extends View {
         })()
       )
       .child(
-        div()
-          .id("settings-profiles-list")
-          .w_full()
-          .flex_1()
-          .min_h(0)
-          .overflow_y_scroll()
-          .child(
-            v_flex()
-              .w_full()
-              .gap(6)
-              .pb(4)
-              .when(this.profiles.length === 0, (el) =>
-                el.child(
-                  v_flex()
+        (() => {
+          const curFilter = this.profileHarnessFilter || "all";
+          const allOrchs = Array.isArray(this.orchestrators) ? this.orchestrators : [];
+          const visibleOrchs =
+            curFilter === "all" ? allOrchs : allOrchs.filter((x) => x.harness === curFilter);
+          const visibleWorkers =
+            curFilter === "all"
+              ? this.profiles
+              : this.profiles.filter((x) => x.harness === curFilter);
+          return div()
+            .id("settings-profiles-list")
+            .w_full()
+            .flex_1()
+            .min_h(0)
+            .overflow_y_scroll()
+            .child(
+              v_flex()
+                .w_full()
+                .gap(6)
+                .pb(4)
+                .when(visibleOrchs.length > 0, (el) =>
+                  el
+                    .child(
+                      h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .pt(2)
+                        .child(
+                          div()
+                            .text_size(10.5)
+                            .font_semibold()
+                            .text_color(t.accent)
+                            .child("System Orchestrators (Team Lead sandboxes — excluded from worker pool & JEV)")
+                        )
+                    )
+                    .children(visibleOrchs.map(renderProfileRow))
+                )
+                .child(
+                  h_flex()
                     .w_full()
                     .items_center()
-                    .justify_center()
-                    .gap(4)
-                    .py(24)
-                    .child(div().text_size(12.5).text_color(t.muted).child("No harness profiles yet"))
+                    .justify_between()
+                    .pt(visibleOrchs.length > 0 ? 6 : 2)
                     .child(
                       div()
-                        .text_size(11)
+                        .text_size(10.5)
+                        .font_semibold()
                         .text_color(t.dim)
-                        .child("Create a profile above, then click Open in tab to configure its skills & MCP.")
+                        .child(`Worker Profiles (${visibleWorkers.length})`)
                     )
                 )
-              )
-              .when(this.profiles.length > 0, (el) => {
-                const curFilter = this.profileHarnessFilter || "all";
-                const visible =
-                  curFilter === "all"
-                    ? this.profiles
-                    : this.profiles.filter((x) => x.harness === curFilter);
-                return el.children(visible.map(renderProfileRow));
-              })
-          )
+                .when(this.profiles.length === 0, (el) =>
+                  el.child(
+                    v_flex()
+                      .w_full()
+                      .items_center()
+                      .justify_center()
+                      .gap(4)
+                      .py(20)
+                      .child(div().text_size(12.5).text_color(t.muted).child("No worker profiles yet"))
+                      .child(
+                        div()
+                          .text_size(11)
+                          .text_color(t.dim)
+                          .child("Create a worker profile above, then click Open tab to configure its skills & MCP.")
+                      )
+                  )
+                )
+                .when(visibleWorkers.length > 0, (el) => el.children(visibleWorkers.map(renderProfileRow)))
+            );
+        })()
       );
   }
 
   renderProfileEditDialog(cx) {
     const t = theme();
     const pr = this.peProfile ?? { id: "", harness: "agy", name: "profile", path: "" };
+    const isOrch = Boolean(pr.orchestrator);
     const insp = this.peInspection;
     const mcpServers = Array.isArray(insp?.mcp_servers) ? insp.mcp_servers : [];
     const skills = Array.isArray(insp?.skills) ? insp.skills : [];
@@ -5432,24 +5715,44 @@ export default class UsageBar extends View {
           .w_full()
           .gap(10)
           .pb(4)
-          .child(
-            v_flex()
-              .w_full()
-              .flex_shrink_0()
-              .gap(4)
-              .child(div().text_size(11).font_medium().text_color(t.muted).child("Profile name"))
-              .child(
-                Input.new(this.peNameInput)
-                  .w_full()
-                  .h(30)
-                  .px(9)
-                  .rounded(6)
-                  .border_1()
-                  .border_color(this.peNameFocused ? t.accent : t.input)
-                  .bg(t.background)
-                  .text_color(t.foreground)
-                  .text_size(12)
-              )
+          .when(!isOrch, (el) =>
+            el.child(
+              v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .gap(4)
+                .child(div().text_size(11).font_medium().text_color(t.muted).child("Profile name"))
+                .child(
+                  Input.new(this.peNameInput)
+                    .w_full()
+                    .h(30)
+                    .px(9)
+                    .rounded(6)
+                    .border_1()
+                    .border_color(this.peNameFocused ? t.accent : t.input)
+                    .bg(t.background)
+                    .text_color(t.foreground)
+                    .text_size(12)
+                )
+            )
+          )
+          .when(isOrch, (el) =>
+            el.child(
+              div()
+                .w_full()
+                .flex_shrink_0()
+                .px(10)
+                .py(7)
+                .rounded(6)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.accent)
+                .text_size(11)
+                .text_color(t.muted)
+                .child(
+                  "Built-in System Orchestrator — runs isolated from host harnesses with full Space, worktrees, hc, herdr-app & herdr-pool access. Never visible to worker pool or JEV."
+                )
+            )
           )
           .child(
             v_flex()
@@ -5536,6 +5839,13 @@ export default class UsageBar extends View {
               .child(
                 btn("pe-save-general", "Save General", true, this.peBusy, (_e, cx) =>
                   this.saveProfileEditGeneral(cx)
+                )
+              )
+              .when(isOrch, (el) =>
+                el.child(
+                  btn("pe-reset-prompt", "Reset default Team Lead prompt", false, this.peBusy, (_e, cx) =>
+                    this.resetOrchestratorPrompt(cx)
+                  )
                 )
               )
               .child(
@@ -5863,33 +6173,52 @@ export default class UsageBar extends View {
                             .child(sk.description || sk.path)
                         )
                     )
-                    .child(
-                      h_flex()
-                        .id(`pe-skill-del-${sk.name}`)
-                        .h(24)
-                        .px(8)
-                        .items_center()
-                        .flex_none()
-                        .rounded(5)
-                        .border_1()
-                        .border_color(isConfirming ? t.blocked : t.border)
-                        .bg(isConfirming ? t.blocked : t.raised)
-                        .text_color(isConfirming ? t.solid_foreground : t.dim)
-                        .text_size(10.5)
-                        .font_medium()
-                        .cursor_pointer()
-                        .hover((s) =>
-                          isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
-                        )
-                        .tooltip(
-                          isConfirming
-                            ? sk.is_symlink
-                              ? `Click again to unlink "${sk.name}" from this profile (shared source stays intact)`
-                              : `Click again to permanently delete skill "${sk.name}" from this profile`
-                            : `Remove skill "${sk.name}"`
-                        )
-                        .on_click((_e, cx) => this.deleteProfileSkill(cx, sk.name))
-                        .child(isConfirming ? "Confirm delete?" : "×")
+                    .when(isOrch && sk.name === "herdr-pool-orchestrator", (el) =>
+                      el.child(
+                        div()
+                          .px(7)
+                          .py(2)
+                          .rounded(5)
+                          .bg(t.selected)
+                          .border_1()
+                          .border_color(t.accent)
+                          .text_size(9.5)
+                          .font_semibold()
+                          .text_color(t.accent)
+                          .flex_none()
+                          .tooltip("Built-in orchestrator skill (managed automatically)")
+                          .child("built-in")
+                      )
+                    )
+                    .when(!(isOrch && sk.name === "herdr-pool-orchestrator"), (el) =>
+                      el.child(
+                        h_flex()
+                          .id(`pe-skill-del-${sk.name}`)
+                          .h(24)
+                          .px(8)
+                          .items_center()
+                          .flex_none()
+                          .rounded(5)
+                          .border_1()
+                          .border_color(isConfirming ? t.blocked : t.border)
+                          .bg(isConfirming ? t.blocked : t.raised)
+                          .text_color(isConfirming ? t.solid_foreground : t.dim)
+                          .text_size(10.5)
+                          .font_medium()
+                          .cursor_pointer()
+                          .hover((s) =>
+                            isConfirming ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+                          )
+                          .tooltip(
+                            isConfirming
+                              ? sk.is_symlink
+                                ? `Click again to unlink "${sk.name}" from this profile (shared source stays intact)`
+                                : `Click again to permanently delete skill "${sk.name}" from this profile`
+                              : `Remove skill "${sk.name}"`
+                          )
+                          .on_click((_e, cx) => this.deleteProfileSkill(cx, sk.name))
+                          .child(isConfirming ? "Confirm delete?" : "×")
+                      )
                     );
                 })
               )
@@ -5932,7 +6261,12 @@ export default class UsageBar extends View {
                 h_flex()
                   .gap(8)
                   .items_center()
-                  .child(div().text_size(14.5).font_semibold().child(`Profile · ${pr.name}`))
+                  .child(
+                    div()
+                      .text_size(14.5)
+                      .font_semibold()
+                      .child(isOrch ? `System Orchestrator · ${harnessBadgeLabel(pr.harness)}` : `Profile · ${pr.name}`)
+                  )
                   .child(
                     div()
                       .px(6)
@@ -5944,6 +6278,21 @@ export default class UsageBar extends View {
                       .text_size(10)
                       .text_color(t.dim)
                       .child(harnessBadgeLabel(pr.harness))
+                  )
+                  .when(isOrch, (el) =>
+                    el.child(
+                      div()
+                        .px(6)
+                        .py(1)
+                        .rounded(4)
+                        .bg(t.selected)
+                        .border_1()
+                        .border_color(t.accent)
+                        .text_size(9.5)
+                        .font_semibold()
+                        .text_color(t.accent)
+                        .child("SYSTEM")
+                    )
                   )
               )
               .child(
@@ -9711,20 +10060,45 @@ export default class UsageBar extends View {
             )
             .child(
               h_flex()
-                .id("usage-popup-refresh")
+                .gap(6)
+                .items_center()
                 .flex_none()
-                .px(8)
-                .py(3)
-                .rounded(5)
-                .bg(t.surface)
-                .border_1()
-                .border_color(t.border)
-                .text_size(11)
-                .text_color(this.refreshing ? t.accent : t.foreground)
-                .hover((s) => s.bg(t.hover))
-                .cursor_pointer()
-                .on_click((_e, cx) => this.refreshPopup(cx, true))
-                .child(this.refreshing ? "Refreshing…" : "Refresh now")
+                .when(Boolean(this.account?.harness && this.account?.id), (el) =>
+                  el.child(
+                    h_flex()
+                      .id("usage-popup-launch-orch")
+                      .flex_none()
+                      .px(8)
+                      .py(3)
+                      .rounded(5)
+                      .bg(t.solid)
+                      .text_size(11)
+                      .font_medium()
+                      .text_color(t.solid_foreground)
+                      .hover((s) => s.opacity(0.88))
+                      .cursor_pointer()
+                      .tooltip(`Launch sandboxed ${harnessBadgeLabel(this.account?.harness)} Orchestrator using ${name} in active Space`)
+                      .on_click(() => this.openOrchestratorInTab(this.account.harness, this.account.id, name))
+                      .child("⚡ Orchestrator")
+                  )
+                )
+                .child(
+                  h_flex()
+                    .id("usage-popup-refresh")
+                    .flex_none()
+                    .px(8)
+                    .py(3)
+                    .rounded(5)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(11)
+                    .text_color(this.refreshing ? t.accent : t.foreground)
+                    .hover((s) => s.bg(t.hover))
+                    .cursor_pointer()
+                    .on_click((_e, cx) => this.refreshPopup(cx, true))
+                    .child(this.refreshing ? "Refreshing…" : "Refresh now")
+                )
             );
         })()
       );
@@ -10436,12 +10810,335 @@ export default class UsageBar extends View {
       );
   }
 
+  renderOrchestratorLauncher(cx) {
+    const t = theme();
+    const folder = activeSpaceFolder();
+    const orchs =
+      Array.isArray(this.orchestrators) && this.orchestrators.length > 0
+        ? this.orchestrators
+        : (this.harnesses || DEFAULT_HARNESSES).map((h) => ({
+            id: `orchestrator/${h.id}`,
+            harness: h.id,
+            name: "orchestrator",
+            orchestrator: true,
+            system: true,
+            sandbox_proxy: "same_as_account",
+          }));
+
+    const accountQuotaChip = (acc) => {
+      const snap = this.snapshots?.[acc.id];
+      const limits = snap ? primaryLimits(snap) : null;
+      const status = snap?.status || "loading";
+      const p5 = limits?.five_hour?.remaining_percent;
+      const pw = limits?.weekly?.remaining_percent;
+      const pm = limits?.monthly?.remaining_percent;
+      const parts = [];
+      if (p5 != null) parts.push(`${bucketShortLabel(limits.five_hour, "5h")} ${p5}%`);
+      if (pw != null) parts.push(`${bucketShortLabel(limits.weekly, "W")} ${pw}%`);
+      if (pm != null && p5 == null) parts.push(`${bucketShortLabel(limits.monthly, "M")} ${pm}%`);
+      const minPct = [p5, pw, pm].filter((v) => v != null).reduce((a, b) => Math.min(a, b), 100);
+      const dotColor =
+        status === "ok"
+          ? pctColor(minPct, t)
+          : status === "unauthenticated"
+            ? t.working
+            : status === "loading"
+              ? t.dim
+              : t.blocked;
+      const quotaText =
+        status === "ok"
+          ? parts.join(" · ") || "ok"
+          : status === "unauthenticated"
+            ? "sign in"
+            : status === "loading"
+              ? "…"
+              : status;
+
+      return h_flex()
+        .id(`orch-launch-acc-${acc.id}`)
+        .h(26)
+        .px(8)
+        .gap(5)
+        .items_center()
+        .flex_none()
+        .rounded(5)
+        .bg(t.background)
+        .border_1()
+        .border_color(t.border)
+        .cursor_pointer()
+        .hover((s) => s.border_color(t.accent).bg(t.hover))
+        .tooltip(`Launch ${harnessBadgeLabel(acc.harness)} Orchestrator on ${acc.label}${snap?.email ? ` (${snap.email})` : ""}`)
+        .on_click(() => this.openOrchestratorInTab(acc.harness, acc.id, acc.label))
+        .child(div().size(6).rounded_full().bg(dotColor).flex_none())
+        .child(div().text_size(11).font_medium().text_color(t.foreground).child(acc.label))
+        .child(div().text_size(10).text_color(t.dim).child(quotaText));
+    };
+
+    return v_flex()
+      .id("orchestrator-launcher-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.overlayId) {
+          closeOverlay(this.overlayId);
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .overflow_hidden()
+      .p(16)
+      .gap(10)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(div().text_size(14.5).font_semibold().child("⚡ Launch Team Lead Orchestrator"))
+              .child(
+                div()
+                  .px(6)
+                  .py(1)
+                  .rounded(4)
+                  .bg(t.selected)
+                  .border_1()
+                  .border_color(t.accent)
+                  .text_size(9.5)
+                  .font_semibold()
+                  .text_color(t.accent)
+                  .child("SANDBOXED")
+              )
+          )
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(
+                h_flex()
+                  .id("orch-launcher-config")
+                  .h(24)
+                  .px(8)
+                  .items_center()
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click(() => {
+                    if (this.overlayId) closeOverlay(this.overlayId);
+                    this.openSettingsDialog("profiles");
+                  })
+                  .child("⚙ Configure")
+              )
+              .child(div().text_size(11).text_color(t.dim).child("Esc"))
+          )
+      )
+      .child(
+        div()
+          .text_size(11)
+          .text_color(t.dim)
+          .truncate()
+          .tooltip(folder)
+          .child(`Active Space: ${folder} · Isolated from host harnesses, full hc & herdr-pool access`)
+      )
+      .when(Boolean(this.orchError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.orchError)
+        )
+      )
+      .child(
+        v_flex()
+          .id("orch-launcher-list")
+          .flex_1()
+          .min_h(0)
+          .gap(8)
+          .overflow_y_scroll()
+          .children(
+            orchs.map((orch) => {
+              const matchingAccs = (this.accounts ?? []).filter((a) => a.harness === orch.harness);
+              const hasAccs = matchingAccs.length > 0;
+              const proxyLabel = sandboxProxyLabel(orch.sandbox_proxy || "same_as_account", this.proxies);
+              return v_flex()
+                .id(`orch-card-${orch.harness}`)
+                .w_full()
+                .flex_shrink_0()
+                .p(10)
+                .gap(7)
+                .rounded(7)
+                .bg(t.surface)
+                .border_1()
+                .border_color(t.border)
+                .child(
+                  h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(8)
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .items_center()
+                        .min_w(0)
+                        .child(
+                          div()
+                            .text_size(12.5)
+                            .font_semibold()
+                            .text_color(t.foreground)
+                            .child(`${harnessBadgeLabel(orch.harness)} Orchestrator`)
+                        )
+                        .child(
+                          div()
+                            .px(5)
+                            .py(1)
+                            .rounded(4)
+                            .bg(t.background)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(9.5)
+                            .text_color(t.dim)
+                            .child(`${matchingAccs.length} ${matchingAccs.length === 1 ? "acc" : "accs"}`)
+                        )
+                        .child(
+                          div()
+                            .px(5)
+                            .py(1)
+                            .rounded(4)
+                            .bg(t.background)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(9.5)
+                            .text_color(t.dim)
+                            .child(proxyLabel)
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .gap(5)
+                        .items_center()
+                        .flex_none()
+                        .child(
+                          h_flex()
+                            .id(`orch-launch-edit-${orch.harness}`)
+                            .h(24)
+                            .px(8)
+                            .items_center()
+                            .rounded(5)
+                            .bg(t.raised)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(10.5)
+                            .text_color(t.muted)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                            .on_click(() => {
+                              if (this.overlayId) closeOverlay(this.overlayId);
+                              this.openProfileEditDialog(orch, "general");
+                            })
+                            .child("Edit")
+                        )
+                        .child(
+                          h_flex()
+                            .id(`orch-launch-auto-${orch.harness}`)
+                            .h(24)
+                            .px(10)
+                            .items_center()
+                            .rounded(5)
+                            .bg(hasAccs ? t.solid : t.raised)
+                            .text_color(hasAccs ? t.solid_foreground : t.dim)
+                            .text_size(11)
+                            .font_medium()
+                            .when(!hasAccs, (el) => el.opacity(0.5))
+                            .when(hasAccs, (el) =>
+                              el
+                                .cursor_pointer()
+                                .hover((s) => s.opacity(0.88))
+                                .tooltip(`Launch ${harnessBadgeLabel(orch.harness)} Orchestrator on best available account (Auto)`)
+                                .on_click(() => this.openOrchestratorInTab(orch.harness, "auto"))
+                            )
+                            .child("Launch Auto")
+                        )
+                    )
+                )
+                .when(hasAccs, (el) =>
+                  el.child(
+                    h_flex()
+                      .w_full()
+                      .gap(5)
+                      .items_center()
+                      .flex_wrap()
+                      .children(matchingAccs.map(accountQuotaChip))
+                  )
+                )
+                .when(!hasAccs, (el) =>
+                  el.child(
+                    div()
+                      .text_size(10.5)
+                      .text_color(t.dim)
+                      .child(`No ${harnessBadgeLabel(orch.harness)} accounts added yet — add one in Settings → Accounts.`)
+                  )
+                );
+            })
+          )
+      )
+      .child(
+        h_flex()
+          .pt(8)
+          .border_t(1)
+          .border_color(t.border)
+          .items_center()
+          .justify_between()
+          .child(
+            div()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child("Click Launch Auto for best quota, or pick any account chip directly.")
+          )
+          .child(
+            h_flex()
+              .id("orch-launcher-done")
+              .h(26)
+              .px(12)
+              .items_center()
+              .rounded(6)
+              .bg(t.raised)
+              .border_1()
+              .border_color(t.border)
+              .text_size(11)
+              .font_medium()
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click(() => {
+                if (this.overlayId) closeOverlay(this.overlayId);
+              })
+              .child("Done")
+          )
+      );
+  }
+
   render(cx) {
     if (this.view === "auth") return this.renderAuthDialog(cx);
     if (this.view === "import") return this.renderImportDialog(cx);
     if (this.view === "profile-edit") return this.renderProfileEditDialog(cx);
     if (this.view === "space-policy") return this.renderSpacePolicyDialog(cx);
     if (this.view === "settings") return this.renderSettingsDialog(cx);
+    if (this.view === "orchestrator-launcher") return this.renderOrchestratorLauncher(cx);
     if (this.view === "limits") return this.renderLimitsDialog(cx);
     if (this.view === "popup") return this.renderPopup(cx);
     return this.renderBar(cx);

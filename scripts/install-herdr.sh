@@ -23,11 +23,14 @@ ln -sfn "$REPO_DIR/scripts/herdr-hindsight.sh" "$BIN_DIR/herdr-hindsight"
 
 SKILL_SRC_DIR="$REPO_DIR/skills/herdr-pool-orchestrator"
 SKILL_DST="${HOME}/.config/herdr-pool/SKILL.md"
+ORCH_SKILL_DIR="${HOME}/.config/herdr-pool/orchestrator-skill"
 mkdir -p "$(dirname "$SKILL_DST")"
 ln -sfn "$SKILL_SRC_DIR/SKILL.md" "$SKILL_DST"
+ln -sfn "$SKILL_SRC_DIR" "$ORCH_SKILL_DIR"
 
-# Symlink skill directory into auto-discovery folders for AGY, Codex, Agents, Claude, OpenCode, Kimi, ZCode
-SKILL_TARGETS=(
+# Keep host harnesses clean: remove any legacy herdr-pool-orchestrator symlinks from host skill folders.
+# The skill is installed exclusively inside isolated system orchestrator sandboxes (~/.config/herdr-pool/orchestrators/).
+LEGACY_HOST_SKILL_TARGETS=(
   "${HOME}/.gemini/config/skills/herdr-pool-orchestrator"
   "${HOME}/.codex/skills/herdr-pool-orchestrator"
   "${HOME}/.agents/skills/herdr-pool-orchestrator"
@@ -36,22 +39,21 @@ SKILL_TARGETS=(
   "${HOME}/.kimi-code/skills/herdr-pool-orchestrator"
   "${HOME}/.zcode/skills/herdr-pool-orchestrator"
 )
-for target in "${SKILL_TARGETS[@]}"; do
-  mkdir -p "$(dirname "$target")"
-  ln -sfn "$SKILL_SRC_DIR" "$target"
+for target in "${LEGACY_HOST_SKILL_TARGETS[@]}"; do
+  if [ -L "$target" ]; then
+    rm -f "$target"
+  fi
 done
 
-# Refresh herdr-core templates for enabled profiles
+# Ensure built-in system orchestrator profiles exist and have the skill linked, and refresh worker hc templates
+"$BIN_DIR/herdr-pool" orchestrator list >/dev/null 2>&1 || true
 "$BIN_DIR/herdr-pool" sync-templates >/dev/null 2>&1 || true
 
 echo "Installed symlinks into $HERDR_HOME:"
 echo "  mods/usage-bar -> $REPO_DIR/herdr/mods/usage-bar"
 echo "  mods/pool-side -> $REPO_DIR/herdr/mods/pool-side"
 echo "  layouts/main-usage.json -> $REPO_DIR/herdr/layouts/main-usage.json"
-echo "  skill -> $SKILL_DST"
-for target in "${SKILL_TARGETS[@]}"; do
-  echo "  skill -> $target"
-done
+echo "  orchestrator skill -> $ORCH_SKILL_DIR (sandboxed orchestrators only; host harnesses kept clean)"
 
 if command -v herdr-app >/dev/null 2>&1; then
   echo ""
