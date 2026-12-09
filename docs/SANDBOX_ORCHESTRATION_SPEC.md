@@ -246,6 +246,14 @@ Every `bwrap` invocation uses:
 - `--tmpfs /tmp` (dedicated per-sandbox `/tmp`)
 - `--tmpfs <realHome>` (completely hides real host `$HOME`, `~/.ssh`, `~/.config/herdr-pool`, `~/.local/share/herdr-pool/vaults`, Herdr sockets)
 
+With GPU access enabled, new worker and orchestrator sandboxes mount
+DRM `renderD*` devices, available AMD KFD and standard NVIDIA GPU nodes with
+`--dev-bind-try`, plus scoped read-only DRM device metadata and system
+driver configuration. Card/KMS devices and unrelated device nodes stay hidden.
+The host must already grant the user access to the relevant devices.
+GPU access is off by default and can be set for a Space or the local pool.
+Wayland/X11 display sockets are forwarded separately.
+
 **Read-only host system & toolchain mounts (`--ro-bind` / `--ro-bind-try`):**
 - System roots: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/opt`
 - Essential `/etc` entries: `/etc/ssl`, `/etc/ca-certificates`, `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, `/etc/localtime`, `/etc/alternatives`, `/etc/ld.so.cache`, `/etc/ld.so.conf`, `/etc/ld.so.conf.d`, `/etc/profile`, `/etc/bash.bashrc`, `/etc/gitconfig` (using `--ro-bind-try` where distro-specific)

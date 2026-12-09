@@ -493,6 +493,12 @@ func buildBwrapArgs(
 		"--proc", "/proc",
 		"--tmpfs", "/tmp",
 	}
+	if layout.GPUAccess {
+		args = append(args, gpuDeviceArgs("/dev", "/sys")...)
+		for _, path := range []string{"/etc/vulkan", "/etc/glvnd", "/etc/OpenCL/vendors"} {
+			args = append(args, "--ro-bind-try", path, path)
+		}
+	}
 
 	if netMode == NetModeHost {
 		args = append(args, "--share-net")
@@ -531,6 +537,7 @@ func buildBwrapArgs(
 		"/etc/bash.bashrc",
 		"/etc/gitconfig",
 		"/etc/mime.types",
+		"/etc/fonts",
 		"/etc/protocols",
 		"/etc/services",
 	}
@@ -1662,6 +1669,7 @@ func cmdRun(p Paths, args []string) {
 	// Expose only the active Wayland/X11 display socket (never whole XDG_RUNTIME_DIR)
 	// so sandboxed TUI agents can read/paste clipboard images.
 	dispSpec := collectDisplayClipboardSpec(realHome, os.Getenv, "/tmp/.X11-unix")
+	layout.GPUAccess = policy.GPUAccess
 	layout.TmpfsDirs = append(layout.TmpfsDirs, dispSpec.TmpfsDirs...)
 	layout.Mounts = append(layout.Mounts, dispSpec.Mounts...)
 	envVars = append(envVars, dispSpec.Env...)

@@ -52,6 +52,7 @@ type AccountModelPolicy struct {
 }
 
 type GlobalDefaults struct {
+	GPUAccess             bool              `json:"gpu_access"`
 	AccountStrategy       string            `json:"account_strategy"`
 	NetworkMode           string            `json:"network_mode"`
 	SandboxProxy          string            `json:"sandbox_proxy"`
@@ -68,6 +69,7 @@ func boolPtr(v bool) *bool { return &v }
 
 type SpacePolicy struct {
 	Label                 string                        `json:"label,omitempty"`
+	GPUAccess             *bool                         `json:"gpu_access,omitempty"`
 	AccountStrategy       string                        `json:"account_strategy,omitempty"`         // "inherit" | "smallest_first" | "largest_first"
 	NetworkMode           string                        `json:"network_mode,omitempty"`             // "inherit" | "host" | "isolated" | "offline"
 	SandboxProxy          string                        `json:"sandbox_proxy,omitempty"`            // legacy space-wide override: "inherit" | "same_as_account" | "direct" | "<proxy-id>"
@@ -96,6 +98,7 @@ type WorkspaceResolution struct {
 
 type ResolvedSpacePolicy struct {
 	SpaceKey                 string                         `json:"space_key"`
+	GPUAccess                bool                           `json:"gpu_access"`
 	InheritedFrom            string                         `json:"inherited_from,omitempty"`
 	Label                    string                         `json:"label"`
 	HasOverrides             bool                           `json:"has_overrides"`
@@ -566,6 +569,7 @@ func normalizeSandboxProxy(s string, proxies []ProxyEntry, allowInherit bool) (s
 
 func normalizeGlobalDefaults(d GlobalDefaults, proxies []ProxyEntry) GlobalDefaults {
 	out := defaultGlobalDefaults()
+	out.GPUAccess = d.GPUAccess
 	if s, err := normalizeStrategy(d.AccountStrategy, false); err == nil {
 		out.AccountStrategy = s
 	}
@@ -592,6 +596,9 @@ func normalizeGlobalDefaults(d GlobalDefaults, proxies []ProxyEntry) GlobalDefau
 }
 
 func spacePolicyHasOverrides(sp SpacePolicy) bool {
+	if sp.GPUAccess != nil {
+		return true
+	}
 	if sp.AccountStrategy != "" && sp.AccountStrategy != "inherit" {
 		return true
 	}
@@ -921,6 +928,11 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		effJevAuto = false
 	}
 
+	gpuAccess := defs.GPUAccess
+	if sp.GPUAccess != nil {
+		gpuAccess = *sp.GPUAccess
+	}
+
 	effDisabledModels := resolveEffectiveDisabledModels(reg.routingAccounts(), sp.AccountModelOverrides)
 	globalEnabledModels := make(map[string][]string)
 	for _, acc := range reg.routingAccounts() {
@@ -933,6 +945,7 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 
 	return ResolvedSpacePolicy{
 		SpaceKey:                 spaceKey,
+		GPUAccess:                gpuAccess,
 		InheritedFrom:            inheritedFrom,
 		Label:                    sp.Label,
 		HasOverrides:             exists && spacePolicyHasOverrides(sp),
@@ -1030,6 +1043,7 @@ func cmdConfigModelNote(p Paths, args []string) {
 func cmdConfigSet(p Paths, args []string) {
 	fs := flag.NewFlagSet("config set", flag.ExitOnError)
 	stratFlag := fs.String("account-strategy", "", "smallest_first or largest_first")
+	gpuAccessFlag := fs.String("gpu-access", "", "enable host GPU devices by default (true or false)")
 	netFlag := fs.String("network-mode", "", "host, isolated, or offline")
 	proxyFlag := fs.String("sandbox-proxy", "", "same_as_account, direct, or <proxy-id>")
 	minQuotaFlag := fs.Int("min-quota-pct", -1, "minimum quota percent threshold (0..100)")
@@ -1078,6 +1092,13 @@ func cmdConfigSet(p Paths, args []string) {
 			return err
 		}
 		defs := normalizeGlobalDefaults(reg.Defaults, reg.Proxies)
+		if *gpuAccessFlag != "" {
+			v, err := strconv.ParseBool(*gpuAccessFlag)
+			if err != nil {
+				return fmt.Errorf("invalid --gpu-access: %w", err)
+			}
+			defs.GPUAccess = v
+		}
 		if *stratFlag != "" {
 			v, err := normalizeStrategy(*stratFlag, false)
 			if err != nil {
@@ -1375,7 +1396,7 @@ func cmdSpaceGet(p Paths, args []string) {
 
 func cmdSpaceSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool space set <folder-path> [--account-strategy=...] [--network-mode=...] [--sandbox-proxy=...] [--keep-free-model-accounts=inherit|true|false] [--use-default-profiles=true|false] [--allowed-profiles=...] [--use-default-accounts=true|false] [--allowed-accounts=...]")
+		fatal("usage: herdr-pool space set <folder-path> [--gpu-access=inherit|true|false] [--account-strategy=...] [--network-mode=...] [--sandbox-proxy=...] [--keep-free-model-accounts=inherit|true|false] [--use-default-profiles=true|false] [--allowed-profiles=...] [--use-default-accounts=true|false] [--allowed-accounts=...]")
 	}
 	ws, err := resolveWorkspace(args[0], args[0])
 	if err != nil {
@@ -1384,6 +1405,7 @@ func cmdSpaceSet(p Paths, args []string) {
 
 	fs := flag.NewFlagSet("space set", flag.ExitOnError)
 	labelFlag := fs.String("label", "", "display label for space")
+	gpuAccessFlag := fs.String("gpu-access", "", "GPU device access: inherit, true, or false")
 	stratFlag := fs.String("account-strategy", "", "inherit, smallest_first, or largest_first")
 	netFlag := fs.String("network-mode", "", "inherit, host, isolated, or offline")
 	proxyFlag := fs.String("sandbox-proxy", "", "inherit, same_as_account, direct, or <proxy-id>")
@@ -1434,6 +1456,16 @@ func cmdSpaceSet(p Paths, args []string) {
 		}
 		if strings.TrimSpace(*labelFlag) != "" {
 			sp.Label = strings.TrimSpace(*labelFlag)
+		}
+		if *gpuAccessFlag != "" {
+			v, err := normalizeTriStateBool(*gpuAccessFlag)
+			if err != nil {
+				return fmt.Errorf("invalid --gpu-access: %w", err)
+			}
+			sp.GPUAccess = nil
+			if v != "inherit" {
+				sp.GPUAccess = boolPtr(v == "true")
+			}
 		}
 		if *stratFlag != "" {
 			v, err := normalizeStrategy(*stratFlag, true)
