@@ -51,15 +51,16 @@ type AccountModelPolicy struct {
 }
 
 type GlobalDefaults struct {
-	AccountStrategy       string    `json:"account_strategy"`
-	NetworkMode           string    `json:"network_mode"`
-	SandboxProxy          string    `json:"sandbox_proxy"`
-	MinQuotaPct           int       `json:"min_quota_pct"`
-	KeepFreeModelAccounts *bool     `json:"keep_free_model_accounts"`
-	JevAutoSelect         *bool     `json:"jev_auto_select"`
-	JevConfig             JevConfig `json:"jev_config,omitempty"`
-	ExtraROPaths          []string  `json:"extra_ro_paths,omitempty"`
-	ExtraRWPaths          []string  `json:"extra_rw_paths,omitempty"`
+	AccountStrategy       string            `json:"account_strategy"`
+	NetworkMode           string            `json:"network_mode"`
+	SandboxProxy          string            `json:"sandbox_proxy"`
+	MinQuotaPct           int               `json:"min_quota_pct"`
+	KeepFreeModelAccounts *bool             `json:"keep_free_model_accounts"`
+	JevAutoSelect         *bool             `json:"jev_auto_select"`
+	JevConfig             JevConfig         `json:"jev_config,omitempty"`
+	ModelNotes            map[string]string `json:"model_notes,omitempty"`
+	ExtraROPaths          []string          `json:"extra_ro_paths,omitempty"`
+	ExtraRWPaths          []string          `json:"extra_rw_paths,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -76,7 +77,8 @@ type SpacePolicy struct {
 	AllowedProfiles       []string                      `json:"allowed_profiles,omitempty"`         // used when UseDefaultProfiles == false
 	UseDefaultAccounts    bool                          `json:"use_default_accounts"`               // true => all allow_herdr accounts
 	AllowedAccounts       []string                      `json:"allowed_accounts,omitempty"`         // used when UseDefaultAccounts == false
-	AccountModelOverrides map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`  // per-account model enable/disable overrides
+	AccountModelOverrides map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"` // per-account model enable/disable overrides
+	ModelNotes            map[string]string             `json:"model_notes,omitempty"`             // per-Space model routing notes (<harness>:<model-id> -> note or "__clear__")
 	ExtraROPaths          []string                      `json:"extra_ro_paths,omitempty"`
 	ExtraRWPaths          []string                      `json:"extra_rw_paths,omitempty"`
 }
@@ -109,9 +111,10 @@ type ResolvedSpacePolicy struct {
 	AllowedAccounts          []string                       `json:"allowed_accounts"`
 	EffectiveDisabledModels  map[string][]string            `json:"effective_disabled_models,omitempty"`
 	EffectiveDisabledEfforts map[string]map[string][]string `json:"effective_disabled_efforts,omitempty"`
+	EffectiveModelNotes      map[string]string              `json:"effective_model_notes,omitempty"`
 	ExtraROPaths             []string                       `json:"extra_ro_paths"`
-	ExtraRWPaths            []string            `json:"extra_rw_paths"`
-	RawPolicy               SpacePolicy         `json:"raw_policy"`
+	ExtraRWPaths             []string                       `json:"extra_rw_paths"`
+	RawPolicy                SpacePolicy                    `json:"raw_policy"`
 }
 
 func defaultGlobalDefaults() GlobalDefaults {
@@ -126,6 +129,7 @@ func defaultGlobalDefaults() GlobalDefaults {
 			Provider: JevProviderAuto,
 			ProxyID:  "auto",
 		},
+		ModelNotes:   map[string]string{},
 		ExtraROPaths: []string{},
 		ExtraRWPaths: []string{},
 	}
@@ -145,9 +149,85 @@ func defaultSpacePolicy(label string) SpacePolicy {
 		UseDefaultAccounts:    true,
 		AllowedAccounts:       []string{},
 		AccountModelOverrides: map[string]AccountModelPolicy{},
+		ModelNotes:            map[string]string{},
 		ExtraROPaths:          []string{},
 		ExtraRWPaths:          []string{},
 	}
+}
+
+const modelNoteClearSentinel = "__clear__"
+
+func normalizeModelNoteKey(harness, modelID string) string {
+	h := strings.ToLower(strings.TrimSpace(harness))
+	m := strings.ToLower(strings.TrimSpace(modelID))
+	if m == "" {
+		return ""
+	}
+	if h == "" {
+		return m
+	}
+	return h + ":" + m
+}
+
+func cleanModelNotesMap(in map[string]string, allowClearSentinel bool) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for rawKey, rawVal := range in {
+		k := strings.ToLower(strings.TrimSpace(rawKey))
+		v := strings.TrimSpace(rawVal)
+		if k == "" || v == "" {
+			continue
+		}
+		if v == modelNoteClearSentinel && !allowClearSentinel {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func resolveEffectiveModelNotes(globalNotes, spaceNotes map[string]string) map[string]string {
+	out := make(map[string]string)
+	for k, v := range cleanModelNotesMap(globalNotes, false) {
+		out[k] = v
+	}
+	for k, v := range cleanModelNotesMap(spaceNotes, true) {
+		if v == modelNoteClearSentinel {
+			delete(out, k)
+		} else {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func resolveModelNote(notes map[string]string, harness, formattedID, rawID string) string {
+	if len(notes) == 0 {
+		return ""
+	}
+	candidates := []string{
+		normalizeModelNoteKey(harness, formattedID),
+		normalizeModelNoteKey(harness, rawID),
+		strings.ToLower(strings.TrimSpace(formattedID)),
+		strings.ToLower(strings.TrimSpace(rawID)),
+	}
+	for _, k := range candidates {
+		if k == "" {
+			continue
+		}
+		if v := strings.TrimSpace(notes[k]); v != "" && v != modelNoteClearSentinel {
+			return v
+		}
+	}
+	return ""
 }
 
 func normalizeJevProvider(s string) (string, error) {
@@ -501,6 +581,7 @@ func normalizeGlobalDefaults(d GlobalDefaults, proxies []ProxyEntry) GlobalDefau
 		out.JevAutoSelect = boolPtr(*d.JevAutoSelect)
 	}
 	out.JevConfig = normalizeJevConfig(d.JevConfig, proxies)
+	out.ModelNotes = cleanModelNotesMap(d.ModelNotes, false)
 	out.ExtraROPaths = cleanPathList(d.ExtraROPaths)
 	out.ExtraRWPaths = cleanPathList(d.ExtraRWPaths)
 	return out
@@ -529,6 +610,9 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 		if !accountModelPolicyEmpty(ov) {
 			return true
 		}
+	}
+	if len(cleanModelNotesMap(sp.ModelNotes, true)) > 0 {
+		return true
 	}
 	if !sp.UseDefaultProfiles || !sp.UseDefaultAccounts {
 		return true
@@ -835,6 +919,7 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 
 	effDisabledModels := resolveEffectiveDisabledModels(reg.Accounts, sp.AccountModelOverrides)
 	effDisabledEfforts := resolveEffectiveDisabledEfforts(reg.Accounts, sp.AccountModelOverrides)
+	effModelNotes := resolveEffectiveModelNotes(defs.ModelNotes, sp.ModelNotes)
 
 	return ResolvedSpacePolicy{
 		SpaceKey:                 spaceKey,
@@ -854,6 +939,7 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		AllowedAccounts:          allowedAccounts,
 		EffectiveDisabledModels:  effDisabledModels,
 		EffectiveDisabledEfforts: effDisabledEfforts,
+		EffectiveModelNotes:      effModelNotes,
 		ExtraROPaths:             extraRO,
 		ExtraRWPaths:             extraRW,
 		RawPolicy:                sp,
@@ -862,7 +948,7 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 
 func cmdConfig(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool config <get|set> ...")
+		fatal("usage: herdr-pool config <get|set|model-note> ...")
 	}
 	switch args[0] {
 	case "get":
@@ -875,9 +961,59 @@ func cmdConfig(p Paths, args []string) {
 		})
 	case "set":
 		cmdConfigSet(p, args[1:])
+	case "model-note":
+		cmdConfigModelNote(p, args[1:])
 	default:
-		fatal("unknown config subcommand %q (expected: get, set)", args[0])
+		fatal("unknown config subcommand %q (expected: get, set, model-note)", args[0])
 	}
+}
+
+func cmdConfigModelNote(p Paths, args []string) {
+	if len(args) < 2 {
+		fatal("usage: herdr-pool config model-note <harness> <model-id> [--note \"...\"] [--clear]")
+	}
+	spec, _, ok := findHarnessSpec(args[0])
+	if !ok {
+		fatal("unsupported harness %q", args[0])
+	}
+	modelID := strings.TrimSpace(args[1])
+	if modelID == "" {
+		fatal("model ID is required")
+	}
+	fs := flag.NewFlagSet("config model-note", flag.ExitOnError)
+	noteFlag := fs.String("note", "", "priority routing note / comment for this model (empty to clear)")
+	clearFlag := fs.Bool("clear", false, "clear global note for this model")
+	_ = fs.Parse(args[2:])
+
+	key := normalizeModelNoteKey(spec.Meta.ID, modelID)
+	var st PoolStatus
+	err := p.withLock(func() error {
+		reg, err := loadRegistry(p)
+		if err != nil {
+			return err
+		}
+		defs := normalizeGlobalDefaults(reg.Defaults, reg.Proxies)
+		if defs.ModelNotes == nil {
+			defs.ModelNotes = map[string]string{}
+		}
+		note := strings.TrimSpace(*noteFlag)
+		if *clearFlag || note == "" {
+			delete(defs.ModelNotes, key)
+		} else {
+			defs.ModelNotes[key] = note
+		}
+		defs.ModelNotes = cleanModelNotesMap(defs.ModelNotes, false)
+		reg.Defaults = defs
+		if err := saveRegistry(p, reg); err != nil {
+			return err
+		}
+		st, err = computeCurrentStatus(p, reg)
+		return err
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	printJSON(st)
 }
 
 func cmdConfigSet(p Paths, args []string) {
@@ -1058,7 +1194,7 @@ func cmdConfigSet(p Paths, args []string) {
 
 func cmdSpace(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool space <list|get|set|reset> ...")
+		fatal("usage: herdr-pool space <list|get|set|model-note|reset> ...")
 	}
 	switch args[0] {
 	case "list", "ls":
@@ -1067,11 +1203,101 @@ func cmdSpace(p Paths, args []string) {
 		cmdSpaceGet(p, args[1:])
 	case "set":
 		cmdSpaceSet(p, args[1:])
+	case "model-note":
+		cmdSpaceModelNote(p, args[1:])
 	case "reset", "remove", "rm":
 		cmdSpaceReset(p, args[1:])
 	default:
-		fatal("unknown space subcommand %q (expected: list, get, set, reset)", args[0])
+		fatal("unknown space subcommand %q (expected: list, get, set, model-note, reset)", args[0])
 	}
+}
+
+func cmdSpaceModelNote(p Paths, args []string) {
+	if len(args) < 3 {
+		fatal("usage: herdr-pool space model-note <folder-path> <harness> <model-id> [--note \"...\"] [--clear] [--inherit]")
+	}
+	ws, err := resolveWorkspace(args[0], args[0])
+	if err != nil {
+		fatal("%v", err)
+	}
+	spec, _, ok := findHarnessSpec(args[1])
+	if !ok {
+		fatal("unsupported harness %q", args[1])
+	}
+	modelID := strings.TrimSpace(args[2])
+	if modelID == "" {
+		fatal("model ID is required")
+	}
+	fs := flag.NewFlagSet("space model-note", flag.ExitOnError)
+	noteFlag := fs.String("note", "", "Space-specific model routing note")
+	clearFlag := fs.Bool("clear", false, "explicitly suppress any global note for this model in this Space")
+	inheritFlag := fs.Bool("inherit", false, "remove Space override and inherit global model note")
+	_ = fs.Parse(args[3:])
+
+	key := normalizeModelNoteKey(spec.Meta.ID, modelID)
+	var resolved ResolvedSpacePolicy
+	var st PoolStatus
+	err = p.withLock(func() error {
+		reg, err := loadRegistry(p)
+		if err != nil {
+			return err
+		}
+		if reg.Spaces == nil {
+			reg.Spaces = map[string]SpacePolicy{}
+		}
+		sp, exists := reg.Spaces[ws.SpaceKey]
+		if !exists {
+			sp = defaultSpacePolicy(filepath.Base(ws.SpaceKey))
+		}
+		if sp.ModelNotes == nil {
+			sp.ModelNotes = map[string]string{}
+		}
+		note := strings.TrimSpace(*noteFlag)
+		switch {
+		case *inheritFlag:
+			delete(sp.ModelNotes, key)
+		case *clearFlag:
+			// Only store clear sentinel if a global note exists; otherwise inheriting is identical
+			defs := normalizeGlobalDefaults(reg.Defaults, reg.Proxies)
+			if strings.TrimSpace(defs.ModelNotes[key]) != "" {
+				sp.ModelNotes[key] = modelNoteClearSentinel
+			} else {
+				delete(sp.ModelNotes, key)
+			}
+		case note == "":
+			delete(sp.ModelNotes, key)
+		default:
+			sp.ModelNotes[key] = note
+		}
+		sp.ModelNotes = cleanModelNotesMap(sp.ModelNotes, true)
+		if spacePolicyHasOverrides(sp) {
+			reg.Spaces[ws.SpaceKey] = sp
+		} else {
+			delete(reg.Spaces, ws.SpaceKey)
+		}
+		if err := saveRegistry(p, reg); err != nil {
+			return err
+		}
+		st, err = computeCurrentStatus(p, reg)
+		if err != nil {
+			return err
+		}
+		resolved = resolveSpacePolicyExact(reg, st.Profiles, ws.SpaceKey)
+		return nil
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	printJSON(map[string]any{
+		"workspace":  ws,
+		"policy":     resolved,
+		"defaults":   st.Defaults,
+		"profiles":   st.Profiles,
+		"accounts":   st.Accounts,
+		"proxies":    st.Proxies,
+		"containers": st.Containers,
+		"spaces":     st.Spaces,
+	})
 }
 
 func cmdSpaceList(p Paths) {

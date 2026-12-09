@@ -353,7 +353,23 @@ func formatSanitizedCatalogForJev(task string, catalog OrchestratorCatalog) stri
 	var b strings.Builder
 	b.WriteString("Task Request:\n")
 	b.WriteString(strings.TrimSpace(task))
-	b.WriteString("\n\nAvailable Harnesses, Models (ID + paid/free), and Profiles (system_prompt, skills, mcp_servers):\n")
+
+	hasModelNotes := false
+	for _, models := range catalog.ModelsByHarness {
+		for _, m := range models {
+			if strings.TrimSpace(m.Note) != "" {
+				hasModelNotes = true
+				break
+			}
+		}
+		if hasModelNotes {
+			break
+		}
+	}
+	if hasModelNotes {
+		b.WriteString("\n\nPRIORITY ROUTING DIRECTIVE: Some models below carry a [PRIORITY USER NOTE]. Treat every user note as the HIGHEST-PRIORITY routing rule over generic model heuristics: match tasks to models whose note targets that task type, and DO NOT pick a model whose note restricts it to a different task class unless no other eligible model can handle the task.")
+	}
+	b.WriteString("\n\nAvailable Harnesses, Models (ID + paid/free + priority user notes), and Profiles (system_prompt, skills, mcp_servers):\n")
 
 	harnesses := make([]string, 0, len(catalog.ModelsByHarness))
 	for h := range catalog.ModelsByHarness {
@@ -372,10 +388,14 @@ func formatSanitizedCatalogForJev(task string, catalog OrchestratorCatalog) stri
 			if m.Free {
 				tier = "free"
 			}
+			noteSuffix := ""
+			if note := strings.TrimSpace(m.Note); note != "" {
+				noteSuffix = fmt.Sprintf(" | PRIORITY USER NOTE: %s", strings.Join(strings.Fields(note), " "))
+			}
 			if len(m.ReasoningLevels) > 0 {
-				fmt.Fprintf(&b, "  - %s (%s, reasoning=[%s])\n", m.ID, tier, strings.Join(m.ReasoningLevels, ", "))
+				fmt.Fprintf(&b, "  - %s (%s, reasoning=[%s])%s\n", m.ID, tier, strings.Join(m.ReasoningLevels, ", "), noteSuffix)
 			} else {
-				fmt.Fprintf(&b, "  - %s (%s)\n", m.ID, tier)
+				fmt.Fprintf(&b, "  - %s (%s)%s\n", m.ID, tier, noteSuffix)
 			}
 		}
 		b.WriteString("Profiles:\n")
@@ -448,10 +468,14 @@ func buildModelCriteria(catalog OrchestratorCatalog, onlyHarness string) (map[st
 			if m.Free {
 				tier = "free"
 			}
+			notePrefix := ""
+			if note := strings.TrimSpace(m.Note); note != "" {
+				notePrefix = fmt.Sprintf("PRIORITY USER RULE: %s | ", strings.Join(strings.Fields(note), " "))
+			}
 			if len(m.ReasoningLevels) > 0 {
-				criteria[key] = fmt.Sprintf("harness=%s | model=%s | pricing=%s | reasoning_levels=[%s]", h, m.ID, tier, strings.Join(m.ReasoningLevels, ", "))
+				criteria[key] = fmt.Sprintf("%sharness=%s | model=%s | pricing=%s | reasoning_levels=[%s]", notePrefix, h, m.ID, tier, strings.Join(m.ReasoningLevels, ", "))
 			} else {
-				criteria[key] = fmt.Sprintf("harness=%s | model=%s | pricing=%s", h, m.ID, tier)
+				criteria[key] = fmt.Sprintf("%sharness=%s | model=%s | pricing=%s", notePrefix, h, m.ID, tier)
 			}
 			lookup[key] = struct {
 				Harness string
@@ -510,7 +534,7 @@ func buildEffortCriteria(levels []string) map[string]string {
 	return out
 }
 
-func chooseEffortWithJev(ctx context.Context, backend JevResolvedBackend, task string, harness, modelID string, levels []string) (effort string, conf float64, called bool) {
+func chooseEffortWithJev(ctx context.Context, backend JevResolvedBackend, task string, harness, modelID, modelNote string, levels []string) (effort string, conf float64, called bool) {
 	if len(levels) == 0 {
 		return "", 0, false
 	}
@@ -524,8 +548,12 @@ func chooseEffortWithJev(ctx context.Context, backend JevResolvedBackend, task s
 		}
 		return "", 0, false
 	}
-	state := fmt.Sprintf("Task Request:\n%s\n\nSelected Harness: %s\nSelected Model: %s\nAvailable Reasoning Effort Levels: [%s]\n",
-		strings.TrimSpace(task), harness, modelID, strings.Join(levels, ", "))
+	noteBlock := ""
+	if n := strings.TrimSpace(modelNote); n != "" {
+		noteBlock = fmt.Sprintf("Model Priority User Note: %s\n", strings.Join(strings.Fields(n), " "))
+	}
+	state := fmt.Sprintf("Task Request:\n%s\n\nSelected Harness: %s\nSelected Model: %s\n%sAvailable Reasoning Effort Levels: [%s]\n",
+		strings.TrimSpace(task), harness, modelID, noteBlock, strings.Join(levels, ", "))
 	resp, err := callJevSystemOne(ctx, backend, JevSystemOneRequest{
 		Model: backend.Model,
 		State: state,
@@ -580,7 +608,7 @@ func selectWithJev(ctx context.Context, backend JevResolvedBackend, task string,
 			onlyModelKey = k
 		}
 		mEntry := modelLookup[onlyModelKey]
-		eff, effConf, effCalled := chooseEffortWithJev(ctx, backend, task, mEntry.Harness, mEntry.Model.ID, mEntry.Model.ReasoningLevels)
+		eff, effConf, effCalled := chooseEffortWithJev(ctx, backend, task, mEntry.Harness, mEntry.Model.ID, mEntry.Model.Note, mEntry.Model.ReasoningLevels)
 		calls := 0
 		if effCalled {
 			calls = 1
@@ -607,16 +635,18 @@ func selectWithJev(ctx context.Context, backend JevResolvedBackend, task string,
 	if len(profileCriteria) > 1 {
 		questions["profile"] = JevSystemOneQuestion{
 			Type: "choice",
-			Instructions: "Select the single best agent profile for this task based strictly on each profile's system_prompt, skills, mcp_servers, and available harness models. " +
-				"Choose reviewer for code review, security audits, diff inspection, or PR review tasks; choose developer for implementation, architecture, debugging, testing, frontend/backend coding, or reverse engineering; match any other specialized profile when present.",
+			Instructions: "Select the single best agent profile for this task based on each profile's system_prompt, skills, mcp_servers, and available harness models (including any PRIORITY USER NOTE rules on models). " +
+				"Choose reviewer for code review, security audits, diff inspection, or PR review tasks; choose developer for implementation, architecture, debugging, testing, frontend/backend coding, or reverse engineering; match any other specialized profile when present. " +
+				"When a model on a specific harness has a PRIORITY USER NOTE explicitly targeting this task class, prefer a matching profile on that harness.",
 			Criteria: profileCriteria,
 		}
 	}
 	if len(modelCriteria) > 1 {
 		questions["model"] = JevSystemOneQuestion{
 			Type: "choice",
-			Instructions: "Select the single best model (harness::model_id) for this task based on task difficulty, domain, and paid vs free tier. " +
-				"Choose stronger frontier paid models for complex architecture, deep debugging, reverse engineering, or thorough code review; choose fast or free models for simple, trivial, or smoke-test tasks.",
+			Instructions: "Select the single best model (harness::model_id) for this task. " +
+				"HIGHEST PRIORITY: If any model has a PRIORITY USER RULE / PRIORITY USER NOTE, obey that user rule strictly over generic heuristics — prefer a model whose user rule targets this task class (e.g. small simple tasks, code review only, or complex long tasks), and AVOID selecting a model whose user rule restricts it to a different task class unless no other eligible model fits. " +
+				"Otherwise, choose stronger frontier paid models for complex architecture, deep debugging, reverse engineering, or thorough code review, and fast or free models for simple, trivial, or smoke-test tasks.",
 			Criteria: modelCriteria,
 		}
 	}
@@ -724,7 +754,7 @@ func selectWithJev(ctx context.Context, backend JevResolvedBackend, task string,
 		if modMass < 0.25 && len(subModCrit) > 1 {
 			q2["model"] = JevSystemOneQuestion{
 				Type:         "choice",
-				Instructions: fmt.Sprintf("Choose the best %s model for this task.", winHarness),
+				Instructions: fmt.Sprintf("Choose the best %s model for this task. HIGHEST PRIORITY: strictly obey any PRIORITY USER RULE attached to a model over generic heuristics.", winHarness),
 				Criteria:     subModCrit,
 			}
 		}
@@ -755,7 +785,7 @@ func selectWithJev(ctx context.Context, backend JevResolvedBackend, task string,
 		modConf = answerProb(modAns, chosenModKey)
 	}
 
-	eff, effConf, effCalled := chooseEffortWithJev(ctx, backend, task, modEntry.Harness, modEntry.Model.ID, modEntry.Model.ReasoningLevels)
+	eff, effConf, effCalled := chooseEffortWithJev(ctx, backend, task, modEntry.Harness, modEntry.Model.ID, modEntry.Model.Note, modEntry.Model.ReasoningLevels)
 	if effCalled {
 		calls++
 	}
@@ -839,6 +869,9 @@ func cmdSelect(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	policy := resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+	if policy.JevAutoSelect && (harnessFilter != "" || strings.TrimSpace(*roleFlag) != "") {
+		fatal("JEV auto-selection is ENFORCED for Space %s: do not constrain JEV with --harness or --role; pass only --task \"...\"", ws.SpaceKey)
+	}
 	snaps := fetchAllQuotaSnapshots(st)
 	leases := pruneAndListLeases(p)
 	leaseCounts := countLeasesByAccount(leases)

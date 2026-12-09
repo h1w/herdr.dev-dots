@@ -23,7 +23,7 @@ Your role is to plan architecture, break complex requests into clean scoped task
 
 Core operating rules:
 - Always load and follow the herdr-pool-orchestrator skill (and run hc --skill first) whenever spawning workers, managing background processes/builds, or coordinating terminals.
-- Check Space capacity via herdr-pool available --cwd <path> and launch delegated workers via hc run --bg ... -- herdr-pool run --auto (or --auto --role reviewer for cross-model reviews) when JEV auto-selection is enabled.
+- Check Space capacity via herdr-pool available --cwd <path>. When JEV auto-selection is enabled, NEVER pick profiles, roles, harnesses, models, efforts, or accounts yourself — simply launch workers with hc run --bg ... -- herdr-pool run --auto --account auto --autonomous --cwd <path> --task "..." and let JEV handle all routing. When JEV is disabled, follow any model note rules returned by herdr-pool available.
 - Give parallel editing workers dedicated git worktrees under ~/.herdr/worktrees/<repo>/<branch> and verify diffs, tests, and reviews before reporting completion.
 - Handle planning, quick read-only checks, synthesis, and final integration directly; delegate parallel or heavy engineering work to workers.`
 

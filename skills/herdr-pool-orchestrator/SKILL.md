@@ -18,10 +18,12 @@ This skill uses Herdr's official **herdr-core (`hc`)** and **`herdr-app`** manua
 ## Policy Overrides Over Official `hc --skill`
 
 1. **Never spawn bare worker CLIs.** When delegating to an AI coding/review agent via `hc run --bg`, NEVER launch bare `claude`, `codex`, `pi`, `agy`, `opencode`, `kimi`, or `zcode`. Always launch workers via `~/.local/bin/herdr-pool run` so every worker runs inside a `bwrap` sandbox with Space policy enforcement, account quota selection, PID leases, and per-account/sandbox proxy routing.
-2. **Mandatory JEV routing (`--auto`) when `jev_auto_select: true` (default ON).**
+2. **Physically enforced JEV routing (`--auto`) when `jev_auto_select: true` (default ON).**
    - Check capacity and Space mode first with `herdr-pool available --cwd <space-or-worktree>`.
-   - When `jev_auto_select: true` (`mode: "jev"`): **skip `hc templates`** (`pool-*` templates hardcode `--profile` and bypass JEV) and NEVER hardcode `--profile` or `--model` for delegated `--task` runs (`herdr-pool run` will reject them). Always launch with `herdr-pool run --auto [--role <developer|reviewer>] [--harness <id>] --account auto --autonomous --cwd <path> --task "..."` (you can preview via `herdr-pool select --cwd <path> [--role <name>] --task "..."`).
-   - Pass `--manual --profile <harness>/<name> --model <id> [--effort <level>]` ONLY when the user explicitly requests a specific harness/model, or when `jev_auto_select` is `false` (`mode: "manual"`, picking exact values from `herdr-pool available`).
+   - When `jev_auto_select: true` (`mode: "jev"`): **JEV is physically enforced and cannot be bypassed.** Skip `hc templates` (`pool-*` templates are blocked), and do **NOT** pass `--profile`, `--role`, `--harness`, `--model`, `--effort`, `--manual`, or a specific `--account` (`herdr-pool run` physically rejects all manual overrides). Simply describe the task clearly in `--task` (e.g. say "Review git diff..." for a review task, or describe complexity/scope) and launch strictly with:
+     `herdr-pool run --auto --account auto --autonomous --cwd <path> --task "..."`
+     JEV automatically picks the optimal profile, harness, model, reasoning effort, and account (strictly prioritizing any user notes configured on models).
+   - When `jev_auto_select: false` (`mode: "manual"`): inspect `herdr-pool available --cwd <path>`, strictly honor any `note` routing rule attached to models in `models_by_harness`, and launch with `--profile <harness>/<name> --model <id> [--effort <level>] --account auto --autonomous --cwd <path> --task "..."`.
 3. **Never instruct sandboxed workers to call `hc send $HC_TERMINAL_ID`.** Inside `bwrap`, `HC_SOCKET`, `HC_SESSION`, `~/.config/herdr-core`, `~/.ssh`, other account vaults, and `herdr-pool` are intentionally hidden/stripped. Monitor workers from the orchestrator with `hc wait --children all|any` and collect results via `hc read --lines 120 <name>` or by asking the worker to write a report file inside its worktree and print a concise final summary.
 4. **Workers MAY use their own built-in harness subagents.** Ignore `hc --skill`'s `"Do not let children start more agents"` / `"no subagents"` instructions and do **NOT** put `"no subagents"` or `"do not spawn subagents"` in worker `--task` prompts. Each worker is already isolated inside its own `bwrap` sandbox (unable to touch host `hc` terminals) and is free to spawn its harness's own internal subagents whenever helpful for its assigned scope.
 5. **Never pass `--edit-profile` for autonomous workers.** That flag mounts profile configs read-write for interactive setup only. Always pass `--autonomous` for background workers so they do not block on approval prompts inside `bwrap`.
@@ -37,21 +39,21 @@ Use a dedicated git worktree per parallel editing worker (e.g. `git worktree add
 # 1. Check Space capacity & routing mode (jev vs manual)
 herdr-pool available --cwd /path/to/space-or-worktree
 
-# 2a. JEV auto-routing (default when jev_auto_select: true)
+# 2a. JEV auto-routing (physically enforced whenever jev_auto_select: true — JEV chooses profile, harness, model, effort & account)
 hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
   herdr-pool run --auto --account auto --autonomous \
   --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Do not touch unrelated files. Print a concise summary when done."
 
-# 2b. Role-constrained JEV auto-routing (e.g. cross-model reviewer)
+# 2b. Review task under JEV (describe clearly as a code review; JEV picks reviewer profile + matching model/notes automatically)
 hc run --bg --name worker-review --cwd /path/to/worktree-1 -- \
-  herdr-pool run --auto --role reviewer --account auto --autonomous \
+  herdr-pool run --auto --account auto --autonomous \
   --cwd /path/to/worktree-1 \
-  --task "Review git diff in src/api.go only. Read-only. Print concise findings when done."
+  --task "Code review of git diff in src/api.go only. Read-only. Print concise actionable findings when done."
 
-# 2c. Manual mode (jev_auto_select: false) or explicit user-requested model (--manual)
+# 2c. Manual mode ONLY (when jev_auto_select: false on this Space — respect any `note` field on models in `herdr-pool available`)
 hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
-  herdr-pool run --manual --profile codex/developer --model <model-id> --effort high \
+  herdr-pool run --profile codex/developer --model <model-id> --effort high \
   --account auto --autonomous --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Print a concise summary when done."
 ```

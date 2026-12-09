@@ -286,36 +286,101 @@ func TestJevEnforcementAndAvailablePayload(t *testing.T) {
 		t.Fatalf("expected full OrchestratorCatalog when JevAutoSelect=false, got %#v", pubMan)
 	}
 
-	// Policy enforcement checks
+	// Policy enforcement checks (strict physical JEV lock when JevAutoSelect=true)
 	jevOn := ResolvedSpacePolicy{JevAutoSelect: true}
 	jevOff := ResolvedSpacePolicy{JevAutoSelect: false}
 
-	// Delegated task without --auto or --manual MUST be rejected when JEV is ON
-	if err := validateJevRunPolicy(jevOn, "/space", false, false, false, false, "Implement feature X"); err == nil {
-		t.Fatalf("expected error when bypassing JEV on delegated task")
+	// Pure --auto + --account auto allowed
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", UseAutoJev: true, Account: "auto", Task: "Implement feature X"}); err != nil {
+		t.Fatalf("expected pure --auto allowed, got %v", err)
 	}
-	// --auto allowed
-	if err := validateJevRunPolicy(jevOn, "/space", true, false, false, false, "Implement feature X"); err != nil {
-		t.Fatalf("expected --auto allowed, got %v", err)
+	// Delegated task without --auto MUST be rejected
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", Profile: "codex/developer", Account: "auto", Task: "Implement feature X"}); err == nil {
+		t.Fatalf("expected error when bypassing JEV with --profile")
 	}
-	// --manual override allowed
-	if err := validateJevRunPolicy(jevOn, "/space", false, true, false, false, "Implement feature X"); err != nil {
-		t.Fatalf("expected --manual allowed, got %v", err)
+	// --manual override MUST be physically blocked when JEV is ON
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", ManualOverride: true, Profile: "codex/developer", Account: "auto", Task: "Implement feature X"}); err == nil {
+		t.Fatalf("expected --manual physically blocked when JEV is ON")
 	}
-	// --resume allowed (Tier 1 failover)
-	if err := validateJevRunPolicy(jevOn, "/space", false, false, false, true, "Continue"); err != nil {
-		t.Fatalf("expected --resume allowed, got %v", err)
+	// --auto with --role / --harness / --model / --effort / explicit --account MUST be blocked when JEV is ON
+	for name, chk := range map[string]JevRunPolicyCheck{
+		"role":    {SpaceKey: "/space", UseAutoJev: true, Role: "reviewer", Account: "auto", Task: "Review"},
+		"harness": {SpaceKey: "/space", UseAutoJev: true, Harness: "codex", Account: "auto", Task: "Fix"},
+		"model":   {SpaceKey: "/space", UseAutoJev: true, Model: "gpt-6.2-sol", Account: "auto", Task: "Fix"},
+		"effort":  {SpaceKey: "/space", UseAutoJev: true, Effort: "high", Account: "auto", Task: "Fix"},
+		"account": {SpaceKey: "/space", UseAutoJev: true, Account: "codex-1", Task: "Fix"},
+		"no-task": {SpaceKey: "/space", Profile: "codex/developer", Account: "auto", Task: ""},
+	} {
+		if err := validateJevRunPolicy(jevOn, chk); err == nil {
+			t.Fatalf("expected JEV strict lock to block %s bypass", name)
+		}
 	}
-	// --edit-profile allowed
-	if err := validateJevRunPolicy(jevOn, "/space", false, false, true, false, ""); err != nil {
-		t.Fatalf("expected --edit-profile allowed, got %v", err)
+	// Verified --resume allowed (Tier 1 failover), spoofed --resume blocked
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", Resume: true, ResumeSessionValid: true, Profile: "codex/developer", Account: "auto", Task: "Continue"}); err != nil {
+		t.Fatalf("expected verified --resume allowed, got %v", err)
 	}
-	// Interactive tab (no --task) allowed
-	if err := validateJevRunPolicy(jevOn, "/space", false, false, false, false, ""); err != nil {
-		t.Fatalf("expected interactive tab without --task allowed, got %v", err)
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", Resume: true, ResumeSessionValid: false, Profile: "codex/developer", Account: "auto", Task: "Continue"}); err == nil {
+		t.Fatalf("expected spoofed --resume blocked")
 	}
-	// JEV OFF allows explicit profile + task
-	if err := validateJevRunPolicy(jevOff, "/space", false, false, false, false, "Implement feature X"); err != nil {
+	// Interactive GUI --edit-profile (no task, not inside orchestrator) allowed; from orchestrator or with --task blocked
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", EditProfile: true, Profile: "codex/developer", Account: "auto"}); err != nil {
+		t.Fatalf("expected GUI --edit-profile allowed, got %v", err)
+	}
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", EditProfile: true, InOrchestratorEnv: true, Profile: "codex/developer"}); err == nil {
+		t.Fatalf("expected --edit-profile from orchestrator blocked")
+	}
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", EditProfile: true, Profile: "codex/developer", Task: "sneaky"}); err == nil {
+		t.Fatalf("expected --edit-profile with --task blocked")
+	}
+	// Built-in --orchestrator always allowed
+	if err := validateJevRunPolicy(jevOn, JevRunPolicyCheck{SpaceKey: "/space", IsOrchestrator: true, Account: "codex-1"}); err != nil {
+		t.Fatalf("expected --orchestrator allowed, got %v", err)
+	}
+	// JEV OFF allows explicit profile + model + task
+	if err := validateJevRunPolicy(jevOff, JevRunPolicyCheck{SpaceKey: "/space", Profile: "codex/developer", Model: "gpt-6.2-sol", Account: "auto", Task: "Implement feature X"}); err != nil {
 		t.Fatalf("expected manual run allowed when JEV is disabled, got %v", err)
+	}
+}
+
+func TestModelNotesResolutionAndJevPriority(t *testing.T) {
+	globalNotes := map[string]string{
+		"codex:gpt-6.2-sol":    "Use ONLY for complex architecture and deep debugging",
+		"agy:gemini-4-neon":    "Use ONLY for quick small edits",
+		"zcode:zai/glm-5.3":    "General backup model",
+	}
+	spaceNotes := map[string]string{
+		"codex:gpt-6.2-sol": "Use ONLY for code review in this Space",
+		"zcode:zai/glm-5.3": modelNoteClearSentinel,
+	}
+	eff := resolveEffectiveModelNotes(globalNotes, spaceNotes)
+	if got := resolveModelNote(eff, "codex", "gpt-6.2-sol", "gpt-6.2-sol"); got != "Use ONLY for code review in this Space" {
+		t.Fatalf("expected Space override note, got %q", got)
+	}
+	if got := resolveModelNote(eff, "agy", "gemini-4-neon", "gemini-4-neon"); got != "Use ONLY for quick small edits" {
+		t.Fatalf("expected inherited global note, got %q", got)
+	}
+	if got := resolveModelNote(eff, "zcode", "zai/GLM-5.3", "GLM-5.3"); got != "" {
+		t.Fatalf("expected cleared note in Space, got %q", got)
+	}
+
+	cat := OrchestratorCatalog{
+		JevAutoSelect: true,
+		ModelsByHarness: map[string][]OrchestratorModel{
+			"codex": {{ID: "gpt-6.2-sol", Free: false, ReasoningLevels: []string{"medium", "high"}, Note: "Use ONLY for code review"}},
+			"agy":   {{ID: "gemini-4-neon", Free: false, Note: "Use ONLY for small simple tasks"}},
+		},
+		ProfilesByHarness: map[string][]OrchestratorProfile{
+			"codex": {{ID: "codex/reviewer", Name: "reviewer", SystemPrompt: "Review code"}},
+			"agy":   {{ID: "agy/developer", Name: "developer", SystemPrompt: "Write code"}},
+		},
+	}
+
+	state := formatSanitizedCatalogForJev("Review PR #42", cat)
+	if !strings.Contains(state, "PRIORITY ROUTING DIRECTIVE") || !strings.Contains(state, "PRIORITY USER NOTE: Use ONLY for code review") {
+		t.Fatalf("expected JEV state to include priority user note, got:\n%s", state)
+	}
+	modCrit, _ := buildModelCriteria(cat, "")
+	if !strings.HasPrefix(modCrit["codex::gpt-6.2-sol"], "PRIORITY USER RULE: Use ONLY for code review | ") {
+		t.Fatalf("expected model criterion to lead with PRIORITY USER RULE, got %q", modCrit["codex::gpt-6.2-sol"])
 	}
 }

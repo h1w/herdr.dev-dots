@@ -664,21 +664,115 @@ func buildBwrapArgs(
 	return args
 }
 
-// validateJevRunPolicy enforces JEV auto-selection on delegated task runs when the Space
-// has jev_auto_select enabled, preventing orchestrators from bypassing JEV by hardcoding
-// --profile/--model. Interactive tabs (no --task), --edit-profile, --resume (Tier 1 failover),
-// Spaces with jev_auto_select=false, and explicit --manual overrides remain allowed.
-func validateJevRunPolicy(policy ResolvedSpacePolicy, spaceKey string, useAutoJev, manualOverride, editProfile, resume bool, task string) error {
-	if !policy.JevAutoSelect || useAutoJev || manualOverride || editProfile || resume {
+type JevRunPolicyCheck struct {
+	SpaceKey           string
+	IsOrchestrator     bool
+	UseAutoJev         bool
+	ManualOverride     bool
+	EditProfile        bool
+	Resume             bool
+	ResumeSessionValid bool
+	InOrchestratorEnv  bool
+	Profile            string
+	Role               string
+	Harness            string
+	Model              string
+	Effort             string
+	Account            string
+	Task               string
+}
+
+// validateJevRunPolicy strictly enforces JEV auto-selection whenever jev_auto_select is enabled
+// (resolved with Space > Global priority). Orchestrators physically cannot bypass JEV via
+// --manual, --profile, --role, --harness, --model, --effort, explicit --account, empty --task
+// (e.g. hc pool-* templates), spoofed --resume, or --edit-profile with --task.
+func validateJevRunPolicy(policy ResolvedSpacePolicy, req JevRunPolicyCheck) error {
+	if !policy.JevAutoSelect || req.IsOrchestrator {
 		return nil
 	}
-	if strings.TrimSpace(task) == "" {
+	if req.EditProfile {
+		if req.InOrchestratorEnv || strings.TrimSpace(req.Task) != "" {
+			return fmt.Errorf(
+				"JEV auto-selection is ENFORCED for Space %s: --edit-profile cannot be used for delegated tasks or from an orchestrator. Use `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`",
+				req.SpaceKey,
+			)
+		}
 		return nil
 	}
-	return fmt.Errorf(
-		"JEV auto-selection is enabled for Space %s: do not hardcode --profile/--model for delegated tasks. Re-run with `--auto` (optionally with `--role <name>` or `--harness <id>`) so JEV selects the optimal profile, model, and effort, or pass `--manual` only if the user explicitly requested a specific harness/model",
-		spaceKey,
-	)
+	if req.Resume {
+		if !req.ResumeSessionValid {
+			return fmt.Errorf(
+				"JEV auto-selection is ENFORCED for Space %s: --resume requires an existing matching --session-id from a prior run (spoofed --resume is blocked)",
+				req.SpaceKey,
+			)
+		}
+		if strings.TrimSpace(req.Model) != "" || strings.TrimSpace(req.Effort) != "" {
+			return fmt.Errorf(
+				"JEV auto-selection is ENFORCED for Space %s: --model/--effort overrides are blocked even with --resume",
+				req.SpaceKey,
+			)
+		}
+		acc := strings.TrimSpace(req.Account)
+		if acc != "" && !strings.EqualFold(acc, "auto") {
+			return fmt.Errorf(
+				"JEV auto-selection is ENFORCED for Space %s: explicit --account is blocked; use `--account auto` (optionally with `--exclude-account`)",
+				req.SpaceKey,
+			)
+		}
+		return nil
+	}
+	if req.ManualOverride {
+		return fmt.Errorf(
+			"JEV auto-selection is ENFORCED for Space %s: `--manual` bypass is physically disabled while JEV is enabled globally or on this Space. Launch workers strictly with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"` (or turn JEV off in Herdr Pool settings)",
+			req.SpaceKey,
+		)
+	}
+	if !req.UseAutoJev {
+		return fmt.Errorf(
+			"JEV auto-selection is ENFORCED for Space %s: manual --profile/--role/template launches are physically blocked while JEV is enabled. Launch workers strictly with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`",
+			req.SpaceKey,
+		)
+	}
+	if strings.TrimSpace(req.Profile) != "" || strings.TrimSpace(req.Role) != "" || strings.TrimSpace(req.Harness) != "" ||
+		strings.TrimSpace(req.Model) != "" || strings.TrimSpace(req.Effort) != "" {
+		return fmt.Errorf(
+			"JEV auto-selection is ENFORCED for Space %s: do not pass --profile, --role, --harness, --model, or --effort. JEV selects profile, harness, model, and effort automatically from --task and model notes. Re-run with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`",
+			req.SpaceKey,
+		)
+	}
+	acc := strings.TrimSpace(req.Account)
+	if acc != "" && !strings.EqualFold(acc, "auto") {
+		return fmt.Errorf(
+			"JEV auto-selection is ENFORCED for Space %s: explicit --account %q is blocked while JEV is enabled; use `--account auto`",
+			req.SpaceKey, acc,
+		)
+	}
+	return nil
+}
+
+func verifyResumeSessionMatch(p Paths, sessionID, harness, profileID string) bool {
+	id := strings.TrimSpace(sessionID)
+	if id == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(p.SessionDir(id), "session.json"))
+	if err != nil {
+		return false
+	}
+	var prev SessionMeta
+	if json.Unmarshal(raw, &prev) != nil {
+		return false
+	}
+	if prev.RunID != id || prev.Orchestrator {
+		return false
+	}
+	if harness != "" && prev.Harness != harness {
+		return false
+	}
+	if profileID != "" && prev.Profile != profileID {
+		return false
+	}
+	return true
 }
 
 func cmdRun(p Paths, args []string) {
@@ -812,6 +906,33 @@ func cmdRun(p Paths, args []string) {
 		jevModel    string
 	)
 
+	inOrchestratorEnv := strings.TrimSpace(os.Getenv("HERDR_POOL_ORCHESTRATOR")) == "1"
+	resumeSessionValid := false
+	if *resumeFlag && strings.TrimSpace(*sessionIDFlag) != "" {
+		expectedProf := ""
+		if harness != "" && profName != "" {
+			expectedProf = harness + "/" + profName
+		}
+		resumeSessionValid = verifyResumeSessionMatch(p, *sessionIDFlag, harness, expectedProf)
+	}
+	jevReqCheck := JevRunPolicyCheck{
+		SpaceKey:           ws.SpaceKey,
+		IsOrchestrator:     isOrchestrator,
+		UseAutoJev:         useAutoJev,
+		ManualOverride:     *manualFlag,
+		EditProfile:        *editProfileFlag,
+		Resume:             *resumeFlag,
+		ResumeSessionValid: resumeSessionValid,
+		InOrchestratorEnv:  inOrchestratorEnv,
+		Profile:            profileStr,
+		Role:               roleStr,
+		Harness:            harnessFilter,
+		Model:              modelQuery,
+		Effort:             effortQuery,
+		Account:            strings.TrimSpace(*accountFlag),
+		Task:               strings.TrimSpace(*taskFlag),
+	}
+
 	// If --auto / --profile auto was requested, run JEV selection BEFORE acquiring the registry flock.
 	if useAutoJev {
 		taskText := strings.TrimSpace(*taskFlag)
@@ -829,6 +950,9 @@ func cmdRun(p Paths, args []string) {
 		prePolicy := resolveSpacePolicy(preReg, preSt.Profiles, ws.SpaceKey)
 		if !prePolicy.JevAutoSelect {
 			fatal("JEV auto-selection is disabled for Space %s; choose --profile and --model manually from `herdr-pool available`", ws.SpaceKey)
+		}
+		if verr := validateJevRunPolicy(prePolicy, jevReqCheck); verr != nil {
+			fatal("%v", verr)
 		}
 		preSnaps := fetchAllQuotaSnapshots(preSt)
 		preLeases := pruneAndListLeases(p)
@@ -894,7 +1018,7 @@ func cmdRun(p Paths, args []string) {
 		}
 		policy = resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
 		if !isOrchestrator {
-			if err := validateJevRunPolicy(policy, ws.SpaceKey, useAutoJev, *manualFlag, *editProfileFlag, *resumeFlag, *taskFlag); err != nil {
+			if err := validateJevRunPolicy(policy, jevReqCheck); err != nil {
 				return err
 			}
 		}

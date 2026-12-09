@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -98,6 +99,7 @@ type OrchestratorModel struct {
 	ID              string   `json:"id"`
 	Free            bool     `json:"free"`
 	ReasoningLevels []string `json:"reasoning_levels,omitempty"`
+	Note            string   `json:"note,omitempty"`
 }
 
 type OrchestratorProfile struct {
@@ -1353,6 +1355,7 @@ func buildOrchestratorCatalog(
 					ID:              fid,
 					Free:            free,
 					ReasoningLevels: allowedLvls,
+					Note:            resolveModelNote(policy.EffectiveModelNotes, h, fid, m.ID),
 				})
 			}
 		}
@@ -1426,7 +1429,7 @@ func buildPublicAvailablePayload(catalog OrchestratorCatalog) any {
 		"has_capacity":        len(harnesses) > 0,
 		"available_harnesses": harnesses,
 		"available_roles":     roles,
-		"message":             `JEV auto-selection is ENABLED for this Space. Do NOT choose profile or model manually; launch workers with "herdr-pool run --auto [--role <role>] --account auto --autonomous --cwd <path> --task \"...\"" or preview with "herdr-pool select --task \"...\"".`,
+		"message":             `JEV auto-selection is ENFORCED for this Space. Do NOT choose profile, role, harness, model, effort, or account manually (manual overrides are physically blocked). Launch workers strictly with: "herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"" (JEV selects the optimal profile, harness, model, effort, and account automatically).`,
 	}
 	if catalog.EarliestResetTime != "" {
 		out["earliest_reset_time"] = catalog.EarliestResetTime
@@ -1477,7 +1480,8 @@ func cmdAvailable(p Paths, args []string) {
 	}
 
 	catalog := buildOrchestratorCatalog(reg, st, snaps, policy, harnessFilter, roleFilter, exclude, leaseCounts)
-	if !*fullFlag {
+	inOrchestrator := strings.TrimSpace(os.Getenv("HERDR_POOL_ORCHESTRATOR")) == "1"
+	if !*fullFlag || (policy.JevAutoSelect && inOrchestrator) {
 		printJSON(buildPublicAvailablePayload(catalog))
 		return
 	}
@@ -1591,6 +1595,9 @@ func cmdPick(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	policy := resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+	if policy.JevAutoSelect && strings.TrimSpace(os.Getenv("HERDR_POOL_ORCHESTRATOR")) == "1" {
+		fatal("JEV auto-selection is ENFORCED for Space %s: manual account/model picking via `herdr-pool pick` is blocked for orchestrators. Launch workers with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`.", ws.SpaceKey)
+	}
 	if *stratFlag != "" {
 		s, err := normalizeStrategy(*stratFlag, false)
 		if err != nil {

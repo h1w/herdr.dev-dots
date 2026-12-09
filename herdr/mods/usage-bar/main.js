@@ -70,6 +70,35 @@ function promptPreview(text) {
   return String(text || "").replace(/\s+/g, " ").trim();
 }
 
+function modelNoteKey(harness, modelId) {
+  const h = String(harness || "").toLowerCase().trim();
+  const m = String(modelId || "").toLowerCase().trim();
+  if (!m) return "";
+  return h ? `${h}:${m}` : m;
+}
+
+function lookupModelNote(notesMap, harness, m, fid) {
+  if (!notesMap || typeof notesMap !== "object") return "";
+  const cands = [
+    modelNoteKey(harness, fid),
+    modelNoteKey(harness, m?.id),
+    String(fid || "").toLowerCase().trim(),
+    String(m?.id || "").toLowerCase().trim(),
+  ];
+  for (const k of cands) {
+    if (!k) continue;
+    const v = String(notesMap[k] || "").trim();
+    if (v && v !== "__clear__") return v;
+  }
+  return "";
+}
+
+function hasSpaceModelNoteOverride(rawNotesMap, harness, m, fid) {
+  if (!rawNotesMap || typeof rawNotesMap !== "object") return false;
+  const cands = [modelNoteKey(harness, fid), modelNoteKey(harness, m?.id)];
+  return cands.some((k) => Boolean(k && rawNotesMap[k] != null && String(rawNotesMap[k]).trim() !== ""));
+}
+
 function poolBin() {
   return `${home()}/.local/bin/herdr-pool`;
 }
@@ -795,6 +824,26 @@ export default class UsageBar extends View {
       this.spExpandedAccountModelsId = null;
       this.spModelsFilter = "all";
       this.modelsScrollHandle = ScrollHandle.new();
+      this.editingModelNoteKey = null; // `${acc.id}::${fid}`
+      this.editingModelNoteTarget = null; // { harness, fid }
+      this.modelNoteValue = "";
+      this.modelNoteFocused = false;
+      this.modelNoteInput = InputState.new({
+        placeholder: "Routing note for JEV / Orchestrator (e.g. Use ONLY for code review or small tasks)",
+      });
+      this.modelNoteInput.on("change", (_e, cx) => {
+        this.modelNoteValue = this.modelNoteInput.value();
+        cx.notify();
+      });
+      this.modelNoteInput.on("submit", (_e, cx) => this.saveSpaceModelNote(cx));
+      this.modelNoteInput.on("focus", (_e, cx) => {
+        this.modelNoteFocused = true;
+        cx.notify();
+      });
+      this.modelNoteInput.on("blur", (_e, cx) => {
+        this.modelNoteFocused = false;
+        cx.notify();
+      });
 
       if (!checking()) {
         this.loadSpacePolicy(cx);
@@ -826,6 +875,26 @@ export default class UsageBar extends View {
       this.confirmDeleteProfileId = null;
       this.copiedErrorId = null;
       this.expandedAccountModelsId = null;
+      this.editingModelNoteKey = null;
+      this.editingModelNoteTarget = null;
+      this.modelNoteValue = "";
+      this.modelNoteFocused = false;
+      this.modelNoteInput = InputState.new({
+        placeholder: "Priority routing note for JEV / Orchestrator (e.g. Use ONLY for code review or complex tasks)",
+      });
+      this.modelNoteInput.on("change", (_e, cx) => {
+        this.modelNoteValue = this.modelNoteInput.value();
+        cx.notify();
+      });
+      this.modelNoteInput.on("submit", (_e, cx) => this.saveGlobalModelNote(cx));
+      this.modelNoteInput.on("focus", (_e, cx) => {
+        this.modelNoteFocused = true;
+        cx.notify();
+      });
+      this.modelNoteInput.on("blur", (_e, cx) => {
+        this.modelNoteFocused = false;
+        cx.notify();
+      });
 
       // JEV Smart Router tab state
       this.jevStatus = null;
@@ -1256,6 +1325,7 @@ export default class UsageBar extends View {
       } catch (_e) {}
     }
     for (const st of [
+      this.modelNoteInput,
       this.peNameInput,
       this.pePromptInput,
       this.peExtraROInput,
@@ -2862,6 +2932,96 @@ export default class UsageBar extends View {
   }
 
   // --- Space Policy actions ---
+
+  startEditModelNote(cx, rowKey, harness, fid, currentNote) {
+    this.editingModelNoteKey = rowKey;
+    this.editingModelNoteTarget = { harness, fid };
+    this.modelNoteValue = currentNote || "";
+    this.modelNoteInput?.set_value(this.modelNoteValue);
+    cx.notify();
+    cx.timer.after(30, () => this.modelNoteInput?.focus());
+  }
+
+  cancelEditModelNote(cx) {
+    this.editingModelNoteKey = null;
+    this.editingModelNoteTarget = null;
+    this.modelNoteValue = "";
+    cx.notify();
+  }
+
+  saveGlobalModelNote(cx, clearNote = false) {
+    if (this.busy || !this.editingModelNoteTarget) return;
+    const { harness, fid } = this.editingModelNoteTarget;
+    const note = clearNote ? "" : (this.modelNoteInput?.value() ?? this.modelNoteValue ?? "").trim();
+    this.busy = true;
+    this.busyLabel = "Saving model note…";
+    this.settingsError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const args = clearNote || !note
+          ? ["config", "model-note", harness, fid, "--clear"]
+          : ["config", "model-note", harness, fid, `--note=${note}`];
+        const st = await runPool(args);
+        if (st.defaults) this.defaults = st.defaults;
+        if (st.spaces) publishSpaceOverrides(st.spaces);
+        this.editingModelNoteKey = null;
+        this.editingModelNoteTarget = null;
+        this.modelNoteValue = "";
+        run("usage-bar.sync");
+      } catch (err) {
+        this.settingsError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  saveSpaceModelNote(cx, mode = "save") {
+    if (this.spBusy || !this.workspace?.space_key || !this.editingModelNoteTarget) return;
+    const { harness, fid } = this.editingModelNoteTarget;
+    const key = this.workspace.space_key;
+    const note = (this.modelNoteInput?.value() ?? this.modelNoteValue ?? "").trim();
+    this.spBusy = true;
+    this.spError = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const args = ["space", "model-note", key, harness, fid];
+        if (mode === "inherit") {
+          args.push("--inherit");
+        } else if (mode === "clear" || !note) {
+          args.push("--clear");
+        } else {
+          args.push(`--note=${note}`);
+        }
+        const res = await runPool(args);
+        if (res.policy) this.policy = res.policy;
+        if (res.defaults) this.defaults = res.defaults;
+        if (res.spaces) publishSpaceOverrides(res.spaces);
+        this.editingModelNoteKey = null;
+        this.editingModelNoteTarget = null;
+        this.modelNoteValue = "";
+        run("usage-bar.sync");
+      } catch (err) {
+        this.spError = String(err?.message || err);
+      } finally {
+        this.spBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  setAccountAllModelsSpace(cx, acc, enableAll, allModelIds) {
+    if (!acc || !Array.isArray(allModelIds) || allModelIds.length === 0) return;
+    const state = enableAll ? "enabled" : "disabled";
+    const pairs = allModelIds.map((fid) => `${acc.id}:${fid}=${state}`).join(",");
+    this.saveSpacePolicy(cx, [`--account-model=${pairs}`]);
+  }
 
   loadSpacePolicy(cx) {
     const folder = this.spaceInfo?.folder || activeSpaceFolder();
@@ -8094,12 +8254,38 @@ export default class UsageBar extends View {
                                           .text_color(t.dim)
                                           .child(`Space model toggles for ${acc.label} (${enabledCount}/${accModels.length} enabled)`)
                                       )
-                                      .when(hasModelOv, (e2) =>
-                                        e2.child(
-                                          segBtn(`sp-acc-mod-reset-${acc.id}`, "Use global", false, (_e, cx) =>
-                                            this.saveSpacePolicy(cx, [`--reset-account-models=${acc.id}`])
+                                      .child(
+                                        h_flex()
+                                          .gap(4)
+                                          .items_center()
+                                          .flex_none()
+                                          .child(
+                                            segBtn(`sp-acc-mod-allon-${acc.id}`, "All on", false, (_e, cx) =>
+                                              this.setAccountAllModelsSpace(
+                                                cx,
+                                                acc,
+                                                true,
+                                                accModels.map((m) => m._fid)
+                                              )
+                                            )
                                           )
-                                        )
+                                          .child(
+                                            segBtn(`sp-acc-mod-alloff-${acc.id}`, "All off", false, (_e, cx) =>
+                                              this.setAccountAllModelsSpace(
+                                                cx,
+                                                acc,
+                                                false,
+                                                accModels.map((m) => m._fid)
+                                              )
+                                            )
+                                          )
+                                          .when(hasModelOv, (e2) =>
+                                            e2.child(
+                                              segBtn(`sp-acc-mod-reset-${acc.id}`, "Use global", false, (_e, cx) =>
+                                                this.saveSpacePolicy(cx, [`--reset-account-models=${acc.id}`])
+                                              )
+                                            )
+                                          )
                                       )
                                   )
                                   .when(spFilterOpts.length > 0, (fEl) =>
@@ -8148,6 +8334,11 @@ export default class UsageBar extends View {
                                               const effDisLvls = getDisabledEffortsForModel(effDisEffortsMap, acc.harness, m, m._fid);
                                               const globDisLvls = getDisabledEffortsForModel(globDisEffortsMap, acc.harness, m, m._fid);
                                               const tierBadge = modelTierBadge(acc.harness, m);
+                                              const effNote = lookupModelNote(this.policy?.effective_model_notes, acc.harness, m, m._fid);
+                                              const globNote = lookupModelNote(this.defaults?.model_notes, acc.harness, m, m._fid);
+                                              const hasNoteOv = hasSpaceModelNoteOverride(raw.model_notes, acc.harness, m, m._fid);
+                                              const noteRowKey = `sp::${acc.id}::${m._fid}`;
+                                              const isEditingNote = this.editingModelNoteKey === noteRowKey;
                                               return v_flex()
                                                 .id(`sp-acc-mod-${acc.id}-${m._fid}-${mIdx}`)
                                                 .px(6)
@@ -8189,6 +8380,111 @@ export default class UsageBar extends View {
                                                           .child("override")
                                                       )
                                                     )
+                                                    .child(
+                                                      h_flex()
+                                                        .id(`sp-mod-note-btn-${acc.id}-${mIdx}`)
+                                                        .h(18)
+                                                        .px(5)
+                                                        .items_center()
+                                                        .rounded(3)
+                                                        .border_1()
+                                                        .border_color(isEditingNote || effNote ? t.accent : t.border)
+                                                        .bg(isEditingNote ? t.selected : t.surface)
+                                                        .text_size(9)
+                                                        .text_color(isEditingNote || effNote ? t.accent : t.dim)
+                                                        .cursor_pointer()
+                                                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                                        .tooltip(
+                                                          effNote
+                                                            ? `Priority routing note: ${effNote}`
+                                                            : "Add priority routing note for JEV / Orchestrator (Space override)"
+                                                        )
+                                                        .on_click((_e, cx) =>
+                                                          isEditingNote
+                                                            ? this.cancelEditModelNote(cx)
+                                                            : this.startEditModelNote(cx, noteRowKey, acc.harness, m._fid, effNote)
+                                                        )
+                                                        .child(effNote ? "✎ Note" : "+ Note")
+                                                    )
+                                                )
+                                                .when(Boolean(effNote) && !isEditingNote, (e3) =>
+                                                  e3.child(
+                                                    h_flex()
+                                                      .pl(24)
+                                                      .gap(5)
+                                                      .items_center()
+                                                      .child(
+                                                        div()
+                                                          .flex_1()
+                                                          .min_w(0)
+                                                          .truncate()
+                                                          .text_size(9.5)
+                                                          .text_color(t.muted)
+                                                          .tooltip(effNote)
+                                                          .child(`Note: ${effNote}`)
+                                                      )
+                                                      .when(hasNoteOv, (e4) =>
+                                                        e4.child(
+                                                          div()
+                                                            .px(4)
+                                                            .py(1)
+                                                            .rounded(3)
+                                                            .bg(t.selected)
+                                                            .text_size(8.5)
+                                                            .text_color(t.accent)
+                                                            .child("space note")
+                                                        )
+                                                      )
+                                                  )
+                                                )
+                                                .when(isEditingNote, (e3) =>
+                                                  e3.child(
+                                                    v_flex()
+                                                      .pl(24)
+                                                      .pt(2)
+                                                      .gap(4)
+                                                      .child(
+                                                        Input.new(this.modelNoteInput)
+                                                          .w_full()
+                                                          .h(24)
+                                                          .px(7)
+                                                          .rounded(4)
+                                                          .border_1()
+                                                          .border_color(this.modelNoteFocused ? t.accent : t.input)
+                                                          .bg(t.surface)
+                                                          .text_color(t.foreground)
+                                                          .text_size(10.5)
+                                                      )
+                                                      .child(
+                                                        h_flex()
+                                                          .gap(4)
+                                                          .items_center()
+                                                          .child(
+                                                            segBtn(`sp-note-save-${acc.id}-${mIdx}`, "Save", true, (_e, cx) =>
+                                                              this.saveSpaceModelNote(cx, "save")
+                                                            )
+                                                          )
+                                                          .when(Boolean(effNote || globNote), (e4) =>
+                                                            e4.child(
+                                                              segBtn(`sp-note-clr-${acc.id}-${mIdx}`, "Clear", false, (_e, cx) =>
+                                                                this.saveSpaceModelNote(cx, "clear")
+                                                              )
+                                                            )
+                                                          )
+                                                          .when(hasNoteOv, (e4) =>
+                                                            e4.child(
+                                                              segBtn(`sp-note-inh-${acc.id}-${mIdx}`, "Use global", false, (_e, cx) =>
+                                                                this.saveSpaceModelNote(cx, "inherit")
+                                                              )
+                                                            )
+                                                          )
+                                                          .child(
+                                                            segBtn(`sp-note-cancel-${acc.id}-${mIdx}`, "Cancel", false, (_e, cx) =>
+                                                              this.cancelEditModelNote(cx)
+                                                            )
+                                                          )
+                                                      )
+                                                  )
                                                 )
                                                 .when(lvls.length > 0 && effEnabled, (e3) =>
                                                   e3.child(
@@ -8568,7 +8864,7 @@ export default class UsageBar extends View {
                     div()
                       .text_size(10)
                       .text_color(t.dim)
-                      .child(`Global models on ${acc.label} (${enabledModelCount}/${accModels.length} enabled · unchecked models will never run on this account)`)
+                      .child(`Global models on ${acc.label} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
                   )
                   .child(
                     h_flex()
@@ -8659,6 +8955,25 @@ export default class UsageBar extends View {
                           const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
                           const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
                           const tierBadge = modelTierBadge(acc.harness, m);
+                          const globNote = lookupModelNote(this.defaults?.model_notes, acc.harness, m, m._fid);
+                          const noteRowKey = `glob::${acc.id}::${m._fid}`;
+                          const isEditingNote = this.editingModelNoteKey === noteRowKey;
+                          const noteBtn = (id, label, primary, onClick) =>
+                            h_flex()
+                              .id(id)
+                              .h(20)
+                              .px(7)
+                              .items_center()
+                              .rounded(4)
+                              .border_1()
+                              .border_color(primary ? t.solid : t.border)
+                              .bg(primary ? t.solid : t.background)
+                              .text_size(9.5)
+                              .text_color(primary ? t.solid_foreground : t.muted)
+                              .cursor_pointer()
+                              .hover((s) => (primary ? s.opacity(0.88) : s.bg(t.hover).text_color(t.foreground)))
+                              .on_click(onClick)
+                              .child(label);
                           return v_flex()
                             .id(`settings-acc-mod-${acc.id}-${m._fid}-${mIdx}`)
                             .px(6)
@@ -8685,6 +9000,85 @@ export default class UsageBar extends View {
                                 )
                                 .child(div().flex_1())
                                 .when(Boolean(tierBadge), (e3) => e3.child(renderTierBadgeEl(tierBadge)))
+                                .child(
+                                  h_flex()
+                                    .id(`settings-mod-note-btn-${acc.id}-${mIdx}`)
+                                    .h(18)
+                                    .px(5)
+                                    .items_center()
+                                    .rounded(3)
+                                    .border_1()
+                                    .border_color(isEditingNote || globNote ? t.accent : t.border)
+                                    .bg(isEditingNote ? t.selected : t.background)
+                                    .text_size(9)
+                                    .text_color(isEditingNote || globNote ? t.accent : t.dim)
+                                    .cursor_pointer()
+                                    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                    .tooltip(
+                                      globNote
+                                        ? `Priority routing note: ${globNote}`
+                                        : "Add priority routing note (prioritized by JEV or shown to Orchestrator)"
+                                    )
+                                    .on_click((_e, cx) =>
+                                      isEditingNote
+                                        ? this.cancelEditModelNote(cx)
+                                        : this.startEditModelNote(cx, noteRowKey, acc.harness, m._fid, globNote)
+                                    )
+                                    .child(globNote ? "✎ Note" : "+ Note")
+                                )
+                            )
+                            .when(Boolean(globNote) && !isEditingNote, (e3) =>
+                              e3.child(
+                                div()
+                                  .pl(24)
+                                  .truncate()
+                                  .text_size(9.5)
+                                  .text_color(t.muted)
+                                  .tooltip(globNote)
+                                  .child(`Note: ${globNote}`)
+                              )
+                            )
+                            .when(isEditingNote, (e3) =>
+                              e3.child(
+                                v_flex()
+                                  .pl(24)
+                                  .pt(2)
+                                  .gap(4)
+                                  .child(
+                                    Input.new(this.modelNoteInput)
+                                      .w_full()
+                                      .h(24)
+                                      .px(7)
+                                      .rounded(4)
+                                      .border_1()
+                                      .border_color(this.modelNoteFocused ? t.accent : t.input)
+                                      .bg(t.background)
+                                      .text_color(t.foreground)
+                                      .text_size(10.5)
+                                  )
+                                  .child(
+                                    h_flex()
+                                      .gap(4)
+                                      .items_center()
+                                      .child(
+                                        noteBtn(`glob-note-save-${acc.id}-${mIdx}`, "Save", true, (_e, cx) =>
+                                          this.saveGlobalModelNote(cx, false)
+                                        )
+                                      )
+                                      .when(Boolean(globNote), (e4) =>
+                                        e4.child(
+                                          noteBtn(`glob-note-clr-${acc.id}-${mIdx}`, "Clear", false, (_e, cx) =>
+                                            this.saveGlobalModelNote(cx, true)
+                                          )
+                                        )
+                                      )
+                                      .child(
+                                        noteBtn(`glob-note-cancel-${acc.id}-${mIdx}`, "Cancel", false, (_e, cx) =>
+                                          this.cancelEditModelNote(cx)
+                                        )
+                                      )
+                                  )
+                              )
                             )
                             .when(lvls.length > 0 && enabled, (e3) =>
                               e3.child(
