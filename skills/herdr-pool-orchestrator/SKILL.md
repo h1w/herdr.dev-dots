@@ -59,7 +59,7 @@ hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
   --task "Implement endpoint X in src/api.go only. Print a concise summary when done."
 ```
 
-- Forward harness-specific flags after `--` only when needed. Never use them to change a JEV-selected model, effort or account.
+- Routed workers reject raw harness arguments after `--` because those flags can override Pool model and effort checks. Use the supported Pool flags and Space settings.
 - Policy monotonicity: `--net` may only tighten Space policy (`host` -> `isolated` -> `offline`), never weaken it.
 - Inspect active or recent sandbox sessions and `run_id`s: `herdr-pool sessions --active` / `herdr-pool sessions --limit 10`.
 - Built-in orchestrator subagents remain available when appropriate (e.g., quick local read-only lookups); use `hc` + `herdr-pool` for Space-managed worker delegation, cross-model work, and isolated parallel edits.
@@ -84,7 +84,7 @@ Standard role profiles (when present): `<h>/developer` (full-stack coding, testi
 
 When `hc wait` returns with an error or blocked worker, confirm the provider quota error with `hc read`. If the worker process is still open, stop it after its turn has stopped and wait for it to exit before relaunching. Do not remove the worktree.
 
-1. Find the worker's `run_id`, `cwd`, and `account_id` with `herdr-pool sessions`. Try native resume with a different eligible account first. Pool reads the original Space, worktree, profile, and model from the run ID and checks the current policy:
+1. Find the worker's `run_id`, `cwd`, and `account_id` with `herdr-pool sessions`. Try native resume with a different eligible account first where supported. For ZCode workers, go directly to handoff because ZCode native resume restores its previous model. Pool reads the original Space, worktree, profile, and model from the run ID and checks the current policy:
    ```sh
    hc run --bg --name worker-resume --cwd "$worker_path" -- \
      herdr-pool run --resume --session-id "$run_id" --account auto --autonomous \

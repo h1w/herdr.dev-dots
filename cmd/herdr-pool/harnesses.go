@@ -81,6 +81,7 @@ func (ctx SandboxBuildCtx) runtimeStateDir(name string, restage ...string) (stri
 
 type LaunchOpts struct {
 	BinPath        string
+	NativeSession  string
 	Resume         bool
 	EditProfile    bool
 	Autonomous     bool

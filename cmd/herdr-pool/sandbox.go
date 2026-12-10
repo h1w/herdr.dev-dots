@@ -19,28 +19,29 @@ import (
 )
 
 type SessionMeta struct {
-	RunID         string `json:"run_id"`
-	ParentRunID   string `json:"parent_run_id,omitempty"`
-	TerminalID    string `json:"terminal_id,omitempty"`
-	Harness       string `json:"harness"`
-	Profile       string `json:"profile"`
-	Orchestrator  bool   `json:"orchestrator,omitempty"`
-	AccountID     string `json:"account_id"`
-	Model         string `json:"model,omitempty"`
-	Effort        string `json:"effort,omitempty"`
-	JevSelected   bool   `json:"jev_selected,omitempty"`
-	JevProvider   string `json:"jev_provider,omitempty"`
-	JevModel      string `json:"jev_model,omitempty"`
-	HindsightBank string `json:"hindsight_bank,omitempty"`
-	SpaceKey      string `json:"space_key"`
-	Cwd           string `json:"cwd"`
-	Task          string `json:"task,omitempty"`
-	NetworkMode   string `json:"network_mode"`
-	SandboxProxy  string `json:"sandbox_proxy"`
-	EditProfile   bool   `json:"edit_profile,omitempty"`
-	StartedAt     string `json:"started_at"`
-	EndedAt       string `json:"ended_at,omitempty"`
-	ExitCode      *int   `json:"exit_code,omitempty"`
+	RunID           string `json:"run_id"`
+	ParentRunID     string `json:"parent_run_id,omitempty"`
+	NativeSessionID string `json:"native_session_id,omitempty"`
+	TerminalID      string `json:"terminal_id,omitempty"`
+	Harness         string `json:"harness"`
+	Profile         string `json:"profile"`
+	Orchestrator    bool   `json:"orchestrator,omitempty"`
+	AccountID       string `json:"account_id"`
+	Model           string `json:"model,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+	JevSelected     bool   `json:"jev_selected,omitempty"`
+	JevProvider     string `json:"jev_provider,omitempty"`
+	JevModel        string `json:"jev_model,omitempty"`
+	HindsightBank   string `json:"hindsight_bank,omitempty"`
+	SpaceKey        string `json:"space_key"`
+	Cwd             string `json:"cwd"`
+	Task            string `json:"task,omitempty"`
+	NetworkMode     string `json:"network_mode"`
+	SandboxProxy    string `json:"sandbox_proxy"`
+	EditProfile     bool   `json:"edit_profile,omitempty"`
+	StartedAt       string `json:"started_at"`
+	EndedAt         string `json:"ended_at,omitempty"`
+	ExitCode        *int   `json:"exit_code,omitempty"`
 }
 
 func (p Paths) SessionDir(runID string) string {
@@ -1100,6 +1101,10 @@ func cmdRun(p Paths, args []string) {
 			return lerr
 		}
 		policy = resolveWorkspacePolicy(reg, st.Profiles, ws)
+		if !isOrchestrator && !*editProfileFlag && len(extraArgs) != 0 && !policy.JevAutoSelect {
+			return fmt.Errorf("raw harness arguments after -- are not accepted for routed workers; configure the profile instead")
+		}
+
 		if !isOrchestrator {
 			if useAutoJev && !policy.JevAutoSelect {
 				return fmt.Errorf("JEV was disabled for Space %s during selection; check `herdr-pool available` and retry", ws.SpaceKey)
@@ -1341,16 +1346,6 @@ func cmdRun(p Paths, args []string) {
 					if !allowed {
 						return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
 					}
-					if _, strict := policy.EffectiveEnabledModels[chosenAcc.ID]; !strict && modelQuery != "" && isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery) {
-						return fmt.Errorf("model %q is disabled on account %q by policy", modelQuery, chosenAcc.ID)
-					}
-					if modelQuery != "" && effortQuery != "" && isEffortDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery, effortQuery) {
-						return fmt.Errorf("effort %q is disabled for model %q on account %q by policy", effortQuery, modelQuery, chosenAcc.ID)
-					}
-					if len(policy.EffectiveDisabledEfforts[chosenAcc.ID]) > 0 {
-						snaps := fetchAllQuotaSnapshots(st)
-						chosenSnap, hasChosenSnap = snaps[chosenAcc.ID]
-					}
 				}
 			}
 		}
@@ -1359,54 +1354,23 @@ func cmdRun(p Paths, args []string) {
 			if *editProfileFlag || !chosenAcc.AllowHerdr || !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
 				return fmt.Errorf("OpenRouter key %q is not enabled for Herdr in this Space", chosenAcc.ID)
 			}
-			if modelQuery != "" {
-				var matched bool
-				for _, m := range chosenAcc.CatalogModels {
-					if strings.EqualFold(m.ID, modelQuery) {
-						modelQuery, matched = m.ID, true
-						if effortQuery != "" && isEffortDisabledOnAccount(policy, chosenAcc.ID, harness, m.ID, m.ID, effortQuery) {
-							return fmt.Errorf("effort %q is disabled for model %q on account %q by policy", effortQuery, m.ID, chosenAcc.ID)
-						}
-						break
-					}
-				}
-				if !matched {
-					return fmt.Errorf("OpenRouter model %q is not in the local catalog", modelQuery)
-				}
-			}
 		}
 
-		if enabled, strict := policy.EffectiveEnabledModels[chosenAcc.ID]; strict && !*editProfileFlag && chosenRanked == nil {
-			chosenSnap, hasChosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
-			if modelQuery != "" {
-				raw := modelQuery
-				if m, fid, matched := matchAccountModel(harness, chosenSnap, modelQuery); matched {
-					modelQuery, raw = fid, m.ID
+		if !isOrchestrator && !*editProfileFlag {
+			if !hasChosenSnap {
+				chosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
+			}
+			modelQuery, effortQuery, lerr = resolveWorkerLaunchModel(profInfo, chosenAcc.ID, chosenSnap, chosenRanked, policy, modelQuery, effortQuery)
+			if lerr != nil {
+				return lerr
+			}
+			if *resumeFlag && harness == "zcode" {
+				// ZCode 0.18 resumes with the session's saved model, even
+				// when both runtime config files pin a different model.
+				if sourceID != "" {
+					return fmt.Errorf("ZCode restores its saved model on resume; continue in the same worktree with --handoff-from %s", sourceID)
 				}
-				if isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, raw) {
-					return fmt.Errorf("model %q is disabled on account %q by policy", modelQuery, chosenAcc.ID)
-				}
-			} else {
-				models := make([]string, 0, len(enabled))
-				if chosenAcc.Provider == openRouterProvider {
-					models = extractUsableModelsForAccount(harness, chosenAcc.ID, chosenSnap, policy, false)
-				} else {
-					for _, id := range enabled {
-						if !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, id, id) {
-							models = append(models, id)
-						}
-					}
-				}
-				profileModel := profileModelForAccount(profInfo, chosenSnap)
-				if profileModel != "" && !isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, profileModel, profileModel) &&
-					(chosenAcc.Provider != openRouterProvider || slices.Contains(models, profileModel)) {
-					modelQuery = profileModel
-				} else {
-					modelQuery = chooseFallbackFreeModel(models)
-				}
-				if modelQuery == "" {
-					return fmt.Errorf("no enabled model on account %q; enable a model in account settings", chosenAcc.ID)
-				}
+				return fmt.Errorf("ZCode worker resume is not available; use --handoff-from <run-id>")
 			}
 		}
 
@@ -1452,9 +1416,9 @@ func cmdRun(p Paths, args []string) {
 	defer removeLease(p, runID)
 
 	effectiveModel := modelQuery
-	if chosenRanked != nil && strings.TrimSpace(chosenRanked.ResolvedModel) != "" {
+	if isOrchestrator && chosenRanked != nil && strings.TrimSpace(chosenRanked.ResolvedModel) != "" {
 		effectiveModel = strings.TrimSpace(chosenRanked.ResolvedModel)
-	} else if !*editProfileFlag && effectiveModel == "" && chosenRanked != nil {
+	} else if isOrchestrator && effectiveModel == "" && chosenRanked != nil {
 		if chosenRanked.FreeModelsOnly && len(chosenRanked.FreeModels) > 0 {
 			defaultIsFree := false
 			if profModel := profileModelForAccount(profInfo, chosenSnap); profModel != "" {
@@ -1490,39 +1454,6 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
-	// Corner case: if --effort was omitted, and the chosen account disables some reasoning efforts for effectiveModel,
-	// ensure we never silently fall back to a disabled default effort!
-	if !*editProfileFlag && effortQuery == "" && hasChosenSnap && len(policy.EffectiveDisabledEfforts[chosenAcc.ID]) > 0 {
-		targetModel := effectiveModel
-		if targetModel == "" {
-			targetModel = profileModelForAccount(profInfo, chosenSnap)
-		}
-		if targetModel != "" {
-			if modInfo, fid, matched := matchAccountModel(harness, chosenSnap, targetModel); matched && len(modInfo.ReasoningLevels) > 0 {
-				allowedLvls, allOff := allowedReasoningLevelsForAccount(policy, chosenAcc.ID, harness, fid, modInfo)
-				if allOff {
-					fatal("all reasoning efforts are disabled for model %q on account %q", fid, chosenAcc.ID)
-				}
-				if len(allowedLvls) > 0 && len(allowedLvls) < len(modInfo.ReasoningLevels) {
-					defEff := strings.ToLower(strings.TrimSpace(profInfo.ReasoningEffort))
-					if defEff == "" {
-						defEff = strings.ToLower(strings.TrimSpace(modInfo.ReasoningDefault))
-					}
-					defAllowed := false
-					for _, lv := range allowedLvls {
-						if lv == defEff {
-							defAllowed = true
-							break
-						}
-					}
-					if !defAllowed {
-						effortQuery = allowedLvls[0]
-					}
-				}
-			}
-		}
-	}
-
 	// Auto-create & scope Hindsight memory bank for this Space (single-bank mode /mcp/<bankID>/)
 	hindsightBankID := ""
 	effectiveSystemPrompt := profInfo.SystemPrompt
@@ -1544,34 +1475,40 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	// Prepare session directory & metadata
+	interactiveTTY := isInteractiveTTY()
+	pinOpenCode := harness == "opencode" && !isOrchestrator && !*editProfileFlag && effectiveModel != ""
 	parentRunID := handoffFrom
 	if sessionID != "" {
 		parentRunID = source.ParentRunID
 	}
 	meta := SessionMeta{
-		ParentRunID:   parentRunID,
-		TerminalID:    os.Getenv("HC_TERMINAL_ID"),
-		RunID:         runID,
-		Harness:       harness,
-		Profile:       profInfo.ID,
-		Orchestrator:  isOrchestrator,
-		AccountID:     chosenAcc.ID,
-		Model:         effectiveModel,
-		Effort:        effortQuery,
-		JevSelected:   jevSelected,
-		JevProvider:   jevProvider,
-		JevModel:      jevModel,
-		HindsightBank: hindsightBankID,
-		SpaceKey:      ws.SpaceKey,
-		Cwd:           ws.Cwd,
-		Task:          originalTask,
-		NetworkMode:   netMode,
-		SandboxProxy:  sandboxProxy,
-		EditProfile:   *editProfileFlag,
-		StartedAt:     time.Now().UTC().Format(time.RFC3339),
+		ParentRunID:     parentRunID,
+		TerminalID:      os.Getenv("HC_TERMINAL_ID"),
+		NativeSessionID: source.NativeSessionID,
+		RunID:           runID,
+		Harness:         harness,
+		Profile:         profInfo.ID,
+		Orchestrator:    isOrchestrator,
+		AccountID:       chosenAcc.ID,
+		Model:           effectiveModel,
+		Effort:          effortQuery,
+		JevSelected:     jevSelected,
+		JevProvider:     jevProvider,
+		JevModel:        jevModel,
+		HindsightBank:   hindsightBankID,
+		SpaceKey:        ws.SpaceKey,
+		Cwd:             ws.Cwd,
+		Task:            originalTask,
+		NetworkMode:     netMode,
+		SandboxProxy:    sandboxProxy,
+		EditProfile:     *editProfileFlag,
+		StartedAt:       time.Now().UTC().Format(time.RFC3339),
 	}
-	if err := saveSessionMeta(sessionDir, meta); err != nil {
-		fatal("save session meta: %v", err)
+	// A refused resume must not overwrite the original account/model metadata.
+	if !pinOpenCode || !*resumeFlag {
+		if err := saveSessionMeta(sessionDir, meta); err != nil {
+			fatal("save session meta: %v", err)
+		}
 	}
 
 	var openRouterKey string
@@ -1596,6 +1533,10 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 	// Build harness-specific sandbox layout (copies OAuth & editable config files to avoid EBUSY)
+	launchModel := effectiveModel
+	if !isOrchestrator && !*editProfileFlag {
+		launchModel = workerHarnessModel(harness, effectiveModel)
+	}
 	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
 		OpenRouterModel:       openRouterModel,
 		RealHome:              realHome,
@@ -1606,7 +1547,7 @@ func cmdRun(p Paths, args []string) {
 		OrchestratorStateRoot: orchestratorRoot,
 		EditProfile:           *editProfileFlag,
 		Autonomous:            *autonomousFlag,
-		Model:                 effectiveModel,
+		Model:                 launchModel,
 		Effort:                effortQuery,
 		BinPath:               binPath,
 		TrustedPaths:          []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
@@ -1749,19 +1690,18 @@ func cmdRun(p Paths, args []string) {
 	extraRW := append([]string(nil), policy.ExtraRWPaths...)
 	extraRW = append(extraRW, profInfo.ExtraRWPaths...)
 
-	interactiveTTY := isInteractiveTTY()
-	launchArgv := spec.BuildLaunchArgs(LaunchOpts{
+	launchOpts := LaunchOpts{
 		BinPath:        layout.LaunchBin,
 		Resume:         *resumeFlag,
 		EditProfile:    *editProfileFlag,
 		Autonomous:     *autonomousFlag,
 		InteractiveTTY: interactiveTTY,
-		Model:          effectiveModel,
+		Model:          launchModel,
 		Effort:         effortQuery,
 		SystemPrompt:   effectiveSystemPrompt,
 		Task:           workerTask,
 		ExtraArgs:      extraArgs,
-	})
+	}
 
 	// Expose only the active Wayland/X11 display socket (never whole XDG_RUNTIME_DIR)
 	// so sandboxed TUI agents can read/paste clipboard images.
@@ -1797,39 +1737,86 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
-	privateEnv, err := privateBwrapEnv(privateValues)
-	if err != nil {
-		fatal("prepare private sandbox environment: %v", err)
+	newCommand := func(ctx context.Context, argv []string) (*exec.Cmd, func(), error) {
+		var pastaPath string
+		if netMode == NetModeIsolated {
+			var err error
+			pastaPath, err = exec.LookPath("pasta")
+			if err != nil {
+				return nil, nil, fmt.Errorf("isolated network mode requires 'pasta' in PATH: %w", err)
+			}
+		}
+		privateEnv, err := privateBwrapEnv(privateValues)
+		if err != nil {
+			return nil, nil, fmt.Errorf("prepare private sandbox environment: %w", err)
+		}
+		layout.PrivateEnvFD = privateEnv != ""
+		bwrapArgs := buildBwrapArgs(realHome, p, ws, netMode, layout, extraRO, extraRW, envVars, argv)
+		launcher := bwrapLauncher(privateEnv, bwrapArgs)
+		if pastaPath != "" {
+			launcher = append([]string{pastaPath, "--quiet", "--config-net", "--no-map-gw", "--map-host-loopback", "169.254.1.2", "--"}, launcher...)
+		}
+		cmd := exec.CommandContext(ctx, launcher[0], launcher[1:]...)
+		cmd.Env = withoutGHTokens(os.Environ())
+		return cmd, func() {
+			if privateEnv != "" {
+				_ = os.Remove(privateEnv)
+			}
+		}, nil
 	}
-	layout.PrivateEnvFD = privateEnv != ""
-	bwrapArgs := buildBwrapArgs(realHome, p, ws, netMode, layout, extraRO, extraRW, envVars, launchArgv)
-	launcher := bwrapLauncher(privateEnv, bwrapArgs)
-	cleanupPrivateEnv := func() {
-		if privateEnv != "" {
-			_ = os.Remove(privateEnv)
+
+	runPreflight := func(ctx context.Context, argv ...string) ([]byte, error) {
+		cmd, cleanup, err := newCommand(ctx, argv)
+		if err != nil {
+			return nil, err
+		}
+		defer cleanup()
+		return cmd.Output()
+	}
+	if harness == "agy" && !isOrchestrator && !*editProfileFlag {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		catalog, err := runPreflight(ctx, layout.LaunchBin, "models")
+		cancel()
+		if err != nil {
+			removeLease(p, runID)
+			fatal("cannot verify AGY model %q with the native account catalog: %v", effectiveModel, err)
+		}
+		if err := pinAgyWorkerModel(layout.StateDir, catalog, effectiveModel, effortQuery); err != nil {
+			removeLease(p, runID)
+			fatal("prepare AGY launch: %v", err)
+		}
+	}
+	if pinOpenCode {
+		if *resumeFlag && source.NativeSessionID == "" {
+			removeLease(p, runID)
+			if sourceID == "" {
+				fatal("resuming a pinned OpenCode worker requires --resume --session-id <run-id>")
+			}
+			fatal("this OpenCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
+		}
+		preflightCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		nativeSession, err := prepareOpencodeSession(preflightCtx, func(ctx context.Context, args ...string) ([]byte, error) {
+			return runPreflight(ctx, append([]string{layout.LaunchBin, "api", "--standalone"}, args...)...)
+		}, ws.Cwd, effectiveModel, effortQuery, source.NativeSessionID)
+		cancel()
+		if err != nil {
+			removeLease(p, runID)
+			if *resumeFlag {
+				fatal("%v; continue with --handoff-from %s", err, sourceID)
+			}
+			fatal("%v", err)
+		}
+		meta.NativeSessionID = nativeSession
+		launchOpts.NativeSession = nativeSession
+		if err := saveSessionMeta(sessionDir, meta); err != nil {
+			fatal("save pinned OpenCode session: %v", err)
 		}
 	}
 
-	var cmd *exec.Cmd
-	if netMode == NetModeIsolated {
-		pastaPath, perr := exec.LookPath("pasta")
-		if perr != nil {
-			cleanupPrivateEnv()
-			fatal("isolated network mode requires 'pasta' in PATH: %v", perr)
-		}
-		pastaArgs := append([]string{
-			"--quiet",
-			"--config-net",
-			"--no-map-gw",
-			"--map-host-loopback", "169.254.1.2",
-			"--",
-		}, launcher...)
-		cmd = exec.Command(pastaPath, pastaArgs...)
-	} else {
-		cmd = exec.Command(launcher[0], launcher[1:]...)
+	cmd, cleanupPrivateEnv, err := newCommand(context.Background(), spec.BuildLaunchArgs(launchOpts))
+	if err != nil {
+		fatal("%v", err)
 	}
-	// Only the orchestrator receives these, through its private bwrap args.
-	cmd.Env = withoutGHTokens(os.Environ())
 
 	exitCode := 0
 	oscApp := ""

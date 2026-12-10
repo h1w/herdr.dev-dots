@@ -582,7 +582,7 @@ func stripZcodeSecrets(raw []byte) ([]byte, error) {
 	return append(out, '\n'), nil
 }
 
-func mergeZcodeConfigWithVault(profCfgPath, vaultCfgPath, vaultCredsPath, dstCfgPath, modelOverride string) (apiKey string, baseURL string, err error) {
+func mergeZcodeConfigWithVault(profCfgPath, vaultCfgPath, vaultCredsPath, dstCfgPath, modelOverride string, pinWorker bool) (apiKey string, baseURL string, err error) {
 	merged := map[string]any{}
 	if raw, rerr := os.ReadFile(profCfgPath); rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
 		_ = json.Unmarshal(raw, &merged)
@@ -648,6 +648,9 @@ func mergeZcodeConfigWithVault(profCfgPath, vaultCfgPath, vaultCredsPath, dstCfg
 			modMap = map[string]any{}
 		}
 		modMap["main"] = cliProv + "/" + modID
+		if pinWorker {
+			modMap["lite"] = modMap["main"]
+		}
 		merged["model"] = modMap
 	}
 
@@ -695,7 +698,7 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if model == "" {
 		model = previous.model()
 	}
-	apiKey, baseURL, err := mergeZcodeConfigWithVault(profCfg, vaultCfg, vaultCreds, runCfg, model)
+	apiKey, baseURL, err := mergeZcodeConfigWithVault(profCfg, vaultCfg, vaultCreds, runCfg, model, ctx.OrchestratorStateRoot == "" && !ctx.EditProfile)
 	if err != nil {
 		return nil, fmt.Errorf("stage zcode config: %w", err)
 	}
@@ -1168,8 +1171,8 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 	//   no `--task`): launch the full native interactive TUI (`opencode --standalone ...`),
 	//   which natively emits Herdr OSC 7501 status reports (`working`/`idle`) and remains
 	//   watchable, steerable via `hc send`, and available for follow-up turns.
-	//   Root `opencode` does NOT accept `--model` on CLI — the resolved model is staged
-	//   into `~/.config/opencode/opencode.json` by `stageOpencodeConfig`.
+	//   Root `opencode` does not accept `--model`. For routed workers Pool
+	//   creates a session pinned to that model and attaches it via --session.
 	// - Non-TTY piped runs with `--task`: fall back to headless `opencode run --model ...`
 	//   so non-interactive scripts without a PTY also work cleanly.
 	task := strings.TrimSpace(opts.Task)
@@ -1181,7 +1184,9 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 		if m := formatOpencodeModelWithEffort(opts.Model, opts.Effort); m != "" {
 			args = append(args, "--model", m)
 		}
-		if opts.Resume {
+		if opts.NativeSession != "" {
+			args = append(args, "--session", opts.NativeSession)
+		} else if opts.Resume {
 			args = append(args, "--continue")
 		}
 		args = append(args, opts.ExtraArgs...)
@@ -1193,7 +1198,9 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 	if opts.Autonomous {
 		args = append(args, "--auto")
 	}
-	if opts.Resume {
+	if opts.NativeSession != "" {
+		args = append(args, "--session", opts.NativeSession)
+	} else if opts.Resume {
 		args = append(args, "--continue")
 	}
 	if task != "" {
@@ -1455,6 +1462,12 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Copy config.toml & mcp.json into writable stateDir
 	profCfg := filepath.Join(ctx.ProfileDir, "config.toml")
 	runCfg := filepath.Join(stateDir, "config.toml")
+	if ctx.Model != "" {
+		if previousConfig == nil {
+			previousConfig = map[string]any{}
+		}
+		setConfigValue(previousConfig, "default_model", ctx.Model)
+	}
 	if ctx.Effort != "" {
 		if previousConfig == nil {
 			previousConfig = map[string]any{}
@@ -1532,7 +1545,8 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 
 func buildKimiLaunchArgs(opts LaunchOpts) []string {
 	args := []string{opts.BinPath}
-	if opts.Autonomous {
+	task := strings.TrimSpace(opts.Task)
+	if opts.Autonomous && task == "" {
 		args = append(args, "--auto")
 	}
 	if m := strings.TrimSpace(opts.Model); m != "" {
@@ -1542,8 +1556,9 @@ func buildKimiLaunchArgs(opts LaunchOpts) []string {
 		args = append(args, "--continue")
 	}
 	args = append(args, opts.ExtraArgs...)
-	if strings.TrimSpace(opts.Task) != "" {
-		args = append(args, opts.Task)
+	if task != "" {
+		// Native print mode uses auto approvals itself and rejects --auto.
+		args = append(args, "--prompt", opts.Task)
 	}
 	return args
 }
