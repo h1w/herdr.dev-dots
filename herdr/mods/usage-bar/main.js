@@ -44,11 +44,17 @@ function activeSpaceFolder(active) {
 
 function publishSpaceOverrides(spacesMap, machine) {
   try {
-    const out = {};
+    const out = Object.create(null);
     for (const [k, v] of Object.entries(spacesMap ?? {})) {
       if (v && v.has_overrides) out[k] = true;
     }
-    setShared(machineStorageKey("herdrPool.spaceOverrides", machine), out);
+    const key = machineStorageKey("herdrPool.spaceOverrides", machine);
+    const prev = shared(key);
+    const paths = Object.keys(out);
+    // Shared writes invalidate other mod views, including the sidebar.
+    if (prev && Object.keys(prev).length === paths.length &&
+        paths.every((path) => prev[path] === true)) return;
+    setShared(key, out);
   } catch (_e) {}
 }
 
@@ -127,6 +133,12 @@ function poolMachine(machine) {
 const HINDSIGHT_URL = "http://127.0.0.1:8888";
 const HINDSIGHT_UI_URL = "http://127.0.0.1:9999";
 const OPENCODE_ROUTER_URL = "http://127.0.0.1:8787";
+// Pool status includes the whole machine's topology and model catalogs, and
+// invokes Podman. Quotas can stay live without starting that command each tick.
+const DIALOG_TOPOLOGY_POLL_MS = 30000;
+// Native virtual-list rows cannot attach the per-row toggle, effort, and note
+// handlers these catalogs need. Bound the interactive rows built per frame.
+const MODEL_PAGE_SIZE = 32;
 
 function clamp01(v) {
   const n = Number(v);
@@ -336,9 +348,18 @@ function filterModelsByKey(harness, models, filterKey) {
   return list.filter((m) => modelTierBadge(harness, m)?.key === filterKey);
 }
 
+const EMPTY_MODEL_CATALOG = [];
+const normalizedModelCatalogs = new WeakMap();
+
 function catalogModelsForAccount(acc, snap) {
-  const list = acc?.catalog_models ?? (Array.isArray(snap?.models) ? snap.models : []);
+  const list = acc?.catalog_models ?? snap?.models;
+  if (!Array.isArray(list) || list.length === 0) return EMPTY_MODEL_CATALOG;
   const harness = String(acc?.harness || snap?.harness || "").toLowerCase();
+  // Pool reads replace their JSON arrays. Other changes to an account or
+  // snapshot can reuse the same catalog without copying every model again.
+  let byHarness = normalizedModelCatalogs.get(list);
+  if (!byHarness) normalizedModelCatalogs.set(list, byHarness = new Map());
+  if (byHarness.has(harness)) return byHarness.get(harness);
   const seen = new Set();
   const out = [];
   for (const m of list) {
@@ -350,6 +371,7 @@ function catalogModelsForAccount(acc, snap) {
     seen.add(key);
     out.push({ ...m, _fid: fid });
   }
+  byHarness.set(harness, out);
   return out;
 }
 
@@ -393,6 +415,17 @@ function isModelDisabledInSet(disabledSet, harness, m, fid) {
   if (raw && disabledSet.has(raw)) return true;
   return false;
 }
+
+function modelSelection(account, models) {
+  const disabled = globalDisabledModelSet(account, models);
+  let enabled = 0;
+  for (const model of models) {
+    if (!isModelDisabledInSet(disabled, account.harness, model, model._fid)) enabled++;
+  }
+  return { models, disabled, enabled };
+}
+
+const EMPTY_MODEL_SELECTION = { models: EMPTY_MODEL_CATALOG, disabled: new Set(), enabled: 0 };
 
 function getDisabledEffortsForModel(disabledEffortsMap, harness, m, fid) {
   const out = new Set();
@@ -672,6 +705,39 @@ async function fetchAllSnapshots(target, containers, accounts, forceRefresh) {
 }
 
 export default class UsageBar extends View {
+  get accounts() { return this.accountRows; }
+  set accounts(rows) {
+    this.accountRows = rows;
+    if (this.view === "settings") this.prepareSettingsAccountModels();
+  }
+
+  get snapshots() { return this.accountSnapshots; }
+  set snapshots(snapshots) {
+    this.accountSnapshots = snapshots;
+    if (this.view === "settings" && this.settingsModelsUseSnapshots) this.prepareSettingsAccountModels();
+  }
+
+  prepareSettingsAccountModels() {
+    // Both topology updates and returned quota snapshots enter here, outside
+    // GPUI's draw callback. Even a closed API-key row only needs its counts.
+    const previous = this.settingsAccountModels;
+    const summaries = new Map();
+    let usesSnapshots = false;
+    for (const account of this.accountRows ?? []) {
+      if (account.catalog_models == null) usesSnapshots = true;
+      const snap = this.accountSnapshots?.[account.id];
+      const models = catalogModelsForAccount(account, snap);
+      const existing = previous?.get(account.id);
+      if (existing?.account === account && existing.models === models) {
+        summaries.set(account.id, existing);
+      } else {
+        summaries.set(account.id, { account, ...modelSelection(account, models) });
+      }
+    }
+    this.settingsAccountModels = summaries;
+    this.settingsModelsUseSnapshots = usesSnapshots;
+  }
+
   init(_props, cx) {
     const p = props() ?? {};
     this.view = p.view ?? "bar";
@@ -682,6 +748,7 @@ export default class UsageBar extends View {
     this.overlayId = p.overlay ?? null;
     this.modelsScrollHandle = null;
     this.refreshingModelCatalogs = new Set();
+    this.catalogPageIndex = 0;
     this.proxyListScrollHandle = null;
 
     if (this.view === "auth") {
@@ -924,6 +991,7 @@ export default class UsageBar extends View {
       this.busy = false;
       this.busyLabel = "";
       this.settingsError = "";
+      this.settingsReloading = false;
       this.poolMissing = Boolean(p.poolMissing);
       this.stagingPool = false;
       this.poolInstallError = "";
@@ -932,7 +1000,10 @@ export default class UsageBar extends View {
       this.copiedErrorId = null;
       this.expandedAccountModelsId = null;
       this.settingsModelSearch = InputState.new({ placeholder: "Find a model…" });
-      this.settingsModelSearch.on("change", (_e, cx) => cx.notify());
+      this.settingsModelSearch.on("change", (_e, cx) => {
+        this.catalogPageIndex = 0;
+        cx.notify();
+      });
       this.editingModelNoteKey = null;
       this.editingModelNoteTarget = null;
       this.modelNoteValue = "";
@@ -1144,6 +1215,10 @@ export default class UsageBar extends View {
             this.jevTesting ||
             this.apiKeyBusy ||
             this.apiKeyNoteFocused ||
+            this.modelNoteFocused ||
+            this.profileNameFocused ||
+            this.profilePromptFocused ||
+            this.proxyInputFocused ||
             Object.values(this.apiKeyForms).some((form) => form.focused) ||
             this.jevOpencodeKeyFocused ||
             this.addHarnessMenu ||
@@ -1159,13 +1234,13 @@ export default class UsageBar extends View {
             return;
           }
           if (this.poolMissing) {
-            this.reloadSettings(cx, false);
+            this.reloadSettings(cx, false, { background: true });
           } else if (this.settingsTab === "hindsight") {
             this.refreshHindsightStatus(cx);
           } else if (this.settingsTab === "jev") {
             this.refreshJevStatus(cx);
           } else {
-            this.reloadSettings(cx, false);
+            this.reloadSettings(cx, false, { background: true });
           }
         });
       }
@@ -1222,7 +1297,7 @@ export default class UsageBar extends View {
         this.reloadLimits(cx, false);
         cx.timer.every(10000, (cx) => {
           if (window()?.visible === false || this.limitsRefreshing || this.busy) return;
-          this.reloadLimits(cx, false);
+          this.reloadLimits(cx, false, { background: true });
         });
       }
       return;
@@ -1313,6 +1388,7 @@ export default class UsageBar extends View {
     this.poolMissing = false;
     this.loadedPool = false;
     this.refreshing = false;
+    this.barRefreshVisible = false;
     this.refreshStartedAt = 0;
     this.barRefresh = null;
     this.barScrollIndex = 0;
@@ -1499,30 +1575,43 @@ export default class UsageBar extends View {
     });
   }
 
-  reloadLimits(cx, forceRefresh = false) {
-    if (this.limitsRefreshing) return;
-    this.limitsRefreshing = true;
-    this.limitsError = "";
-    cx.notify();
+  reloadLimits(cx, forceRefresh = false, { background = false } = {}) {
+    if (this.limitsRefreshInFlight) {
+      if (forceRefresh) this.limitsRefreshQueued = true;
+      return;
+    }
+    this.limitsRefreshInFlight = true;
+    if (forceRefresh) {
+      this.limitsRefreshing = true;
+      this.limitsError = "";
+      cx.notify();
+    }
 
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
-        const st = await this.target.pool(["status"]);
-        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
-        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
-        this.containers = Array.isArray(st.containers) ? st.containers : [];
-        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
-        if (Array.isArray(st.profiles)) this.profiles = st.profiles;
-        if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
-        if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
-        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, forceRefresh);
+        const readTopology = !background || !this.limitsTopologyReadAt ||
+          Date.now() - this.limitsTopologyReadAt >= DIALOG_TOPOLOGY_POLL_MS;
+        const st = readTopology ? await this.target.pool(["status"]) : null;
+        const [accounts, containers] = st ? this.poolRows(st) : [this.accounts, this.containers];
+        const snapshots = await fetchAllSnapshots(this.target, containers, accounts, forceRefresh);
+        if (st) {
+          this.limitsTopologyReadAt = Date.now();
+          changed = this.applyPoolTopology(st, accounts, containers);
+        }
+        changed = this.replacePolled("snapshots", snapshots) || changed;
+        changed = this.replacePolled("limitsError", "") || changed;
         if (forceRefresh) run("usage-bar.sync");
       } catch (err) {
-        this.limitsError = String(err?.message || err);
+        changed = this.replacePolled("limitsError", String(err?.message || err));
       } finally {
+        this.limitsRefreshInFlight = false;
         this.limitsRefreshing = false;
-        cx.notify();
+        if (forceRefresh || changed) cx.notify();
+        if (this.limitsRefreshQueued) {
+          this.limitsRefreshQueued = false;
+          this.reloadLimits(cx, true);
+        }
       }
     });
   }
@@ -1608,6 +1697,31 @@ export default class UsageBar extends View {
     });
   }
 
+  replacePolled(key, value) {
+    const previous = this[key];
+    if (previous === value || (previous && value && typeof previous === "object" &&
+        typeof value === "object" && JSON.stringify(previous) === JSON.stringify(value))) return false;
+    this[key] = value;
+    return true;
+  }
+
+  poolRows(st) {
+    return [Array.isArray(st.accounts) ? st.accounts : [], Array.isArray(st.containers) ? st.containers : []];
+  }
+
+  applyPoolTopology(st, accounts, containers) {
+    let changed = this.replacePolled("accounts", accounts);
+    changed = this.replacePolled("containers", containers) || changed;
+    for (const key of ["harnesses", "proxies", "profiles", "orchestrators"]) {
+      if (Array.isArray(st[key]) && (key !== "harnesses" || st[key].length > 0)) {
+        changed = this.replacePolled(key, st[key]) || changed;
+      }
+    }
+    if (st.defaults) changed = this.replacePolled("defaults", st.defaults) || changed;
+    if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+    return changed;
+  }
+
   async doRefreshAll(cx, forceRefresh, reloadTopology, doReconcile = false) {
     const now = Date.now();
     if (this.refreshing && now - this.refreshStartedAt < 30000) return;
@@ -1619,7 +1733,10 @@ export default class UsageBar extends View {
     this.barRefresh = refresh;
     this.refreshing = true;
     this.refreshStartedAt = now;
-    cx.notify();
+    const showActivity = forceRefresh || !this.loadedPool;
+    this.barRefreshVisible = showActivity;
+    if (showActivity) cx.notify();
+    let changed = false;
     try {
       let st = null;
       let repairError = "";
@@ -1634,22 +1751,12 @@ export default class UsageBar extends View {
         if (!st) st = await target.pool(["status"]);
       }
       if (!isCurrent()) return;
-      const accounts = st ? (Array.isArray(st.accounts) ? st.accounts : []) : this.accounts;
-      const containers = st ? (Array.isArray(st.containers) ? st.containers : []) : this.containers;
+      const [accounts, containers] = st ? this.poolRows(st) : [this.accounts, this.containers];
       const snapshots = await fetchAllSnapshots(target, containers, accounts, forceRefresh);
       if (!isCurrent()) return;
-      if (st) {
-        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
-        this.accounts = accounts;
-        this.containers = containers;
-        this.proxies = Array.isArray(st.proxies) ? st.proxies : [];
-        this.profiles = Array.isArray(st.profiles) ? st.profiles : [];
-        this.orchestrators = Array.isArray(st.orchestrators) ? st.orchestrators : [];
-        if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces, target.machine);
-      }
-      this.snapshots = snapshots;
-      this.poolError = repairError;
+      if (st) changed = this.applyPoolTopology(st, accounts, containers);
+      changed = this.replacePolled("snapshots", snapshots) || changed;
+      changed = this.replacePolled("poolError", repairError) || changed;
       this.loadedPool = true;
     } catch (err) {
       if (!isCurrent()) return;
@@ -1662,7 +1769,8 @@ export default class UsageBar extends View {
       if (this.barRefresh === refresh) {
         this.barRefresh = null;
         this.refreshing = false;
-        cx.notify();
+        this.barRefreshVisible = false;
+        if (showActivity || changed) cx.notify();
       }
     }
   }
@@ -1676,43 +1784,43 @@ export default class UsageBar extends View {
 
   // --- Settings actions ---
 
-  reloadSettings(cx, doReconcile = false) {
+  reloadSettings(cx, doReconcile = false, { background = false } = {}) {
+    if (this.settingsReloading) return;
+    const readTopology = !background || this.poolMissing || !this.settingsTopologyReadAt ||
+      Date.now() - this.settingsTopologyReadAt >= DIALOG_TOPOLOGY_POLL_MS;
+    const readUsage = this.settingsTab === "accounts" || this.settingsTab === "profiles";
+    if (!readTopology && !readUsage) return;
+    this.settingsReloading = true;
+    const previousAccounts = this.accounts;
+    const previousSnapshots = this.snapshots;
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
-        const st = await this.target.pool([doReconcile ? "reconcile" : "status"]);
+        const st = readTopology ? await this.target.pool([doReconcile ? "reconcile" : "status"]) : null;
+        const [accounts, containers] = st ? this.poolRows(st) : [this.accounts, this.containers];
+        const snapshots = readUsage ? await fetchAllSnapshots(this.target, containers, accounts, false) : null;
+        if (this.busy || this.apiKeyBusy || this.accounts !== previousAccounts ||
+            this.snapshots !== previousSnapshots) return;
         const wasMissing = this.poolMissing;
-        this.poolMissing = false;
-        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
-        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
-        this.containers = Array.isArray(st.containers) ? st.containers : [];
-        if (Array.isArray(st.proxies)) {
-          this.proxies = st.proxies;
+        if (st) {
+          this.settingsTopologyReadAt = Date.now();
+          changed = this.applyPoolTopology(st, accounts, containers);
+          changed = this.replacePolled("settingsError", "") || changed;
+          changed = this.replacePolled("poolMissing", false) || changed;
         }
-        if (Array.isArray(st.profiles)) {
-          this.profiles = st.profiles;
-        }
-        if (Array.isArray(st.orchestrators)) {
-          this.orchestrators = st.orchestrators;
-        }
-        if (st.defaults) {
-          this.defaults = st.defaults;
-        }
-        if (st.spaces) {
-          publishSpaceOverrides(st.spaces, this.target.machine);
-        }
-        this.settingsError = "";
-        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
+        if (snapshots) changed = this.replacePolled("snapshots", snapshots) || changed;
         if (wasMissing) {
           this.refreshAPIKeyConfigs(cx);
           this.refreshJevStatus(cx);
           this.refreshHindsightStatus(cx);
           run("usage-bar.sync");
         }
-        cx.notify();
       } catch (err) {
-        this.settingsError = String(err?.message || err);
-        this.poolMissing = Boolean(err?.poolMissing);
-        cx.notify();
+        changed = this.replacePolled("settingsError", String(err?.message || err));
+        changed = this.replacePolled("poolMissing", Boolean(err?.poolMissing)) || changed;
+      } finally {
+        this.settingsReloading = false;
+        if (changed) cx.notify();
       }
     });
   }
@@ -1833,12 +1941,16 @@ export default class UsageBar extends View {
   }
 
   refreshJevStatus(cx) {
+    if (this.jevRefreshing) return;
+    this.jevRefreshing = true;
     cx.spawn(async (cx) => {
       try {
         const rep = await this.target.pool(["jev", "status"]);
-        this.jevStatus = rep;
-        cx.notify();
-      } catch (_err) {}
+        if (this.replacePolled("jevStatus", rep)) cx.notify();
+      } catch (_err) {
+      } finally {
+        this.jevRefreshing = false;
+      }
     });
   }
 
@@ -3394,6 +3506,39 @@ export default class UsageBar extends View {
       .child(scrollEl);
   }
 
+  catalogPage(total) {
+    const last = Math.max(0, Math.ceil(total / MODEL_PAGE_SIZE) - 1);
+    const index = Math.min(this.catalogPageIndex, last);
+    const start = index * MODEL_PAGE_SIZE;
+    return { index, last, start, end: Math.min(total, start + MODEL_PAGE_SIZE), total };
+  }
+
+  catalogScrollId(id, page) {
+    return page.index ? `${id}-page-${page.index}` : id;
+  }
+
+  renderCatalogPager(t, id, page) {
+    const step = (direction, label, title) => {
+      const next = page.index + direction;
+      const active = next >= 0 && next <= page.last;
+      return h_flex().id(`${id}-page-${direction < 0 ? "prev" : "next"}`)
+        .h(20).px(7).items_center().rounded(4).border_1().border_color(t.border)
+        .bg(t.surface).text_size(10).text_color(active ? t.foreground : t.dim)
+        .tooltip(title)
+        .when(active, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+          this.catalogPageIndex = next;
+          this.modelsScrollHandle?.scroll_to_item(0);
+          cx.notify();
+        }))
+        .child(label);
+    };
+    return h_flex().items_center().justify_between().gap(6)
+      .child(div().text_size(10).text_color(t.dim).child(`${page.start + 1}–${page.end} of ${page.total} models`))
+      .child(h_flex().items_center().gap(4)
+        .child(step(-1, "‹", "Previous models"))
+        .child(step(1, "›", "Next models")));
+  }
+
   addProxy(cx) {
     if (this.addingProxy) return;
     const raw = (this.proxyInput?.value() ?? this.proxyInputValue ?? "").trim();
@@ -4023,18 +4168,31 @@ export default class UsageBar extends View {
   // --- Popup actions ---
 
   refreshPopup(cx, forceRefresh) {
-    if (this.refreshing || !this.account) return;
-    this.refreshing = true;
-    cx.notify();
+    if (!this.account) return;
+    if (this.popupRefreshInFlight) {
+      if (forceRefresh) this.popupRefreshQueued = true;
+      return;
+    }
+    this.popupRefreshInFlight = true;
+    if (forceRefresh) {
+      this.refreshing = true;
+      cx.notify();
+    }
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
-        this.snapshot = await fetchAccountSnapshot(this.target, this.account, forceRefresh);
+        changed = this.replacePolled("snapshot", await fetchAccountSnapshot(this.target, this.account, forceRefresh));
         if (forceRefresh) {
           run("usage-bar.sync");
         }
       } finally {
+        this.popupRefreshInFlight = false;
         this.refreshing = false;
-        cx.notify();
+        if (forceRefresh || changed) cx.notify();
+        if (this.popupRefreshQueued) {
+          this.popupRefreshQueued = false;
+          this.refreshPopup(cx, true);
+        }
       }
     });
   }
@@ -4460,12 +4618,12 @@ export default class UsageBar extends View {
           .flex_none()
           .rounded(5)
           .text_size(11)
-          .text_color(this.refreshing ? t.accent : t.dim)
+          .text_color(this.barRefreshVisible ? t.accent : t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .cursor_pointer()
           .tooltip("Reconcile & refresh all usage streamers now")
           .on_click((_e, cx) => this.refreshAll(cx, true, true, true))
-          .child(this.refreshing ? "…" : "↻")
+          .child(this.barRefreshVisible ? "…" : "↻")
       );
   }
 
@@ -5213,7 +5371,7 @@ export default class UsageBar extends View {
         );
     };
 
-    const popoverContent = v_flex()
+    const renderContent = () => v_flex()
       .w(360)
       .p(8)
       .gap(6)
@@ -5298,7 +5456,8 @@ export default class UsageBar extends View {
         cx.notify();
       })
       .trigger(triggerBtn)
-      .content(popoverContent);
+      // Keep the content slot present for the native trigger, but build only the open menu.
+      .content(isOpen ? renderContent() : div());
   }
 
   renderAddHarnessMenu(t, kind, add) {
@@ -5318,7 +5477,7 @@ export default class UsageBar extends View {
         .when(this.busy, (el) => el.opacity(0.5))
         .when(!this.busy, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)))
         .child(`+ Add ${kind} ▾`))
-      .content(v_flex().w(180).p(6).gap(2).rounded(7).bg(t.popover)
+      .content(open ? v_flex().w(180).p(6).gap(2).rounded(7).bg(t.popover)
         .border_1().border_color(t.border).shadow_lg()
         .children(this.harnesses.map((h) => h_flex().id(`${id}-${h.id}`)
           .px(8).py(6).rounded(4).text_size(11.5).text_color(t.foreground)
@@ -5328,7 +5487,7 @@ export default class UsageBar extends View {
               add(cx, h.id);
               cx.notify();
             }))
-          .child(h.label))));
+          .child(h.label))) : div());
   }
 
   renderProfilesTab(t, actionBtn) {
@@ -5456,9 +5615,9 @@ export default class UsageBar extends View {
       const isOrch = Boolean(pr.orchestrator);
       const isConfirming = !isOrch && this.confirmDeleteProfileId === pr.id;
       const isEditing = this.editingProfile?.id === pr.id;
-      const matchingAccs = this.accounts.filter((a) => a.harness === pr.harness &&
-        (!isWorkerKeyProvider(a.provider) || (isOrch && a.allow_herdr && a.enabled_models?.length)));
       const isAccOpen = this.profileAccPickerId === pr.id;
+      const matchingAccs = isAccOpen ? this.accounts.filter((a) => a.harness === pr.harness &&
+        (!isWorkerKeyProvider(a.provider) || (isOrch && a.allow_herdr && a.enabled_models?.length))) : [];
       const preview = promptPreview(pr.system_prompt);
       const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
         (cx, value) => this.assignProfileProxy(cx, pr, value));
@@ -5488,7 +5647,7 @@ export default class UsageBar extends View {
             .tooltip("Open tab using a specific account")
             .child("▾")
         )
-        .content(
+        .content(isAccOpen ?
           v_flex()
             .w(195)
             .p(6)
@@ -5547,7 +5706,7 @@ export default class UsageBar extends View {
                   .child(a.label)
               )
             )
-        );
+          : div());
 
       const openSplitBtn = h_flex()
         .items_center()
@@ -6082,7 +6241,7 @@ export default class UsageBar extends View {
         );
     };
 
-    const generalTab = div()
+    const renderGeneralTab = () => div()
       .id("pe-general-scroll")
       .w_full()
       .flex_1()
@@ -6236,8 +6395,8 @@ export default class UsageBar extends View {
           )
       );
 
-    const mcpEditorCard = this.peEditingMcpName
-      ? v_flex()
+    const renderMcpEditorCard = () =>
+        v_flex()
           .w_full()
           .flex_shrink_0()
           .p(10)
@@ -6308,10 +6467,9 @@ export default class UsageBar extends View {
               .bg(t.background)
               .text_color(t.foreground)
               .text_size(11)
-          )
-      : null;
+          );
 
-    const mcpTab = v_flex()
+    const renderMcpTab = () => v_flex()
       .w_full()
       .flex_1()
       .min_h(0)
@@ -6336,7 +6494,7 @@ export default class UsageBar extends View {
             btn("pe-add-mcp-btn", "+ Add MCP server", true, this.peBusy, (_e, cx) => this.startAddMcpServer(cx))
           )
       )
-      .when(Boolean(mcpEditorCard), (el) => el.child(mcpEditorCard))
+      .when(Boolean(this.peEditingMcpName), (el) => el.child(renderMcpEditorCard()))
       .child(
         div()
           .id("pe-mcp-list")
@@ -6462,7 +6620,7 @@ export default class UsageBar extends View {
           )
       );
 
-    const skillsTab = v_flex()
+    const renderSkillsTab = () => v_flex()
       .w_full()
       .flex_1()
       .min_h(0)
@@ -6732,9 +6890,9 @@ export default class UsageBar extends View {
             .child(div().text_size(12).text_color(t.dim).child("Loading profile configuration…"))
         )
       )
-      .when(!this.peLoading && this.peTab === "general", (el) => el.child(generalTab))
-      .when(!this.peLoading && this.peTab === "mcp", (el) => el.child(mcpTab))
-      .when(!this.peLoading && this.peTab === "skills", (el) => el.child(skillsTab))
+      .when(!this.peLoading && this.peTab === "general", (el) => el.child(renderGeneralTab()))
+      .when(!this.peLoading && this.peTab === "mcp", (el) => el.child(renderMcpTab()))
+      .when(!this.peLoading && this.peTab === "skills", (el) => el.child(renderSkillsTab()))
       .child(
         h_flex()
           .pt(8)
@@ -6793,12 +6951,13 @@ export default class UsageBar extends View {
     const live = liveById?.get(k.id);
     const isConfirming = this.apiKeyConfirmDeleteId === k.id;
     const isPxOpen = this.apiKeyProxyPickerId === k.id;
-    const acc = isWorkerKeyProvider(provider) && scope === "shared"
-      ? this.accounts.find((account) => account.id === k.id && account.provider === provider)
-        ?? { id: k.id, label: k.label, harness: "opencode", provider, allow_herdr: k.allow_herdr,
+    const workerKey = isWorkerKeyProvider(provider) && scope === "shared";
+    const prepared = workerKey ? this.settingsAccountModels?.get(k.id) : null;
+    const modelInfo = prepared?.account.provider === provider ? prepared : EMPTY_MODEL_SELECTION;
+    const acc = workerKey
+      ? modelInfo.account ?? { id: k.id, label: k.label, harness: "opencode", provider, allow_herdr: k.allow_herdr,
           share_models: this.apiKeyConfigs[provider]?.share_models }
       : null;
-    const accModels = acc ? catalogModelsForAccount(acc, this.snapshots[acc.id]) : [];
     const modelsOpen = acc && this.expandedAccountModelsId === acc.id;
     const copying = this.copyingAPIKeyId === k.id;
     const copied = this.copiedAPIKeyId === k.id;
@@ -6814,7 +6973,7 @@ export default class UsageBar extends View {
       })
       .anchor("bottom_right")
       .trigger(this.renderProxyAddressBadge(t, k, true, isPxOpen).id(`api-key-px-btn-${k.id}`))
-      .content(
+      .content(isPxOpen ?
         v_flex()
           .w(250)
           .p(6)
@@ -6858,7 +7017,7 @@ export default class UsageBar extends View {
                 .child(div().flex_1().truncate().child(proxyAddressLabel(px)));
             })
           )
-      );
+        : div());
 
     const usageToggle = this.renderCheckbox(
       t,
@@ -6946,7 +7105,7 @@ export default class UsageBar extends View {
       .when(Boolean(acc), (el) => el.child(
         h_flex().id(`api-key-routing-${k.id}`).w_full().min_w(0).flex_wrap().gap(8).items_center()
           .child(usageToggle)
-          .child(this.renderModelsToggle(t, acc, accModels))
+          .child(this.renderModelsToggle(t, acc, modelInfo))
           .child(this.renderCheckbox(
             t, `api-key-hindsight-${k.id}`, Boolean(k.enabled), "Hindsight",
             "Allow Hindsight to use this shared key independently of Herdr", this.apiKeyBusy || this.busy,
@@ -6961,7 +7120,7 @@ export default class UsageBar extends View {
           .text_size(10).text_color(t.muted).tooltip(k.note).child(`Note: ${k.note}`)
       ))
       .when(editingNote, (el) => el.child(this.renderAPIKeyNoteEditor(t, k)))
-      .when(Boolean(modelsOpen), (el) => el.child(this.renderGlobalModelEditor(t, acc, accModels)));
+      .when(Boolean(modelsOpen), (el) => el.child(this.renderGlobalModelEditor(t, acc, modelInfo.models, modelInfo)));
   }
 
   renderAPIKeyNoteEditor(t, key) {
@@ -7205,7 +7364,7 @@ export default class UsageBar extends View {
         )
       );
 
-    const accountsCard = v_flex()
+    const renderAccountsCard = () => v_flex()
       .w_full()
       .flex_shrink_0()
       .p(10)
@@ -7346,7 +7505,7 @@ export default class UsageBar extends View {
                 actionBtn("hs-stats-btn", this.hsShowStats ? "Hide router account stats" : "Show router account stats",
                   false, false, (_e, cx) => { this.hsShowStats = !this.hsShowStats; cx.notify(); })
               ))
-              .when(this.hsShowStats, (el) => el.child(accountsCard))
+              .when(this.hsShowStats, (el) => el.child(renderAccountsCard()))
               .when(Boolean(traceCard), (el) => el.child(traceCard))
           )
       );
@@ -7767,7 +7926,7 @@ export default class UsageBar extends View {
             .child(div().max_w(145).truncate().child(btnText))
             .child(div().text_size(8.5).text_color(t.dim).child("▾"))
         )
-        .content(
+        .content(isOpen ?
           v_flex()
             .w(235)
             .p(6)
@@ -7838,7 +7997,7 @@ export default class UsageBar extends View {
                   .child(div().flex_1().truncate().child(px.label || `${px.host}:${px.port}`));
               })
             )
-        );
+          : div());
     };
 
     const toggleProfileAllowed = (cx, profId) => {
@@ -8341,6 +8500,7 @@ export default class UsageBar extends View {
                                       .on_click((_e, cx) => {
                                         this.spExpandedAccountModelsId = isModelsOpen ? null : acc.id;
                                         this.spModelsFilter = "all";
+                                        this.catalogPageIndex = 0;
                                         cx.notify();
                                       })
                                       .child(`Models${accModels.length ? ` ${enabledCount}/${accModels.length}` : ""}${hasModelOv ? " *" : ""}`)
@@ -8354,6 +8514,7 @@ export default class UsageBar extends View {
                                 ? this.spModelsFilter
                                 : "all";
                               const spVisibleModels = filterModelsByKey(acc.harness, accModels, spActiveFilter);
+                              const page = this.catalogPage(spVisibleModels.length);
                               return el.child(
                                 v_flex()
                                   .p(7)
@@ -8438,6 +8599,7 @@ export default class UsageBar extends View {
                                               .hover((s) => s.bg(t.hover).text_color(t.foreground))
                                               .on_click((_e, cx) => {
                                                 this.spModelsFilter = opt.key;
+                                                this.catalogPageIndex = 0;
                                                 cx.notify();
                                               })
                                               .child(opt.label)
@@ -8445,15 +8607,17 @@ export default class UsageBar extends View {
                                         )
                                     )
                                   )
+                                  .when(page.last > 0, (e2) => e2.child(this.renderCatalogPager(t, `sp-mod-${acc.id}`, page)))
                                   .child(
                                     this.nestedScrollBox(
-                                      `sp-acc-mod-scroll-${acc.id}`,
+                                      this.catalogScrollId(`sp-acc-mod-scroll-${acc.id}`, page),
                                       220,
                                       v_flex()
                                         .w_full()
                                         .gap(3)
                                         .children(
-                                          spVisibleModels.map((m, mIdx) => {
+                                          spVisibleModels.slice(page.start, page.end).map((m, index) => {
+                                              const mIdx = page.start + index;
                                               const effEnabled = !isModelDisabledInSet(effDisSet, acc.harness, m, m._fid);
                                               const globEnabled = !isModelDisabledInSet(globDisSet, acc.harness, m, m._fid);
                                               const differsFromGlobal = effEnabled !== globEnabled;
@@ -8698,10 +8862,8 @@ export default class UsageBar extends View {
       "Fetch the latest model list from the provider without changing model selections");
   }
 
-  renderModelsToggle(t, acc, models) {
+  renderModelsToggle(t, acc, { models, enabled }) {
     const open = this.expandedAccountModelsId === acc.id;
-    const disabled = globalDisabledModelSet(acc, models);
-    const enabled = models.filter((m) => !isModelDisabledInSet(disabled, acc.harness, m, m._fid)).length;
     return h_flex()
       .id(`settings-acc-models-${acc.id}`)
       .h(24).px(7).gap(3).items_center().flex_none().rounded(5).border_1()
@@ -8712,6 +8874,7 @@ export default class UsageBar extends View {
       .on_click((_e, cx) => {
         this.expandedAccountModelsId = open ? null : acc.id;
         this.settingsModelsFilter = "all";
+        this.catalogPageIndex = 0;
         this.settingsModelSearch?.set_value("");
         cx.notify();
       })
@@ -8719,9 +8882,8 @@ export default class UsageBar extends View {
       .child(div().text_size(8.5).text_color(t.dim).child(open ? "▴" : "▾"));
   }
 
-  renderGlobalModelEditor(t, acc, accModels) {
-    const disSet = globalDisabledModelSet(acc, accModels);
-    const enabledModelCount = accModels.filter((m) => !isModelDisabledInSet(disSet, acc.harness, m, m._fid)).length;
+  renderGlobalModelEditor(t, acc, accModels, selection = modelSelection(acc, accModels)) {
+    const { disabled: disSet, enabled: enabledModelCount } = selection;
     const stFilterOpts = modelFilterOptions(acc.harness, accModels);
     const stActiveFilter = stFilterOpts.some((o) => o.key === this.settingsModelsFilter)
       ? this.settingsModelsFilter
@@ -8729,6 +8891,7 @@ export default class UsageBar extends View {
     const search = isWorkerKeyProvider(acc.provider) ? this.settingsModelSearch.value().trim().toLowerCase() : "";
     const stVisibleModels = filterModelsByKey(acc.harness, accModels, stActiveFilter)
       .filter((m) => !search || `${m._fid} ${m.name || ""}`.toLowerCase().includes(search));
+    const page = this.catalogPage(stVisibleModels.length);
     return v_flex()
         .p(8)
         .gap(5)
@@ -8829,6 +8992,7 @@ export default class UsageBar extends View {
                     .hover((s) => s.bg(t.hover).text_color(t.foreground))
                     .on_click((_e, cx) => {
                       this.settingsModelsFilter = opt.key;
+                        this.catalogPageIndex = 0;
                       cx.notify();
                     })
                     .child(opt.label)
@@ -8836,15 +9000,17 @@ export default class UsageBar extends View {
               )
           )
         )
+        .when(page.last > 0, (el) => el.child(this.renderCatalogPager(t, `settings-mod-${acc.id}`, page)))
         .child(
           this.nestedScrollBox(
-            `settings-acc-mod-scroll-${acc.id}`,
+            this.catalogScrollId(`settings-acc-mod-scroll-${acc.id}`, page),
             220,
             v_flex()
               .w_full()
               .gap(3)
               .children(
-                stVisibleModels.map((m, mIdx) => {
+                stVisibleModels.slice(page.start, page.end).map((m, index) => {
+                    const mIdx = page.start + index;
                     const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
                     const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
                     const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
@@ -9082,9 +9248,8 @@ export default class UsageBar extends View {
         statusText = snap?.email ? `${snap.email} · ${status}` : status;
       }
 
-      const accModels = catalogModelsForAccount(acc, snap);
-      const disSet = globalDisabledModelSet(acc, accModels);
-      const enabledModelCount = accModels.filter((m) => !isModelDisabledInSet(disSet, acc.harness, m, m._fid)).length;
+      const modelInfo = this.settingsAccountModels?.get(acc.id) ?? EMPTY_MODEL_SELECTION;
+      const { models: accModels } = modelInfo;
       const isModelsOpen = this.expandedAccountModelsId === acc.id;
 
       const mainRow = h_flex()
@@ -9144,7 +9309,7 @@ export default class UsageBar extends View {
             .items_center()
             .flex_none()
             .child(this.renderAccountProxyPicker(t, acc))
-            .when(accModels.length > 0 || canRefreshAccountModels(acc), (el) => el.child(this.renderModelsToggle(t, acc, accModels)))
+            .when(accModels.length > 0 || canRefreshAccountModels(acc), (el) => el.child(this.renderModelsToggle(t, acc, modelInfo)))
             .child(
               this.renderCheckbox(
                 t,
@@ -9290,7 +9455,7 @@ export default class UsageBar extends View {
         .border_1()
         .border_color(errorDetail ? PROXY_COLORS.red : t.border)
         .child(mainRow)
-        .when(isModelsOpen, (el) => el.child(this.renderGlobalModelEditor(t, acc, accModels)))
+        .when(isModelsOpen, (el) => el.child(this.renderGlobalModelEditor(t, acc, accModels, modelInfo)))
         .when(Boolean(errorDetail), (el) =>
           el.child(
             h_flex()
@@ -9406,7 +9571,7 @@ export default class UsageBar extends View {
         );
     };
 
-    const accountsTabBody = v_flex()
+    const renderAccountsTab = () => v_flex()
       .w_full()
       .flex_1()
       .min_h(0)
@@ -9471,7 +9636,7 @@ export default class UsageBar extends View {
           )
       );
 
-    const proxiesTabBody = v_flex()
+    const renderProxiesTab = () => v_flex()
       .flex_1()
       .min_h(0)
       .overflow_y_scroll()
@@ -9569,8 +9734,8 @@ export default class UsageBar extends View {
             .child(this.settingsError)
         )
       )
-      .when(this.settingsTab === "accounts", (el) => el.child(accountsTabBody))
-      .when(this.settingsTab === "proxies", (el) => el.child(proxiesTabBody))
+      .when(this.settingsTab === "accounts", (el) => el.child(renderAccountsTab()))
+      .when(this.settingsTab === "proxies", (el) => el.child(renderProxiesTab()))
       .when(this.settingsTab === "profiles", (el) => el.child(this.renderProfilesTab(t, actionBtn)))
       .when(this.settingsTab === "jev", (el) => el.child(this.renderJevTab(t, actionBtn)))
       .when(this.settingsTab === "hindsight", (el) => el.child(this.renderHindsightTab(t, actionBtn)))
@@ -10324,6 +10489,14 @@ export default class UsageBar extends View {
       byGroup.get(g).items.push(m);
     }
     const showGroupHeaders = grouped.length > 1 || (grouped.length === 1 && Boolean(grouped[0].title));
+    const page = this.catalogPage(visible.length);
+    let offset = 0;
+    const pageGroups = grouped.flatMap((group, index) => {
+      const start = offset;
+      offset += group.items.length;
+      if (start >= page.end || offset <= page.start) return [];
+      return [{ ...group, index, visibleItems: group.items.slice(Math.max(0, page.start - start), page.end - start) }];
+    });
 
     const filterPill = (id, label) => {
       const active = filter === id;
@@ -10343,12 +10516,13 @@ export default class UsageBar extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
           this.popupModelsFilter = id;
+          this.catalogPageIndex = 0;
           cx.notify();
         })
         .child(label);
     };
 
-    let rowIdx = 0;
+    let rowIdx = page.start;
     return v_flex()
       .flex_1()
       .min_h(0)
@@ -10387,17 +10561,18 @@ export default class UsageBar extends View {
             )
         )
       )
+      .when(page.last > 0, (el) => el.child(this.renderCatalogPager(t, "popup-models", page)))
       .child(
         v_flex()
-          .id("usage-popup-models-scroll")
+          .id(this.catalogScrollId("usage-popup-models-scroll", page))
           .flex_1()
           .min_h(0)
           .overflow_y_scroll()
           .gap(8)
           .children(
-            grouped.map((grp, gIdx) =>
+            pageGroups.map((grp) =>
               v_flex()
-                .id(`popup-model-group-${gIdx}`)
+                .id(`popup-model-group-${grp.index}`)
                 .gap(4)
                 .p(8)
                 .rounded(6)
@@ -10414,7 +10589,7 @@ export default class UsageBar extends View {
                       .child(div().text_size(9.5).text_color(t.dim).child(`${grp.items.length}`))
                   )
                 )
-                .children(grp.items.map((m) => this.renderPopupModelRow(t, m, rowIdx++, disabledSet)))
+                .children(grp.visibleItems.map((m) => this.renderPopupModelRow(t, m, rowIdx++, disabledSet)))
             )
           )
       );
@@ -10802,11 +10977,6 @@ export default class UsageBar extends View {
       const disSet = globalDisabledModelSet(acc, accModels);
       const enabledModelCount = accModels.filter((m) => !isModelDisabledInSet(disSet, acc.harness, m, m._fid)).length;
       const isModelsOpen = this.limitsExpandedAccountModelsId === acc.id;
-      const limitsFilterOpts = modelFilterOptions(acc.harness, accModels);
-      const activeFilter = limitsFilterOpts.some((o) => o.key === this.limitsModelsFilter)
-        ? this.limitsModelsFilter
-        : "all";
-      const visibleModels = filterModelsByKey(acc.harness, accModels, activeFilter);
 
       return v_flex()
         .id(`limits-acc-${acc.id}`)
@@ -10896,6 +11066,7 @@ export default class UsageBar extends View {
                       .on_click((_e, cx) => {
                         this.limitsExpandedAccountModelsId = isModelsOpen ? null : acc.id;
                         this.limitsModelsFilter = "all";
+                        this.catalogPageIndex = 0;
                         cx.notify();
                       })
                       .child(accModels.length ? `Models ${enabledModelCount}/${accModels.length}` : "Models")
@@ -11030,8 +11201,14 @@ export default class UsageBar extends View {
               )
           )
         )
-        .when(isModelsOpen, (el) =>
-          el.child(
+        .when(isModelsOpen, (el) => {
+          const limitsFilterOpts = modelFilterOptions(acc.harness, accModels);
+          const activeFilter = limitsFilterOpts.some((o) => o.key === this.limitsModelsFilter)
+            ? this.limitsModelsFilter
+            : "all";
+          const visibleModels = filterModelsByKey(acc.harness, accModels, activeFilter);
+          const page = this.catalogPage(visibleModels.length);
+          return el.child(
             v_flex()
               .w_full()
               .p(8)
@@ -11080,6 +11257,7 @@ export default class UsageBar extends View {
                                   .hover((s) => s.bg(t.hover).text_color(t.foreground))
                                   .on_click((_e, cx) => {
                                     this.limitsModelsFilter = opt.key;
+                                    this.catalogPageIndex = 0;
                                     cx.notify();
                                   })
                                   .child(opt.label)
@@ -11144,15 +11322,17 @@ export default class UsageBar extends View {
               .when(accModels.length === 0, (e2) =>
                 e2.child(div().text_size(10.5).text_color(t.dim).child("No models reported yet."))
               )
+              .when(page.last > 0, (e2) => e2.child(this.renderCatalogPager(t, `limits-mod-${acc.id}`, page)))
               .child(
                 this.nestedScrollBox(
-                  `limits-acc-mod-scroll-${acc.id}`,
+                  this.catalogScrollId(`limits-acc-mod-scroll-${acc.id}`, page),
                   240,
                   v_flex()
                     .w_full()
                     .gap(3)
                     .children(
-                      visibleModels.map((m, mIdx) => {
+                      visibleModels.slice(page.start, page.end).map((m, index) => {
+                        const mIdx = page.start + index;
                         const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
                         const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
                         const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
@@ -11266,8 +11446,8 @@ export default class UsageBar extends View {
                   this.modelsScrollHandle
                 )
               )
-          )
-        );
+          );
+        });
     };
 
     return v_flex()

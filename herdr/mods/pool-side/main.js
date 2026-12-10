@@ -56,8 +56,8 @@ export default class SheetSide extends View {
 
   // "Agents 12": the window has no status row to count them. Grouped by space, no
   // "Needs you" group says how many need you, so the heading does.
-  agentsTitle(t, list) {
-    const needs = groupedBySpace() ? list.filter(a => a.status === "blocked").length : 0;
+  agentsTitle(t, list, grouped) {
+    const needs = grouped ? list.filter(a => a.status === "blocked").length : 0;
     return h_flex().gap(6).items_center().child("Agents")
       .when(list.length > 0, el => el.child(div().text_color(t.dim).opacity(0.8).child(String(list.length))))
       .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`${needs} ${needs === 1 ? "needs" : "need"} you`)));
@@ -129,19 +129,21 @@ export default class SheetSide extends View {
   }
 
   agentList(t, narrow) {
-    const machine = selectedMachine(spaces());
-    const list = machineTerminals(agents(), machine);
+    const allSpaces = spaces();
+    const machine = selectedMachine(allSpaces);
+    const allAgents = agents();
+    const list = machineTerminals(allAgents, machine);
     const grouped = groupedBySpace();
     const sort = this.button(t, "sheet-agent-sort", grouped ? "layers" : "clock",
       `Sort agents: ${grouped ? "Grouped by space" : "Priority"}`,
       () => openOverlay({ mod: "agents", kind: "popup", width: 200, height: 140, props: { sortMenu: true } }));
     return v_flex().size_full().min_h(0).text_size(13)
-      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t, list)).mx(8).mt(6).child(sort)))
+      .when(!narrow, el => el.child(this.heading(t, this.agentsTitle(t, list, grouped)).mx(8).mt(6).child(sort)))
       .when(!narrow && list.length === 0, el => el.child(div().px(16).text_size(12).line_height("18px").text_color(t.dim)
         .tooltip("Older versions and agents inside tmux may not report it.")
         .child("Agents show up here once they report their status.")))
       .child(v_flex().id("sheet-agents").flex_1().min_h(0).px(narrow ? 0 : 8)
-        .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow, machine, list)))
+        .overflow_y_scrollbar().mode("hover").children(this.agents.rows(t, narrow, machine, list, allAgents, allSpaces, grouped)))
       .when(narrow, el => el.child(h_flex().h(28).flex_none().items_center().justify_center()
         .child(div().id("sheet-agents-expand").text_color(t.dim).hover(s => s.text_color(t.foreground)).tooltip("Expand sidebar")
           .on_click(toggleSidebar).child("»"))));

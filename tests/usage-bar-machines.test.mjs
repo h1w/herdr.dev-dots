@@ -35,6 +35,7 @@ function element(id) {
       if (name === "id") return (value) => { target.key = value; return el; };
       if (name === "child") return (child) => { target.items.push(child); return el; };
       if (name === "children") return (children) => { target.items.push(...children); return el; };
+      if (name === "trigger" || name === "content") return (child) => { target.items.push(child); return el; };
       if (name === "when") return (condition, fn) => condition ? fn(el) : el;
       if (name.startsWith("on_")) return (...args) => { target.events[name] = args.at(-1); return el; };
       return () => { target.styles.add(name); return el; };
@@ -62,6 +63,14 @@ async function fixture(props = {}) {
   const overlays = [];
   const commands = [];
   const notifications = [];
+  const built = [];
+  const build = (id) => {
+    const node = element(id);
+    built.push(node);
+    return node;
+  };
+  const input = (state) => Object.assign(build(), { inputState: state });
+  const inputState = () => ({ text: "", on() {}, set_value(value) { this.text = value; }, value() { return this.text; }, set_masked() {} });
   const stubs = {
     status: (on) => ok(topology(on ? "VPS" : "Laptop")),
     remoteRequest: (url) => ({ code: 0, stderr: "", stdout: `${JSON.stringify(quota("VPS"))}\n200` }),
@@ -109,14 +118,13 @@ async function fixture(props = {}) {
   const panel = new vm.SourceTextModule(panelSource, { context });
   const bar = new vm.SourceTextModule(barSource, { context });
   const deps = {
-    "gpui-kit": shim({ View: class {}, div: () => element() }),
+    "gpui-kit": shim({ View: class {}, div: build }),
     "gpui-base": shim({
-      h_flex: () => element(), v_flex: () => element(),
-      Input: { new: () => element() }, Textarea: {}, Popover: { new: element },
-      Button: { new: element }, Checkbox: { new: element },
-      InputState: { new: () => ({ on() {}, set_value() {}, set_masked() {} }) },
-      TextareaState: { new: () => ({ on() {}, set_value() {} }) },
-      ScrollHandle: { new: () => ({}) },
+      h_flex: build, v_flex: build,
+      Input: { new: input }, Textarea: { new: input }, Popover: { new: build },
+      Button: { new: build }, Checkbox: { new: build },
+      InputState: { new: inputState }, TextareaState: { new: inputState },
+      ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     }),
     herdr: shim(api),
     "./machine.js": machine,
@@ -136,7 +144,7 @@ async function fixture(props = {}) {
   const view = new bar.namespace.default();
   view.init(props, cx);
   return {
-    view, cx, calls, refs, stubs, tasks, overlays, commands, notifications,
+    view, cx, built, calls, refs, stubs, tasks, overlays, commands, notifications,
     target: (on) => machine.namespace.createPoolMachine(on, { ...api, fetch }),
     select(on) {
       active = [{ id: on ? `${on}/space` : "local-space", active: true, machine: on, folder: "/projects/repo" }];
@@ -147,6 +155,266 @@ async function fixture(props = {}) {
     },
   };
 }
+
+test("Settings constructs only the selected tab and keeps the proxy input state", async () => {
+  const { view, cx, built } = await fixture({ view: "settings", ...topology("Laptop") });
+  view.refreshAPIKeyConfigs = () => {};
+  const proxyInput = view.proxyInput;
+  proxyInput.set_value("socks5://proxy.test:1080");
+
+  const render = () => { built.length = 0; return view.render(cx); };
+  const has = (id) => built.some((node) => node.key === id);
+  let tree = render();
+  assert.ok(findNode(tree, "settings-accounts-list"));
+  assert.ok(!built.some((node) => node.inputState === proxyInput));
+
+  eventFor(tree, "settings-tab-proxies", "on_click")(null, cx);
+  tree = render();
+  assert.ok(!has("settings-accounts-list"));
+  assert.ok(built.some((node) => node.inputState === proxyInput));
+
+  eventFor(tree, "settings-tab-profiles", "on_click")(null, cx);
+  tree = render();
+  assert.ok(!has("settings-accounts-list"));
+  assert.ok(!built.some((node) => node.inputState === proxyInput));
+
+  eventFor(tree, "settings-tab-proxies", "on_click")(null, cx);
+  render();
+  assert.ok(built.some((node) => node.inputState === proxyInput));
+  assert.equal(view.proxyInput.value(), "socks5://proxy.test:1080");
+});
+
+test("closed Settings proxy pickers do not construct account-by-proxy option rows", async () => {
+  const accounts = Array.from({ length: 6 }, (_, i) => ({ id: `acc-${i}`, harness: "codex", active: true }));
+  const proxies = Array.from({ length: 8 }, (_, i) => ({ id: `px-${i}`, status: "ok", host: "proxy.test", port: 1080 + i }));
+  const { view, cx, built } = await fixture({ view: "settings", accounts, proxies });
+  const rowsBuilt = () => built.filter((node) => /^proxy-opt-account-acc-\d+-px-\d+$/.test(node.key)).length;
+  const render = () => { built.length = 0; return view.render(cx); };
+  let tree = render();
+  assert.equal(rowsBuilt(), 0);
+
+  eventFor(tree, "proxy-popover-account-acc-0", "on_open_change")(true, cx);
+  tree = render();
+  assert.equal(rowsBuilt(), proxies.length);
+  let selected;
+  view.assignAccountProxy = (_cx, acc, value) => { selected = [acc.id, value]; };
+  eventFor(tree, "proxy-opt-account-acc-0-px-1", "on_click")(null, cx);
+  assert.deepEqual(selected, ["acc-0", "px-1"]);
+  eventFor(tree, "proxy-popover-account-acc-0", "on_open_change")(false, cx);
+  render();
+  assert.equal(rowsBuilt(), 0);
+});
+
+test("controlled menus rebuild options on open and keep their original selection actions", async () => {
+  const account = { id: "codex-1", label: "Codex", harness: "codex", active: true };
+  const profile = { id: "codex/dev", name: "dev", harness: "codex" };
+  const proxy = { id: "px", status: "ok", host: "proxy.test", port: 1080 };
+  const settings = await fixture({ view: "settings", tab: "profiles", accounts: [account], profiles: [profile], proxies: [proxy] });
+  const space = await fixture({ view: "space-policy" });
+  Object.assign(space.view, { spLoading: false, profiles: [profile], proxies: [proxy] });
+  let selected;
+  settings.view.startAddProfile = (_cx, harness) => { selected = [harness]; };
+  settings.view.openProfileInTab = (pr, accountID) => { selected = [pr.id, accountID]; };
+  settings.view.editAPIKey = (_cx, _provider, _scope, key, _verb, arg) => { selected = [key.id, arg]; };
+  space.view.saveSpacePolicy = (_cx, args) => { selected = [...args]; };
+
+  for (const [f, render, menu, row, expected] of [
+    [settings, () => settings.view.render(settings.cx), "add-profile-menu", "add-profile-codex", [account.harness]],
+    [settings, () => settings.view.render(settings.cx), "prof-acc-pop-codex/dev", "prof-acc-opt-codex/dev-codex-1", [profile.id, account.id]],
+    [settings, () => settings.view.renderAPIKeyRow({}, "openrouter", "shared", { id: "key" }), "api-key-px-pop-key", "api-key-px-opt-key-px", ["key", "--proxy=px"]],
+    [space, () => space.view.render(space.cx), "sp-prof-px-pop-codex/dev", "sppx-codex/dev-px", ["--profile-proxy=codex/dev=px"]],
+  ]) {
+    f.built.length = 0;
+    let tree = render();
+    assert.ok(!f.built.some((node) => node.key === row), `${row} was constructed while closed`);
+    eventFor(tree, menu, "on_open_change")(true, f.cx);
+    tree = render();
+    eventFor(tree, row, "on_click")(null, f.cx);
+    assert.deepEqual(selected, expected);
+    eventFor(tree, menu, "on_open_change")(false, f.cx);
+    assert.ok(!findNode(render(), row));
+  }
+});
+
+test("Profile Editor skips loading and inactive tab layouts while retaining its draft", async () => {
+  const { view, cx, built } = await fixture({ view: "profile-edit" });
+  view.peInspection = { mcp_servers: [{ name: "server" }], skills: [{ name: "skill" }] };
+  const nameInput = view.peNameInput;
+  nameInput.set_value("unsaved-name");
+  const mcpInput = view.peMcpJsonInput;
+  mcpInput.set_value('{"command":"unsaved"}');
+  view.peEditingMcpName = "__new__";
+  const render = () => { built.length = 0; return view.render(cx); };
+  const bodies = () => built.filter((node) => ["pe-general-scroll", "pe-mcp-list", "pe-skills-list"].includes(node.key)).map((node) => node.key);
+
+  render();
+  assert.deepEqual(bodies(), []);
+  view.peLoading = false;
+  let tree = render();
+  assert.deepEqual(bodies(), ["pe-general-scroll"]);
+  assert.ok(!built.some((node) => node.inputState === mcpInput));
+  eventFor(tree, "pe-tab-mcp", "on_click")(null, cx);
+  tree = render();
+  assert.deepEqual(bodies(), ["pe-mcp-list"]);
+  assert.ok(findNode(tree, "pe-mcp-row-server"));
+  assert.ok(built.some((node) => node.inputState === mcpInput));
+  assert.equal(view.peMcpJsonInput.value(), '{"command":"unsaved"}');
+  eventFor(tree, "pe-tab-skills", "on_click")(null, cx);
+  tree = render();
+  assert.deepEqual(bodies(), ["pe-skills-list"]);
+  assert.ok(findNode(tree, "pe-skill-row-skill"));
+  eventFor(tree, "pe-tab-general", "on_click")(null, cx);
+  render();
+  assert.ok(built.some((node) => node.inputState === nameInput));
+  assert.equal(view.peNameInput.value(), "unsaved-name");
+});
+
+test("Hindsight constructs router account stats only while shown", async () => {
+  const { view, cx, built } = await fixture({ view: "settings", tab: "hindsight" });
+  view.hsPriority.runtime.data = { status: "ok", accounts: [{ id: "router-account" }] };
+  const render = () => { built.length = 0; return view.render(cx); };
+  const builtStats = () => built.some((node) => node.key === "hs-acc-router-account");
+  let tree = render();
+  assert.equal(builtStats(), false);
+  eventFor(tree, "hs-stats-btn", "on_click")(null, cx);
+  tree = render();
+  assert.ok(findNode(tree, "hs-acc-router-account"));
+  eventFor(tree, "hs-stats-btn", "on_click")(null, cx);
+  render();
+  assert.equal(builtStats(), false);
+});
+
+test("Limits builds filter options only for the open account without changing model counts", async () => {
+  let tierReads = 0;
+  const group = { toString() { tierReads++; return "OpenRouter"; } };
+  const account = { id: "oc", harness: "opencode", active: true, disabled_models: ["openrouter/paid"], catalog_models: [
+    { id: "openrouter/free", group, is_free: true }, { id: "openrouter/paid", group },
+  ] };
+  const { view, cx, built } = await fixture({ view: "limits", accounts: [account] });
+  const render = () => { built.length = 0; tierReads = 0; return view.render(cx); };
+  const toggle = "limits-acc-models-btn-oc";
+  let tree = render();
+  assert.ok(findNode(tree, toggle).items.includes("Models 1/2"));
+  assert.equal(tierReads, 0);
+
+  eventFor(tree, toggle, "on_click")(null, cx);
+  tree = render();
+  assert.ok(tierReads > 0);
+  assert.ok(findNode(tree, "limits-acc-mod-oc-1"));
+  eventFor(tree, "limits-mod-filter-oc-or_free", "on_click")(null, cx);
+  tree = render();
+  assert.ok(findNode(tree, "limits-acc-mod-oc-0"));
+  assert.ok(!findNode(tree, "limits-acc-mod-oc-1"));
+
+  eventFor(tree, toggle, "on_click")(null, cx);
+  tree = render();
+  assert.ok(findNode(tree, toggle).items.includes("Models 1/2"));
+  assert.equal(tierReads, 0);
+});
+
+test("the 475-model Accounts catalog builds one page, but search and bulk actions still use the full list", async () => {
+  const { view, cx, built } = await fixture({ view: "settings" });
+  const account = { id: "or-1", label: "Fixture", harness: "opencode", provider: "openrouter" };
+  const models = Array.from({ length: 475 }, (_, i) => ({ id: `provider/model-${i}`, _fid: `provider/model-${i}` }));
+  let search = "";
+  view.settingsModelSearch = { value: () => search };
+  const render = () => {
+    built.length = 0;
+    return view.renderGlobalModelEditor({}, account, models);
+  };
+  const rows = () => built.filter((el) => el.key?.startsWith("settings-acc-mod-or-1-provider/"));
+  let tree = render();
+  assert.equal(rows().length, 32);
+  assert.ok(findNode(tree, "settings-acc-mod-or-1-provider/model-0-0"));
+  assert.equal(findNode(tree, "settings-mod-or-1-page-prev").events.on_click, undefined);
+  eventFor(tree, "settings-mod-or-1-page-next", "on_click")(null, cx);
+  tree = render();
+  assert.equal(rows().length, 32);
+  assert.ok(findNode(tree, "settings-acc-mod-or-1-provider/model-32-32"));
+  assert.equal(findNode(tree, "settings-acc-mod-or-1-provider/model-0-0"), undefined);
+
+  let bulk;
+  view.setAccountAllModelsGlobal = (_cx, acc, enabled, ids) => { bulk = [acc.id, enabled, ids.length]; };
+  eventFor(tree, "settings-acc-mod-allon-or-1", "on_click")(null, cx);
+  assert.deepEqual(bulk, ["or-1", true, 475]);
+
+  search = "model-474";
+  tree = render();
+  assert.equal(rows().length, 1, "search can find a model outside the previous page");
+  assert.ok(findNode(tree, "settings-acc-mod-or-1-provider/model-474-0"));
+  assert.equal(findNode(tree, "settings-mod-or-1-page-next"), undefined);
+});
+
+test("the popup catalog pages across groups with stable row identities", async () => {
+  const account = { id: "oc", label: "Fixture", harness: "opencode", active: true };
+  const snapshot = { status: "ok", models: Array.from({ length: 45 }, (_, i) => ({
+    id: `provider/model-${i}`, group: i < 16 ? "First" : "Second",
+  })) };
+  const { view, cx, built } = await fixture({ view: "popup", account, snapshot });
+  view.popupTab = "models";
+  const render = () => { built.length = 0; return view.render(cx); };
+  const rows = () => built.filter((el) => el.key?.startsWith("popup-model-row-"));
+  let tree = render();
+  assert.equal(rows().length, 32);
+  assert.ok(findNode(tree, "popup-model-group-0"));
+  assert.ok(findNode(tree, "popup-model-group-1"));
+
+  eventFor(tree, "popup-models-page-next", "on_click")(null, cx);
+  tree = render();
+  assert.equal(rows().length, 13);
+  assert.ok(findNode(tree, "popup-model-row-32-provider/model-32"));
+  assert.equal(findNode(tree, "popup-model-group-0"), undefined);
+  assert.ok(findNode(tree, "popup-model-group-1"));
+  assert.equal(findNode(tree, "popup-models-page-next").events.on_click, undefined);
+});
+
+test("redrawing Accounts never reads raw catalogs for its API-key rows", async () => {
+  let readingAllowed = true;
+  let reads = 0;
+  const catalog = Array.from({ length: 475 }, (_, i) => ({
+    get id() {
+      assert.equal(readingAllowed, true, "raw catalog IDs may be read on data updates, not in render");
+      reads++;
+      return `openrouter/provider/model-${i}`;
+    },
+  }));
+  const account = { id: "or-1", label: "Fixture", harness: "opencode", provider: "openrouter",
+    enabled_models: ["openrouter/provider/model-3"], catalog_models: catalog };
+  const { view, cx } = await fixture({ view: "settings", accounts: [account] });
+  view.apiKeyConfigs.openrouter = { keys: [{ id: account.id, label: account.label, key_masked: "mock", enabled: true }] };
+  assert.ok(reads >= catalog.length, "catalog prepared during init");
+  readingAllowed = false;
+  const render = () => view.renderSettingsDialog(cx);
+  const badge = "settings-acc-models-or-1";
+  for (let i = 0; i < 4; i++) {
+    assert.ok(findNode(render(), badge).items.includes("Models 1/475"));
+  }
+
+  // A checkbox update reuses the normalized catalog, but refreshes the count.
+  view.accounts = [{ ...account, enabled_models: ["openrouter/provider/model-3", "openrouter/provider/model-4"] }];
+  assert.ok(findNode(render(), badge).items.includes("Models 2/475"));
+  eventFor(render(), badge, "on_click")(null, cx);
+  assert.ok(findNode(render(), "settings-acc-mod-or-1-openrouter/provider/model-0-0"));
+
+  // A refresh replaces the catalog, including duplicates and hidden decision models.
+  view.accounts = [{ ...account, catalog_models: [
+    { id: "openrouter/provider/model-3" }, { id: "OpenRouter/provider/MODEL-3" }, { id: "jev-hidden" },
+  ] }];
+  assert.ok(findNode(render(), badge).items.includes("Models 1/1"));
+});
+
+test("an older status without catalog_models uses the newly loaded snapshot", async () => {
+  const account = { id: "or-1", label: "Fixture", harness: "opencode", provider: "openrouter",
+    enabled_models: ["openrouter/provider/two"] };
+  const { view, cx } = await fixture({ view: "settings", accounts: [account] });
+  const key = { id: account.id, label: account.label, key_masked: "mock", enabled: true };
+  const modelsButton = () => findNode(view.renderAPIKeyRow({}, "openrouter", "shared", key), "settings-acc-models-or-1");
+  assert.ok(modelsButton().items.includes("Models"));
+  view.snapshots = { "or-1": { models: [{ id: "openrouter/provider/one" }, { id: "openrouter/provider/two" }] } };
+  assert.ok(modelsButton().items.includes("Models 1/2"));
+  view.snapshots = {};
+  assert.ok(modelsButton().items.includes("Models"));
+});
 
 test("settings error text leaves the account list scrollable and retains the full error", async () => {
   const settings = { view: "settings", ...topology("Laptop") };
@@ -204,6 +472,122 @@ test("startup repair failure does not hide healthy accounts", async () => {
   assert.equal(f.view.poolError, "usage-streamer-2 still unreachable");
   assert.equal(f.view.loadedPool, true);
   assert.equal(f.view.snapshots["codex-1"].status, "ok");
+});
+
+test("unchanged settings polls are coalesced and do not redraw or republish Space badges", async () => {
+  const f = await fixture({ view: "settings", machine: "vps" });
+  let redraws = 0;
+  const publications = [];
+  f.cx.notify = () => { redraws++; };
+  const set = f.refs.set.bind(f.refs);
+  f.refs.set = (key, value) => { publications.push(Object.keys(value)); return set(key, value); };
+  const poll = async () => {
+    f.view.reloadSettings(f.cx);
+    await f.tasks.at(-1);
+  };
+  await poll();
+  assert.equal(redraws, 1);
+  assert.deepEqual(publications, [["/projects/repo"]]);
+
+  let resolveStatus;
+  f.stubs.status = () => new Promise((resolve) => { resolveStatus = resolve; });
+  const pending = poll();
+  const calls = f.calls.length;
+  f.view.reloadSettings(f.cx);
+  assert.equal(f.calls.length, calls, "a slow request is not duplicated by another tick");
+  resolveStatus(ok(topology("VPS")));
+  await pending;
+  assert.equal(redraws, 1);
+  assert.equal(publications.length, 1);
+
+  f.stubs.status = () => {
+    const changed = topology("VPS");
+    changed.spaces = {};
+    return ok(changed);
+  };
+  f.stubs.remoteRequest = () => ({ code: 0, stdout: `${JSON.stringify(quota("Updated quota"))}\n200` });
+  await poll();
+  assert.deepEqual(publications, [["/projects/repo"], []]);
+  assert.equal(redraws, 2);
+  assert.equal(f.view.snapshots["codex-1"].models[0].id, "Updated quota-model");
+});
+
+test("a settings poll does not put back accounts changed while it was waiting", async () => {
+  const f = await fixture({ view: "settings", ...topology("Laptop") });
+  let resolveStatus;
+  f.stubs.status = () => new Promise((resolve) => { resolveStatus = resolve; });
+  f.view.reloadSettings(f.cx);
+  f.view.accounts = [];
+  resolveStatus(ok(topology("Laptop")));
+  await f.tasks.at(-1);
+  assert.equal(f.view.accounts.length, 0);
+  assert.equal(f.view.settingsReloading, false);
+});
+
+test("settings poll quotas without rereading topology and skip quotas on the proxy tab", async () => {
+  const f = await fixture({ view: "settings", machine: "vps" });
+  f.view.reloadSettings(f.cx);
+  await f.tasks.at(-1);
+  for (let i = 0; i < 3; i++) {
+    f.view.reloadSettings(f.cx, false, { background: true });
+    await f.tasks.at(-1);
+  }
+  assert.equal(f.calls.filter((call) => call.args.at(-1) === "status").length, 1);
+  assert.equal(f.calls.filter((call) => call.args.at(-1) === STREAMER + "/usage").length, 4);
+
+  f.view.settingsTab = "proxies";
+  const calls = f.calls.length;
+  f.view.reloadSettings(f.cx, false, { background: true });
+  assert.equal(f.calls.length, calls);
+  f.view.settingsTopologyReadAt -= 31000;
+  f.view.reloadSettings(f.cx, false, { background: true });
+  await f.tasks.at(-1);
+  assert.deepEqual(f.calls.slice(calls).map((call) => call.args.at(-1)), ["status"]);
+});
+
+test("routine footer and limits refreshes do not animate or redraw unchanged data", async () => {
+  const f = await fixture();
+  let redraws = 0;
+  f.cx.notify = () => { redraws++; };
+  await f.view.doRefreshAll(f.cx, false, true);
+  redraws = 0;
+  await f.view.doRefreshAll(f.cx, false, true);
+  assert.equal(redraws, 0);
+  await f.view.doRefreshAll(f.cx, true, true);
+  assert.equal(redraws, 2, "manual refresh still shows and clears activity");
+
+  const limits = await fixture({ view: "limits" });
+  limits.cx.notify = () => { redraws++; };
+  limits.view.reloadLimits(limits.cx, false);
+  await limits.tasks.at(-1);
+  redraws = 0;
+  limits.view.reloadLimits(limits.cx, false);
+  await limits.tasks.at(-1);
+  assert.equal(redraws, 0);
+});
+
+test("a manual popup refresh is queued behind a quiet background read", async () => {
+  const account = { ...topology("Laptop").accounts[0], usage_url: STREAMER + "/usage?account=codex-1" };
+  const snapshot = { status: "ok", account_id: account.id, account_name: account.label, harness: "codex" };
+  const f = await fixture({ view: "popup", account, snapshot });
+  let redraws = 0;
+  let done;
+  f.cx.notify = () => { redraws++; };
+  const requests = [];
+  f.view.target.request = (url) => {
+    requests.push(url);
+    if (requests.length === 1) return new Promise((resolve) => { done = resolve; });
+    return Promise.resolve({ ok: true, json: async () => snapshot });
+  };
+  f.view.refreshPopup(f.cx, false);
+  f.view.refreshPopup(f.cx, true);
+  assert.equal(redraws, 0);
+  assert.equal(requests.length, 1);
+  done({ ok: true, json: async () => snapshot });
+  await f.tasks[0];
+  await f.tasks[1];
+  assert.deepEqual(requests, [account.usage_url, account.usage_url + "&refresh=1"]);
+  assert.equal(redraws, 2, "only the queued manual refresh shows activity");
 });
 
 test("the switch changes the source for accounts, profiles, models, and Space badges", async () => {
