@@ -6,6 +6,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { machineSpaces, selectedMachine } from "./machine-scope.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).
@@ -394,11 +395,13 @@ export class SpaceList {
       this.ordering = null;
     } else if (this.ordering?.key !== key || this.orderingDue(now, ms)) {
       const moved = new Set();
+      const machine = selectedMachine(sp);
+      const positions = spaces().flatMap((space, index) => (space.machine ?? null) === machine ? [index + 1] : []);
       this.ordering = { key, at: Date.now(), machines: [] };
       for (let i = 0; i < out.length; i++) {
         const from = order.indexOf(out[i].w.id);
         if (from === i) continue;
-        run("space.move", { id: out[i].w.id, index: i + 1 });
+        run("space.move", { id: out[i].w.id, index: positions[i] });
         moved.add(out[i].w.machine ?? null);
         order.splice(i, 0, order.splice(from, 1)[0]);
       }
@@ -407,8 +410,10 @@ export class SpaceList {
     return out.filter(r => this.shown.has(r.w.id));
   }
 
-  // The rows, under a header per machine once one isn't this computer.
+  // Only the machine picked in the footer. The header can still show its connection state.
   grouped(t, collapsed, sp, ms, colors) {
+    const selected = selectedMachine(sp);
+    sp = machineSpaces(sp, selected);
     const rows = this.ordered(sp, ms);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const draw = r => {
@@ -419,19 +424,18 @@ export class SpaceList {
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
     let before = 0;
-    const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
       const layout = ms.find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
         || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
-    if (!remote.length) {
+    if (selected === null) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
       this.activeAt = rows.findIndex(r => r.w.active);
       return rows.map(draw);
     }
-    const machineNames = [null, ...remote];
+    const machineNames = [selected];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
@@ -527,7 +531,7 @@ export class SpaceList {
     const on = w.active;
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
-    const overrides = shared("herdrPool.spaceOverrides") ?? {};
+    const overrides = shared(`herdrPool.spaceOverrides:${JSON.stringify(w.machine ?? null)}`) ?? {};
     const liveFolder = place(w, panes()) || w.folder || "";
     const repoKey = g?.repo ? (g.repo.endsWith("/.git") ? g.repo.slice(0, -5) : g.repo) : liveFolder;
     const hasOverride = Boolean(overrides[repoKey] || overrides[liveFolder] || overrides[w.folder]);
@@ -544,6 +548,7 @@ export class SpaceList {
         height: 580,
         props: {
           view: "space-policy",
+          machine: w.machine ?? null,
           space: {
             id: w.id,
             name: w.name,

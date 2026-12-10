@@ -60,6 +60,19 @@ The AGY, Codex, OpenCode, and ZCode defaults come from the local `developer`
 profiles. Kimi uses its starter config. New profiles have no MCP servers
 configured.
 
+### Herdr Machines
+
+The bottom-left machine picker scopes the Spaces and Agents lists as well as
+the usage bar and Pool dialogs. **This computer** shows local data. A remote
+machine shows its own Spaces, agents, accounts, limits, models, and profiles.
+An unreachable machine does not fall back to local data.
+
+On a connected x86_64 Linux machine without Pool, open **⚙ Pool → Install Herdr
+Pool**. The mod uploads Pool source from the desktop checkout through Herdr
+Core and opens an installer terminal on the selected machine. The installer
+can add missing dependencies with apt on Debian and Ubuntu. Nothing is
+synchronized. Set up harnesses and credentials separately on each machine.
+
 ## CLI Commands (`herdr-pool`)
 
 ```bash

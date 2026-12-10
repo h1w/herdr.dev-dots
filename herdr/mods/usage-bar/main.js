@@ -1,6 +1,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea, Popover, ScrollHandle } from "gpui-base";
 import {
+  appHome,
   checking,
   closeOverlay,
   exec,
@@ -20,10 +21,10 @@ import {
   window,
   writeTextFile,
 } from "herdr";
+import { createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool } from "./machine.js";
 
 function activeSpace() {
-  const sp = spaces() ?? [];
-  return sp.find((s) => s.active) || sp[0];
+  return spaces().find((s) => s.active);
 }
 
 function activeSpaceFolder(active) {
@@ -33,19 +34,19 @@ function activeSpaceFolder(active) {
     const ps = panes() ?? [];
     const tabIds = new Set((active.tabs ?? []).map((tb) => tb.id));
     const live = ps.find((p) => tabIds.has(p.tab) && p.cwd)?.cwd;
-    return live || active.folder || home();
+    return live || active.folder || (active.machine ? "" : home());
   } catch (_e) {
-    return home();
+    return active?.machine ? "" : home();
   }
 }
 
-function publishSpaceOverrides(spacesMap) {
+function publishSpaceOverrides(spacesMap, machine) {
   try {
     const out = {};
     for (const [k, v] of Object.entries(spacesMap ?? {})) {
       if (v && v.has_overrides) out[k] = true;
     }
-    setShared("herdrPool.spaceOverrides", out);
+    setShared(machineStorageKey("herdrPool.spaceOverrides", machine), out);
   } catch (_e) {}
 }
 
@@ -117,27 +118,13 @@ function hasSpaceModelNoteOverride(rawNotesMap, harness, m, fid) {
   return cands.some((k) => Boolean(k && rawNotesMap[k] != null && String(rawNotesMap[k]).trim() !== ""));
 }
 
-function poolBin() {
-  return `${home()}/.local/bin/herdr-pool`;
-}
-
-function hindsightBin() {
-  return `${home()}/.local/bin/herdr-hindsight`;
+function poolMachine(machine) {
+  return createPoolMachine(machine, { exec, fetch, home });
 }
 
 const HINDSIGHT_URL = "http://127.0.0.1:8888";
 const HINDSIGHT_UI_URL = "http://127.0.0.1:9999";
 const OPENCODE_ROUTER_URL = "http://127.0.0.1:8787";
-
-async function runPool(args) {
-  const res = await exec(poolBin(), args, { timeout: 60000 });
-  if (res.code !== 0) {
-    throw new Error((res.stderr || res.stdout || `herdr-pool exited ${res.code}`).trim());
-  }
-  const raw = (res.stdout || "").trim();
-  if (!raw) return {};
-  return JSON.parse(raw);
-}
 
 function clamp01(v) {
   const n = Number(v);
@@ -563,7 +550,7 @@ function defaultInputKindForHarness(harness) {
   return "code";
 }
 
-async function fetchAccountSnapshot(account, forceRefresh) {
+async function fetchAccountSnapshot(target, account, forceRefresh) {
   if (!account?.usage_url) {
     return {
       account_id: account?.id ?? "",
@@ -577,7 +564,7 @@ async function fetchAccountSnapshot(account, forceRefresh) {
     ? `${account.usage_url}${account.usage_url.includes("?") ? "&" : "?"}refresh=1`
     : account.usage_url;
   try {
-    const res = await fetch(url);
+    const res = await target.request(url);
     if (!res.ok) {
       return {
         account_id: account.id,
@@ -605,7 +592,7 @@ async function fetchAccountSnapshot(account, forceRefresh) {
   }
 }
 
-async function fetchAllSnapshots(containers, accounts, forceRefresh) {
+async function fetchAllSnapshots(target, containers, accounts, forceRefresh) {
   const out = {};
   const byContainer = new Map();
   for (const c of containers ?? []) {
@@ -616,7 +603,7 @@ async function fetchAllSnapshots(containers, accounts, forceRefresh) {
   const containerPromises = (containers ?? []).map(async (c) => {
     const url = forceRefresh ? `${c.base_url}/usage?refresh=1` : `${c.base_url}/usage`;
     try {
-      const res = await fetch(url);
+      const res = await target.request(url);
       if (!res.ok) {
         return { name: c.name, error: `HTTP ${res.status}`, accounts: null };
       }
@@ -675,6 +662,10 @@ export default class UsageBar extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.view = p.view ?? "bar";
+    const machine = p.machine !== undefined ? p.machine
+      : this.view === "space-policy" && p.space?.machine !== undefined ? p.space.machine
+      : selectedMachine(spaces());
+    this.target = poolMachine(machine);
     this.overlayId = p.overlay ?? null;
     this.modelsScrollHandle = null;
     this.refreshingModelCatalogs = new Set();
@@ -920,6 +911,9 @@ export default class UsageBar extends View {
       this.busy = false;
       this.busyLabel = "";
       this.settingsError = "";
+      this.poolMissing = Boolean(p.poolMissing);
+      this.stagingPool = false;
+      this.poolInstallError = "";
       this.confirmDeleteId = null;
       this.confirmDeleteProfileId = null;
       this.copiedErrorId = null;
@@ -1122,9 +1116,11 @@ export default class UsageBar extends View {
 
       if (!checking()) {
         this.reloadSettings(cx, false);
-        this.refreshAPIKeyConfigs(cx);
-        this.refreshHindsightStatus(cx);
-        this.refreshJevStatus(cx);
+        if (!this.poolMissing) {
+          this.refreshAPIKeyConfigs(cx);
+          this.refreshHindsightStatus(cx);
+          this.refreshJevStatus(cx);
+        }
         cx.timer.every(5000, (cx) => {
           if (
             window()?.visible === false ||
@@ -1146,7 +1142,9 @@ export default class UsageBar extends View {
           ) {
             return;
           }
-          if (this.settingsTab === "hindsight") {
+          if (this.poolMissing) {
+            this.reloadSettings(cx, false);
+          } else if (this.settingsTab === "hindsight") {
             this.refreshHindsightStatus(cx);
           } else if (this.settingsTab === "jev") {
             this.refreshJevStatus(cx);
@@ -1240,44 +1238,33 @@ export default class UsageBar extends View {
 
     // Main footer bar
     this.pollMs = Number(p.pollMs) >= 3000 ? Number(p.pollMs) : 10000;
-    this.harnesses = DEFAULT_HARNESSES;
-    this.accounts = [];
-    this.containers = [];
-    this.proxies = [];
-    this.profiles = [];
-    this.orchestrators = [];
-    this.defaults = {
-      account_strategy: "smallest_first",
-      network_mode: "host",
-      sandbox_proxy: "same_as_account",
-    };
-    this.snapshots = {};
-    this.poolError = "";
-    this.loadedPool = false;
-    this.refreshing = false;
-    this.refreshStartedAt = 0;
+    this.resetBarData();
     this.barScrollHandle = ScrollHandle.new();
-    this.barScrollIndex = 0;
     this.barLastOverflow = false;
     this.barLastViewW = 0;
 
     if (checking()) return;
 
-    // On startup: reconcile containers so previously added accounts auto-start after reboot
+    // Keep the existing local startup repair. Merely opening a remote Space
+    // should read its Pool, not change its containers.
     this.bootAndRefresh(cx);
 
+    cx.timer.every(250, (cx) => {
+      if (window()?.visible !== false) this.followSelectedMachine(cx);
+    });
     cx.timer.every(this.pollMs, (cx) => {
-      if (window()?.visible === false) return;
-      this.refreshAll(cx, false, false);
+      if (window()?.visible === false || this.followSelectedMachine(cx)) return;
+      this.refreshAll(cx, false, Boolean(this.target.machine));
     });
 
     cx.spawn(async (cx) => {
       for (;;) {
         const cmd = await nextCommand();
+        this.followSelectedMachine(cx);
         if (cmd === "sync") {
           await this.doRefreshAll(cx, false, true);
         } else if (cmd === "refresh") {
-          await this.doRefreshAll(cx, true, true, true);
+          await this.doRefreshAll(cx, true, true, this.target.machine === null);
         } else if (cmd === "settings") {
           this.openSettingsDialog("accounts");
         } else if (cmd === "limits") {
@@ -1291,6 +1278,38 @@ export default class UsageBar extends View {
         }
       }
     });
+  }
+
+  resetBarData() {
+    this.harnesses = DEFAULT_HARNESSES;
+    this.accounts = [];
+    this.containers = [];
+    this.proxies = [];
+    this.profiles = [];
+    this.orchestrators = [];
+    this.defaults = {
+      account_strategy: "smallest_first",
+      network_mode: "host",
+      sandbox_proxy: "same_as_account",
+    };
+    this.snapshots = {};
+    this.poolError = "";
+    this.poolMissing = false;
+    this.loadedPool = false;
+    this.refreshing = false;
+    this.refreshStartedAt = 0;
+    this.barRefresh = null;
+    this.barScrollIndex = 0;
+  }
+
+  followSelectedMachine(cx) {
+    const machine = selectedMachine(spaces());
+    if (machine === this.target.machine) return false;
+    this.target = poolMachine(machine);
+    this.resetBarData();
+    cx.notify();
+    this.refreshAll(cx, false, true);
+    return true;
   }
 
   async close() {
@@ -1377,6 +1396,7 @@ export default class UsageBar extends View {
     }
     if (
       this.view === "auth" &&
+      !this.target.machine &&
       (this.authPhase === "starting" || this.authPhase === "awaiting_input") &&
       this.account?.base_url
     ) {
@@ -1401,6 +1421,7 @@ export default class UsageBar extends View {
       height: 620,
       props: {
         view: "limits",
+        machine: this.target.machine,
         harnesses: this.harnesses,
         accounts: this.accounts,
         containers: this.containers,
@@ -1421,6 +1442,7 @@ export default class UsageBar extends View {
       height: 540,
       props: {
         view: "orchestrator-launcher",
+        machine: this.target.machine,
         harnesses: this.harnesses,
         accounts: this.accounts,
         containers: this.containers,
@@ -1440,7 +1462,7 @@ export default class UsageBar extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["status"]);
+        const st = await this.target.pool(["status"]);
         if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
@@ -1448,8 +1470,8 @@ export default class UsageBar extends View {
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
         if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
       } catch (err) {
         this.orchError = String(err?.message || err);
       } finally {
@@ -1467,7 +1489,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["status"]);
+        const st = await this.target.pool(["status"]);
         if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
@@ -1475,8 +1497,8 @@ export default class UsageBar extends View {
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
         if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, forceRefresh);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, forceRefresh);
         if (forceRefresh) run("usage-bar.sync");
       } catch (err) {
         this.limitsError = String(err?.message || err);
@@ -1495,6 +1517,8 @@ export default class UsageBar extends View {
       height: 660,
       props: {
         view: "settings",
+        machine: this.target.machine,
+        poolMissing: Boolean(this.poolMissing),
         tab,
         harnesses: this.harnesses,
         accounts: this.accounts,
@@ -1518,6 +1542,7 @@ export default class UsageBar extends View {
       height: 660,
       props: {
         view: "profile-edit",
+        machine: this.target.machine,
         profile,
         subTab,
       },
@@ -1525,6 +1550,7 @@ export default class UsageBar extends View {
   }
 
   openAuthDialog(account) {
+    if (this.showRemoteSetupHint("Sign in")) return;
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
@@ -1533,12 +1559,14 @@ export default class UsageBar extends View {
       height: 360,
       props: {
         view: "auth",
+        machine: this.target.machine,
         account,
       },
     });
   }
 
   openImportDialog(opts = {}) {
+    if (this.showRemoteSetupHint("Import OAuth")) return;
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
@@ -1547,6 +1575,7 @@ export default class UsageBar extends View {
       height: 500,
       props: {
         view: "import",
+        machine: this.target.machine,
         harnesses: this.harnesses,
         harness: opts.harness || opts.targetAccount?.harness || "agy",
         targetAccount: opts.targetAccount || null,
@@ -1555,46 +1584,67 @@ export default class UsageBar extends View {
   }
 
   bootAndRefresh(cx) {
-    cx.spawn((cx) => this.doRefreshAll(cx, false, true, true));
+    const target = this.target;
+    cx.spawn((cx) => {
+      if (this.target === target) return this.doRefreshAll(cx, false, true, !target.machine);
+    });
   }
 
   async doRefreshAll(cx, forceRefresh, reloadTopology, doReconcile = false) {
     const now = Date.now();
     if (this.refreshing && now - this.refreshStartedAt < 30000) return;
+    const target = this.target;
+    const refresh = {};
+    const isCurrent = () => this.barRefresh === refresh &&
+      target.machine === selectedMachine(spaces());
+    if (target.machine !== selectedMachine(spaces())) return;
+    this.barRefresh = refresh;
     this.refreshing = true;
     this.refreshStartedAt = now;
     cx.notify();
     try {
-      if (reloadTopology || !this.loadedPool) {
-        try {
-          const st = await runPool([doReconcile ? "reconcile" : "status"]);
-          if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
-          this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
-          this.containers = Array.isArray(st.containers) ? st.containers : [];
-          this.proxies = Array.isArray(st.proxies) ? st.proxies : [];
-          this.profiles = Array.isArray(st.profiles) ? st.profiles : [];
-          this.orchestrators = Array.isArray(st.orchestrators) ? st.orchestrators : [];
-          if (st.defaults) this.defaults = st.defaults;
-          if (st.spaces) publishSpaceOverrides(st.spaces);
-          this.poolError = "";
-          this.loadedPool = true;
-        } catch (err) {
-          this.poolError = String(err?.message || err);
-        }
+      const st = reloadTopology || !this.loadedPool
+        ? await target.pool([doReconcile ? "reconcile" : "status"])
+        : null;
+      if (!isCurrent()) return;
+      const accounts = st ? (Array.isArray(st.accounts) ? st.accounts : []) : this.accounts;
+      const containers = st ? (Array.isArray(st.containers) ? st.containers : []) : this.containers;
+      const snapshots = await fetchAllSnapshots(target, containers, accounts, forceRefresh);
+      if (!isCurrent()) return;
+      if (st) {
+        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
+        this.accounts = accounts;
+        this.containers = containers;
+        this.proxies = Array.isArray(st.proxies) ? st.proxies : [];
+        this.profiles = Array.isArray(st.profiles) ? st.profiles : [];
+        this.orchestrators = Array.isArray(st.orchestrators) ? st.orchestrators : [];
+        if (st.defaults) this.defaults = st.defaults;
+        if (st.spaces) publishSpaceOverrides(st.spaces, target.machine);
       }
-      if (this.accounts.length > 0) {
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, forceRefresh);
-      } else {
-        this.snapshots = {};
-      }
-    } finally {
-      this.refreshing = false;
+      this.snapshots = snapshots;
+      this.poolError = "";
+      this.loadedPool = true;
+    } catch (err) {
+      if (!isCurrent()) return;
+      this.resetBarData();
+      this.poolError = String(err?.message || err);
+      this.poolMissing = Boolean(err?.poolMissing);
+      publishSpaceOverrides({}, target.machine);
       cx.notify();
+    } finally {
+      if (this.barRefresh === refresh) {
+        this.barRefresh = null;
+        this.refreshing = false;
+        cx.notify();
+      }
     }
   }
 
   refreshAll(cx, forceRefresh, reloadTopology = false, doReconcile = false) {
-    cx.spawn((cx) => this.doRefreshAll(cx, forceRefresh, reloadTopology, doReconcile));
+    const target = this.target;
+    cx.spawn((cx) => {
+      if (this.target === target) return this.doRefreshAll(cx, forceRefresh, reloadTopology, doReconcile);
+    });
   }
 
   // --- Settings actions ---
@@ -1602,7 +1652,9 @@ export default class UsageBar extends View {
   reloadSettings(cx, doReconcile = false) {
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool([doReconcile ? "reconcile" : "status"]);
+        const st = await this.target.pool([doReconcile ? "reconcile" : "status"]);
+        const wasMissing = this.poolMissing;
+        this.poolMissing = false;
         if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
@@ -1619,13 +1671,51 @@ export default class UsageBar extends View {
           this.defaults = st.defaults;
         }
         if (st.spaces) {
-          publishSpaceOverrides(st.spaces);
+          publishSpaceOverrides(st.spaces, this.target.machine);
         }
         this.settingsError = "";
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
+        if (wasMissing) {
+          this.refreshAPIKeyConfigs(cx);
+          this.refreshJevStatus(cx);
+          this.refreshHindsightStatus(cx);
+          run("usage-bar.sync");
+        }
         cx.notify();
       } catch (err) {
         this.settingsError = String(err?.message || err);
+        this.poolMissing = Boolean(err?.poolMissing);
+        cx.notify();
+      }
+    });
+  }
+
+  installRemotePool(cx) {
+    const target = this.target;
+    const space = activeSpace();
+    if (!this.poolMissing || this.stagingPool || !target.machine || space?.machine !== target.machine) return;
+    this.stagingPool = true;
+    this.poolInstallError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const path = await stageRemotePool(target.machine, { exec, appHome });
+        if (!spaces().some((s) => s.id === space.id && s.machine === target.machine)) {
+          throw new Error(`Reopen a Space on ${target.label} and retry.`);
+        }
+        run("tab.new", {
+          name: "Install Herdr Pool",
+          space: space.id,
+          argv: ["bash", "-c",
+            'bash "$1"; result=$?; if [ "$result" -ne 0 ]; then printf "\\nPool install failed (exit %s). See the output above.\\n" "$result"; fi; exec bash -i',
+            "install-herdr-pool", path],
+          focus: selectedMachine(spaces()) === target.machine,
+        });
+        if (this.overlayId) closeOverlay(this.overlayId);
+      } catch (err) {
+        this.poolInstallError = String(err?.message || err);
+      } finally {
+        this.stagingPool = false;
         cx.notify();
       }
     });
@@ -1642,7 +1732,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["reconcile"]);
+        const st = await this.target.pool(["reconcile"]);
         if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
@@ -1650,8 +1740,8 @@ export default class UsageBar extends View {
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
         if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, true);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, true);
         run("usage-bar.sync");
         notify({
           title: "Containers reconciled",
@@ -1680,11 +1770,11 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["config", "set", `--${flagName}=${value}`]);
+        const st = await this.target.pool(["config", "set", `--${flagName}=${value}`]);
         if (st.defaults) this.defaults = st.defaults;
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
         if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
         run("usage-bar.sync");
         if (flagName === "jev-auto-select") {
           this.refreshJevStatus(cx);
@@ -1702,7 +1792,7 @@ export default class UsageBar extends View {
   refreshJevStatus(cx) {
     cx.spawn(async (cx) => {
       try {
-        const rep = await runPool(["jev", "status"]);
+        const rep = await this.target.pool(["jev", "status"]);
         this.jevStatus = rep;
         cx.notify();
       } catch (_err) {}
@@ -1719,10 +1809,10 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["config", "set", ...flags]);
+        const st = await this.target.pool(["config", "set", ...flags]);
         if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
-        const rep = await runPool(["jev", "status"]);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        const rep = await this.target.pool(["jev", "status"]);
         this.jevStatus = rep;
         if (noticeText) this.jevNotice = noticeText;
         run("usage-bar.sync");
@@ -1737,6 +1827,7 @@ export default class UsageBar extends View {
   }
 
   saveJevOpencodeKey(cx) {
+    if (this.showRemoteSetupHint("Add API key")) return;
     const val = (this.jevOpencodeKeyInput?.value() ?? this.jevOpencodeKeyValue ?? "").trim();
     if (!val) {
       this.jevError = "Paste an OpenCode API key first, or click Clear to use your connected OpenCode account.";
@@ -1758,7 +1849,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["jev", "test"]);
+        const res = await this.target.pool(["jev", "test"]);
         this.jevTestResult = res;
         if (res?.status) this.jevStatus = res.status;
         if (res?.ok) {
@@ -1785,9 +1876,9 @@ export default class UsageBar extends View {
     const flagArg = nextEnabled ? `--enable-model=${modelId}` : `--disable-model=${modelId}`;
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["set", account.id, flagArg]);
+        const st = await this.target.pool(["set", account.id, flagArg]);
         if (Array.isArray(st.accounts)) this.accounts = st.accounts;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
@@ -1812,9 +1903,9 @@ export default class UsageBar extends View {
       : "--enabled-models=";
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["set", account.id, flagArg]);
+        const st = await this.target.pool(["set", account.id, flagArg]);
         if (Array.isArray(st.accounts)) this.accounts = st.accounts;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
@@ -1835,7 +1926,7 @@ export default class UsageBar extends View {
     const flagArg = nextEnabled ? `--enable-model=${modelId}` : `--disable-model=${modelId}`;
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["set", this.account.id, flagArg]);
+        const st = await this.target.pool(["set", this.account.id, flagArg]);
         const updated = (st.accounts ?? []).find((a) => a.id === this.account.id);
         if (updated) this.account = updated;
         run("usage-bar.sync");
@@ -1857,9 +1948,9 @@ export default class UsageBar extends View {
     const flagArg = nextEnabled ? `--enable-effort=${modelId}:${effort}` : `--disable-effort=${modelId}:${effort}`;
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["set", account.id, flagArg]);
+        const st = await this.target.pool(["set", account.id, flagArg]);
         if (Array.isArray(st.accounts)) this.accounts = st.accounts;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
@@ -1880,7 +1971,7 @@ export default class UsageBar extends View {
     const flagArg = nextEnabled ? `--enable-effort=${modelId}:${effort}` : `--disable-effort=${modelId}:${effort}`;
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["set", this.account.id, flagArg]);
+        const st = await this.target.pool(["set", this.account.id, flagArg]);
         const updated = (st.accounts ?? []).find((a) => a.id === this.account.id);
         if (updated) this.account = updated;
         run("usage-bar.sync");
@@ -1947,7 +2038,7 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const models = catalogModelsForAccount(this.account, this.snapshot);
-        const st = await runPool(["set", this.account.id, `--enable-model=${models.map((m) => m._fid).join(",")}`]);
+        const st = await this.target.pool(["set", this.account.id, `--enable-model=${models.map((m) => m._fid).join(",")}`]);
         const updated = (st.accounts ?? []).find((a) => a.id === this.account.id);
         if (updated) this.account = updated;
         run("usage-bar.sync");
@@ -1981,10 +2072,10 @@ export default class UsageBar extends View {
         const cmd = isOrch
           ? ["orchestrator", "set", profile.harness, `--sandbox-proxy=${proxyVal}`]
           : ["profile", "set", profile.id, `--sandbox-proxy=${proxyVal}`];
-        const res = await runPool(cmd);
+        const res = await this.target.pool(cmd);
         if (Array.isArray(res.profiles)) this.profiles = res.profiles;
         if (Array.isArray(res.orchestrators)) this.orchestrators = res.orchestrators;
-        if (res.spaces) publishSpaceOverrides(res.spaces);
+        if (res.spaces) publishSpaceOverrides(res.spaces, this.target.machine);
         run("usage-bar.sync");
       } catch (err) {
         this.profileError = String(err?.message || err);
@@ -2063,7 +2154,7 @@ export default class UsageBar extends View {
       try {
         const args = ["profile", "add", harness, name];
         if (systemPrompt) args.push(`--system-prompt=${systemPrompt}`);
-        const res = await runPool(args);
+        const res = await this.target.pool(args);
         if (Array.isArray(res.profiles)) this.profiles = res.profiles;
         if (res.defaults) this.defaults = res.defaults;
         this.addingProfileHarness = null;
@@ -2105,10 +2196,10 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const args = ["profile", "set", target.id, `--name=${name}`, `--system-prompt=${systemPrompt}`];
-        const res = await runPool(args);
+        const res = await this.target.pool(args);
         if (Array.isArray(res.profiles)) this.profiles = res.profiles;
         if (res.defaults) this.defaults = res.defaults;
-        if (res.spaces) publishSpaceOverrides(res.spaces);
+        if (res.spaces) publishSpaceOverrides(res.spaces, this.target.machine);
         this.editingProfile = null;
         this.profileNameValue = "";
         this.profilePromptValue = "";
@@ -2138,7 +2229,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["profile", "set", profile.id, `--enabled=${!profile.enabled}`]);
+        const res = await this.target.pool(["profile", "set", profile.id, `--enabled=${!profile.enabled}`]);
         if (Array.isArray(res.profiles)) this.profiles = res.profiles;
         run("usage-bar.sync");
       } catch (err) {
@@ -2166,12 +2257,12 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["profile", "remove", profile.id]);
+        const st = await this.target.pool(["profile", "remove", profile.id]);
         if (this.editingProfile?.id === profile.id) {
           this.editingProfile = null;
         }
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
         run("usage-bar.sync");
       } catch (err) {
         this.profileError = String(err?.message || err);
@@ -2192,19 +2283,25 @@ export default class UsageBar extends View {
     return authed?.id || matching[0]?.id || "auto";
   }
 
+  showRemoteSetupHint(action) {
+    if (!this.target.machine) return false;
+    notify({ title: `${action} on ${this.target.label}`, body: "Set up credentials on that machine.", level: "info" });
+    return true;
+  }
+
   openOrchestratorInTab(harnessOrProfile, explicitAccId = "auto", explicitAccLabel = "") {
     const harness = typeof harnessOrProfile === "string" ? harnessOrProfile : harnessOrProfile?.harness;
     if (!harness) return;
     const accId = explicitAccId || "auto";
     const space = activeSpace();
+    if ((space?.machine ?? null) !== this.target.machine) return;
     const folder = activeSpaceFolder(space);
     let accLabel = explicitAccLabel;
     if (!accLabel && accId !== "auto") {
       const found = (this.accounts ?? []).find((a) => a.id === accId);
       if (found?.label) accLabel = found.label;
     }
-    const argv = [
-      poolBin(),
+    const args = [
       "run",
       "--orchestrator",
       harness,
@@ -2214,13 +2311,14 @@ export default class UsageBar extends View {
       "--cwd",
       folder,
     ];
-    if (space?.id) argv.push("--space-id", space.id);
+    if (space?.id) args.push("--space-id", space.id);
     run("tab.new", {
       name: accLabel
         ? `${harnessBadgeLabel(harness)} · Orchestrator (${accLabel})`
         : `${harnessBadgeLabel(harness)} · Orchestrator`,
       folder,
-      argv,
+      ...(space?.id ? { space: space.id } : {}),
+      argv: this.target.programArgs("herdr-pool", args),
       focus: true,
     });
     if (this.overlayId) closeOverlay(this.overlayId);
@@ -2233,9 +2331,10 @@ export default class UsageBar extends View {
       return;
     }
     const accId = explicitAccId || "auto";
-    const folder = activeSpaceFolder();
-    const argv = [
-      poolBin(),
+    const space = activeSpace();
+    if ((space?.machine ?? null) !== this.target.machine) return;
+    const folder = activeSpaceFolder(space);
+    const args = [
       "run",
       "--edit-profile",
       "--autonomous",
@@ -2249,7 +2348,8 @@ export default class UsageBar extends View {
     run("tab.new", {
       name: `${harnessBadgeLabel(profile.harness)} · ${profile.name}`,
       folder,
-      argv,
+      ...(space?.id ? { space: space.id } : {}),
+      argv: this.target.programArgs("herdr-pool", args),
       focus: true,
     });
     if (this.overlayId) closeOverlay(this.overlayId);
@@ -2257,6 +2357,12 @@ export default class UsageBar extends View {
 
   openProfileFolder(cx, profile) {
     if (!profile?.path) return;
+    if (this.target.machine) {
+      const space = activeSpace();
+      if (space?.machine !== this.target.machine) return;
+      run("tab.new", { name: `dir: ${profile.path}`, space: space.id, folder: profile.path, focus: true });
+      return;
+    }
     cx.spawn(async () => {
       try {
         await exec("xdg-open", [profile.path], { timeout: 10000 });
@@ -2278,7 +2384,7 @@ export default class UsageBar extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["sync-templates"]);
+        const res = await this.target.pool(["sync-templates"]);
         const count = Array.isArray(res.synced) ? res.synced.length : 0;
         notify({
           title: "hc templates synced",
@@ -2312,7 +2418,7 @@ export default class UsageBar extends View {
     const targetId = isOrch ? this.peProfile.harness : this.peProfile.id;
     cx.spawn(async (cx) => {
       try {
-        const insp = await runPool(isOrch ? ["orchestrator", "inspect", targetId] : ["profile", "inspect", targetId]);
+        const insp = await this.target.pool(isOrch ? ["orchestrator", "inspect", targetId] : ["profile", "inspect", targetId]);
         this.peInspection = insp;
         if (insp?.profile) {
           this.peProfile = insp.profile;
@@ -2377,13 +2483,13 @@ export default class UsageBar extends View {
               `--extra-ro=${extraRO || "none"}`,
               `--extra-rw=${extraRW || "none"}`,
             ];
-        const res = await runPool(args);
+        const res = await this.target.pool(args);
         if (isOrch && res?.orchestrator) {
           this.peProfile = res.orchestrator;
         } else if (res?.profile) {
           this.peProfile = res.profile;
         }
-        const insp = await runPool(
+        const insp = await this.target.pool(
           isOrch ? ["orchestrator", "inspect", orchHarness] : ["profile", "inspect", this.peProfile.id]
         );
         this.peInspection = insp;
@@ -2411,8 +2517,8 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        await runPool(["orchestrator", "reset-prompt", orchHarness]);
-        const insp = await runPool(["orchestrator", "inspect", orchHarness]);
+        await this.target.pool(["orchestrator", "reset-prompt", orchHarness]);
+        const insp = await this.target.pool(["orchestrator", "inspect", orchHarness]);
         this.peInspection = insp;
         if (insp?.profile) {
           this.peProfile = insp.profile;
@@ -2547,7 +2653,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool([isOrch ? "orchestrator" : "profile", "mcp", "set", targetId, srvName, "--json", normalizedJson]);
+        const res = await this.target.pool([isOrch ? "orchestrator" : "profile", "mcp", "set", targetId, srvName, "--json", normalizedJson]);
         if (res?.inspection) {
           this.peInspection = res.inspection;
           if (res.inspection.profile) this.peProfile = res.inspection.profile;
@@ -2586,7 +2692,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool([isOrch ? "orchestrator" : "profile", "mcp", "remove", targetId, srvName]);
+        const res = await this.target.pool([isOrch ? "orchestrator" : "profile", "mcp", "remove", targetId, srvName]);
         if (res?.inspection) {
           this.peInspection = res.inspection;
           if (res.inspection.profile) this.peProfile = res.inspection.profile;
@@ -2630,7 +2736,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool([isOrch ? "orchestrator" : "profile", "skill", "remove", targetId, skillName]);
+        const res = await this.target.pool([isOrch ? "orchestrator" : "profile", "skill", "remove", targetId, skillName]);
         if (res?.inspection) {
           this.peInspection = res.inspection;
           if (res.inspection.profile) this.peProfile = res.inspection.profile;
@@ -2652,7 +2758,7 @@ export default class UsageBar extends View {
   refreshHindsightStatus(cx) {
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(hindsightBin(), ["status"], { timeout: 10000 });
+        const res = await this.target.program("herdr-hindsight", ["status"], { timeout: 10000 });
         if (res.code === 0 && (res.stdout || "").trim()) {
           try {
             this.hsContainerStatus = JSON.parse(res.stdout.trim());
@@ -2661,21 +2767,21 @@ export default class UsageBar extends View {
       } catch (_e) {}
 
       try {
-        const rd = await runPool(["router", "status"]);
+        const rd = await this.target.pool(["router", "status"]);
         if (rd && typeof rd === "object") {
           this.hsReadiness = rd;
         }
       } catch (_e) {}
 
       try {
-        const r = await fetch(`${HINDSIGHT_URL}/health`);
+        const r = await this.target.request(`${HINDSIGHT_URL}/health`);
         this.hsHealthOk = r.ok;
       } catch (_e) {
         this.hsHealthOk = false;
       }
 
       try {
-        const r = await fetch(`${OPENCODE_ROUTER_URL}/status`);
+        const r = await this.target.request(`${OPENCODE_ROUTER_URL}/status`);
         if (r.ok) {
           this.hsRouterStatus = await r.json();
         } else {
@@ -2690,7 +2796,7 @@ export default class UsageBar extends View {
 
   async reloadOpencodeRouterLive() {
     try {
-      const r = await fetch(`${OPENCODE_ROUTER_URL}/admin/reload`, { method: "POST" });
+      const r = await this.target.request(`${OPENCODE_ROUTER_URL}/admin/reload`, { method: "POST" });
       if (r.ok) {
         this.hsRouterStatus = await r.json();
       }
@@ -2699,14 +2805,14 @@ export default class UsageBar extends View {
 
   async enforceHindsightGateAfterChange(cx) {
     try {
-      const rd = await runPool(["router", "status"]);
+      const rd = await this.target.pool(["router", "status"]);
       if (rd && typeof rd === "object") {
         this.hsReadiness = rd;
       }
       await this.reloadOpencodeRouterLive();
       // If all 3 LLM sources are now inactive while Hindsight is running, stop Hindsight automatically
       if (rd && !rd.can_start && (this.hsHealthOk || this.hsContainerStatus?.hindsight_container === "running")) {
-        await exec(hindsightBin(), ["stop"], { timeout: 60000 });
+        await this.target.program("herdr-hindsight", ["stop"], { timeout: 60000 });
         this.hsHealthOk = false;
         this.hsNotice = "All 3 LLM sources disabled — Hindsight stopped automatically.";
       }
@@ -2724,7 +2830,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const rd = await runPool(["router", "set", `--${sourceFlag}=${nextVal ? "true" : "false"}`]);
+        const rd = await this.target.pool(["router", "set", `--${sourceFlag}=${nextVal ? "true" : "false"}`]);
         if (rd && typeof rd === "object") {
           this.hsReadiness = rd;
         }
@@ -2744,7 +2850,7 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       await Promise.all(["openrouter", "typesafe"].map(async (provider) => {
         try {
-          const cfg = await runPool(["api-keys", provider, "list"]);
+          const cfg = await this.target.pool(["api-keys", provider, "list"]);
           if (!this.apiKeyBusy) {
             if (!this.apiKeyConfigs[provider]) this.apiKeyErrors[provider] = "";
             this.apiKeyConfigs[provider] = cfg;
@@ -2771,12 +2877,12 @@ export default class UsageBar extends View {
       try {
         this.apiKeyConfigs[provider] = await update();
         if (provider === "openrouter") {
-          const status = await runPool(["status"]);
+          const status = await this.target.pool(["status"]);
           if (Array.isArray(status.accounts)) this.accounts = status.accounts;
           await this.enforceHindsightGateAfterChange(cx);
           run("usage-bar.sync");
         } else {
-          this.jevStatus = await runPool(["jev", "status"]);
+          this.jevStatus = await this.target.pool(["jev", "status"]);
         }
       } catch (err) {
         this.apiKeyErrors[provider] = String(err?.message || err);
@@ -2788,6 +2894,7 @@ export default class UsageBar extends View {
   }
 
   addAPIKey(cx, provider, scope) {
+    if (this.showRemoteSetupHint("Add API key")) return;
     if (this.apiKeyBusy) return;
     const form = this.apiKeyForms[`${provider}-${scope}`];
     const raw = form.input.value().trim();
@@ -2812,7 +2919,7 @@ export default class UsageBar extends View {
           const proxy = (this.proxies ?? []).find((p) => p.status === "ok") ?? this.proxies?.[0];
           if (proxy) args.push(`--proxy=${proxy.id}`);
         }
-        const cfg = await runPool(args);
+        const cfg = await this.target.pool(args);
         form.input.set_value("");
         return cfg;
       } finally {
@@ -2830,7 +2937,7 @@ export default class UsageBar extends View {
       return;
     }
     if (scope === "override") flags.push("--override");
-    this.updateAPIKeys(cx, provider, () => runPool(["api-keys", provider, action, key.id, ...flags]));
+    this.updateAPIKeys(cx, provider, () => this.target.pool(["api-keys", provider, action, key.id, ...flags]));
   }
 
   jevModelCatalogKey() {
@@ -2846,12 +2953,12 @@ export default class UsageBar extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const catalog = await runPool(["jev", "models"]);
+        const catalog = await this.target.pool(["jev", "models"]);
         if (!Array.isArray(catalog.models) || catalog.models.length === 0) {
           throw new Error("Provider returned no System One models.");
         }
         if (catalogKey !== this.jevModelCatalogKey()) return;
-        setShared("usage-bar.jevModelCatalog", { catalogKey, ...catalog });
+        setShared(machineStorageKey("usage-bar.jevModelCatalog", this.target.machine), { catalogKey, ...catalog });
         notify({ title: "JEV models refreshed", body: `${catalog.models.length} models`, level: "success" });
       } catch (err) {
         notify({ title: "Could not refresh JEV models", body: String(err?.message || err), level: "error" });
@@ -2870,8 +2977,8 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         if (acc.provider === "openrouter") {
-          await runPool(["api-keys", "openrouter", "models"]);
-          const status = await runPool(["status"]);
+          await this.target.pool(["api-keys", "openrouter", "models"]);
+          const status = await this.target.pool(["status"]);
           const catalogs = new Map((status.accounts ?? [])
             .filter((a) => a.provider === "openrouter")
             .map((a) => [a.id, a.catalog_models]));
@@ -2880,7 +2987,7 @@ export default class UsageBar extends View {
           if (this.view === "popup") this.account = update(this.account);
         } else {
           const url = `${acc.base_url}/models/refresh?account=${encodeURIComponent(acc.id)}`;
-          const res = await fetch(url, { method: "POST" });
+          const res = await this.target.request(url, { method: "POST" });
           const data = await res.json().catch(() => null);
           if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
           if (data?.account_id !== acc.id || !Array.isArray(data.models)) {
@@ -2917,7 +3024,7 @@ export default class UsageBar extends View {
       try {
         const args = ["api-keys", provider, "reveal", key.id];
         if (scope === "override") args.push("--override");
-        const { api_key: secret } = await runPool(args);
+        const { api_key: secret } = await this.target.pool(args);
         if (typeof secret !== "string" || !secret) throw new Error("Missing API key");
         cx.write_to_clipboard(secret);
         this.copiedAPIKeyId = key.id;
@@ -2946,7 +3053,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await exec(hindsightBin(), [action], { timeout: 180000 });
+        const res = await this.target.program("herdr-hindsight", [action], { timeout: 180000 });
         if (res.code !== 0) {
           throw new Error((res.stderr || res.stdout || `herdr-hindsight ${action} exited ${res.code}`).trim());
         }
@@ -2974,7 +3081,7 @@ export default class UsageBar extends View {
       try {
         // Use curl with explicit 45s max-time so Herdr's short default fetch timeout
         // does not prematurely abort a multi-model failover probe.
-        const res = await exec(
+        const res = await this.target.exec(
           "curl",
           ["-sS", "--max-time", "45", "-X", "POST", `${OPENCODE_ROUTER_URL}/admin/test`],
           { timeout: 50000 }
@@ -3010,7 +3117,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const r = await fetch(`${OPENCODE_ROUTER_URL}/admin/reset-cooldowns`, { method: "POST" });
+        const r = await this.target.request(`${OPENCODE_ROUTER_URL}/admin/reset-cooldowns`, { method: "POST" });
         const data = await r.json();
         if (data?.status) this.hsRouterStatus = data.status;
         this.hsNotice = `Cleared ${data?.cleared ?? 0} cooldown${(data?.cleared ?? 0) === 1 ? "" : "s"}`;
@@ -3025,6 +3132,10 @@ export default class UsageBar extends View {
   }
 
   openHindsightWebUI(cx) {
+    if (this.target.machine) {
+      notify({ title: `Hindsight UI is on ${this.target.label}`, body: "Open it on that machine.", level: "info" });
+      return;
+    }
     cx.spawn(async () => {
       try {
         await exec("xdg-open", [HINDSIGHT_UI_URL], { timeout: 10000 });
@@ -3064,9 +3175,9 @@ export default class UsageBar extends View {
         const args = clearNote || !note
           ? ["config", "model-note", harness, fid, "--clear"]
           : ["config", "model-note", harness, fid, `--note=${note}`];
-        const st = await runPool(args);
+        const st = await this.target.pool(args);
         if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces);
+        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
         this.editingModelNoteKey = null;
         this.editingModelNoteTarget = null;
         this.modelNoteValue = "";
@@ -3100,10 +3211,10 @@ export default class UsageBar extends View {
         } else {
           args.push(`--note=${note}`);
         }
-        const res = await runPool(args);
+        const res = await this.target.pool(args);
         if (res.policy) this.policy = res.policy;
         if (res.defaults) this.defaults = res.defaults;
-        if (res.spaces) publishSpaceOverrides(res.spaces);
+        if (res.spaces) publishSpaceOverrides(res.spaces, this.target.machine);
         this.editingModelNoteKey = null;
         this.editingModelNoteTarget = null;
         this.modelNoteValue = "";
@@ -3125,10 +3236,10 @@ export default class UsageBar extends View {
   }
 
   loadSpacePolicy(cx) {
-    const folder = this.spaceInfo?.folder || activeSpaceFolder();
+    const folder = this.spaceInfo?.folder || (this.target.machine ? "." : activeSpaceFolder());
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["space", "get", folder]);
+        const res = await this.target.pool(["space", "get", folder]);
         this.workspace = res.workspace ?? { space_key: folder, cwd: folder };
         this.policy = res.policy ?? null;
         if (res.defaults) this.defaults = res.defaults;
@@ -3138,7 +3249,7 @@ export default class UsageBar extends View {
         this.containers = Array.isArray(res.containers) ? res.containers : [];
         this.spError = "";
         this.spLoading = false;
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         cx.notify();
       } catch (err) {
         this.spError = String(err?.message || err);
@@ -3162,10 +3273,10 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(args);
+        const res = await this.target.pool(args);
         if (res.policy) this.policy = res.policy;
         if (res.defaults) this.defaults = res.defaults;
-        if (res.spaces) publishSpaceOverrides(res.spaces);
+        if (res.spaces) publishSpaceOverrides(res.spaces, this.target.machine);
         run("usage-bar.sync");
       } catch (err) {
         this.spError = String(err?.message || err);
@@ -3185,10 +3296,10 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["space", "reset", this.workspace.space_key]);
+        const res = await this.target.pool(["space", "reset", this.workspace.space_key]);
         if (res.policy) this.policy = res.policy;
         if (res.defaults) this.defaults = res.defaults;
-        if (res.spaces) publishSpaceOverrides(res.spaces);
+        if (res.spaces) publishSpaceOverrides(res.spaces, this.target.machine);
         run("usage-bar.sync");
       } catch (err) {
         this.spError = String(err?.message || err);
@@ -3237,7 +3348,7 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       let addedId = null;
       try {
-        const res = await runPool(["proxy", "add", raw, "--no-check"]);
+        const res = await this.target.pool(["proxy", "add", raw, "--no-check"]);
         if (Array.isArray(res.proxies)) this.proxies = res.proxies;
         if (Array.isArray(res.accounts)) this.accounts = res.accounts;
         if (Array.isArray(res.containers)) this.containers = res.containers;
@@ -3269,7 +3380,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["proxy", "check", proxyId]);
+        const res = await this.target.pool(["proxy", "check", proxyId]);
         if (Array.isArray(res.proxies)) this.proxies = res.proxies;
         if (Array.isArray(res.accounts)) this.accounts = res.accounts;
         if (Array.isArray(res.containers)) this.containers = res.containers;
@@ -3294,7 +3405,7 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["proxy", "check", "--all"]);
+        const res = await this.target.pool(["proxy", "check", "--all"]);
         if (Array.isArray(res.proxies)) this.proxies = res.proxies;
         if (Array.isArray(res.accounts)) this.accounts = res.accounts;
         if (Array.isArray(res.containers)) this.containers = res.containers;
@@ -3353,7 +3464,7 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       let shouldCheck = false;
       try {
-        const res = await runPool([
+        const res = await this.target.pool([
           "proxy",
           "edit",
           targetId,
@@ -3376,7 +3487,7 @@ export default class UsageBar extends View {
           ? `Updated proxy and applied to ${parts.join(" & ")}${res.reconciled ? " (containers reconciled)" : ""}.`
           : "Updated proxy.";
         if (res.reconciled) {
-          this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+          this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         }
         run("usage-bar.sync");
       } catch (err) {
@@ -3407,12 +3518,12 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["proxy", "remove", proxy.id]);
+        const st = await this.target.pool(["proxy", "remove", proxy.id]);
         this.proxies = Array.isArray(st.proxies) ? st.proxies : [];
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         this.checkingProxyIds.delete(proxy.id);
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         run("usage-bar.sync");
       } catch (err) {
         this.proxyError = String(err?.message || err);
@@ -3474,11 +3585,11 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["set", account.id, `--proxy=${nextId || "none"}`]);
+        const st = await this.target.pool(["set", account.id, `--proxy=${nextId || "none"}`]);
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         if (Array.isArray(st.proxies)) this.proxies = st.proxies;
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
@@ -3500,11 +3611,11 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await runPool(["add", harness]);
+        const res = await this.target.pool(["add", harness]);
         this.accounts = Array.isArray(res.accounts) ? res.accounts : [];
         this.containers = Array.isArray(res.containers) ? res.containers : [];
         if (Array.isArray(res.proxies)) this.proxies = res.proxies;
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         run("usage-bar.sync");
         const added = res.added;
         if (added) {
@@ -3540,11 +3651,11 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["set", account.id, flagArg]);
+        const st = await this.target.pool(["set", account.id, flagArg]);
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         if (Array.isArray(st.proxies)) this.proxies = st.proxies;
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
@@ -3572,11 +3683,11 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await runPool(["remove", account.id]);
+        const st = await this.target.pool(["remove", account.id]);
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         if (Array.isArray(st.proxies)) this.proxies = st.proxies;
-        this.snapshots = await fetchAllSnapshots(this.containers, this.accounts, false);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         run("usage-bar.sync");
         notify({
           title: `${account.label} deleted`,
@@ -3596,6 +3707,12 @@ export default class UsageBar extends View {
   // --- Auth dialog actions ---
 
   startAuth(cx) {
+    if (this.target.machine) {
+      this.authPhase = "error";
+      this.authError = `Sign in on ${this.target.label}.`;
+      cx.notify();
+      return;
+    }
     const base = this.account?.base_url;
     if (!base) {
       this.authPhase = "error";
@@ -3649,7 +3766,7 @@ export default class UsageBar extends View {
   }
 
   submitAuth(cx) {
-    if (this.authPhase !== "awaiting_input") return;
+    if (this.target.machine || this.authPhase !== "awaiting_input") return;
     const value = (this.input?.value() ?? this.inputValue ?? "").trim();
     if (!value && this.inputKind !== "device_code") {
       this.authError =
@@ -3704,7 +3821,7 @@ export default class UsageBar extends View {
 
   cancelAuth() {
     const base = this.account?.base_url;
-    if (base) {
+    if (base && !this.target.machine) {
       fetch(`${base}/auth/cancel`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -3779,7 +3896,7 @@ export default class UsageBar extends View {
   }
 
   submitImport(cx) {
-    if (this.importBusy) return;
+    if (this.importBusy || this.showRemoteSetupHint("Import OAuth")) return;
     const rawJson = (this.jsonInput?.value() ?? this.importJson ?? "").trim();
     const filePath = (this.pathInput?.value() ?? this.importFilePath ?? "").trim();
     if (!rawJson && !filePath) {
@@ -3819,7 +3936,7 @@ export default class UsageBar extends View {
           args.push("--delete-source");
         }
 
-        const res = await runPool(args);
+        const res = await this.target.pool(args);
         run("usage-bar.sync");
 
         const acc = this.targetAccount ? res.account || this.targetAccount : res.added;
@@ -3848,7 +3965,7 @@ export default class UsageBar extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        this.snapshot = await fetchAccountSnapshot(this.account, forceRefresh);
+        this.snapshot = await fetchAccountSnapshot(this.target, this.account, forceRefresh);
         if (forceRefresh) {
           run("usage-bar.sync");
         }
@@ -4004,6 +4121,7 @@ export default class UsageBar extends View {
           at: { x: popupX, y: popupY },
           props: {
             view: "popup",
+            machine: this.target.machine,
             account,
             snapshot: snap,
             pollMs: this.pollMs,
@@ -4236,8 +4354,13 @@ export default class UsageBar extends View {
                 .text_size(10.5)
                 .text_color(t.blocked)
                 .tooltip(this.poolError)
-                .child("pool error (click ⚙)")
+                .child(this.poolMissing
+                  ? `Pool not installed on ${this.target.label} (click ⚙)`
+                  : `Pool unavailable on ${this.target.label} (click ⚙)`)
             )
+          )
+          .when(this.refreshing && !this.loadedPool, (el) =>
+            el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`Loading Pool on ${this.target.label}…`))
           )
       )
       .when(isOverflowing, (el) => el.child(scrollBtn("usage-bar-scroll-right", "›", canScrollRight, 1)))
@@ -6800,7 +6923,7 @@ export default class UsageBar extends View {
         this.renderCheckbox(t, `${id}-toggle`, override, `Use ${service} override`,
           "Replace the shared key set for this service only", this.apiKeyBusy,
           (_e, cx) => this.updateAPIKeys(cx, provider, () =>
-            runPool(["api-keys", provider, "override", `--enabled=${!override}`])))
+            this.target.pool(["api-keys", provider, "override", `--enabled=${!override}`])))
       ))
       .child(
         h_flex().w_full().gap(6).items_center()
@@ -7351,7 +7474,7 @@ export default class UsageBar extends View {
           ];
 
     const catalogKey = this.jevModelCatalogKey();
-    const liveCatalog = shared("usage-bar.jevModelCatalog");
+    const liveCatalog = shared(machineStorageKey("usage-bar.jevModelCatalog", this.target.machine));
     const modelPresets = liveCatalog?.catalogKey === catalogKey &&
       (!rep.effective_provider || liveCatalog.provider === rep.effective_provider) &&
       Array.isArray(liveCatalog.models)
@@ -7829,7 +7952,7 @@ export default class UsageBar extends View {
                   .text_size(14.5)
                   .font_semibold()
                   .truncate()
-                  .child(`Space Policy · ${this.spaceInfo?.name || "Space"}`)
+                  .child(`Space Policy · ${this.spaceInfo?.name || "Space"} · ${this.target.label}`)
               )
               .child(
                 div()
@@ -8924,8 +9047,32 @@ export default class UsageBar extends View {
         );
   }
 
+  renderPoolSetup(t) {
+    return v_flex().size_full().p(18).gap(12).bg(t.popover).text_color(t.foreground)
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && this.overlayId) {
+          closeOverlay(this.overlayId);
+          cx.stop_propagation();
+        }
+      })
+      .child(div().text_size(15).font_semibold().child(`Herdr Pool · ${this.target.label}`))
+      .child(div().text_size(13).child("Herdr Pool is not installed on this machine."))
+      .child(div().text_size(12).text_color(t.muted)
+        .child("Install it in a remote terminal. The installer adds any missing dependencies on Ubuntu or Debian. Accounts and keys are not copied."))
+      .when(Boolean(this.poolInstallError), (el) =>
+        el.child(div().text_size(12).text_color(t.blocked).child(this.poolInstallError)))
+      .child(h_flex().gap(8).items_center()
+        .child(h_flex().id("install-remote-pool").h(30).px(12).items_center().rounded(6).bg(t.solid)
+          .text_color(t.solid_foreground).text_size(12)
+          .when(!this.stagingPool, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88))
+            .on_click((_e, cx) => this.installRemotePool(cx)))
+          .child(this.stagingPool ? "Uploading installer…" : "Install Herdr Pool")));
+  }
+
   renderSettingsDialog(cx) {
     const t = theme();
+    if (this.poolMissing && this.target.machine) return this.renderPoolSetup(t);
     const oauthAccounts = this.accounts.filter((account) => account.provider !== "openrouter");
     const cCount = this.containers.length;
     const cBadge = `${cCount} container${cCount === 1 ? "" : "s"}`;
@@ -9339,20 +9486,6 @@ export default class UsageBar extends View {
             el.child(div().text_size(11).text_color(t.accent).child(this.busyLabel || "Working…"))
           )
       )
-      .when(Boolean(this.settingsError), (el) =>
-        el.child(
-          div()
-            .px(10)
-            .py(6)
-            .rounded(6)
-            .bg(t.surface)
-            .border_1()
-            .border_color(t.blocked)
-            .text_size(11)
-            .text_color(t.blocked)
-            .child(this.settingsError)
-        )
-      )
       .child(
         div()
           .id("settings-accounts-list")
@@ -9441,7 +9574,7 @@ export default class UsageBar extends View {
                 h_flex()
                   .gap(8)
                   .items_center()
-                  .child(div().text_size(14.5).font_semibold().child("Herdr Pool"))
+                  .child(div().text_size(14.5).font_semibold().child(`Herdr Pool · ${this.target.label}`))
                   .child(
                     div()
                       .px(6)
@@ -9468,6 +9601,20 @@ export default class UsageBar extends View {
               .child(tabBtn("jev", "JEV Router", this.defaults?.jev_auto_select !== false ? "ON" : "OFF"))
               .child(tabBtn("hindsight", "Hindsight", this.hsHealthOk ? "ON" : "OFF"))
           )
+      )
+      .when(Boolean(this.settingsError), (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(6)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.blocked)
+            .text_size(11)
+            .text_color(t.blocked)
+            .child(this.settingsError)
+        )
       )
       .when(this.settingsTab === "accounts", (el) => el.child(accountsTabBody))
       .when(this.settingsTab === "proxies", (el) => el.child(proxiesTabBody))
@@ -11193,7 +11340,7 @@ export default class UsageBar extends View {
             h_flex()
               .items_center()
               .gap(8)
-              .child(div().text_size(15).font_semibold().child("All Accounts & Limits"))
+              .child(div().text_size(15).font_semibold().child(`All Accounts & Limits · ${this.target.label}`))
               .child(
                 div()
                   .px(7)
@@ -11660,6 +11807,11 @@ export default class UsageBar extends View {
   }
 
   render(cx) {
+    if (this.view !== "space-policy" && this.target.machine !== selectedMachine(spaces())) {
+      const t = theme();
+      return div().size_full().p(8).text_size(11).text_color(t.dim)
+        .child(this.view === "bar" ? "Loading Pool…" : "Machine changed. Reopen this Pool view.");
+    }
     if (this.view === "auth") return this.renderAuthDialog(cx);
     if (this.view === "import") return this.renderImportDialog(cx);
     if (this.view === "profile-edit") return this.renderProfileEditDialog(cx);
