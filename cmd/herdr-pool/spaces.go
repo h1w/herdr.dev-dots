@@ -81,6 +81,8 @@ type SpacePolicy struct {
 	UseDefaultAccounts    bool                          `json:"use_default_accounts"`               // true => all allow_herdr accounts
 	AllowedAccounts       []string                      `json:"allowed_accounts,omitempty"`         // used when UseDefaultAccounts == false
 	AccountModelOverrides map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`  // per-account model enable/disable overrides
+	APIModelSharing       map[string]bool               `json:"api_model_sharing,omitempty"`        // provider -> shared/separate; absent inherits
+	APIModelOverrides     map[string]AccountModelPolicy `json:"api_model_overrides,omitempty"`      // provider model overrides in shared mode
 	ModelNotes            map[string]string             `json:"model_notes,omitempty"`              // per-Space model routing notes (<harness>:<model-id> -> note or "__clear__")
 	ExtraROPaths          []string                      `json:"extra_ro_paths,omitempty"`
 	ExtraRWPaths          []string                      `json:"extra_rw_paths,omitempty"`
@@ -98,29 +100,32 @@ type WorkspaceResolution struct {
 }
 
 type ResolvedSpacePolicy struct {
-	SpaceKey                 string                         `json:"space_key"`
-	GPUAccess                bool                           `json:"gpu_access"`
-	InheritedFrom            string                         `json:"inherited_from,omitempty"`
-	Label                    string                         `json:"label"`
-	HasOverrides             bool                           `json:"has_overrides"`
-	AccountStrategy          string                         `json:"account_strategy"`
-	NetworkMode              string                         `json:"network_mode"`
-	SandboxProxy             string                         `json:"sandbox_proxy"`
-	EffectiveProfileProxies  map[string]string              `json:"effective_profile_proxies"`
-	MinQuotaPct              int                            `json:"min_quota_pct"`
-	KeepFreeModelAccounts    bool                           `json:"keep_free_model_accounts"`
-	JevAutoSelect            bool                           `json:"jev_auto_select"`
-	UseDefaultProfiles       bool                           `json:"use_default_profiles"`
-	AllowedProfiles          []string                       `json:"allowed_profiles"`
-	UseDefaultAccounts       bool                           `json:"use_default_accounts"`
-	AllowedAccounts          []string                       `json:"allowed_accounts"`
-	EffectiveEnabledModels   map[string][]string            `json:"effective_enabled_models,omitempty"`
-	EffectiveDisabledModels  map[string][]string            `json:"effective_disabled_models,omitempty"`
-	EffectiveDisabledEfforts map[string]map[string][]string `json:"effective_disabled_efforts,omitempty"`
-	EffectiveModelNotes      map[string]string              `json:"effective_model_notes,omitempty"`
-	ExtraROPaths             []string                       `json:"extra_ro_paths"`
-	ExtraRWPaths             []string                       `json:"extra_rw_paths"`
-	RawPolicy                SpacePolicy                    `json:"raw_policy"`
+	SpaceKey                   string                         `json:"space_key"`
+	GPUAccess                  bool                           `json:"gpu_access"`
+	InheritedFrom              string                         `json:"inherited_from,omitempty"`
+	Label                      string                         `json:"label"`
+	HasOverrides               bool                           `json:"has_overrides"`
+	AccountStrategy            string                         `json:"account_strategy"`
+	NetworkMode                string                         `json:"network_mode"`
+	SandboxProxy               string                         `json:"sandbox_proxy"`
+	EffectiveProfileProxies    map[string]string              `json:"effective_profile_proxies"`
+	MinQuotaPct                int                            `json:"min_quota_pct"`
+	KeepFreeModelAccounts      bool                           `json:"keep_free_model_accounts"`
+	JevAutoSelect              bool                           `json:"jev_auto_select"`
+	UseDefaultProfiles         bool                           `json:"use_default_profiles"`
+	AllowedProfiles            []string                       `json:"allowed_profiles"`
+	UseDefaultAccounts         bool                           `json:"use_default_accounts"`
+	AllowedAccounts            []string                       `json:"allowed_accounts"`
+	EffectiveEnabledModels     map[string][]string            `json:"effective_enabled_models,omitempty"`
+	EffectiveDisabledModels    map[string][]string            `json:"effective_disabled_models,omitempty"`
+	EffectiveDisabledEfforts   map[string]map[string][]string `json:"effective_disabled_efforts,omitempty"`
+	GlobalAPIModelSharing      map[string]bool                `json:"global_api_model_sharing"`
+	EffectiveAPIModelSharing   map[string]bool                `json:"effective_api_model_sharing"`
+	EffectiveAPIModelOverrides map[string]AccountModelPolicy  `json:"effective_api_model_overrides,omitempty"`
+	EffectiveModelNotes        map[string]string              `json:"effective_model_notes,omitempty"`
+	ExtraROPaths               []string                       `json:"extra_ro_paths"`
+	ExtraRWPaths               []string                       `json:"extra_rw_paths"`
+	RawPolicy                  SpacePolicy                    `json:"raw_policy"`
 }
 
 func defaultGlobalDefaults() GlobalDefaults {
@@ -621,6 +626,9 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 			return true
 		}
 	}
+	if len(sp.APIModelSharing) > 0 || len(sp.APIModelOverrides) > 0 {
+		return true
+	}
 	if len(cleanModelNotesMap(sp.ModelNotes, true)) > 0 {
 		return true
 	}
@@ -900,7 +908,7 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 
 	accountExists := map[string]bool{}
 	for _, a := range reg.routingAccounts() {
-		accountExists[a.ID] = a.Provider != openRouterProvider || a.AllowHerdr
+		accountExists[a.ID] = !isOpencodeAPIProvider(a.Provider) || a.AllowHerdr
 	}
 	var allowedAccounts []string
 	if sp.UseDefaultAccounts {
@@ -949,11 +957,13 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		gpuAccess = *sp.GPUAccess
 	}
 
-	effDisabledModels := resolveEffectiveDisabledModels(reg.routingAccounts(), sp.AccountModelOverrides)
+	modelAccounts := reg.routingAccounts()
+	globalAPISharing, effAPISharing, sharedAPIOverrides, modelOverrides := reg.resolveSpaceAPIModels(sp, modelAccounts)
+	effDisabledModels := resolveEffectiveDisabledModels(modelAccounts, modelOverrides)
 	effectiveEnabledModels := make(map[string][]string)
-	for _, acc := range reg.routingAccounts() {
+	for _, acc := range modelAccounts {
 		if acc.EnabledModels != nil {
-			models := cleanModelIDList(append(append([]string{}, acc.EnabledModels...), sp.AccountModelOverrides[acc.ID].EnabledModels...))
+			models := cleanModelIDList(append(append([]string{}, acc.EnabledModels...), modelOverrides[acc.ID].EnabledModels...))
 			effectiveEnabledModels[acc.ID] = models
 		}
 	}
@@ -961,29 +971,32 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 	effModelNotes := resolveEffectiveModelNotes(defs.ModelNotes, sp.ModelNotes)
 
 	return ResolvedSpacePolicy{
-		SpaceKey:                 spaceKey,
-		GPUAccess:                gpuAccess,
-		InheritedFrom:            inheritedFrom,
-		Label:                    sp.Label,
-		HasOverrides:             exists && spacePolicyHasOverrides(sp),
-		AccountStrategy:          effStrategy,
-		NetworkMode:              effNet,
-		SandboxProxy:             effProxy,
-		EffectiveProfileProxies:  effProfileProxies,
-		MinQuotaPct:              defs.MinQuotaPct,
-		KeepFreeModelAccounts:    effKeepFree,
-		JevAutoSelect:            effJevAuto,
-		UseDefaultProfiles:       sp.UseDefaultProfiles,
-		AllowedProfiles:          allowedProfiles,
-		UseDefaultAccounts:       sp.UseDefaultAccounts,
-		AllowedAccounts:          allowedAccounts,
-		EffectiveEnabledModels:   effectiveEnabledModels,
-		EffectiveDisabledModels:  effDisabledModels,
-		EffectiveDisabledEfforts: effDisabledEfforts,
-		EffectiveModelNotes:      effModelNotes,
-		ExtraROPaths:             extraRO,
-		ExtraRWPaths:             extraRW,
-		RawPolicy:                sp,
+		SpaceKey:                   spaceKey,
+		GPUAccess:                  gpuAccess,
+		InheritedFrom:              inheritedFrom,
+		Label:                      sp.Label,
+		HasOverrides:               exists && spacePolicyHasOverrides(sp),
+		AccountStrategy:            effStrategy,
+		NetworkMode:                effNet,
+		SandboxProxy:               effProxy,
+		EffectiveProfileProxies:    effProfileProxies,
+		MinQuotaPct:                defs.MinQuotaPct,
+		KeepFreeModelAccounts:      effKeepFree,
+		JevAutoSelect:              effJevAuto,
+		UseDefaultProfiles:         sp.UseDefaultProfiles,
+		AllowedProfiles:            allowedProfiles,
+		UseDefaultAccounts:         sp.UseDefaultAccounts,
+		AllowedAccounts:            allowedAccounts,
+		EffectiveEnabledModels:     effectiveEnabledModels,
+		EffectiveDisabledModels:    effDisabledModels,
+		EffectiveDisabledEfforts:   effDisabledEfforts,
+		GlobalAPIModelSharing:      globalAPISharing,
+		EffectiveAPIModelSharing:   effAPISharing,
+		EffectiveAPIModelOverrides: sharedAPIOverrides,
+		EffectiveModelNotes:        effModelNotes,
+		ExtraROPaths:               extraRO,
+		ExtraRWPaths:               extraRW,
+		RawPolicy:                  sp,
 	}
 }
 
@@ -1430,6 +1443,7 @@ func cmdSpaceSet(p Paths, args []string) {
 	keepFreeFlag := fs.String("keep-free-model-accounts", "", "inherit, true, or false")
 	jevAutoFlag := fs.String("jev-auto-select", "", "inherit, true, or false")
 	accountModelFlag := fs.String("account-model", "", "comma-separated per-account model overrides: <account-id>:<model-id>=<inherit|enabled|disabled>")
+	apiSharingFlag := fs.String("api-model-sharing", "", "API key model selection: <provider>=<inherit|shared|separate>")
 	accountEffortFlag := fs.String("account-effort", "", "comma-separated per-account reasoning effort overrides: <account-id>:<model-id>:<effort>=<inherit|enabled|disabled>")
 	resetAccountModelsFlag := fs.String("reset-account-models", "", "comma-separated account IDs whose per-Space model/effort overrides to reset (or 'all')")
 	useDefProfStr := fs.String("use-default-profiles", "", "true or false")
@@ -1544,6 +1558,17 @@ func cmdSpaceSet(p Paths, args []string) {
 			}
 			sp.JevAutoSelect = v
 		}
+		if *apiSharingFlag != "" {
+			if err := setSpaceAPIModelSharing(&sp, *apiSharingFlag); err != nil {
+				return err
+			}
+		}
+		accountByID := map[string]Account{}
+		if strings.TrimSpace(*accountModelFlag) != "" || strings.TrimSpace(*resetAccountModelsFlag) != "" {
+			for _, a := range reg.routingAccounts() {
+				accountByID[a.ID] = a
+			}
+		}
 		if strings.TrimSpace(*resetAccountModelsFlag) != "" {
 			if sp.AccountModelOverrides == nil {
 				sp.AccountModelOverrides = map[string]AccountModelPolicy{}
@@ -1551,8 +1576,24 @@ func cmdSpaceSet(p Paths, args []string) {
 			raw := strings.TrimSpace(*resetAccountModelsFlag)
 			if strings.EqualFold(raw, "all") {
 				sp.AccountModelOverrides = map[string]AccountModelPolicy{}
+				sp.APIModelOverrides = nil
 			} else {
 				for _, aid := range splitCSV(raw) {
+					provider := accountByID[aid].Provider
+					if reg.sharesAPIModelsInSpace(sp, provider) {
+						if sp.APIModelOverrides == nil {
+							sp.APIModelOverrides = map[string]AccountModelPolicy{}
+						}
+						// An explicit empty shared override restores the global
+						// list without losing dormant per-key selections.
+						sp.APIModelOverrides[provider] = AccountModelPolicy{}
+						ov := sp.AccountModelOverrides[aid]
+						ov.DisabledEfforts, ov.EnabledEfforts = nil, nil
+						if !accountModelPolicyEmpty(ov) {
+							sp.AccountModelOverrides[aid] = ov
+							continue
+						}
+					}
 					delete(sp.AccountModelOverrides, aid)
 				}
 			}
@@ -1560,10 +1601,6 @@ func cmdSpaceSet(p Paths, args []string) {
 		if strings.TrimSpace(*accountModelFlag) != "" {
 			if sp.AccountModelOverrides == nil {
 				sp.AccountModelOverrides = map[string]AccountModelPolicy{}
-			}
-			accByID := make(map[string]Account, len(reg.Accounts))
-			for _, a := range reg.routingAccounts() {
-				accByID[a.ID] = a
 			}
 			for _, item := range splitCSV(*accountModelFlag) {
 				eq := strings.LastIndexByte(item, '=')
@@ -1578,34 +1615,28 @@ func cmdSpaceSet(p Paths, args []string) {
 				}
 				aid := strings.TrimSpace(lhs[:colon])
 				mid := strings.TrimSpace(lhs[colon+1:])
-				_, ok := accByID[aid]
+				account, ok := accountByID[aid]
 				if !ok {
 					return fmt.Errorf("account %q not found", aid)
 				}
-				ov := sp.AccountModelOverrides[aid]
-				midLow := strings.ToLower(mid)
-				removeFrom := func(list []string, targetLow string) []string {
-					out := make([]string, 0, len(list))
-					for _, x := range list {
-						if strings.ToLower(strings.TrimSpace(x)) != targetLow {
-							out = append(out, x)
-						}
+				if provider, ok := opencodeAPIProvider(account.Provider); ok && workerAPIModelID(provider, mid) == "" {
+					return fmt.Errorf("model %q is not a %s model ID", mid, provider.Label)
+				}
+				if reg.sharesAPIModelsInSpace(sp, account.Provider) {
+					ov, err := applySpaceModelOverride(reg.sharedSpaceAPIModelOverrides(sp, account.Provider), mid, val)
+					if err != nil {
+						return err
 					}
-					return out
+					if sp.APIModelOverrides == nil {
+						sp.APIModelOverrides = map[string]AccountModelPolicy{}
+					}
+					sp.APIModelOverrides[account.Provider] = ov
+					continue
 				}
-				ov.DisabledModels = removeFrom(ov.DisabledModels, midLow)
-				ov.EnabledModels = removeFrom(ov.EnabledModels, midLow)
-				switch val {
-				case "inherit", "default":
-					// already removed from both lists
-				case "disabled", "disable", "false", "0", "off":
-					ov.DisabledModels = append(ov.DisabledModels, mid)
-				case "enabled", "enable", "true", "1", "on":
-					ov.EnabledModels = append(ov.EnabledModels, mid)
-				default:
-					return fmt.Errorf("invalid --account-model state %q (expected inherit, enabled, or disabled)", val)
+				ov, err := applySpaceModelOverride(sp.AccountModelOverrides[aid], mid, val)
+				if err != nil {
+					return err
 				}
-				ov = normalizeAccountModelPolicy(ov)
 				if accountModelPolicyEmpty(ov) {
 					delete(sp.AccountModelOverrides, aid)
 				} else {

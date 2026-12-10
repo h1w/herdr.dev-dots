@@ -61,11 +61,13 @@ openrouter:nvidia/nemotron-3.5-lightning:free openrouter:nvidia/nemotron-3-nano-
 	if _, err := os.Stat(filepath.Join(p.ConfigDir, "hindsight-model-priority.json")); !os.IsNotExist(err) {
 		t.Fatalf("read should not create a priority file: %v", err)
 	}
-	if len(status.Providers) != 3 {
-		t.Fatalf("expected 3 providers, got %d", len(status.Providers))
+	wantProviders := []string{"go", "zen", "openrouter", hindroute.GoogleAIStudioID}
+	if len(status.Providers) != len(wantProviders) {
+		t.Fatalf("expected %d providers, got %d", len(wantProviders), len(status.Providers))
 	}
 	for i, provider := range status.Providers {
-		if provider.ID != []string{"go", "zen", "openrouter"}[i] || provider.Available || len(provider.Models) == 0 {
+		wantCatalog := wantProviders[i] != hindroute.GoogleAIStudioID
+		if provider.ID != wantProviders[i] || provider.Available || (len(provider.Models) > 0) != wantCatalog {
 			t.Errorf("unexpected offline provider: %+v", provider)
 		}
 	}
@@ -174,7 +176,7 @@ func TestRouterCatalogSeparatesSourcesAndFiltersNonChatModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(providers) != 4 {
+	if len(providers) != 5 {
 		t.Fatalf("unexpected providers: %+v", providers)
 	}
 	byID := map[string]routerModelProvider{}

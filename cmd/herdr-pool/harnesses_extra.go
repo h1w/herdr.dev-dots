@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"herdr-pool/internal/hindroute"
 )
 
 func isUnderHostSysRoot(p string) bool {
@@ -991,12 +993,12 @@ func stageOpencodeConfig(profCfgPath, runCfgPath, modelOverride string, editProf
 	return hash, modNano, nil
 }
 
-// Configure the built-in OpenRouter provider in the staged config without
+// Configure the selected native OpenCode provider in the staged config without
 // modifying the source profile or OpenCode's persistent credential store.
-func stageOpenRouterConfig(path string, model ModelInfoSnap) error {
-	modelID, ok := strings.CutPrefix(model.ID, "openrouter/")
-	if !ok || modelID == "" {
-		return errors.New("invalid OpenRouter model")
+func stageOpencodeAPIConfig(path string, keyProvider apiKeyProvider, model ModelInfoSnap) error {
+	modelID := workerAPIModelID(keyProvider, model.ID)
+	if modelID == "" {
+		return fmt.Errorf("invalid %s model", keyProvider.Label)
 	}
 	cfg, err := readJSONMapFile(path)
 	if err != nil {
@@ -1010,11 +1012,17 @@ func stageOpenRouterConfig(path string, model ModelInfoSnap) error {
 		}
 		return o
 	}
-	provider := object(object(cfg, "providers"), "openrouter")
+	nativeProvider, _, _ := strings.Cut(model.ID, "/")
+	provider := object(object(cfg, "providers"), nativeProvider)
 	// OpenCode v2 imports legacy auth.json only on the first database
 	// migration. Take the key from the private environment for every launch
 	// so it works with both fresh and previously migrated databases.
-	object(provider, "settings")["apiKey"] = "{env:" + openRouterKeys.Env + "}"
+	settings := object(provider, "settings")
+	settings["apiKey"] = "{env:" + keyProvider.Env + "}"
+	if keyProvider == googleStudioKeys {
+		provider["package"] = "@opencode/ai/providers/google"
+		settings["baseURL"] = hindroute.GoogleGeminiBaseURL
+	}
 	models := object(provider, "models")
 	if _, exists := models[modelID]; !exists {
 		modelCfg := map[string]any{"name": model.Name}
@@ -1098,9 +1106,9 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		}
 	}
 
-	if ctx.OpenRouterModel.ID != "" {
-		if err := stageOpenRouterConfig(runCfg, ctx.OpenRouterModel); err != nil {
-			return nil, fmt.Errorf("stage OpenRouter config: %w", err)
+	if ctx.OpencodeAPIModel.ID != "" {
+		if err := stageOpencodeAPIConfig(runCfg, ctx.OpencodeAPIProvider, ctx.OpencodeAPIModel); err != nil {
+			return nil, fmt.Errorf("stage %s config: %w", ctx.OpencodeAPIProvider.Label, err)
 		}
 	}
 
@@ -1113,9 +1121,9 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		layout.SyncFiles = append(layout.SyncFiles, *sf)
 	}
 
-	// Only OAuth accounts stage or sync auth.json. OpenRouter uses the
+	// Only OAuth accounts stage or sync auth.json. API keys use the
 	// per-launch provider setting without importing into persistent SQLite.
-	if ctx.OpenRouterModel.ID == "" {
+	if ctx.OpencodeAPIModel.ID == "" {
 		// Stage single account auth.json into writable dataStateDir + vault sync-back
 		vaultAuth := filepath.Join(ctx.VaultPath, ".local", "share", "opencode", "auth.json")
 		runAuth := filepath.Join(dataStateDir, "auth.json")

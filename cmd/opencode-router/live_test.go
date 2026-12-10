@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"herdr-pool/internal/hindroute"
 )
 
 func replaceConfig(t *testing.T, dir, file, data string) {
@@ -388,5 +390,43 @@ func TestRegisteredProviderRotatesSharedKeysAndUsesTheirProxies(t *testing.T) {
 	}
 	if proxyHits.Load() != 2 || directHits.Load() != 1 {
 		t.Errorf("upstream hits: proxy=%d direct=%d", proxyHits.Load(), directHits.Load())
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+func TestGoogleStudioPriorityUsesGeminiChatAndOnlyHindsightKeys(t *testing.T) {
+	r := setupTestRouter(t, "", "", 0)
+	const proxyURL = "socks5h://localhost:9000"
+	replaceConfig(t, r.configDir, "accounts.json", fmt.Sprintf(`{"proxies":[{"id":"proxy-1","url":%q}]}`, proxyURL))
+	replaceConfig(t, r.configDir, hindroute.ProvidersFile, "broken optional manifest")
+	replaceConfig(t, r.configDir, hindroute.GoogleAIStudioID+".json", `{"keys":[
+	 {"id":"gai-1","api_key":"worker-fixture","enabled":false,"allow_herdr":true},
+	 {"id":"gai-2","api_key":"hindsight-fixture","enabled":true,"proxy_id":"proxy-1"}
+	]}`)
+	replaceConfig(t, r.configDir, hindroute.PriorityFile, `{"revision":7,"entries":[
+	 {"id":"gemini","provider":"google-ai-studio","model":"gemini-text","enabled":true}
+	]}`)
+	r.clientsByProxy[proxyURL] = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" ||
+			req.Header.Get("Authorization") != "Bearer hindsight-fixture" {
+			t.Errorf("unexpected Gemini target: %s", req.URL)
+		}
+		var body struct{ Model string }
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Model != "gemini-text" {
+			t.Errorf("wrong Gemini model: %+v, %v", body, err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"choices":[]}`))}, nil
+	})}
+	h := r.Handler()
+	w := routeRequest(h, "/v1/chat/completions", `{"model":"router"}`)
+	if w.Code != http.StatusOK || w.Header().Get("X-Herdr-Account") != "gai-2" {
+		t.Fatalf("Google route failed: HTTP %d: %s", w.Code, w.Body)
+	}
+	if revision, rows, status := routerStatus(t, h); revision != 7 || rows["gemini"] == "" || strings.Contains(status, "-fixture") {
+		t.Fatalf("unexpected status revision=%d rows=%+v", revision, rows)
 	}
 }

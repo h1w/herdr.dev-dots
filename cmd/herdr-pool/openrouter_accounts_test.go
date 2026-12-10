@@ -25,12 +25,13 @@ func TestOpenRouterAccountPolicyAndRanking(t *testing.T) {
 	}
 	reg := defaultRegistry()
 	reg.Defaults.ModelNotes = map[string]string{noteKey: "Global note"}
-	reg.setOpenRouterAccounts(APIKeyConfig{
+	reg.setOpenCodeAPIAccounts(openRouterKeys, APIKeyConfig{
 		Keys: shared, OverrideEnabled: true,
 		OverrideKeys: []APIKeyEntry{{ID: "or-4", APIKey: "override-fixture", Enabled: true, AllowHerdr: true, EnabledModels: []string{freeID}}},
 	})
 	space := canonicalPath(t.TempDir())
 	policy := defaultSpacePolicy("test")
+	policy.APIModelSharing = map[string]bool{openRouterProvider: false}
 	policy.AccountModelOverrides = map[string]AccountModelPolicy{"or-1": {DisabledModels: []string{paidID}}}
 	policy.ModelNotes = map[string]string{noteKey: "Space note"}
 	reg.Spaces = map[string]SpacePolicy{space: policy}
@@ -127,7 +128,7 @@ func TestOpenCodeStagesOpenRouterConfigWithoutChangingExistingDB(t *testing.T) {
 	layout, err := buildOpencodeSandboxLayout(SandboxBuildCtx{
 		RealHome: filepath.Join(dir, "home"), ProfileDir: profile, VaultPath: vault,
 		SessionDir: filepath.Join(dir, "session"), OrchestratorStateRoot: state, Model: modelID,
-		OpenRouterModel: ModelInfoSnap{ID: modelID, Name: "Smoke", ContextWindow: 64000},
+		OpencodeAPIProvider: openRouterKeys, OpencodeAPIModel: ModelInfoSnap{ID: modelID, Name: "Smoke", ContextWindow: 64000},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -66,6 +66,24 @@ type APIProvider struct {
 	Models          []Model `json:"models"`
 }
 
+const (
+	GoogleAIStudioID    = "google-ai-studio"
+	GoogleAIStudioLabel = "Google AI Studio"
+	GoogleGeminiBaseURL = "https://generativelanguage.googleapis.com/v1beta"
+)
+
+func GoogleAIStudio() APIProvider {
+	return APIProvider{ID: GoogleAIStudioID, Label: GoogleAIStudioLabel,
+		BaseURL: GoogleGeminiBaseURL + "/openai", ReasoningFormat: "none"}
+}
+
+// ChatAPIProviders includes first-class shared key providers and optional
+// adapters from the manifest. The built-in routes survive a broken manifest.
+func ChatAPIProviders(configDir string) ([]APIProvider, error) {
+	registered, err := Providers(configDir)
+	return append([]APIProvider{GoogleAIStudio()}, registered...), err
+}
+
 type Model struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name,omitempty"`
@@ -93,6 +111,7 @@ func Providers(configDir string) ([]APIProvider, error) {
 	}
 	used := map[string]bool{
 		"go": true, "zen": true, "openrouter": true, "typesafe": true,
+		GoogleAIStudioID: true, GoogleAIStudioID + "-models": true,
 		"accounts": true, "opencode-router": true,
 		"hindsight-model-priority": true, "hindsight-api-providers": true,
 	}

@@ -46,7 +46,7 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 		{ID: "zen", Label: "OpenCode Zen", Available: hasOpencode},
 		{ID: "openrouter", Label: "OpenRouter", Available: len(keys) > 0},
 	}
-	apiProviders, err := hindroute.Providers(p.ConfigDir)
+	apiProviders, err := hindroute.ChatAPIProviders(p.ConfigDir)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +95,7 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 			}
 		}
 	}
-	for _, model := range loadOpenRouterCatalog(p) {
+	for _, model := range loadWorkerAPICatalog(p, openRouterKeys) {
 		if id := routerOpenRouterModelID(model.ID); strings.HasPrefix(model.ID, "openrouter/") && isRouterChatModel(model) {
 			add("openrouter", id, model.Name, model.ReasoningLevels)
 		}
@@ -108,6 +108,9 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 				}
 			}
 		}
+	}
+	for _, model := range loadWorkerAPICatalog(p, googleStudioKeys) {
+		add(googleStudioKeys.ID, googleStudioModelID(model.ID), model.Name, nil)
 	}
 	for _, api := range apiProviders {
 		for _, model := range api.Models {

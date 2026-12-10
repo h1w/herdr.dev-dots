@@ -46,7 +46,8 @@ type SandboxLayout struct {
 }
 
 type SandboxBuildCtx struct {
-	OpenRouterModel       ModelInfoSnap
+	OpencodeAPIProvider   apiKeyProvider
+	OpencodeAPIModel      ModelInfoSnap
 	RealHome              string
 	ProfileDir            string
 	SystemPrompt          string

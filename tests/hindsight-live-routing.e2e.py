@@ -75,12 +75,22 @@ def main(pool, router):
                 return json.loads(result.stdout) if expect else result.stderr
 
             assert cli("api-keys", "providers") == {
-                "providers": [{"id": "test-provider", "label": "Test Provider"}],
+                "providers": [
+                    {"id": "google-ai-studio", "label": "Google AI Studio"},
+                    {"id": "test-provider", "label": "Test Provider"},
+                ],
             }
             cli("api-keys", "test-provider", "add", "--stdin", stdin="fixture-secret\n")
+            google = cli("api-keys", "google-ai-studio", "add", "--stdin", stdin="fixture-secret\n")
+            assert google["added"]["id"] == "gai-1"
+            config.joinpath("google-ai-studio-models.json").write_text(json.dumps([
+                {"id": "google/gemini-text", "name": "Gemini Text"},
+            ]))
             original = cli("router", "models")
             assert original["revision"] == 0 and len(original["entries"]) == 19
             assert any(p["id"] == "test-provider" and p["available"] for p in original["providers"])
+            studio = next(p for p in original["providers"] if p["id"] == "google-ai-studio")
+            assert studio["available"] and studio["models"] == [{"id": "gemini-text", "name": "Gemini Text"}]
 
             def entry(model, enabled=True, effort=""):
                 return dict(id=model, model=model, enabled=enabled, provider="test-provider", effort=effort)

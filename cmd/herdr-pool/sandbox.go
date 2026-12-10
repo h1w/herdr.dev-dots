@@ -1288,7 +1288,7 @@ func cmdRun(p Paths, args []string) {
 					if isOrchestrator || *editProfileFlag {
 						// For orchestrators or --edit-profile, fall back to first existing account of this harness
 						for _, a := range st.Accounts {
-							if a.Harness == harness && a.Provider != openRouterProvider && !exclude[a.ID] {
+							if a.Harness == harness && !isOpencodeAPIProvider(a.Provider) && !exclude[a.ID] {
 								chosenAcc = a
 								break
 							}
@@ -1352,9 +1352,9 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
-		if chosenAcc.Provider == openRouterProvider {
+		if provider, ok := opencodeAPIProvider(chosenAcc.Provider); ok {
 			if *editProfileFlag || !chosenAcc.AllowHerdr || !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
-				return fmt.Errorf("OpenRouter key %q is not enabled for Herdr in this Space", chosenAcc.ID)
+				return fmt.Errorf("%s key %q is not enabled for Herdr in this Space", provider.Label, chosenAcc.ID)
 			}
 		}
 
@@ -1448,11 +1448,45 @@ func cmdRun(p Paths, args []string) {
 					}
 				}
 			}
-			if defaultAllowed && chosenAcc.Provider == openRouterProvider {
+			if defaultAllowed && isOpencodeAPIProvider(chosenAcc.Provider) {
 				effectiveModel = profModel
 			} else if !defaultAllowed {
 				effectiveModel = chooseFallbackFreeModel(chosenRanked.AvailableModels)
 			}
+		}
+	}
+
+	apiProvider, isAPIKey := opencodeAPIProvider(chosenAcc.Provider)
+	var launchAPIKey string
+	var launchAPIModel ModelInfoSnap
+	if isAPIKey {
+		snap := workerAPISnapshot(chosenAcc, apiProvider)
+		usable := extractUsableModelsForAccount(harness, chosenAcc.ID, snap, policy, false)
+		if isOrchestrator && effectiveModel == "" {
+			if preferred := profileModelForAccount(profInfo, snap); slices.Contains(usable, preferred) {
+				effectiveModel = preferred
+			} else {
+				effectiveModel = chooseFallbackFreeModel(usable)
+			}
+		}
+		if slices.ContainsFunc(usable, func(id string) bool { return strings.EqualFold(id, effectiveModel) }) {
+			for _, model := range chosenAcc.CatalogModels {
+				if strings.EqualFold(model.ID, effectiveModel) {
+					launchAPIModel, effectiveModel = model, model.ID
+					break
+				}
+			}
+		}
+		if launchAPIModel.ID == "" {
+			fatal("choose an enabled %s model from the local catalog", apiProvider.Label)
+		}
+		var err error
+		launchAPIKey, err = readSavedAPIKey(p, apiProvider, chosenAcc.ID, false)
+		if err != nil {
+			fatal("load selected %s credential: %v", apiProvider.Label, err)
+		}
+		if !validAPIKey(launchAPIKey) {
+			fatal("invalid saved %s credential", apiProvider.Label)
 		}
 	}
 
@@ -1513,34 +1547,14 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
-	var openRouterKey string
-	var openRouterModel ModelInfoSnap
-	if chosenAcc.Provider == openRouterProvider {
-		for _, model := range chosenAcc.CatalogModels {
-			if strings.EqualFold(model.ID, effectiveModel) {
-				openRouterModel = model
-				break
-			}
-		}
-		if openRouterModel.ID == "" {
-			fatal("choose an enabled OpenRouter model from the local catalog")
-		}
-		var err error
-		openRouterKey, err = readSavedAPIKey(p, openRouterKeys, chosenAcc.ID, false)
-		if err != nil {
-			fatal("load selected OpenRouter credential: %v", err)
-		}
-		if !validAPIKey(openRouterKey) {
-			fatal("invalid saved OpenRouter credential")
-		}
-	}
 	// Build harness-specific sandbox layout (copies OAuth & editable config files to avoid EBUSY)
 	launchModel := effectiveModel
 	if !isOrchestrator && !*editProfileFlag {
 		launchModel = workerHarnessModel(harness, effectiveModel)
 	}
 	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
-		OpenRouterModel:       openRouterModel,
+		OpencodeAPIProvider:   apiProvider,
+		OpencodeAPIModel:      launchAPIModel,
 		RealHome:              realHome,
 		ProfileDir:            profInfo.Path,
 		SystemPrompt:          effectiveSystemPrompt,
@@ -1716,8 +1730,8 @@ func cmdRun(p Paths, args []string) {
 	// For built-in system orchestrators, additionally expose hc/herdr-app sockets, herdr-pool state,
 	// worktrees root, and the canonical orchestrator skill while keeping real host $HOME isolated.
 	var privateValues []string
-	if openRouterKey != "" {
-		privateValues = append(privateValues, openRouterKeys.Env+"="+openRouterKey)
+	if launchAPIKey != "" {
+		privateValues = append(privateValues, apiProvider.Env+"="+launchAPIKey)
 	}
 	if isOrchestrator {
 		layout.IsOrchestrator = true

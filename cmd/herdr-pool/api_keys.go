@@ -23,13 +23,15 @@ type apiKeyProvider struct {
 }
 
 var (
-	openRouterKeys = apiKeyProvider{"openrouter", "OpenRouter", "or", "OPENROUTER_API_KEY"}
-	typesafeKeys   = apiKeyProvider{"typesafe", "TypeSafe", "ts", "TYPESAFE_API_KEY"}
+	openRouterKeys   = apiKeyProvider{"openrouter", "OpenRouter", "or", "OPENROUTER_API_KEY"}
+	googleStudioKeys = apiKeyProvider{hindroute.GoogleAIStudioID, hindroute.GoogleAIStudioLabel, "gai", "GOOGLE_GENERATIVE_AI_API_KEY"}
+	typesafeKeys     = apiKeyProvider{"typesafe", "TypeSafe", "ts", "TYPESAFE_API_KEY"}
 )
 
 type APIKeyEntry struct {
 	ID              string              `json:"id"`
 	Label           string              `json:"label,omitempty"`
+	Note            string              `json:"note,omitempty"` // Accounts display only.
 	APIKey          string              `json:"api_key"`
 	ProxyID         string              `json:"proxy_id,omitempty"`
 	Enabled         bool                `json:"enabled"`
@@ -43,6 +45,8 @@ type APIKeyConfig struct {
 	Keys            []APIKeyEntry `json:"keys"`
 	OverrideKeys    []APIKeyEntry `json:"override_keys,omitempty"`
 	OverrideEnabled bool          `json:"override_enabled,omitempty"`
+	ShareModels     *bool         `json:"share_models,omitempty"`  // nil defaults to shared.
+	SharedModels    *[]string     `json:"shared_models,omitempty"` // nil seeds from the existing key lists.
 	NextID          int           `json:"next_id,omitempty"`
 	LegacyImported  bool          `json:"legacy_imported,omitempty"`
 }
@@ -59,11 +63,18 @@ type APIKeyView struct {
 }
 
 type APIKeyConfigView struct {
-	Keys            []APIKeyView `json:"keys"`
-	OverrideKeys    []APIKeyView `json:"override_keys"`
-	OverrideEnabled bool         `json:"override_enabled"`
-	Added           *APIKeyView  `json:"added,omitempty"`
-	Path            string       `json:"path,omitempty"`
+	Keys            []APIKeyAccountsView `json:"keys"`
+	OverrideKeys    []APIKeyAccountsView `json:"override_keys"`
+	OverrideEnabled bool                 `json:"override_enabled"`
+	ShareModels     *bool                `json:"share_models,omitempty"`
+	Added           *APIKeyAccountsView  `json:"added,omitempty"`
+	Path            string               `json:"path,omitempty"`
+}
+
+// Keep personal notes out of the key views used by routing status and JEV.
+type APIKeyAccountsView struct {
+	APIKeyView
+	Note string `json:"note,omitempty"`
 }
 
 func maskSecretKey(raw string) string {
@@ -149,15 +160,27 @@ func (cfg APIKeyConfig) effective(provider apiKeyProvider) ([]APIKeyEntry, strin
 func apiKeyViews(keys []APIKeyEntry, proxies []ProxyEntry) []APIKeyView {
 	out := make([]APIKeyView, 0, len(keys))
 	for _, k := range keys {
-		label := strings.TrimSpace(k.Label)
-		if label == "" {
-			label = strings.ToUpper(k.ID)
-		}
-		var host string
-		if proxy, _, ok := findProxyByID(proxies, k.ProxyID); ok {
-			host = fmt.Sprintf("%s:%d", proxy.Host, proxy.Port)
-		}
-		out = append(out, APIKeyView{k.ID, label, maskSecretKey(k.APIKey), k.ProxyID, host, k.Enabled, k.CreatedAt, k.AllowHerdr})
+		out = append(out, apiKeyView(k, proxies))
+	}
+	return out
+}
+
+func apiKeyView(k APIKeyEntry, proxies []ProxyEntry) APIKeyView {
+	label := strings.TrimSpace(k.Label)
+	if label == "" {
+		label = strings.ToUpper(k.ID)
+	}
+	var host string
+	if proxy, _, ok := findProxyByID(proxies, k.ProxyID); ok {
+		host = fmt.Sprintf("%s:%d", proxy.Host, proxy.Port)
+	}
+	return APIKeyView{k.ID, label, maskSecretKey(k.APIKey), k.ProxyID, host, k.Enabled, k.CreatedAt, k.AllowHerdr}
+}
+
+func apiKeyAccountViews(keys []APIKeyEntry, proxies []ProxyEntry) []APIKeyAccountsView {
+	out := make([]APIKeyAccountsView, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, APIKeyAccountsView{APIKeyView: apiKeyView(k, proxies), Note: k.Note})
 	}
 	return out
 }
@@ -215,7 +238,7 @@ func applyAPIKeyProxy(reg Registry, flagValue string) (string, error) {
 
 func cmdAPIKeys(p Paths, args []string) {
 	if len(args) == 1 && args[0] == "providers" {
-		providers, err := hindroute.Providers(p.ConfigDir)
+		providers, err := hindroute.ChatAPIProviders(p.ConfigDir)
 		if err != nil {
 			fatal("%v", err)
 		}
@@ -227,12 +250,14 @@ func cmdAPIKeys(p Paths, args []string) {
 		return
 	}
 	if len(args) < 2 {
-		fatal("usage: herdr-pool api-keys providers | <provider> <list|add|set|remove|override|reveal> ...")
+		fatal("usage: herdr-pool api-keys providers | <provider> <list|add|set|remove|override|reveal|share-models> ...")
 	}
 	provider := openRouterKeys
 	sharedOnly := false
 	switch args[0] {
 	case "openrouter":
+	case hindroute.GoogleAIStudioID:
+		provider, sharedOnly = googleStudioKeys, true
 	case "typesafe":
 		provider = typesafeKeys
 	default:
@@ -244,6 +269,13 @@ func cmdAPIKeys(p Paths, args []string) {
 		sharedOnly = true
 	}
 	action, rest := args[1], args[2:]
+	if provider == googleStudioKeys && action == "models" {
+		if len(rest) > 1 {
+			fatal("usage: herdr-pool api-keys google-ai-studio models [key-id]")
+		}
+		cmdRefreshGoogleStudioCatalog(p, rest)
+		return
+	}
 	if provider == openRouterKeys && action == "models" {
 		if len(rest) != 0 {
 			fatal("usage: herdr-pool api-keys openrouter models")
@@ -257,6 +289,10 @@ func cmdAPIKeys(p Paths, args []string) {
 	case "rm", "delete":
 		action = "remove"
 	case "list", "add", "set", "remove", "override", "reveal":
+	case "share-models":
+		if !isOpencodeAPIProvider(provider.ID) {
+			fatal("%s has no OpenCode model selection to share", provider.Label)
+		}
 	default:
 		fatal("unknown API key action %q", action)
 	}
@@ -264,6 +300,7 @@ func cmdAPIKeys(p Paths, args []string) {
 	fs := flag.NewFlagSet("api-keys "+provider.ID+" "+action, flag.ExitOnError)
 	var id, raw, label, proxy, enabled, filename string
 	var override, stdin bool
+	var note *string
 	switch action {
 	case "set", "remove", "reveal":
 		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
@@ -281,12 +318,19 @@ func cmdAPIKeys(p Paths, args []string) {
 		fs.BoolVar(&override, "override", false, "add and enable a key in the service override")
 		fs.BoolVar(&stdin, "stdin", false, "read the key from stdin")
 		fs.StringVar(&filename, "file", "", "read the key from a file")
-	case "set", "override":
+	case "set", "override", "share-models":
 		fs.StringVar(&enabled, "enabled", "", "true or false")
 	}
 	if action == "add" || action == "set" {
 		fs.StringVar(&label, "label", "", "display label")
 		fs.StringVar(&proxy, "proxy", "", "proxy ID or 'none'")
+	}
+	if action == "set" && (isOpencodeAPIProvider(provider.ID) || provider == typesafeKeys) {
+		fs.Func("note", "personal Accounts note (empty to clear)", func(value string) error {
+			trimmed := strings.TrimSpace(value)
+			note = &trimmed
+			return nil
+		})
 	}
 	_ = fs.Parse(rest)
 	if fs.NArg() != 0 {
@@ -355,17 +399,24 @@ func cmdAPIKeys(p Paths, args []string) {
 			if override {
 				cfg.OverrideEnabled = true
 			}
-			view.Added = &apiKeyViews([]APIKeyEntry{newKey}, reg.Proxies)[0]
+			view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView(newKey, reg.Proxies)}
 		case "set", "remove":
 			i := slices.IndexFunc(*keys, func(k APIKeyEntry) bool { return k.ID == id })
 			if i < 0 {
 				return fmt.Errorf("%s API key %q not found in this set", provider.Label, id)
 			}
 			if action == "remove" {
+				if !override && cfg.SharedModels == nil && reg.sharesAPIModels(provider.ID) {
+					models := reg.sharedAPIModels(provider.ID)
+					cfg.SharedModels = &models
+				}
 				*keys = slices.Delete(*keys, i, i+1)
 				break
 			}
 			k := &(*keys)[i]
+			if note != nil {
+				k.Note = *note
+			}
 			if v := strings.TrimSpace(label); v != "" {
 				k.Label = v
 			}
@@ -386,6 +437,12 @@ func cmdAPIKeys(p Paths, args []string) {
 			if err != nil {
 				return errors.New("override requires --enabled=true or --enabled=false")
 			}
+		case "share-models":
+			share, err := strconv.ParseBool(enabled)
+			if err != nil {
+				return errors.New("share-models requires --enabled=true or --enabled=false")
+			}
+			cfg.ShareModels = boolPtr(share)
 		}
 		if action != "list" || (provider == typesafeKeys && legacy != "") {
 			if err := saveAPIKeyConfig(p, provider, cfg); err != nil {
@@ -395,9 +452,12 @@ func cmdAPIKeys(p Paths, args []string) {
 				return err
 			}
 		}
-		view.Keys = apiKeyViews(cfg.Keys, reg.Proxies)
-		view.OverrideKeys = apiKeyViews(cfg.OverrideKeys, reg.Proxies)
+		view.Keys = apiKeyAccountViews(cfg.Keys, reg.Proxies)
+		view.OverrideKeys = apiKeyAccountViews(cfg.OverrideKeys, reg.Proxies)
 		view.OverrideEnabled = cfg.OverrideEnabled
+		if isOpencodeAPIProvider(provider.ID) {
+			view.ShareModels = boolPtr(boolDefaultTrue(cfg.ShareModels))
+		}
 		view.Path = filepath.Join(p.ConfigDir, provider.ID+".json")
 		return nil
 	})

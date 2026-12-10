@@ -107,18 +107,16 @@ func (r *Router) chatRoutes(src sourceSnapshot, rotate bool) (routePlan, error) 
 		return routePlan{routes: r.planRoutes(targets, providers, rotate), retryCooling: true}, nil
 	}
 
-	// The shared reader validates IDs and base URLs. An invalid manifest leaves
-	// registered API routes unavailable but does not stop Go, Zen or OpenRouter.
-	if registered, err := hindroute.Providers(r.configDir); err == nil {
-		referenced := make(map[string]bool)
-		for _, e := range policy.Entries {
-			referenced[e.Provider] = true
-		}
-		for _, p := range registered {
-			if referenced[p.ID] {
-				keys, _ := r.loadAPIKeys(p.ID, src.proxies)
-				providers[p.ID] = routeProvider{p.BaseURL, p.ReasoningFormat, apiCredentials(keys)}
-			}
+	// Built-ins are still returned when the optional manifest is invalid.
+	apiProviders, _ := hindroute.ChatAPIProviders(r.configDir)
+	referenced := make(map[string]bool)
+	for _, e := range policy.Entries {
+		referenced[e.Provider] = true
+	}
+	for _, p := range apiProviders {
+		if referenced[p.ID] {
+			keys, _ := r.loadAPIKeys(p.ID, src.proxies)
+			providers[p.ID] = routeProvider{p.BaseURL, p.ReasoningFormat, apiCredentials(keys)}
 		}
 	}
 	return routePlan{revision: policy.Revision, routes: r.planRoutes(modelTargets(policy.Entries), providers, rotate)}, nil

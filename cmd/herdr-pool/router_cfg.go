@@ -313,7 +313,7 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 }
 
 func routerRegisteredAPIReady(p Paths, enabled map[string]bool) (bool, error) {
-	providers, err := hindroute.Providers(p.ConfigDir)
+	providers, err := hindroute.ChatAPIProviders(p.ConfigDir)
 	if err != nil {
 		return false, err
 	}

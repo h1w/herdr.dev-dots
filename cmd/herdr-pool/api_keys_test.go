@@ -25,7 +25,15 @@ func TestAPIKeysCommandHelper(t *testing.T) {
 	}
 	for i, arg := range os.Args {
 		if arg == "--" {
-			cmdAPIKeys(p, os.Args[i+1:])
+			args := os.Args[i+1:]
+			switch args[0] {
+			case "space":
+				cmdSpace(p, args[1:])
+			case "account-set":
+				cmdSet(p, args[1:])
+			default:
+				cmdAPIKeys(p, args)
+			}
 			os.Exit(0)
 		}
 	}
@@ -47,6 +55,7 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 	const newOR = "sk-or-v1-second-secret123456"
 	const overrideOR = "sk-or-v1-override-secret123456"
 	const overrideTS = "ts-override-secret123456"
+	const googleSecret = "gemini-secret-fixture123456"
 	reg := defaultRegistry()
 	reg.Defaults.JevConfig.TypesafeKey = legacyTS
 	if err := saveRegistry(p, reg); err != nil {
@@ -65,7 +74,7 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 	run := func(stdin string, args ...string) (APIKeyConfigView, error) {
 		t.Helper()
 		raw, err := call(stdin, args...)
-		for _, secret := range []string{legacyTS, sharedOR, newOR, overrideOR, overrideTS} {
+		for _, secret := range []string{legacyTS, sharedOR, newOR, overrideOR, overrideTS, googleSecret} {
 			if bytes.Contains(raw, []byte(secret)) {
 				t.Fatal("CLI disclosed a raw credential")
 			}
@@ -126,6 +135,35 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		t.Fatalf("override mixed with shared keys: %+v", or)
 	}
 	overrideID := or.OverrideKeys[0].ID
+	const personalNote = "Личный · owner@example.test / +1 555 0100"
+	sharedID := or.Keys[0].ID
+	or = must("", "openrouter", "set", sharedID, "--note= "+personalNote+" ")
+	if !or.OverrideEnabled || or.Keys[0].Note != personalNote || or.Keys[1].Note != "" || or.OverrideKeys[0].Note != "" {
+		t.Fatalf("shared note did not stay on the selected key: %+v", or)
+	}
+	or = must("", "openrouter", "set", overrideID, "--override", "--note=Override only")
+	if or.OverrideKeys[0].Note != "Override only" || or.Keys[0].Note != personalNote || !or.OverrideKeys[0].Enabled {
+		t.Fatalf("override note changed key settings: %+v", or)
+	}
+	or = must("", "openrouter", "set", sharedID, "--note=")
+	if or.Keys[0].Note != "" || or.OverrideKeys[0].Note != "Override only" {
+		t.Fatal("clearing a note modified another key")
+	}
+	g := must(googleSecret, "google-ai-studio", "add", "--stdin")
+	must("", "google-ai-studio", "set", g.Added.ID, "--note="+personalNote)
+	g = must("", "google-ai-studio", "list")
+	if len(g.Keys) != 1 || g.Keys[0].Note != personalNote || !g.Keys[0].Enabled ||
+		g.Keys[0].KeyMasked != maskSecretKey(googleSecret) {
+		t.Fatalf("Google AI Studio note was not persisted correctly: %+v", g)
+	}
+	stored, err := loadAPIKeyConfig(p, googleStudioKeys, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routingView, err := json.Marshal(apiKeyViews(stored.Keys, nil))
+	if err != nil || bytes.Contains(routingView, []byte(personalNote)) {
+		t.Fatal("personal note leaked to the routing status view")
+	}
 	reveal(sharedOR, "openrouter", "reveal", or.Keys[0].ID)
 	reveal(overrideOR, "openrouter", "reveal", overrideID, "--override")
 	if _, err := run("", "openrouter", "reveal", overrideID); err == nil {
@@ -134,13 +172,22 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 	if _, err := run("", "openrouter", "set", overrideID, "--enabled=false"); err == nil {
 		t.Fatal("shared edit modified an override key")
 	}
-	must(overrideTS, "typesafe", "add", "--stdin", "--override")
+	ts = must(overrideTS, "typesafe", "add", "--stdin", "--override")
+	ts = must("", "typesafe", "set", ts.Keys[0].ID, "--note=Shared account")
+	ts = must("", "typesafe", "set", ts.OverrideKeys[0].ID, "--override", "--note=JEV override account")
+	if !ts.OverrideEnabled || ts.Keys[0].Note != "Shared account" || ts.OverrideKeys[0].Note != "JEV override account" {
+		t.Fatalf("TypeSafe notes did not stay in their own key scopes: %+v", ts)
+	}
 	if b, err := resolveJevBackend(p, reg); err != nil || b.apiKey != overrideTS || len(b.fallbacks) != 0 {
 		t.Fatalf("JEV override not exclusive: %v", err)
 	}
 	must("", "typesafe", "override", "--enabled=false")
 	if b, err := resolveJevBackend(p, reg); err != nil || b.apiKey != legacyTS {
 		t.Fatalf("disabling JEV override did not restore the shared key: %v", err)
+	}
+	ts = must("", "typesafe", "set", ts.Keys[0].ID, "--note=")
+	if ts.Keys[0].Note != "" || ts.OverrideKeys[0].Note != "JEV override account" || ts.OverrideEnabled {
+		t.Fatalf("clearing a TypeSafe note changed another key or the override state: %+v", ts)
 	}
 	must("", "typesafe", "remove", ts.Keys[0].ID)
 	if _, err := run("", "typesafe", "reveal", ts.Keys[0].ID); err == nil {
@@ -157,7 +204,7 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 	if or.OverrideEnabled || len(or.Keys) != 2 || len(or.OverrideKeys) != 1 {
 		t.Fatalf("disabling OpenRouter override did not retain both sets: %+v", or)
 	}
-	for _, name := range []string{"typesafe.json", "openrouter.json"} {
+	for _, name := range []string{"typesafe.json", "openrouter.json", "google-ai-studio.json"} {
 		info, err := os.Stat(filepath.Join(p.ConfigDir, name))
 		if err != nil || info.Mode().Perm() != 0o600 {
 			t.Fatalf("credential file %s was not private: %v", name, err)

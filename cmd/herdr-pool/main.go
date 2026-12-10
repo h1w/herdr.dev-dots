@@ -64,20 +64,21 @@ func (a Account) IsActive() bool {
 }
 
 type Registry struct {
-	OpenRouterAccounts []Account              `json:"-"`
-	Version            int                    `json:"version"`
-	Image              string                 `json:"image"`
-	BasePort           int                    `json:"base_port"`
-	PollInterval       string                 `json:"poll_interval"`
-	AgyBin             string                 `json:"agy_bin"`
-	CodexBin           string                 `json:"codex_bin,omitempty"`
-	ZcodeBin           string                 `json:"zcode_bin,omitempty"`
-	OpencodeBin        string                 `json:"opencode_bin,omitempty"`
-	KimiBin            string                 `json:"kimi_bin,omitempty"`
-	Defaults           GlobalDefaults         `json:"defaults"`
-	Proxies            []ProxyEntry           `json:"proxies,omitempty"`
-	Accounts           []Account              `json:"accounts"`
-	Spaces             map[string]SpacePolicy `json:"spaces,omitempty"`
+	OpenCodeAPIAccounts []Account                    `json:"-"`
+	APIModelSelections  map[string]apiModelSelection `json:"-"`
+	Version             int                          `json:"version"`
+	Image               string                       `json:"image"`
+	BasePort            int                          `json:"base_port"`
+	PollInterval        string                       `json:"poll_interval"`
+	AgyBin              string                       `json:"agy_bin"`
+	CodexBin            string                       `json:"codex_bin,omitempty"`
+	ZcodeBin            string                       `json:"zcode_bin,omitempty"`
+	OpencodeBin         string                       `json:"opencode_bin,omitempty"`
+	KimiBin             string                       `json:"kimi_bin,omitempty"`
+	Defaults            GlobalDefaults               `json:"defaults"`
+	Proxies             []ProxyEntry                 `json:"proxies,omitempty"`
+	Accounts            []Account                    `json:"accounts"`
+	Spaces              map[string]SpacePolicy       `json:"spaces,omitempty"`
 }
 
 type SlotSpec struct {
@@ -110,6 +111,7 @@ type ContainerStatus struct {
 
 type AccountStatus struct {
 	Provider        string              `json:"provider,omitempty"`
+	ShareModels     *bool               `json:"share_models,omitempty"`
 	CatalogModels   []ModelInfoSnap     `json:"catalog_models,omitempty"`
 	ID              string              `json:"id"`
 	Harness         string              `json:"harness"`
@@ -255,8 +257,10 @@ func defaultRegistry() Registry {
 
 func loadRegistry(p Paths) (Registry, error) {
 	reg := defaultRegistry()
-	if cfg, err := loadAPIKeyConfig(p, openRouterKeys, ""); err == nil {
-		reg.setOpenRouterAccounts(cfg)
+	for _, provider := range opencodeAPIKeyProviders {
+		if cfg, err := loadAPIKeyConfig(p, provider, ""); err == nil {
+			reg.setOpenCodeAPIAccounts(provider, cfg)
+		}
 	}
 	raw, err := os.ReadFile(p.RegistryFile)
 	if errors.Is(err, os.ErrNotExist) {
@@ -637,10 +641,7 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 
 	sorted := reg.routingAccounts()
 	sortAccounts(sorted)
-	var orModels []ModelInfoSnap
-	if len(reg.OpenRouterAccounts) > 0 {
-		orModels = loadOpenRouterCatalog(p)
-	}
+	apiCatalogs := map[string][]ModelInfoSnap{}
 	accounts := make([]AccountStatus, 0, len(sorted))
 	for _, a := range sorted {
 		as := AccountStatus{
@@ -656,9 +657,16 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 			EnabledModels:   cleanModelIDList(a.EnabledModels),
 			DisabledEfforts: cleanEffortMap(a.DisabledEfforts),
 		}
-		if a.Provider == openRouterProvider {
+		if provider, ok := opencodeAPIProvider(a.Provider); ok {
 			as.VaultPath = "" // Raw key stays in the API-key store, not an OAuth vault.
-			as.CatalogModels = orModels
+			as.ShareModels = boolPtr(reg.sharesAPIModels(provider.ID))
+			if *as.ShareModels {
+				as.EnabledModels = reg.sharedAPIModels(provider.ID)
+			}
+			if _, loaded := apiCatalogs[provider.ID]; !loaded {
+				apiCatalogs[provider.ID] = loadWorkerAPICatalog(p, provider)
+			}
+			as.CatalogModels = apiCatalogs[provider.ID]
 		}
 		if a.ProxyID != "" {
 			if pr, ok := proxyByID[a.ProxyID]; ok {
@@ -964,27 +972,35 @@ func cmdSet(p Paths, args []string) {
 				break
 			}
 		}
-		var orCfg APIKeyConfig
+		var keyCfg APIKeyConfig
+		var keyProvider apiKeyProvider
 		var apiKey *APIKeyEntry
-		if account == nil && strings.HasPrefix(targetID, "or-") {
-			orCfg, err = loadAPIKeyConfig(p, openRouterKeys, "")
-			if err != nil {
-				return err
-			}
-			for i := range orCfg.Keys {
-				if orCfg.Keys[i].ID == targetID {
-					apiKey = &orCfg.Keys[i]
-					acc := openRouterAccount(*apiKey)
-					account = &acc
-					break
+		if account == nil {
+			for _, provider := range opencodeAPIKeyProviders {
+				if !strings.HasPrefix(targetID, provider.Prefix+"-") {
+					continue
 				}
+				keyCfg, err = loadAPIKeyConfig(p, provider, "")
+				if err != nil {
+					return err
+				}
+				for i := range keyCfg.Keys {
+					if keyCfg.Keys[i].ID == targetID {
+						keyProvider = provider
+						apiKey = &keyCfg.Keys[i]
+						acc := opencodeAPIAccount(provider, *apiKey)
+						account = &acc
+						break
+					}
+				}
+				break
 			}
 		}
 		if account == nil {
 			return fmt.Errorf("account %q not found", targetID)
 		}
 		if apiKey != nil && *showUsageStr != "" {
-			return fmt.Errorf("OpenRouter keys do not use a usage-streamer container")
+			return fmt.Errorf("%s keys do not use a usage-streamer container", keyProvider.Label)
 		}
 		if *showUsageStr != "" {
 			v, err := strconv.ParseBool(*showUsageStr)
@@ -1016,6 +1032,10 @@ func cmdSet(p Paths, args []string) {
 			}
 		}
 		models := account.EnabledModels
+		editsModels := enabledModelsSet || strings.TrimSpace(*enableModelStr) != "" || strings.TrimSpace(*disableModelStr) != ""
+		if apiKey != nil && editsModels && reg.sharesAPIModels(keyProvider.ID) {
+			models = reg.sharedAPIModels(keyProvider.ID)
+		}
 		if enabledModelsSet {
 			models = splitCSV(*enabledModelsStr)
 		}
@@ -1084,17 +1104,24 @@ func cmdSet(p Paths, args []string) {
 		}
 		account.DisabledEfforts = cleanEffortMap(account.DisabledEfforts)
 		if apiKey != nil {
-			for _, model := range account.EnabledModels {
-				if !strings.HasPrefix(model, "openrouter/") {
-					return fmt.Errorf("model %q must be an OpenRouter ID (openrouter/vendor/model)", model)
+			if editsModels {
+				for _, model := range account.EnabledModels {
+					if workerAPIModelID(keyProvider, model) == "" {
+						return fmt.Errorf("model %q is not a %s model ID", model, keyProvider.Label)
+					}
+				}
+				if reg.sharesAPIModels(keyProvider.ID) {
+					keyCfg.SharedModels = &account.EnabledModels
+				} else {
+					apiKey.EnabledModels = account.EnabledModels
 				}
 			}
 			apiKey.AllowHerdr, apiKey.Label, apiKey.ProxyID = account.AllowHerdr, account.Label, account.ProxyID
-			apiKey.EnabledModels, apiKey.DisabledEfforts = account.EnabledModels, account.DisabledEfforts
-			if err := saveAPIKeyConfig(p, openRouterKeys, orCfg); err != nil {
+			apiKey.DisabledEfforts = account.DisabledEfforts
+			if err := saveAPIKeyConfig(p, keyProvider, keyCfg); err != nil {
 				return err
 			}
-			reg.setOpenRouterAccounts(orCfg)
+			reg.setOpenCodeAPIAccounts(keyProvider, keyCfg)
 			st, err = computeCurrentStatus(p, reg)
 			return err
 		}
@@ -1525,7 +1552,7 @@ Usage:
   herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
   herdr-pool proxy <list|add|edit|remove|check> ...
   herdr-pool api-keys providers
-  herdr-pool api-keys <provider> <list|add|set|remove|override|reveal> ...
+  herdr-pool api-keys <provider> <list|add|set|remove|override|reveal|share-models> ...
   herdr-pool profile <list|add|set|remove|path> ...
   herdr-pool orchestrator <list|set|inspect|mcp|skill|path|reset-prompt> ...
   herdr-pool config <get|set> ...

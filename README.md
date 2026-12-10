@@ -22,7 +22,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
 - **Herdr Mods & Layout** (`herdr/mods/usage-bar/`, `herdr/mods/pool-side/`, `herdr/layouts/main-usage.json`):
   - Leftmost `⚙` Settings button opens the **Herdr Pool dialog** (`Accounts` | `Proxy Pools` | `Profiles` | `JEV Router` | `Hindsight`):
     - **Accounts**: `+ Add AGY / CODEX / ZCODE / OPENCODE / KIMI`, `↑ Import OAuth`, `↻ Repair containers`, per-account **Proxy picker popover**, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
-    - **API Keys**, below the OAuth list in **Accounts**, manages shared OpenRouter and TypeSafe keys. Each key can be enabled or disabled and assigned a proxy.
+    - **API Keys**, below the OAuth list in **Accounts**, manages shared OpenRouter, Google AI Studio, and TypeSafe keys. Each key can be enabled or disabled and assigned a proxy.
     - **Proxy Pools (SOCKS5)**: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
     - **Profiles**: manage harness profiles in `~/.config/herdr-pool/harnesses/<harness>/<name>/`, global orchestration defaults (`Smallest first` / `Largest first`, `Host` / `Isolated (pasta)` / `Offline`, `Sandbox internet proxy`), `Open in tab` (`--edit-profile` interactive sandbox), `Folder`, `Delete`, and `Sync hc templates`.
   - **Per-Space Policy (`⚙` in `pool-side` sidebar)**: override accounts, models, reasoning levels, profiles, and sandbox settings. Explicit Space settings win over machine defaults. Orchestrator launches carry the Space folder separately from the worker worktree.
@@ -76,6 +76,25 @@ Core and opens an installer terminal on the selected machine. The installer
 can add missing dependencies with apt on Debian and Ubuntu. Nothing is
 synchronized. Set up harnesses and credentials separately on each machine.
 
+### Google AI Studio
+
+Add a Gemini API key in **Accounts → API Keys → Google AI Studio**. Model
+discovery uses the selected key and proxy. Use **Refresh models** to update
+the cached chat catalog after changing keys or proxies.
+
+- **OpenCode** uses the native Google provider. Turn on **Herdr**, enable
+  the desired models under **Models**, and make sure the key is allowed by
+  your Space. Model IDs have the form `google/<model>`.
+- **Hindsight** uses Google's OpenAI-compatible chat endpoint. Leave
+  **Hindsight** checked for at least one key, then add a Google AI Studio
+  model under **Hindsight → Model priority**. This does not change embedding
+  routing or the existing model order.
+
+Headless setup uses `herdr-pool api-keys google-ai-studio add --stdin`
+and `herdr-pool api-keys google-ai-studio models`. An existing Hindsight
+sidecar needs the updated image (`herdr-hindsight rebuild`) before it can
+serve the new provider.
+
 ## CLI Commands (`herdr-pool`)
 
 ```bash
@@ -125,6 +144,17 @@ is moved into that list for TypeSafe when it is first opened or edited. Key
 files (`openrouter.json` and `typesafe.json` under `~/.config/herdr-pool/`) are
 written with mode `0600`. The app and status commands show only masked keys.
 Click a masked key in Accounts or an override list to copy the full key.
+Use **+ Note** beside any OpenRouter, Google AI Studio, or TypeSafe key to record its
+owner, email, phone number, or other context. These notes are visible in
+Accounts only and do not influence routing.
+
+OpenRouter and Google AI Studio share one OpenCode model list across their
+keys by default, separately for each provider. Change **Share model selection
+across keys** on the provider card to edit keys individually. In **Space
+Policy → Allowed Accounts → API key model selection**, choose **Inherit**,
+**Shared**, or **Separate** for either provider. Changing modes preserves the
+lists and overrides from the other mode. Key permissions, proxy settings,
+and Hindsight model priority are independent of this setting.
 
 For shared OpenRouter keys, **Herdr** opts the key into agent launches through
 OpenCode. The separate **Hindsight** switch only controls memory routing.

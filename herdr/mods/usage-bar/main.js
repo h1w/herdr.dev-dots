@@ -265,6 +265,9 @@ function modelTierBadge(harness, m) {
         ? { key: "or_free", label: "OR FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
         : { key: "or", label: "OR", bg: "#a855f722", border: "#a855f766", fg: "#c084fc" };
     }
+    if (grp === "google ai studio" || fid.startsWith("google/")) {
+      return { key: "google", label: "GOOGLE", bg: "#3b82f622", border: "#3b82f666", fg: "#60a5fa" };
+    }
     const isGo = grp === "opencode go" || fid.startsWith("opencode-go/");
     if (isGo) {
       return isFree
@@ -301,7 +304,7 @@ function modelFilterOptions(harness, models) {
   const list = Array.isArray(models) ? models : [];
   const h = String(harness || "").toLowerCase();
   if (h === "opencode") {
-    const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0, or: 0, or_free: 0 };
+    const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0, or: 0, or_free: 0, google: 0 };
     for (const m of list) {
       const b = modelTierBadge(h, m);
       if (b && counts[b.key] !== undefined) counts[b.key]++;
@@ -313,6 +316,7 @@ function modelFilterOptions(harness, models) {
     if (counts.zen_free > 0) opts.push({ key: "zen_free", label: `Zen Free (${counts.zen_free})` });
     if (counts.or > 0) opts.push({ key: "or", label: `OpenRouter (${counts.or})` });
     if (counts.or_free > 0) opts.push({ key: "or_free", label: `OpenRouter Free (${counts.or_free})` });
+    if (counts.google > 0) opts.push({ key: "google", label: `Google AI Studio (${counts.google})` });
     return opts.length > 2 ? opts : [];
   }
   const freeCount = list.filter((m) => m?.is_free === true).length;
@@ -349,12 +353,19 @@ function catalogModelsForAccount(acc, snap) {
   return out;
 }
 
+const GOOGLE_STUDIO = "google-ai-studio";
+const WORKER_KEY_LABELS = new Map([["openrouter", "OpenRouter"], [GOOGLE_STUDIO, "Google AI Studio"]]);
+
+function isWorkerKeyProvider(provider) {
+  return WORKER_KEY_LABELS.has(provider);
+}
+
 function canRefreshAccountModels(acc) {
-  return acc?.provider === "openrouter" || Boolean(acc?.id && acc?.base_url);
+  return isWorkerKeyProvider(acc?.provider) || Boolean(acc?.id && acc?.base_url);
 }
 
 function modelCatalogKey(acc) {
-  return acc?.provider === "openrouter" ? "openrouter" : acc?.id;
+  return isWorkerKeyProvider(acc?.provider) ? acc.provider : acc?.id;
 }
 
 function makeDisabledModelSet(list) {
@@ -620,12 +631,12 @@ async function fetchAllSnapshots(target, containers, accounts, forceRefresh) {
   const byName = new Map(results.map((r) => [r.name, r]));
 
   for (const acc of accounts ?? []) {
-    if (acc.provider === "openrouter") {
+    if (isWorkerKeyProvider(acc.provider)) {
       out[acc.id] = {
         account_id: acc.id, account_name: acc.label, harness: acc.harness,
         status: acc.catalog_models?.length ? "ok" : "No model catalog",
         models: acc.catalog_models ?? [],
-        plan_type: "OpenRouter",
+        plan_type: WORKER_KEY_LABELS.get(acc.provider),
       };
       continue;
     }
@@ -920,7 +931,7 @@ export default class UsageBar extends View {
       this.confirmDeleteProfileId = null;
       this.copiedErrorId = null;
       this.expandedAccountModelsId = null;
-      this.settingsModelSearch = InputState.new({ placeholder: "Find an OpenRouter model…" });
+      this.settingsModelSearch = InputState.new({ placeholder: "Find a model…" });
       this.settingsModelSearch.on("change", (_e, cx) => cx.notify());
       this.editingModelNoteKey = null;
       this.editingModelNoteTarget = null;
@@ -1061,6 +1072,18 @@ export default class UsageBar extends View {
       this.apiKeyForms = {};
       this.apiKeyProxyPickerId = null;
       this.apiKeyConfirmDeleteId = null;
+      this.editingAPIKeyNote = null;
+      this.apiKeyNoteFocused = false;
+      this.apiKeyNoteInput = InputState.new({ placeholder: "Email, phone number, or any note…" });
+      this.apiKeyNoteInput.on("submit", (_e, cx) => this.saveAPIKeyNote(cx));
+      this.apiKeyNoteInput.on("focus", (_e, cx) => {
+        this.apiKeyNoteFocused = true;
+        cx.notify();
+      });
+      this.apiKeyNoteInput.on("blur", (_e, cx) => {
+        this.apiKeyNoteFocused = false;
+        cx.notify();
+      });
       this.copyingAPIKeyId = null;
       this.copiedAPIKeyId = null;
       for (const [provider, label] of [["openrouter", "OpenRouter"], ["typesafe", "TypeSafe"]]) {
@@ -1120,6 +1143,7 @@ export default class UsageBar extends View {
             this.hsBusy ||
             this.jevTesting ||
             this.apiKeyBusy ||
+            this.apiKeyNoteFocused ||
             Object.values(this.apiKeyForms).some((form) => form.focused) ||
             this.jevOpencodeKeyFocused ||
             this.addHarnessMenu ||
@@ -1372,6 +1396,7 @@ export default class UsageBar extends View {
       } catch (_e) {}
     }
     for (const st of [
+      this.apiKeyNoteInput,
       this.modelNoteInput,
       this.settingsModelSearch,
       this.peNameInput,
@@ -2270,7 +2295,7 @@ export default class UsageBar extends View {
   selectedAccountForProfile(profile) {
     const chosen = this.profileAccountChoice?.[profile.id];
     const matching = this.accounts.filter((a) => a.harness === profile.harness &&
-      a.provider !== "openrouter");
+      !isWorkerKeyProvider(a.provider));
     if (chosen && matching.some((a) => a.id === chosen)) return chosen;
     const authed = matching.find((a) => this.snapshots[a.id]?.status === "ok");
     return authed?.id || matching[0]?.id || "auto";
@@ -2831,7 +2856,7 @@ export default class UsageBar extends View {
     });
   }
 
-  updateAPIKeys(cx, provider, update) {
+  updateAPIKeys(cx, provider, update, { noteOnly = false, reloadRouter = true } = {}) {
     if (this.apiKeyBusy || this.hsPriority.saving) return;
     this.apiKeyBusy = true;
     ++this.apiKeyRefresh;
@@ -2843,11 +2868,24 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       let changed = false;
       try {
-        this.apiKeyConfigs[provider] = await update();
+        const config = await update();
+        this.apiKeyConfigs[provider] = config;
+        if (noteOnly) {
+          this.cancelAPIKeyNote(cx);
+          return;
+        }
         changed = true;
-        if (provider === "openrouter") {
+        if (isWorkerKeyProvider(provider)) {
+          if (provider === GOOGLE_STUDIO && config.added?.id) {
+            try {
+              await this.target.pool(["api-keys", provider, "models", config.added.id]);
+            } catch (err) {
+              this.apiKeyErrors[provider] = `Key saved. Could not load models: ${err?.message || err}`;
+            }
+          }
           const status = await this.target.pool(["status"]);
           if (Array.isArray(status.accounts)) this.accounts = status.accounts;
+          if (status.spaces) publishSpaceOverrides(status.spaces, this.target.machine);
           run("usage-bar.sync");
         } else if (provider === "typesafe") {
           this.jevStatus = await this.target.pool(["jev", "status"]);
@@ -2855,7 +2893,7 @@ export default class UsageBar extends View {
       } catch (err) {
         this.apiKeyErrors[provider] = String(err?.message || err);
       } finally {
-        if (changed && provider !== "typesafe") {
+        if (changed && reloadRouter && provider !== "typesafe") {
           await this.hsPriority.readRuntime("/admin/reload", { method: "POST" });
           this.refreshHindsightStatus(cx, true);
         }
@@ -2887,7 +2925,7 @@ export default class UsageBar extends View {
         await writeTextFile(path, raw, null);
         const args = ["api-keys", provider, "add", "--file", path];
         if (scope === "override") args.push("--override");
-        if (provider === "openrouter") {
+        if (isWorkerKeyProvider(provider)) {
           const proxy = (this.proxies ?? []).find((p) => p.status === "ok") ?? this.proxies?.[0];
           if (proxy) args.push(`--proxy=${proxy.id}`);
         }
@@ -2910,6 +2948,30 @@ export default class UsageBar extends View {
     }
     if (scope === "override") flags.push("--override");
     this.updateAPIKeys(cx, provider, () => this.target.pool(["api-keys", provider, action, key.id, ...flags]));
+  }
+
+  startAPIKeyNote(cx, provider, scope, key) {
+    if (this.apiKeyBusy) return;
+    this.editingAPIKeyNote = { provider, scope, id: key.id };
+    this.apiKeyNoteInput.set_value(key.note || "");
+    cx.notify();
+    cx.timer.after(30, () => this.apiKeyNoteInput.focus());
+  }
+
+  cancelAPIKeyNote(cx) {
+    this.editingAPIKeyNote = null;
+    this.apiKeyNoteFocused = false;
+    this.apiKeyNoteInput.set_value("");
+    cx.notify();
+  }
+
+  saveAPIKeyNote(cx, clear = false) {
+    if (!this.editingAPIKeyNote) return;
+    const { provider, scope, id } = this.editingAPIKeyNote;
+    const note = clear ? "" : this.apiKeyNoteInput.value().trim();
+    const args = ["api-keys", provider, "set", id, `--note=${note}`];
+    if (scope === "override") args.push("--override");
+    this.updateAPIKeys(cx, provider, () => this.target.pool(args), { noteOnly: true });
   }
 
   jevModelCatalogKey() {
@@ -2948,15 +3010,19 @@ export default class UsageBar extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (acc.provider === "openrouter") {
-          await this.target.pool(["api-keys", "openrouter", "models"]);
+        if (isWorkerKeyProvider(acc.provider)) {
+          const args = ["api-keys", acc.provider, "models"];
+          if (acc.provider === GOOGLE_STUDIO && acc.id) args.push(acc.id);
+          await this.target.pool(args);
           const status = await this.target.pool(["status"]);
           const catalogs = new Map((status.accounts ?? [])
-            .filter((a) => a.provider === "openrouter")
+            .filter((a) => a.provider === acc.provider)
             .map((a) => [a.id, a.catalog_models]));
           const update = (a) => catalogs.has(a?.id) ? { ...a, catalog_models: catalogs.get(a.id) } : a;
           if (this.accounts) this.accounts = this.accounts.map(update);
           if (this.view === "popup") this.account = update(this.account);
+          if (acc.provider === GOOGLE_STUDIO) this.apiKeyErrors[acc.provider] = "";
+          if (this.view !== "popup") this.refreshHindsightStatus(cx, true);
         } else {
           const url = `${acc.base_url}/models/refresh?account=${encodeURIComponent(acc.id)}`;
           const res = await this.target.request(url, { method: "POST" });
@@ -2975,7 +3041,7 @@ export default class UsageBar extends View {
           }
         }
         run("usage-bar.sync");
-        notify({ title: "Models refreshed", body: acc.label || "OpenRouter", level: "success" });
+        notify({ title: "Models refreshed", body: acc.label || WORKER_KEY_LABELS.get(acc.provider), level: "success" });
       } catch (err) {
         notify({ title: "Could not refresh models", body: String(err?.message || err), level: "error" });
       } finally {
@@ -5364,7 +5430,7 @@ export default class UsageBar extends View {
       const isConfirming = !isOrch && this.confirmDeleteProfileId === pr.id;
       const isEditing = this.editingProfile?.id === pr.id;
       const matchingAccs = this.accounts.filter((a) => a.harness === pr.harness &&
-        (a.provider !== "openrouter" || (isOrch && a.allow_herdr && a.enabled_models?.length)));
+        (!isWorkerKeyProvider(a.provider) || (isOrch && a.allow_herdr && a.enabled_models?.length)));
       const isAccOpen = this.profileAccPickerId === pr.id;
       const preview = promptPreview(pr.system_prompt);
       const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
@@ -6700,14 +6766,18 @@ export default class UsageBar extends View {
     const live = liveById?.get(k.id);
     const isConfirming = this.apiKeyConfirmDeleteId === k.id;
     const isPxOpen = this.apiKeyProxyPickerId === k.id;
-    const acc = provider === "openrouter" && scope === "shared"
-      ? this.accounts.find((account) => account.id === k.id && account.provider === "openrouter")
-        ?? { id: k.id, label: k.label, harness: "opencode", provider: "openrouter", allow_herdr: k.allow_herdr }
+    const acc = isWorkerKeyProvider(provider) && scope === "shared"
+      ? this.accounts.find((account) => account.id === k.id && account.provider === provider)
+        ?? { id: k.id, label: k.label, harness: "opencode", provider, allow_herdr: k.allow_herdr,
+          share_models: this.apiKeyConfigs[provider]?.share_models }
       : null;
     const accModels = acc ? catalogModelsForAccount(acc, this.snapshots[acc.id]) : [];
     const modelsOpen = acc && this.expandedAccountModelsId === acc.id;
     const copying = this.copyingAPIKeyId === k.id;
     const copied = this.copiedAPIKeyId === k.id;
+    const canNote = isWorkerKeyProvider(provider) || provider === "typesafe";
+    const editingNote = this.editingAPIKeyNote?.id === k.id &&
+      this.editingAPIKeyNote.provider === provider && this.editingAPIKeyNote.scope === scope;
 
     const pxPopover = Popover.new(`api-key-px-pop-${k.id}`)
       .open(isPxOpen)
@@ -6763,32 +6833,26 @@ export default class UsageBar extends View {
           )
       );
 
-    const row = h_flex()
-      .id(`api-key-${k.id}`)
-      .w_full()
-      .flex_shrink_0()
-      .px(8)
-      .py(6)
-      .gap(8)
-      .items_center()
-      .rounded(5)
-      .bg(t.background)
-      .child(
-        this.renderCheckbox(
-          t,
-          `api-key-chk-${k.id}`,
-          acc ? Boolean(acc.allow_herdr) : Boolean(k.enabled),
-          acc ? "Herdr" : "",
-          acc ? "Allow Herdr agents to use this key via OpenCode" : "Enable or disable this API key",
-          this.apiKeyBusy || this.busy,
-          (_e, cx) => acc ? this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
-            : this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
-        )
-      )
-      .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(k.label || k.id))
+    const usageToggle = this.renderCheckbox(
+      t,
+      `api-key-chk-${k.id}`,
+      acc ? Boolean(acc.allow_herdr) : Boolean(k.enabled),
+      acc ? "Herdr" : "",
+      acc ? "Allow Herdr agents to use this key via OpenCode" : "Enable or disable this API key",
+      this.apiKeyBusy || this.busy,
+      (_e, cx) => acc ? this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
+        : this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
+    );
+    const identity = h_flex()
+      .id(`api-key-identity-${k.id}`)
+      .w_full().min_w(0).gap(8).items_center()
+      .when(!acc, (el) => el.child(usageToggle))
+      .child(div().min_w(0).truncate().tooltip(k.label || k.id)
+        .text_size(11.5).font_semibold().text_color(t.foreground).child(k.label || k.id))
       .child(
         div()
           .id(`api-key-copy-${k.id}`)
+          .flex_none()
           .px(5)
           .py(1)
           .rounded(4)
@@ -6803,24 +6867,30 @@ export default class UsageBar extends View {
           .on_click((_e, cx) => this.copyAPIKey(cx, provider, scope, k))
           .child(copying ? "Copying…" : copied ? "Copied" : k.key_masked || "••••")
       )
-      .child(div().flex_1())
+      .when(canNote, (el) => el.child(
+        h_flex().id(`api-key-note-${k.id}`).h(18).px(5).flex_none().items_center()
+          .rounded(3).border_1().border_color(editingNote || k.note ? t.accent : t.border)
+          .bg(editingNote ? t.selected : t.background).text_size(9)
+          .text_color(editingNote || k.note ? t.accent : t.dim)
+          .tooltip(k.note || "Personal note for this key. Does not affect routing.")
+          .when(!this.apiKeyBusy, (btn) => btn.cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => editingNote
+              ? this.cancelAPIKeyNote(cx)
+              : this.startAPIKeyNote(cx, provider, scope, k)))
+          .child(k.note ? "✎ Note" : "+ Note")
+      ))
+      .child(div().flex_1().min_w(0))
       .when(Boolean(live), (e2) =>
         e2.child(
           div()
+            .min_w(0).truncate()
             .text_size(10)
             .text_color(t.muted)
             .child(`ok ${live.successes ?? 0} · err ${live.errors ?? 0} · 429 ${live.rate_limits ?? 0}`)
         )
       )
-      .when(Boolean(acc), (el) => el
-        .child(this.renderModelsToggle(t, acc, accModels))
-        .child(this.renderCheckbox(
-          t, `api-key-hindsight-${k.id}`, Boolean(k.enabled), "Hindsight",
-          "Allow Hindsight to use this shared key independently of Herdr", this.apiKeyBusy || this.busy,
-          (_e, cx) => this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
-        ))
-      )
-      .child(pxPopover)
+      .when(!acc, (el) => el.child(pxPopover))
       .child(
         h_flex()
           .id(`api-key-del-${k.id}`)
@@ -6842,8 +6912,48 @@ export default class UsageBar extends View {
           .on_click((_e, cx) => this.editAPIKey(cx, provider, scope, k, "remove"))
           .child(isConfirming ? "Confirm?" : "×")
       );
+    const row = v_flex()
+      .id(`api-key-${k.id}`).w_full().min_w(0).flex_shrink_0().px(8).py(6).gap(4)
+      .rounded(5).bg(t.background)
+      .child(identity)
+      .when(Boolean(acc), (el) => el.child(
+        h_flex().id(`api-key-routing-${k.id}`).w_full().min_w(0).flex_wrap().gap(8).items_center()
+          .child(usageToggle)
+          .child(this.renderModelsToggle(t, acc, accModels))
+          .child(this.renderCheckbox(
+            t, `api-key-hindsight-${k.id}`, Boolean(k.enabled), "Hindsight",
+            "Allow Hindsight to use this shared key independently of Herdr", this.apiKeyBusy || this.busy,
+            (_e, cx) => this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
+          ))
+          .child(div().flex_1().min_w(0))
+          .child(pxPopover)
+      ));
     return v_flex().w_full().gap(4).child(row)
+      .when(canNote && Boolean(k.note) && !editingNote, (el) => el.child(
+        div().id(`api-key-note-text-${k.id}`).w_full().px(10).truncate()
+          .text_size(10).text_color(t.muted).tooltip(k.note).child(`Note: ${k.note}`)
+      ))
+      .when(editingNote, (el) => el.child(this.renderAPIKeyNoteEditor(t, k)))
       .when(Boolean(modelsOpen), (el) => el.child(this.renderGlobalModelEditor(t, acc, accModels)));
+  }
+
+  renderAPIKeyNoteEditor(t, key) {
+    const button = (op, label, primary, onClick) => h_flex()
+      .id(`api-key-note-${op}-${key.id}`).h(20).px(7).items_center().rounded(4)
+      .border_1().border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.background)
+      .text_size(9.5).text_color(primary ? t.solid_foreground : t.muted)
+      .when(this.apiKeyBusy, (el) => el.opacity(0.5))
+      .when(!this.apiKeyBusy, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick))
+      .child(label);
+    return v_flex().w_full().px(8).py(4).gap(4)
+      .child(Input.new(this.apiKeyNoteInput).w_full().h(24).px(7).rounded(4).border_1()
+        .border_color(this.apiKeyNoteFocused ? t.accent : t.input)
+        .bg(t.background).text_color(t.foreground).text_size(10.5))
+      .child(h_flex().gap(4).items_center()
+        .child(button("save", "Save", true, (_e, cx) => this.saveAPIKeyNote(cx)))
+        .when(Boolean(key.note), (el) =>
+          el.child(button("clear", "Clear", false, (_e, cx) => this.saveAPIKeyNote(cx, true))))
+        .child(button("cancel", "Cancel", false, (_e, cx) => this.cancelAPIKeyNote(cx))));
   }
 
   renderAPIKeyCard(t, actionBtn, provider, scope, status = null) {
@@ -6875,10 +6985,17 @@ export default class UsageBar extends View {
           .child(div().text_size(11.5).font_semibold().text_color(t.foreground)
             .child(shared ? `${label} (${keys.length})` : provider === "openrouter" ? "OpenRouter · Hindsight override keys" : `${label} API Keys`))
           .child(div().text_size(10).text_color(t.muted).child(message))
-          .when(shared && provider === "openrouter", (el) => el.child(
-            this.renderAccountModelRefresh(t, "openrouter-catalog-refresh", { provider: "openrouter" })
+          .when(shared && isWorkerKeyProvider(provider), (el) => el.child(
+            this.renderAccountModelRefresh(t, `${provider}-catalog-refresh`, { provider })
           ))
       )
+      .when(shared && typeof view.share_models === "boolean", (el) => el.child(
+        this.renderCheckbox(t, `${provider}-share-models`, view.share_models, "Share model selection across keys",
+          "Use one OpenCode model list for this provider. Spaces can override this. Hindsight is unaffected.",
+          this.apiKeyBusy || this.busy, (_e, cx) => this.updateAPIKeys(cx, provider, () =>
+            this.target.pool(["api-keys", provider, "share-models", `--enabled=${!view.share_models}`]),
+          { reloadRouter: false }))
+      ))
       .when(!shared && selected.length > 0 && !override, (el) =>
         el.child(h_flex().w_full().gap(5).flex_wrap().children(selected.map((key) =>
           div().px(5).py(2).rounded(4).bg(t.background).border_1().border_color(t.border)
@@ -7217,7 +7334,7 @@ export default class UsageBar extends View {
     const curModel = cfg.model || "";
     const curAccount = cfg.account_id || "";
     const curProxy = cfg.proxy_id || "auto";
-    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && a.provider !== "openrouter");
+    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && !isWorkerKeyProvider(a.provider));
 
     const segBtn = (id, label, active, onClick) =>
       h_flex()
@@ -7500,6 +7617,28 @@ export default class UsageBar extends View {
               .child("In Auto mode, JEV prefers enabled TypeSafe keys. If none are available, it uses OpenCode Zen.")
           )
       );
+  }
+
+  renderSpaceAPIModelSharing(t, segBtn) {
+    const global = this.policy?.global_api_model_sharing ?? {};
+    const overrides = this.policy?.raw_policy?.api_model_sharing ?? {};
+    const providers = [...WORKER_KEY_LABELS].filter(([id]) =>
+      Object.hasOwn(global, id) && this.accounts.some((a) => a.provider === id));
+    return v_flex().when(providers.length > 0, (el) => el.gap(5).p(7).rounded(5).bg(t.background)
+      .child(div().text_size(10.5).text_color(t.muted).child("API key model selection"))
+      .children(providers.map(([id, label]) => {
+        const setting = overrides[id];
+        const mode = setting === undefined ? "inherit" : setting ? "shared" : "separate";
+        return h_flex().gap(6).items_center().flex_wrap()
+          .child(div().w(112).flex_none().text_size(10.5).child(label))
+          .children([
+            ["inherit", `Inherit (${global[id] ? "shared" : "separate"})`],
+            ["shared", "Shared"],
+            ["separate", "Separate"],
+          ].map(([value, name]) =>
+            segBtn(`sp-api-model-sharing-${id}-${value}`, name, mode === value, (_e, cx) =>
+              this.saveSpacePolicy(cx, [`--api-model-sharing=${id}=${value}`]))));
+      })));
   }
 
   renderSpacePolicyDialog(cx) {
@@ -8073,6 +8212,7 @@ export default class UsageBar extends View {
                       )
                     )
                 )
+                .child(this.renderSpaceAPIModelSharing(t, segBtn))
                 .when(this.accounts.length === 0, (el) =>
                   el.child(div().text_size(11).text_color(t.dim).child("No accounts added yet."))
                 )
@@ -8098,13 +8238,15 @@ export default class UsageBar extends View {
                           const effDisEffortsMap = this.policy?.effective_disabled_efforts?.[acc.id] ?? {};
                           const globDisEffortsMap = acc.disabled_efforts ?? {};
                           const accOv = raw.account_model_overrides?.[acc.id];
+                          const sharesModels = this.policy?.effective_api_model_sharing?.[acc.provider] === true;
+                          const modelOv = sharesModels ? this.policy?.effective_api_model_overrides?.[acc.provider] : accOv;
                           const hasEffortOv = Boolean(
                             Object.keys(accOv?.disabled_efforts ?? {}).length > 0 ||
                             Object.keys(accOv?.enabled_efforts ?? {}).length > 0
                           );
                           const hasModelOv = Boolean(
-                            (accOv?.disabled_models?.length || 0) > 0 ||
-                            (accOv?.enabled_models?.length || 0) > 0 ||
+                            (modelOv?.disabled_models?.length || 0) > 0 ||
+                            (modelOv?.enabled_models?.length || 0) > 0 ||
                             hasEffortOv
                           );
                           const enabledCount = accModels.filter((m) => !isModelDisabledInSet(effDisSet, acc.harness, m, m._fid)).length;
@@ -8116,7 +8258,7 @@ export default class UsageBar extends View {
                           if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
                           if (freeCount > 0) qParts.push(`${freeCount} free`);
                           if (snap?.plan_type) qParts.push(snap.plan_type);
-                          const globallyOff = acc.provider === "openrouter" && !acc.allow_herdr;
+                          const globallyOff = isWorkerKeyProvider(acc.provider) && !acc.allow_herdr;
                           if (globallyOff) qParts.push("Herdr off globally");
                           const detail = qParts.join(" · ") || snap?.status || "";
 
@@ -8202,7 +8344,7 @@ export default class UsageBar extends View {
                                         div().min_w(0).flex_1()
                                           .text_size(10)
                                           .text_color(t.dim)
-                                          .child(`Space model toggles for ${acc.label} (${enabledCount}/${accModels.length} enabled)`)
+                                          .child(`${sharesModels ? `Shared models · ${WORKER_KEY_LABELS.get(acc.provider)}` : `Space models for ${acc.label}`} (${enabledCount}/${accModels.length} enabled)`)
                                       )
                                       .child(
                                         h_flex()
@@ -8539,14 +8681,14 @@ export default class UsageBar extends View {
       .border_color(open || enabled < models.length ? t.accent : t.border)
       .bg(open ? t.selected : t.background).text_size(10).text_color(t.foreground)
       .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(`Manage available models for ${acc.label}`)
+      .tooltip(acc.share_models ? `Manage shared models for ${WORKER_KEY_LABELS.get(acc.provider)}` : `Manage available models for ${acc.label}`)
       .on_click((_e, cx) => {
         this.expandedAccountModelsId = open ? null : acc.id;
         this.settingsModelsFilter = "all";
         this.settingsModelSearch?.set_value("");
         cx.notify();
       })
-      .child(models.length ? `Models ${enabled}/${models.length}` : "Models")
+      .child(`${acc.share_models ? "Shared models" : "Models"}${models.length ? ` ${enabled}/${models.length}` : ""}`)
       .child(div().text_size(8.5).text_color(t.dim).child(open ? "▴" : "▾"));
   }
 
@@ -8557,7 +8699,7 @@ export default class UsageBar extends View {
     const stActiveFilter = stFilterOpts.some((o) => o.key === this.settingsModelsFilter)
       ? this.settingsModelsFilter
       : "all";
-    const search = acc.provider === "openrouter" ? this.settingsModelSearch.value().trim().toLowerCase() : "";
+    const search = isWorkerKeyProvider(acc.provider) ? this.settingsModelSearch.value().trim().toLowerCase() : "";
     const stVisibleModels = filterModelsByKey(acc.harness, accModels, stActiveFilter)
       .filter((m) => !search || `${m._fid} ${m.name || ""}`.toLowerCase().includes(search));
     return v_flex()
@@ -8576,7 +8718,7 @@ export default class UsageBar extends View {
               div().min_w(0).flex_1()
                 .text_size(10)
                 .text_color(t.dim)
-                .child(`Global models on ${acc.label} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
+                .child(`${acc.share_models ? `Shared models · ${WORKER_KEY_LABELS.get(acc.provider)}` : `Global models on ${acc.label}`} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
             )
             .child(
               h_flex()
@@ -8633,7 +8775,7 @@ export default class UsageBar extends View {
         .when(accModels.length === 0, (el) =>
           el.child(div().text_size(10.5).text_color(t.dim).child("No models reported yet."))
         )
-        .when(acc.provider === "openrouter", (el) => el.child(
+        .when(isWorkerKeyProvider(acc.provider), (el) => el.child(
           Input.new(this.settingsModelSearch).w_full().h(24).px(7).rounded(4)
             .border_1().border_color(t.border).bg(t.surface).text_size(10.5)
         ))
@@ -8858,7 +9000,7 @@ export default class UsageBar extends View {
   renderSettingsDialog(cx) {
     const t = theme();
     if (this.poolMissing && this.target.machine) return this.renderPoolSetup(t);
-    const oauthAccounts = this.accounts.filter((account) => account.provider !== "openrouter");
+    const oauthAccounts = this.accounts.filter((account) => !isWorkerKeyProvider(account.provider));
     const cCount = this.containers.length;
     const cBadge = `${cCount} container${cCount === 1 ? "" : "s"}`;
 
@@ -9326,6 +9468,8 @@ export default class UsageBar extends View {
             cx.notify();
           } else if (this.editingProxyId) {
             this.cancelEditProxy(cx);
+          } else if (this.editingAPIKeyNote) {
+            if (!this.apiKeyBusy) this.cancelAPIKeyNote(cx);
           } else if (this.addingProfileHarness) {
             this.addingProfileHarness = null;
             cx.notify();
@@ -10578,7 +10722,7 @@ export default class UsageBar extends View {
       serviceMap.set(h.id, { id: h.id, label: harnessDisplayName(h.id), badge: harnessBadgeLabel(h.id), accounts: [] });
     }
     for (const acc of this.accounts ?? []) {
-      if (acc.provider === "openrouter") continue; // API keys are managed in Accounts, not usage streamers.
+      if (isWorkerKeyProvider(acc.provider)) continue; // API keys are managed in Accounts, not usage streamers.
       if (!serviceMap.has(acc.harness)) {
         serviceMap.set(acc.harness, {
           id: acc.harness,
@@ -11430,7 +11574,7 @@ export default class UsageBar extends View {
             orchs.map((orch) => {
               const matchingAccs = (this.accounts ?? []).filter((a) =>
                 a.harness === orch.harness &&
-                (a.provider !== "openrouter" || (a.allow_herdr && a.enabled_models?.length))
+                (!isWorkerKeyProvider(a.provider) || (a.allow_herdr && a.enabled_models?.length))
               );
               const hasAccs = matchingAccs.length > 0;
               const proxyLabel = sandboxProxyLabel(orch.sandbox_proxy || "same_as_account", this.proxies);

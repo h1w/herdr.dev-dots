@@ -42,10 +42,13 @@ function element(id) {
   });
 }
 
+function findNode(tree, id) {
+  return typeof tree === "object" && tree &&
+    (tree.key === id ? tree : tree.items.map((child) => findNode(child, id)).find(Boolean));
+}
+
 function eventFor(tree, id, type) {
-  const find = (node) => typeof node === "object" && node &&
-    (node.key === id ? node : node.items.map(find).find(Boolean));
-  const cb = find(tree)?.events[type];
+  const cb = findNode(tree, id)?.events[type];
   assert.equal(typeof cb, "function", `${id} binds ${type}`);
   return cb;
 }
@@ -108,7 +111,7 @@ async function fixture(props = {}) {
     "gpui-kit": shim({ View: class {}, div: () => element() }),
     "gpui-base": shim({
       h_flex: () => element(), v_flex: () => element(),
-      Input: { new: () => element() }, Textarea: {}, Popover: {},
+      Input: { new: () => element() }, Textarea: {}, Popover: { new: element },
       Button: { new: element }, Checkbox: { new: element },
       InputState: { new: () => ({ on() {}, set_value() {}, set_masked() {} }) },
       TextareaState: { new: () => ({ on() {}, set_value() {} }) },
@@ -289,6 +292,126 @@ test("Accounts discover shared cards for extra registered providers on the selec
   assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys new-api list"));
   assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys openrouter list"));
   assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys typesafe list"));
+});
+
+test("Google AI Studio is discovered and refreshes the new key's model catalog", async () => {
+  const f = await fixture({ view: "settings" });
+  const google = { id: "google-ai-studio", label: "Google AI Studio" };
+  const key = { id: "gai-1", enabled: true };
+  const account = { ...key, provider: google.id, harness: "opencode", catalog_models: [{ id: "google/gemini-text" }] };
+  f.stubs.status = (_on, args) => {
+    if (args[1] === "providers") return ok({ providers: [google] });
+    if (args[2] === "models") return ok({ models: 1 });
+    if (args[0] === "status") return ok({ accounts: [account] });
+    return ok({ keys: [] });
+  };
+  f.view.refreshAPIKeyConfigs(f.cx);
+  await f.tasks.at(-1);
+  assert.ok(f.view.apiKeyForms["google-ai-studio-shared"]);
+
+  f.view.hsPriority.readRuntime = async () => {};
+  let refreshedHindsight = false;
+  f.view.refreshHindsightStatus = (_cx, forceModels) => { refreshedHindsight = forceModels; };
+  f.view.updateAPIKeys(f.cx, google.id, async () => ({ keys: [key], added: key }));
+  await f.tasks.at(-1);
+  assert.ok(f.calls.some((c) => c.args?.join(" ") === "api-keys google-ai-studio models gai-1"));
+  assert.equal(f.view.accounts[0].catalog_models[0].id, "google/gemini-text");
+  assert.equal(f.view.apiKeyConfigs[google.id].keys[0].id, key.id);
+  assert.ok(refreshedHindsight);
+});
+
+test("API key note controls save and clear only the selected account's display note", async () => {
+  const f = await fixture({ view: "settings" });
+  let value = "";
+  f.view.apiKeyNoteInput = { set_value: (text) => { value = text; }, value: () => value };
+  let routingRefreshes = 0;
+  f.view.hsPriority.readRuntime = async () => { routingRefreshes++; };
+  f.view.refreshHindsightStatus = () => { routingRefreshes++; };
+  for (const [provider, scope, id] of [
+    ["openrouter", "shared", "or-1"],
+    ["openrouter", "override", "or-2"],
+    ["google-ai-studio", "shared", "gai-1"],
+    ["typesafe", "shared", "ts-1"],
+    ["typesafe", "override", "ts-2"],
+  ]) {
+    let key = { id, label: id, enabled: true };
+    const renderRow = () => f.view.renderAPIKeyRow({}, provider, scope, key);
+    const set = ["api-keys", provider, "set", id];
+    f.stubs.status = (_on, args) => {
+      assert.deepEqual(Array.from(args.slice(0, 4)), set);
+      assert.equal(args.includes("--override"), scope === "override");
+      key = { ...key, note: args[4].slice("--note=".length) };
+      return ok(scope === "override" ? { override_keys: [key] } : { keys: [key] });
+    };
+    eventFor(renderRow(), `api-key-note-${id}`, "on_click")(null, f.cx);
+    value = "  Владелец · owner@example.test  ";
+    eventFor(renderRow(), `api-key-note-save-${id}`, "on_click")(null, f.cx);
+    await f.tasks.at(-1);
+    assert.equal(f.view.apiKeyErrors[provider], "");
+    assert.equal(f.view.editingAPIKeyNote, null);
+    assert.equal(findNode(renderRow(), `api-key-note-text-${id}`).items[0], "Note: Владелец · owner@example.test");
+    eventFor(renderRow(), `api-key-note-${id}`, "on_click")(null, f.cx);
+    assert.equal(value, key.note);
+    eventFor(renderRow(), `api-key-note-clear-${id}`, "on_click")(null, f.cx);
+    await f.tasks.at(-1);
+    assert.equal(key.note, "");
+    assert.equal(findNode(renderRow(), `api-key-note-text-${id}`), undefined);
+  }
+  assert.equal(f.calls.length, 10);
+  assert.equal(routingRefreshes, 0);
+  assert.equal(f.commands.length, 0);
+  assert.equal(findNode(f.view.renderAPIKeyRow({}, "other-provider", "shared", { id: "other-1" }), "api-key-note-other-1"), undefined);
+});
+
+test("shared OpenRouter and Google key rows separate notes and delete from routing controls", async () => {
+  const { view } = await fixture({ view: "settings" });
+  for (const [provider, id] of [["openrouter", "or-1"], ["google-ai-studio", "gai-1"]]) {
+    const row = view.renderAPIKeyRow({}, provider, "shared", { id, enabled: true, note: "Work account" },
+      new Map([[id, { successes: 12345, errors: 6789, rate_limits: 100 }]]));
+    const identity = findNode(row, `api-key-identity-${id}`);
+    const routing = findNode(row, `api-key-routing-${id}`);
+    for (const action of ["copy", "note", "del"]) {
+      assert.ok(findNode(identity, `api-key-${action}-${id}`));
+      assert.equal(findNode(routing, `api-key-${action}-${id}`), undefined);
+    }
+    for (const action of ["chk", "hindsight", "px-pop"]) {
+      assert.ok(findNode(routing, `api-key-${action}-${id}`));
+      assert.equal(findNode(identity, `api-key-${action}-${id}`), undefined);
+    }
+    assert.ok(findNode(routing, `settings-acc-models-${id}`));
+  }
+});
+
+test("API model sharing offers a global checkbox and an independent three-way Space choice", async () => {
+  const f = await fixture({ view: "settings" });
+  f.view.apiKeyConfigs.openrouter = { share_models: true, keys: [] };
+  const calls = [];
+  f.view.updateAPIKeys = async (_cx, _provider, update, options) => {
+    assert.equal(options.reloadRouter, false);
+    await update();
+  };
+  f.stubs.status = (_on, args) => {
+    calls.push(Array.from(args));
+    return ok({});
+  };
+  const card = f.view.renderAPIKeyCard({}, (id) => element(id), "openrouter", "shared");
+  await eventFor(card, "openrouter-share-models", "on_click")(null, f.cx);
+  assert.deepEqual(calls, [["api-keys", "openrouter", "share-models", "--enabled=false"]]);
+
+  f.view.accounts = [{ provider: "openrouter" }, { provider: "google-ai-studio" }];
+  f.view.policy = {
+    global_api_model_sharing: { openrouter: true, "google-ai-studio": false },
+    raw_policy: { api_model_sharing: { "google-ai-studio": true } },
+  };
+  const segment = (id, name, active, onClick) => element(id).child(name).child(active).on_click(onClick);
+  const space = f.view.renderSpaceAPIModelSharing({}, segment);
+  assert.deepEqual(findNode(space, "sp-api-model-sharing-openrouter-inherit").items, ["Inherit (shared)", true]);
+  assert.deepEqual(findNode(space, "sp-api-model-sharing-google-ai-studio-shared").items, ["Shared", true]);
+  const policyWrites = [];
+  f.view.saveSpacePolicy = (_cx, args) => policyWrites.push(Array.from(args));
+  eventFor(space, "sp-api-model-sharing-openrouter-separate", "on_click")(null, f.cx);
+  eventFor(space, "sp-api-model-sharing-google-ai-studio-inherit", "on_click")(null, f.cx);
+  assert.deepEqual(policyWrites, [["--api-model-sharing=openrouter=separate"], ["--api-model-sharing=google-ai-studio=inherit"]]);
 });
 
 test("native grip handlers mark insertion during motion and save exactly once on a valid release", async () => {

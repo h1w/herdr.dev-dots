@@ -16,42 +16,111 @@ import (
 
 const openRouterProvider = "openrouter"
 
-func openRouterAccount(key APIKeyEntry) Account {
+var opencodeAPIKeyProviders = []apiKeyProvider{openRouterKeys, googleStudioKeys}
+
+type apiModelSelection struct {
+	separate bool
+	common   *[]string
+}
+
+func (r Registry) sharesAPIModels(provider string) bool {
+	return isOpencodeAPIProvider(provider) && !r.APIModelSelections[provider].separate
+}
+
+func (r Registry) sharedAPIModels(provider string) []string {
+	if selection := r.APIModelSelections[provider]; !selection.separate && selection.common != nil {
+		return cleanModelIDList(*selection.common)
+	}
+	var selected []string
+	for _, a := range r.OpenCodeAPIAccounts {
+		if a.Provider == provider {
+			selected = append(selected, a.EnabledModels...)
+		}
+	}
+	return cleanModelIDList(selected)
+}
+
+func opencodeAPIProvider(id string) (apiKeyProvider, bool) {
+	for _, provider := range opencodeAPIKeyProviders {
+		if provider.ID == id {
+			return provider, true
+		}
+	}
+	return apiKeyProvider{}, false
+}
+
+func isOpencodeAPIProvider(id string) bool {
+	_, ok := opencodeAPIProvider(id)
+	return ok
+}
+
+func workerAPIModelID(provider apiKeyProvider, id string) string {
+	if provider == googleStudioKeys {
+		return googleStudioModelID(id)
+	}
+	if provider == openRouterKeys {
+		raw, _ := strings.CutPrefix(id, openRouterProvider+"/")
+		if raw != id {
+			return raw
+		}
+	}
+	return ""
+}
+
+func opencodeAPIAccount(provider apiKeyProvider, key APIKeyEntry) Account {
 	label := strings.TrimSpace(key.Label)
 	if label == "" {
 		label = strings.ToUpper(key.ID)
 	}
-	number, _ := strconv.Atoi(strings.TrimPrefix(key.ID, "or-"))
+	number, _ := strconv.Atoi(strings.TrimPrefix(key.ID, provider.Prefix+"-"))
 	return Account{
-		ID: key.ID, Harness: "opencode", Provider: openRouterProvider, Number: number, Label: label,
+		ID: key.ID, Harness: "opencode", Provider: provider.ID, Number: number, Label: label,
 		AllowHerdr: key.AllowHerdr, ProxyID: key.ProxyID, EnabledModels: cleanModelIDList(key.EnabledModels),
 		DisabledEfforts: cleanEffortMap(key.DisabledEfforts), CreatedAt: key.CreatedAt,
 	}
 }
 
 func (r Registry) routingAccounts() []Account {
-	return slices.Concat(r.Accounts, r.OpenRouterAccounts)
+	return slices.Concat(r.Accounts, r.OpenCodeAPIAccounts)
 }
 
-func (r *Registry) setOpenRouterAccounts(cfg APIKeyConfig) {
-	r.OpenRouterAccounts = nil
+func (r *Registry) setOpenCodeAPIAccounts(provider apiKeyProvider, cfg APIKeyConfig) {
+	if r.APIModelSelections == nil {
+		r.APIModelSelections = make(map[string]apiModelSelection)
+	}
+	r.APIModelSelections[provider.ID] = apiModelSelection{separate: !boolDefaultTrue(cfg.ShareModels), common: cfg.SharedModels}
+	r.OpenCodeAPIAccounts = slices.DeleteFunc(r.OpenCodeAPIAccounts, func(a Account) bool { return a.Provider == provider.ID })
 	for _, key := range cfg.Keys {
 		if key.ID != "" && strings.TrimSpace(key.APIKey) != "" {
-			r.OpenRouterAccounts = append(r.OpenRouterAccounts, openRouterAccount(key))
+			r.OpenCodeAPIAccounts = append(r.OpenCodeAPIAccounts, opencodeAPIAccount(provider, key))
 		}
 	}
 }
 
 func openRouterCatalogPath(p Paths) string {
-	return filepath.Join(p.ConfigDir, "openrouter-models.json")
+	return workerAPICatalogPath(p, openRouterKeys)
 }
 
-func loadOpenRouterCatalog(p Paths) []ModelInfoSnap {
+func workerAPICatalogPath(p Paths, provider apiKeyProvider) string {
+	return filepath.Join(p.ConfigDir, provider.ID+"-models.json")
+}
+
+func loadWorkerAPICatalog(p Paths, provider apiKeyProvider) []ModelInfoSnap {
 	var models []ModelInfoSnap
-	if raw, err := os.ReadFile(openRouterCatalogPath(p)); err == nil {
+	if raw, err := os.ReadFile(workerAPICatalogPath(p, provider)); err == nil {
 		_ = json.Unmarshal(raw, &models)
 	}
 	return models
+}
+
+func saveWorkerAPICatalog(p Paths, provider apiKeyProvider, models []ModelInfoSnap) error {
+	data, err := json.Marshal(models)
+	if err != nil {
+		return err
+	}
+	return p.withLock(func() error {
+		return writeTextFileAtomic(workerAPICatalogPath(p, provider), string(data)+"\n", 0o600)
+	})
 }
 
 func fetchOpenRouterCatalog(ctx context.Context, client *http.Client, url string) ([]ModelInfoSnap, error) {
@@ -124,26 +193,19 @@ func cmdRefreshOpenRouterCatalog(p Paths) {
 	if err != nil {
 		fatal("refresh OpenRouter models: %v", err)
 	}
-	data, err := json.Marshal(models)
-	if err != nil {
-		fatal("encode OpenRouter models: %v", err)
-	}
-	err = p.withLock(func() error {
-		return writeTextFileAtomic(openRouterCatalogPath(p), string(data)+"\n", 0o600)
-	})
-	if err != nil {
+	if err := saveWorkerAPICatalog(p, openRouterKeys, models); err != nil {
 		fatal("save OpenRouter models: %v", err)
 	}
 	printJSON(map[string]int{"models": len(models)})
 }
 
-func openRouterSnapshot(acc AccountStatus) AccountQuotaSnap {
+func workerAPISnapshot(acc AccountStatus, provider apiKeyProvider) AccountQuotaSnap {
 	snap := AccountQuotaSnap{
-		AccountID: acc.ID, Harness: acc.Harness, Status: "ok", PlanType: openRouterProvider, Models: acc.CatalogModels,
+		AccountID: acc.ID, Harness: acc.Harness, Status: "ok", PlanType: provider.ID, Models: acc.CatalogModels,
 	}
 	if len(snap.Models) == 0 {
 		snap.Status = "unavailable"
-		snap.Error = "OpenRouter model catalog not loaded; refresh it in Accounts → API Keys"
+		snap.Error = provider.Label + " model catalog not loaded; refresh it in Accounts → API Keys"
 	}
 	return snap
 }

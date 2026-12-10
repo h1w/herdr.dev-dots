@@ -414,7 +414,7 @@ func extractUsableModelsForAccount(harness, accID string, snap AccountQuotaSnap,
 				continue
 			}
 		}
-		if !isModelFree(m) && snap.PlanType != openRouterProvider {
+		if !isModelFree(m) && !isOpencodeAPIProvider(snap.PlanType) {
 			qg, _ := quotaGroupForModel(harness, snap, &m)
 			if qg == nil {
 				continue
@@ -516,8 +516,8 @@ func fetchQuotaSnapshots(st PoolStatus, client *http.Client) map[string]AccountQ
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, a := range st.Accounts {
-		if a.Provider == openRouterProvider {
-			out[a.ID] = openRouterSnapshot(a)
+		if provider, ok := opencodeAPIProvider(a.Provider); ok {
+			out[a.ID] = workerAPISnapshot(a, provider)
 		}
 	}
 	for _, c := range st.Containers {
@@ -723,7 +723,7 @@ func rankAccountsForHarness(
 			continue
 		}
 
-		if snap.Limits.Primary == nil && acc.Provider != openRouterProvider {
+		if snap.Limits.Primary == nil && !isOpencodeAPIProvider(acc.Provider) {
 			if policy.KeepFreeModelAccounts && len(freeModels) > 0 {
 				ra := RankedAccount{
 					AccountID:       acc.ID,
@@ -763,7 +763,7 @@ func rankAccountsForHarness(
 		}
 
 		p5, pw, pm, minP, reset, unlockReset, isExh := evalQuotaGroup(snap.Limits.Primary, policy.MinQuotaPct)
-		if acc.Provider == openRouterProvider {
+		if isOpencodeAPIProvider(acc.Provider) {
 			p5, pw, pm, minP, isExh = -1, -1, -1, -1, false
 		}
 		freeModelsOnly := false
@@ -1081,7 +1081,7 @@ func rankCandidatesForModelWithEffort(
 		}
 
 		modelIsFree := matched && isModelFree(modInfo)
-		if qg == nil && acc.Provider != openRouterProvider {
+		if qg == nil && !isOpencodeAPIProvider(acc.Provider) {
 			if modelIsFree && policy.KeepFreeModelAccounts {
 				ra := RankedAccount{
 					AccountID:      acc.ID,
@@ -1121,8 +1121,8 @@ func rankCandidatesForModelWithEffort(
 		}
 
 		p5, pw, pm, minP, reset, unlockReset, isExh := evalQuotaGroup(qg, policy.MinQuotaPct)
-		if acc.Provider == openRouterProvider {
-			p5, pw, pm, minP, isExh, poolName = -1, -1, -1, -1, false, openRouterProvider
+		if isOpencodeAPIProvider(acc.Provider) {
+			p5, pw, pm, minP, isExh, poolName = -1, -1, -1, -1, false, acc.Provider
 		}
 		freeModelsOnly := false
 		if isExh {
@@ -1227,7 +1227,7 @@ func buildModelsByHarness(
 				continue
 			}
 			qg, _ := quotaGroupForModel(acc.Harness, snap, &m)
-			qgHealthy := acc.Provider == openRouterProvider
+			qgHealthy := isOpencodeAPIProvider(acc.Provider)
 			if qg != nil {
 				_, _, _, _, _, _, exh := evalQuotaGroup(qg, policy.MinQuotaPct)
 				qgHealthy = !exh
@@ -1365,7 +1365,7 @@ func buildOrchestratorCatalog(
 				if ra.FreeModelsOnly && !free {
 					continue
 				}
-				if !free && ra.PlanType != openRouterProvider {
+				if !free && !isOpencodeAPIProvider(ra.PlanType) {
 					qg, _ := quotaGroupForModel(h, snap, &m)
 					if qg == nil {
 						continue
