@@ -138,7 +138,7 @@ func isModelIDGloballyAllowed(enabled []string, modelID string) bool {
 }
 
 func isModelIDDisabledOnAccount(policy ResolvedSpacePolicy, accID, harness, formattedID, rawID string) bool {
-	if enabled, strict := policy.GlobalEnabledModels[accID]; strict && !isModelIDGloballyAllowed(enabled, formattedID) {
+	if enabled, strict := policy.EffectiveEnabledModels[accID]; strict && !isModelIDGloballyAllowed(enabled, formattedID) {
 		return true
 	}
 	if len(policy.EffectiveDisabledModels) == 0 {
@@ -803,7 +803,7 @@ func rankAccountsForHarness(
 		}
 
 		usableModels := extractUsableModelsForAccount(acc.Harness, acc.ID, snap, policy, freeModelsOnly)
-		if _, strict := policy.GlobalEnabledModels[acc.ID]; len(usableModels) == 0 && (strict || countAgentCatalogModels(acc.Harness, snap) > 0) {
+		if _, strict := policy.EffectiveEnabledModels[acc.ID]; len(usableModels) == 0 && (strict || countAgentCatalogModels(acc.Harness, snap) > 0) {
 			// Corner case: account is online with quota, but all its usable models are disabled by policy (or their specific quota pools are exhausted).
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:   acc.ID,
@@ -1489,7 +1489,7 @@ func cmdAvailable(p Paths, args []string) {
 	roleFilter := strings.TrimSpace(*roleFlag)
 	modelFilter := strings.TrimSpace(*modelFlag)
 
-	ws, err := resolveWorkspace(*cwdFlag, *spaceFlag)
+	ws, err := resolveRoutingWorkspace(*cwdFlag, *spaceFlag)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -1501,7 +1501,7 @@ func cmdAvailable(p Paths, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
-	policy := resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+	policy := resolveWorkspacePolicy(reg, st.Profiles, ws)
 	snaps := fetchAllQuotaSnapshots(st)
 	leases := pruneAndListLeases(p)
 	leaseCounts := countLeasesByAccount(leases)
@@ -1614,7 +1614,7 @@ func cmdPick(p Paths, args []string) {
 		}
 	}
 
-	ws, err := resolveWorkspace(*cwdFlag, *spaceFlag)
+	ws, err := resolveRoutingWorkspace(*cwdFlag, *spaceFlag)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -1626,7 +1626,7 @@ func cmdPick(p Paths, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
-	policy := resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+	policy := resolveWorkspacePolicy(reg, st.Profiles, ws)
 	if policy.JevAutoSelect && strings.TrimSpace(os.Getenv("HERDR_POOL_ORCHESTRATOR")) == "1" {
 		fatal("JEV auto-selection is ENFORCED for Space %s: manual account/model picking via `herdr-pool pick` is blocked for orchestrators. Launch workers with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`.", ws.SpaceKey)
 	}

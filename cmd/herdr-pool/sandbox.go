@@ -20,6 +20,8 @@ import (
 
 type SessionMeta struct {
 	RunID         string `json:"run_id"`
+	ParentRunID   string `json:"parent_run_id,omitempty"`
+	TerminalID    string `json:"terminal_id,omitempty"`
 	Harness       string `json:"harness"`
 	Profile       string `json:"profile"`
 	Orchestrator  bool   `json:"orchestrator,omitempty"`
@@ -685,6 +687,7 @@ type JevRunPolicyCheck struct {
 	EditProfile        bool
 	Resume             bool
 	ResumeSessionValid bool
+	HasExtraArgs       bool
 	InOrchestratorEnv  bool
 	Profile            string
 	Role               string
@@ -711,6 +714,9 @@ func validateJevRunPolicy(policy ResolvedSpacePolicy, req JevRunPolicyCheck) err
 			)
 		}
 		return nil
+	}
+	if req.HasExtraArgs {
+		return fmt.Errorf("JEV auto-selection is enforced for Space %s: raw harness arguments after -- are not accepted for delegated workers", req.SpaceKey)
 	}
 	if req.Resume {
 		if !req.ResumeSessionValid {
@@ -763,31 +769,6 @@ func validateJevRunPolicy(policy ResolvedSpacePolicy, req JevRunPolicyCheck) err
 	return nil
 }
 
-func verifyResumeSessionMatch(p Paths, sessionID, harness, profileID string) bool {
-	id := strings.TrimSpace(sessionID)
-	if id == "" {
-		return false
-	}
-	raw, err := os.ReadFile(filepath.Join(p.SessionDir(id), "session.json"))
-	if err != nil {
-		return false
-	}
-	var prev SessionMeta
-	if json.Unmarshal(raw, &prev) != nil {
-		return false
-	}
-	if prev.RunID != id || prev.Orchestrator {
-		return false
-	}
-	if harness != "" && prev.Harness != harness {
-		return false
-	}
-	if profileID != "" && prev.Profile != profileID {
-		return false
-	}
-	return true
-}
-
 func cmdRun(p Paths, args []string) {
 	// Split args before and after "--"
 	var flagArgs []string
@@ -815,8 +796,9 @@ func cmdRun(p Paths, args []string) {
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
 	spaceFlag := fs.String("space", "", "explicit space folder path")
 	spaceIDFlag := fs.String("space-id", "", "Herdr Space ID for persistent orchestrator state")
-	sessionIDFlag := fs.String("session-id", "", "reuse an existing session ID (for --resume)")
+	sessionIDFlag := fs.String("session-id", "", "name a new session or reuse this ID with --resume")
 	resumeFlag := fs.Bool("resume", false, "resume the most recent harness session in this Space (or worker session-id)")
+	handoffFromFlag := fs.String("handoff-from", "", "continue a stopped worker in a fresh harness session using its saved task and transcript")
 	editProfileFlag := fs.Bool("edit-profile", false, "mount profile config dirs rw for interactive setup")
 	autonomousFlag := fs.Bool("autonomous", true, "run without interactive tool-approval prompts (YOLO mode; default true inside bwrap sandbox)")
 	modelFlag := fs.String("model", "", "override model for this run (defaults to profile config; used for cross-harness routing with --role)")
@@ -841,6 +823,68 @@ func cmdRun(p Paths, args []string) {
 	useAutoJev := *autoFlag || strings.EqualFold(profileStr, "auto")
 	if strings.EqualFold(profileStr, "auto") {
 		profileStr = ""
+	}
+	requestedID := strings.TrimSpace(*sessionIDFlag)
+	if requestedID != "" && !validRunID(requestedID) {
+		fatal("invalid worker run ID %q", requestedID)
+	}
+	sessionID := ""
+	if *resumeFlag {
+		sessionID = requestedID
+	}
+	handoffFrom := strings.TrimSpace(*handoffFromFlag)
+	if handoffFrom != "" && *resumeFlag {
+		fatal("--handoff-from starts a fresh session and cannot be combined with --resume")
+	}
+	sourceID := handoffFrom
+	if sessionID != "" {
+		sourceID = sessionID
+	}
+	var source SessionMeta
+	task := strings.TrimSpace(*taskFlag)
+	workerTask, originalTask := task, task
+	if sourceID != "" {
+		if isOrchestrator || *editProfileFlag || !validRunID(sourceID) {
+			fatal("continuation requires a valid worker run ID and cannot edit a profile or start an orchestrator")
+		}
+		lock, err := lockWorkerSession(p.SessionDir(sourceID))
+		if err != nil {
+			fatal("open previous worker %q: %v", sourceID, err)
+		}
+		defer lock.Close()
+		expectedSpace := *spaceFlag
+		if expectedSpace == "" && os.Getenv("HERDR_POOL_ORCHESTRATOR") == "1" {
+			expectedSpace = os.Getenv("HERDR_POOL_SPACE")
+		}
+		source, err = loadWorkerForContinuation(p, sourceID, *cwdFlag, expectedSpace)
+		if err != nil {
+			fatal("load previous worker %q: %v", sourceID, err)
+		}
+		*cwdFlag, *spaceFlag = source.Cwd, source.SpaceKey
+		if fi, err := os.Stat(source.Cwd); err != nil || !fi.IsDir() {
+			fatal("original worktree is no longer available: %s", source.Cwd)
+		}
+		originalTask = source.Task
+		if handoffFrom != "" {
+			// Only the original task goes to JEV. The private transcript is for the
+			// next worker, not part of the external routing request.
+			if originalTask == "" {
+				originalTask = task
+			}
+			task = originalTask
+			workerTask = buildHandoffPacket(p.SessionDir(sourceID), source, 8000).Markdown
+			if note := strings.TrimSpace(*taskFlag); note != "" {
+				workerTask += "\n## Orchestrator continuation note\n" + note + "\n"
+			}
+		} else {
+			if useAutoJev || roleStr != "" || (profileStr != "" && !strings.EqualFold(profileStr, source.Profile)) {
+				fatal("native resume reuses profile %s; use --handoff-from for a fresh selection", source.Profile)
+			}
+			profileStr = source.Profile
+			if workerTask == "" {
+				workerTask = "Continue the original task from where the previous turn stopped. Inspect the worktree and verify any partial work before repeating it."
+			}
+		}
 	}
 	if isOrchestrator {
 		if useAutoJev || profileStr != "" || roleStr != "" || harnessFilter != "" {
@@ -897,7 +941,7 @@ func cmdRun(p Paths, args []string) {
 		fatal("bwrap (bubblewrap) not found in PATH: %v", err)
 	}
 
-	ws, err := resolveWorkspace(*cwdFlag, *spaceFlag)
+	ws, err := resolveRoutingWorkspace(*cwdFlag, *spaceFlag)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -917,14 +961,29 @@ func cmdRun(p Paths, args []string) {
 		fatal("resolve home dir: %v", err)
 	}
 
-	runID := strings.TrimSpace(*sessionIDFlag)
+	runID := requestedID
 	if runID == "" {
 		runID = generateRunID()
 	}
 
+	sessionDir := p.SessionDir(runID)
+	var sessionLock *os.File
+
 	exclude := map[string]bool{}
 	for _, id := range splitCSV(*excludeFlag) {
 		exclude[id] = true
+	}
+
+	if handoffFrom != "" {
+		exclude[source.AccountID] = true
+		for meta, i := source, 0; validRunID(meta.ParentRunID) && i < 32; i++ {
+			prev, err := loadSessionMeta(p.SessionDir(meta.ParentRunID))
+			if err != nil || prev.RunID != meta.ParentRunID || prev.SpaceKey != source.SpaceKey || prev.Cwd != source.Cwd {
+				break
+			}
+			exclude[prev.AccountID] = true
+			meta = prev
+		}
 	}
 
 	var (
@@ -934,13 +993,9 @@ func cmdRun(p Paths, args []string) {
 	)
 
 	inOrchestratorEnv := strings.TrimSpace(os.Getenv("HERDR_POOL_ORCHESTRATOR")) == "1"
-	resumeSessionValid := false
-	if *resumeFlag && strings.TrimSpace(*sessionIDFlag) != "" {
-		expectedProf := ""
-		if harness != "" && profName != "" {
-			expectedProf = harness + "/" + profName
-		}
-		resumeSessionValid = verifyResumeSessionMatch(p, *sessionIDFlag, harness, expectedProf)
+	resumeSessionValid := sessionID != "" && source.Harness == harness && source.Profile == harness+"/"+profName
+	if sessionID != "" && !resumeSessionValid {
+		fatal("worker session %q has an incompatible harness or profile", sessionID)
 	}
 	jevReqCheck := JevRunPolicyCheck{
 		SpaceKey:           ws.SpaceKey,
@@ -950,6 +1005,7 @@ func cmdRun(p Paths, args []string) {
 		EditProfile:        *editProfileFlag,
 		Resume:             *resumeFlag,
 		ResumeSessionValid: resumeSessionValid,
+		HasExtraArgs:       len(extraArgs) != 0,
 		InOrchestratorEnv:  inOrchestratorEnv,
 		Profile:            profileStr,
 		Role:               roleStr,
@@ -957,12 +1013,12 @@ func cmdRun(p Paths, args []string) {
 		Model:              modelQuery,
 		Effort:             effortQuery,
 		Account:            strings.TrimSpace(*accountFlag),
-		Task:               strings.TrimSpace(*taskFlag),
+		Task:               workerTask,
 	}
 
 	// If --auto / --profile auto was requested, run JEV selection BEFORE acquiring the registry flock.
 	if useAutoJev {
-		taskText := strings.TrimSpace(*taskFlag)
+		taskText := task
 		if taskText == "" {
 			fatal("--auto requires --task \"<description>\" so JEV can select the best profile and model")
 		}
@@ -974,7 +1030,7 @@ func cmdRun(p Paths, args []string) {
 		if lerr != nil {
 			fatal("%v", lerr)
 		}
-		prePolicy := resolveSpacePolicy(preReg, preSt.Profiles, ws.SpaceKey)
+		prePolicy := resolveWorkspacePolicy(preReg, preSt.Profiles, ws)
 		if !prePolicy.JevAutoSelect {
 			fatal("JEV auto-selection is disabled for Space %s; choose --profile and --model manually from `herdr-pool available`", ws.SpaceKey)
 		}
@@ -1043,13 +1099,30 @@ func cmdRun(p Paths, args []string) {
 		if lerr != nil {
 			return lerr
 		}
-		policy = resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+		policy = resolveWorkspacePolicy(reg, st.Profiles, ws)
 		if !isOrchestrator {
+			if useAutoJev && !policy.JevAutoSelect {
+				return fmt.Errorf("JEV was disabled for Space %s during selection; check `herdr-pool available` and retry", ws.SpaceKey)
+			}
 			if err := validateJevRunPolicy(policy, jevReqCheck); err != nil {
 				return err
 			}
 		}
 		accReq := strings.TrimSpace(*accountFlag)
+		if exclude[accReq] {
+			return fmt.Errorf("account %q is excluded for this run", accReq)
+		}
+		if resumeSessionValid {
+			if modelQuery == "" {
+				modelQuery = source.Model
+			}
+			if effortQuery == "" {
+				effortQuery = source.Effort
+			}
+			if policy.JevAutoSelect && modelQuery == "" {
+				return fmt.Errorf("prior session has no recorded model to validate; use --handoff-from %s", sourceID)
+			}
+		}
 
 		// If --role was given without --profile, auto-route harness + account by --model and Space quota policy
 		if roleStr != "" {
@@ -1268,7 +1341,7 @@ func cmdRun(p Paths, args []string) {
 					if !allowed {
 						return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
 					}
-					if _, strict := policy.GlobalEnabledModels[chosenAcc.ID]; !strict && modelQuery != "" && isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery) {
+					if _, strict := policy.EffectiveEnabledModels[chosenAcc.ID]; !strict && modelQuery != "" && isModelIDDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery) {
 						return fmt.Errorf("model %q is disabled on account %q by policy", modelQuery, chosenAcc.ID)
 					}
 					if modelQuery != "" && effortQuery != "" && isEffortDisabledOnAccount(policy, chosenAcc.ID, harness, modelQuery, modelQuery, effortQuery) {
@@ -1303,7 +1376,7 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
-		if enabled, strict := policy.GlobalEnabledModels[chosenAcc.ID]; strict && !*editProfileFlag && chosenRanked == nil {
+		if enabled, strict := policy.EffectiveEnabledModels[chosenAcc.ID]; strict && !*editProfileFlag && chosenRanked == nil {
 			chosenSnap, hasChosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
 			if modelQuery != "" {
 				raw := modelQuery
@@ -1343,6 +1416,19 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
+		if resumeSessionValid && chosenAcc.ID != source.AccountID && !spec.SupportsCrossAccountResume {
+			return fmt.Errorf("%s cannot safely resume on another account; use --handoff-from %s", harness, sourceID)
+		}
+		if sessionID == "" {
+			if err := os.Mkdir(sessionDir, 0o700); err != nil {
+				return fmt.Errorf("create session directory: %w", err)
+			}
+			sessionLock, lerr = lockWorkerSession(sessionDir)
+			if lerr != nil {
+				return lerr
+			}
+		}
+
 		// Record active lease (for normal agent runs)
 		if !*editProfileFlag {
 			_ = writeLease(p, LeaseEntry{
@@ -1359,6 +1445,9 @@ func cmdRun(p Paths, args []string) {
 	})
 	if err != nil {
 		fatal("%v", err)
+	}
+	if sessionLock != nil {
+		defer sessionLock.Close()
 	}
 	defer removeLease(p, runID)
 
@@ -1379,7 +1468,7 @@ func cmdRun(p Paths, args []string) {
 			if !defaultIsFree {
 				effectiveModel = chooseFallbackFreeModel(chosenRanked.FreeModels)
 			}
-		} else if _, strict := policy.GlobalEnabledModels[chosenAcc.ID]; len(chosenRanked.AvailableModels) > 0 && (strict || len(policy.EffectiveDisabledModels[chosenAcc.ID]) > 0) {
+		} else if _, strict := policy.EffectiveEnabledModels[chosenAcc.ID]; len(chosenRanked.AvailableModels) > 0 && (strict || len(policy.EffectiveDisabledModels[chosenAcc.ID]) > 0) {
 			// Corner case: the chosen account has per-account disabled models (e.g. only Luna enabled on codex-2).
 			// If the profile's default model is empty or disabled on this account, force an enabled model so the
 			// harness CLI never falls back to its built-in disabled default.
@@ -1437,6 +1526,9 @@ func cmdRun(p Paths, args []string) {
 	// Auto-create & scope Hindsight memory bank for this Space (single-bank mode /mcp/<bankID>/)
 	hindsightBankID := ""
 	effectiveSystemPrompt := profInfo.SystemPrompt
+	if isOrchestrator {
+		effectiveSystemPrompt = orchestratorLaunchPrompt(effectiveSystemPrompt)
+	}
 	if !*editProfileFlag && netMode != NetModeOffline {
 		if hsBaseHTTP, hasHindsight := profileHasHindsightMCP(harness, profInfo.Path); hasHindsight {
 			hindsightBankID = spaceHindsightBankID(ws.SpaceKey)
@@ -1452,8 +1544,13 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	// Prepare session directory & metadata
-	sessionDir := p.SessionDir(runID)
+	parentRunID := handoffFrom
+	if sessionID != "" {
+		parentRunID = source.ParentRunID
+	}
 	meta := SessionMeta{
+		ParentRunID:   parentRunID,
+		TerminalID:    os.Getenv("HC_TERMINAL_ID"),
 		RunID:         runID,
 		Harness:       harness,
 		Profile:       profInfo.ID,
@@ -1467,7 +1564,7 @@ func cmdRun(p Paths, args []string) {
 		HindsightBank: hindsightBankID,
 		SpaceKey:      ws.SpaceKey,
 		Cwd:           ws.Cwd,
-		Task:          strings.TrimSpace(*taskFlag),
+		Task:          originalTask,
 		NetworkMode:   netMode,
 		SandboxProxy:  sandboxProxy,
 		EditProfile:   *editProfileFlag,
@@ -1662,7 +1759,7 @@ func cmdRun(p Paths, args []string) {
 		Model:          effectiveModel,
 		Effort:         effortQuery,
 		SystemPrompt:   effectiveSystemPrompt,
-		Task:           *taskFlag,
+		Task:           workerTask,
 		ExtraArgs:      extraArgs,
 	})
 
@@ -1736,7 +1833,7 @@ func cmdRun(p Paths, args []string) {
 
 	exitCode := 0
 	oscApp := ""
-	if interactiveTTY && !*editProfileFlag && strings.TrimSpace(*taskFlag) != "" {
+	if interactiveTTY && !*editProfileFlag && workerTask != "" {
 		switch harness {
 		case "opencode":
 			oscApp = "opencode"

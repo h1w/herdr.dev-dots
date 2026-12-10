@@ -235,7 +235,7 @@ Therefore, `herdr-pool run` MUST automatically resolve workspace mounts from `--
    - If `repoWorktreesDir` exists (or if `<cwd>` is inside it, ensure parent dir exists): `--bind <repoWorktreesDir> <repoWorktreesDir>`
    - If `--cwd` is somehow outside both (e.g., manual `git worktree add /tmp/custom-wt`): `--bind <cwd> <cwd>` as well.
    - If not a git repo: `--bind <spaceDir> <spaceDir>` (and `<cwd>` if different).
-3. Policy lookup key (`space_key`) = `mainRepo` (if git repo) else `spaceDir`. Thus **worktrees automatically inherit their parent Space's policy**.
+3. Use the selected Space folder as the policy key when `--space` is present. Resolve Git mounts separately using `--cwd`. Space overrides win over machine defaults. Direct CLI invocations without an explicit Space still infer the main repository from a linked worktree.
 
 ### 4.2 Filesystem Isolation Map inside `bwrap`
 Every `bwrap` invocation uses:

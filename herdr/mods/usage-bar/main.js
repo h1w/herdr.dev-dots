@@ -2311,6 +2311,7 @@ export default class UsageBar extends View {
       "--cwd",
       folder,
     ];
+    if (space?.folder || folder) args.push("--space", space?.folder || folder);
     if (space?.id) args.push("--space-id", space.id);
     run("tab.new", {
       name: accLabel
@@ -8305,8 +8306,12 @@ export default class UsageBar extends View {
                           const freeCount = accModels.filter((m) => m?.is_free === true).length;
                           const effDisSet = makeDisabledModelSet(this.policy?.effective_disabled_models?.[acc.id]);
                           const globDisSet = globalDisabledModelSet(acc, accModels);
-                          if (Array.isArray(acc.enabled_models)) {
-                            for (const id of globDisSet) effDisSet.add(id);
+                          const effAllowlist = this.policy?.effective_enabled_models?.[acc.id];
+                          if (Array.isArray(effAllowlist ?? acc.enabled_models)) {
+                            const allowlistDisSet = globalDisabledModelSet(
+                              { enabled_models: effAllowlist ?? acc.enabled_models }, accModels
+                            );
+                            for (const id of allowlistDisSet) effDisSet.add(id);
                           }
                           const effDisEffortsMap = this.policy?.effective_disabled_efforts?.[acc.id] ?? {};
                           const globDisEffortsMap = acc.disabled_efforts ?? {};
@@ -8527,12 +8532,10 @@ export default class UsageBar extends View {
                                                         `sp-chk-mod-${acc.id}-${mIdx}`,
                                                         effEnabled,
                                                         m._fid,
-                                                        !globEnabled && Array.isArray(acc.enabled_models)
-                                                          ? "Enable this model globally in account settings first"
-                                                          : differsFromGlobal
+                                                        differsFromGlobal
                                                           ? `Space override (global default: ${globEnabled ? "enabled" : "disabled"})`
                                                           : `Inheriting global (${globEnabled ? "enabled" : "disabled"})`,
-                                                        this.spBusy || (!globEnabled && Array.isArray(acc.enabled_models)),
+                                                        this.spBusy,
                                                         (_e, cx) =>
                                                           this.saveSpacePolicy(cx, [
                                                             `--account-model=${acc.id}:${m._fid}=${effEnabled ? "disabled" : "enabled"}`,

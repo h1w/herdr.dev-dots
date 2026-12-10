@@ -87,13 +87,14 @@ type SpacePolicy struct {
 }
 
 type WorkspaceResolution struct {
-	SpaceKey     string `json:"space_key"`
-	MainRepo     string `json:"main_repo,omitempty"`
-	RepoName     string `json:"repo_name,omitempty"`
-	WorktreesDir string `json:"worktrees_dir,omitempty"`
-	Cwd          string `json:"cwd"`
-	IsGit        bool   `json:"is_git"`
-	IsWorktree   bool   `json:"is_worktree"`
+	SpaceKey      string `json:"space_key"`
+	MainRepo      string `json:"main_repo,omitempty"`
+	RepoName      string `json:"repo_name,omitempty"`
+	WorktreesDir  string `json:"worktrees_dir,omitempty"`
+	Cwd           string `json:"cwd"`
+	IsGit         bool   `json:"is_git"`
+	IsWorktree    bool   `json:"is_worktree"`
+	explicitSpace bool
 }
 
 type ResolvedSpacePolicy struct {
@@ -113,7 +114,7 @@ type ResolvedSpacePolicy struct {
 	AllowedProfiles          []string                       `json:"allowed_profiles"`
 	UseDefaultAccounts       bool                           `json:"use_default_accounts"`
 	AllowedAccounts          []string                       `json:"allowed_accounts"`
-	GlobalEnabledModels      map[string][]string            `json:"global_enabled_models,omitempty"`
+	EffectiveEnabledModels   map[string][]string            `json:"effective_enabled_models,omitempty"`
 	EffectiveDisabledModels  map[string][]string            `json:"effective_disabled_models,omitempty"`
 	EffectiveDisabledEfforts map[string]map[string][]string `json:"effective_disabled_efforts,omitempty"`
 	EffectiveModelNotes      map[string]string              `json:"effective_model_notes,omitempty"`
@@ -458,10 +459,8 @@ func resolveEffectiveDisabledModels(accounts []Account, overrides map[string]Acc
 			}
 		}
 		if ov, ok := overrides[acc.ID]; ok {
-			if acc.EnabledModels == nil {
-				for _, mid := range ov.EnabledModels {
-					delete(set, strings.ToLower(strings.TrimSpace(mid)))
-				}
+			for _, mid := range ov.EnabledModels {
+				delete(set, strings.ToLower(strings.TrimSpace(mid)))
 			}
 			for _, mid := range ov.DisabledModels {
 				s := strings.TrimSpace(mid)
@@ -695,12 +694,14 @@ func resolveWorkspace(cwdArg, spaceArg string) (WorkspaceResolution, error) {
 	}
 
 	res := WorkspaceResolution{
-		SpaceKey: probeDir,
-		Cwd:      cwd,
+		SpaceKey:      probeDir,
+		Cwd:           cwd,
+		explicitSpace: strings.TrimSpace(spaceArg) != "",
 	}
 
-	// Probe git common dir to locate canonical main repo (even if probeDir is a linked worktree)
-	out, err := exec.Command("git", "-C", probeDir, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+	// Git determines the worktree mounts. An explicit Herdr Space is a separate
+	// identity and must not be replaced by the Git root or the active pane's cwd.
+	out, err := exec.Command("git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
 	if err == nil {
 		common := filepath.Clean(strings.TrimSpace(string(out)))
 		if common != "" {
@@ -724,13 +725,28 @@ func resolveWorkspace(cwdArg, spaceArg string) (WorkspaceResolution, error) {
 			res.IsGit = true
 			res.MainRepo = mainRepo
 			res.RepoName = repoName
-			res.SpaceKey = mainRepo
+			if !res.explicitSpace {
+				res.SpaceKey = mainRepo
+			}
 			res.IsWorktree = topDir != mainRepo
 			res.WorktreesDir = filepath.Join(herdrWorktreesBaseDir(), repoName)
 		}
 	}
 
 	return res, nil
+}
+
+func resolveRoutingWorkspace(cwd, space string) (WorkspaceResolution, error) {
+	if strings.TrimSpace(space) == "" && os.Getenv("HERDR_POOL_ORCHESTRATOR") == "1" {
+		space = os.Getenv("HERDR_POOL_SPACE")
+	}
+	return resolveWorkspace(cwd, space)
+}
+
+func resolveWorkspacePolicy(reg Registry, profiles []ProfileInfo, ws WorkspaceResolution) ResolvedSpacePolicy {
+	// Match the settings UI for selected Spaces. A nested Space with no
+	// settings inherits machine defaults, not another Space's overrides.
+	return resolveSpacePolicyInternal(reg, profiles, ws.SpaceKey, !ws.explicitSpace)
 }
 
 func findAncestorSpacePolicy(reg Registry, spaceKey string) (string, SpacePolicy, bool) {
@@ -934,10 +950,11 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 	}
 
 	effDisabledModels := resolveEffectiveDisabledModels(reg.routingAccounts(), sp.AccountModelOverrides)
-	globalEnabledModels := make(map[string][]string)
+	effectiveEnabledModels := make(map[string][]string)
 	for _, acc := range reg.routingAccounts() {
 		if acc.EnabledModels != nil {
-			globalEnabledModels[acc.ID] = acc.EnabledModels
+			models := cleanModelIDList(append(append([]string{}, acc.EnabledModels...), sp.AccountModelOverrides[acc.ID].EnabledModels...))
+			effectiveEnabledModels[acc.ID] = models
 		}
 	}
 	effDisabledEfforts := resolveEffectiveDisabledEfforts(reg.routingAccounts(), sp.AccountModelOverrides)
@@ -960,7 +977,7 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		AllowedProfiles:          allowedProfiles,
 		UseDefaultAccounts:       sp.UseDefaultAccounts,
 		AllowedAccounts:          allowedAccounts,
-		GlobalEnabledModels:      globalEnabledModels,
+		EffectiveEnabledModels:   effectiveEnabledModels,
 		EffectiveDisabledModels:  effDisabledModels,
 		EffectiveDisabledEfforts: effDisabledEfforts,
 		EffectiveModelNotes:      effModelNotes,
@@ -1561,7 +1578,7 @@ func cmdSpaceSet(p Paths, args []string) {
 				}
 				aid := strings.TrimSpace(lhs[:colon])
 				mid := strings.TrimSpace(lhs[colon+1:])
-				acc, ok := accByID[aid]
+				_, ok := accByID[aid]
 				if !ok {
 					return fmt.Errorf("account %q not found", aid)
 				}
@@ -1576,31 +1593,15 @@ func cmdSpaceSet(p Paths, args []string) {
 					}
 					return out
 				}
-				globallyDisabled := !isModelIDGloballyAllowed(acc.EnabledModels, mid)
-				if acc.EnabledModels == nil {
-					for _, gd := range acc.DisabledModels {
-						if strings.EqualFold(strings.TrimSpace(gd), mid) {
-							globallyDisabled = true
-							break
-						}
-					}
-				}
 				ov.DisabledModels = removeFrom(ov.DisabledModels, midLow)
 				ov.EnabledModels = removeFrom(ov.EnabledModels, midLow)
 				switch val {
 				case "inherit", "default":
 					// already removed from both lists
 				case "disabled", "disable", "false", "0", "off":
-					if !globallyDisabled {
-						ov.DisabledModels = append(ov.DisabledModels, mid)
-					}
+					ov.DisabledModels = append(ov.DisabledModels, mid)
 				case "enabled", "enable", "true", "1", "on":
-					if globallyDisabled && acc.EnabledModels != nil {
-						return fmt.Errorf("enable model %q globally on account %q first", mid, aid)
-					}
-					if globallyDisabled {
-						ov.EnabledModels = append(ov.EnabledModels, mid)
-					}
+					ov.EnabledModels = append(ov.EnabledModels, mid)
 				default:
 					return fmt.Errorf("invalid --account-model state %q (expected inherit, enabled, or disabled)", val)
 				}

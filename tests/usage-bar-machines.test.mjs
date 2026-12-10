@@ -28,6 +28,7 @@ function quota(label) {
 
 async function fixture() {
   let active = [{ id: "local-space", active: true, machine: null, folder: "/projects/repo" }];
+  let livePanes = [];
   const calls = [];
   const refs = new Map();
   const tasks = [];
@@ -55,7 +56,7 @@ async function fixture() {
     nextCommand() {},
     notify() {},
     openOverlay: (overlay) => overlays.push(overlay),
-    panes: () => [],
+    panes: () => livePanes,
     pickFiles() {},
     props: () => ({}),
     run: (command, args) => commands.push({ command, args }),
@@ -97,6 +98,10 @@ async function fixture() {
     select(on) {
       active = [{ id: on ? `${on}/space` : "local-space", active: true, machine: on, folder: "/projects/repo" }];
     },
+    setPaneCwd(cwd) {
+      active[0].tabs = [{ id: "working-tab" }];
+      livePanes = [{ tab: "working-tab", cwd }];
+    },
   };
 }
 
@@ -127,9 +132,13 @@ test("the switch changes the source for accounts, profiles, models, and Space ba
   f.view.openSettingsDialog("profiles");
   assert.equal(f.overlays.at(-1).props.machine, "vps");
   assert.equal(f.overlays.at(-1).props.profiles[0].name, "VPS profile");
+  f.setPaneCwd("/tmp/linked-worktree");
   f.view.openOrchestratorInTab("codex");
   assert.equal(f.commands.at(-1).args.space, "vps/space");
   assert.equal(f.commands.at(-1).args.argv[0], "sh");
+  const { argv } = f.commands.at(-1).args;
+  assert.equal(argv[argv.indexOf("--cwd") + 1], "/tmp/linked-worktree");
+  assert.equal(argv[argv.indexOf("--space") + 1], "/projects/repo");
 
   f.select(null);
   f.view.followSelectedMachine(f.cx);

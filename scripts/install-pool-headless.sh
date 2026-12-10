@@ -13,7 +13,7 @@ fi
 
 export PATH="$bin_dir:$PATH"
 packages=()
-for pair in git:git curl:curl go:golang-go podman:podman bwrap:bubblewrap pasta:passt flock:util-linux; do
+for pair in git:git curl:curl go:golang-go podman:podman bwrap:bubblewrap pasta:passt flock:util-linux sqlite3:sqlite3; do
   command -v "${pair%:*}" >/dev/null 2>&1 || packages+=("${pair#*:}")
 done
 if ((EUID == 0)) && ! command -v nft >/dev/null 2>&1; then
@@ -54,10 +54,24 @@ if ! podman image exists localhost/usage-streamer:latest; then
 fi
 
 skill_dir="$repo_dir/skills/herdr-pool-orchestrator"
-[[ -e "$config_dir/SKILL.md" || -L "$config_dir/SKILL.md" ]] ||
-  ln -s "$skill_dir/SKILL.md" "$config_dir/SKILL.md"
-[[ -e "$config_dir/orchestrator-skill" || -L "$config_dir/orchestrator-skill" ]] ||
-  ln -s "$skill_dir" "$config_dir/orchestrator-skill"
+link_bundled_skill() {
+  local source=$1 destination=$2 old_target
+  if [[ -L "$destination" ]]; then
+    old_target=$(readlink -- "$destination")
+    # Replace links made by earlier remote bundles. Preserve custom links
+    # and local checkouts installed outside the staging directory.
+    case "$old_target" in
+      "$HOME"/.local/share/herdr-pool-install/source.*/skills/herdr-pool-orchestrator|\
+      "$HOME"/.local/share/herdr-pool-install/source.*/skills/herdr-pool-orchestrator/SKILL.md) ;;
+      *) return 0 ;;
+    esac
+  elif [[ -e "$destination" ]]; then
+    return 0
+  fi
+  ln -sfn -- "$source" "$destination"
+}
+link_bundled_skill "$skill_dir/SKILL.md" "$config_dir/SKILL.md"
+link_bundled_skill "$skill_dir" "$config_dir/orchestrator-skill"
 if [[ ! -e "$bin_dir/herdr-hindsight" && ! -L "$bin_dir/herdr-hindsight" ]]; then
   chmod +x "$repo_dir/scripts/herdr-hindsight.sh"
   ln -s "$repo_dir/scripts/herdr-hindsight.sh" "$bin_dir/herdr-hindsight"

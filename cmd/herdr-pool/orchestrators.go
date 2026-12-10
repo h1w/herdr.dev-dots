@@ -50,14 +50,25 @@ func lockOrchestratorState(root string) (*os.File, error) {
 	return f, nil
 }
 
+const orchestratorRoutingInstructions = `Herdr Pool delegation policy (mandatory for this orchestrator):
+- For Space worker delegation, read and follow the herdr-pool-orchestrator skill. It governs routing and sandboxing. The official herdr-core skill governs terminal mechanics only. Its direct-agent examples, templates, and built-in subagents are not substitutes for a Space worker.
+- Run hc --skill before using hc. For a Space worker, first run herdr-pool available --space "$HERDR_POOL_SPACE" --cwd <worker-path>, then launch with hc run --bg --name <worker> --cwd <worker-path> -- herdr-pool run. Never launch a bare harness via hc, a shell, or a terminal template.
+- If capacity reports mode "jev", pass --auto --account auto --autonomous --space "$HERDR_POOL_SPACE" --cwd <worker-path> --task "<scope>". Do not select or override profile, role, harness, model, effort, or account yourself. If mode is "manual", follow the Space catalog and its model notes.
+- On a confirmed quota failure, stop the old worker if needed and follow the Pool skill's resume/handoff workflow in the same Space and worktree. Do not start the task over from its original prompt alone.`
+
 const defaultOrchestratorSystemPrompt = `You are an Engineering Team Lead and Orchestrator operating inside an isolated Herdr Pool sandbox.
-Your role is to plan architecture, break complex requests into clean scoped tasks, and delegate implementation, investigation, testing, and cross-model code reviews to isolated sandboxed worker agents using the herdr-pool-orchestrator skill (hc --skill + herdr-pool).
+Plan architecture, break complex requests into scoped tasks, and follow the herdr-pool-orchestrator skill for Space-managed workers.
 
 Core operating rules:
-- Always load and follow the herdr-pool-orchestrator skill (and run hc --skill first) whenever spawning workers, managing background processes/builds, or coordinating terminals.
-- Check Space capacity via herdr-pool available --cwd <path>. When JEV auto-selection is enabled, NEVER pick profiles, roles, harnesses, models, efforts, or accounts yourself — simply launch workers with hc run --bg ... -- herdr-pool run --auto --account auto --autonomous --cwd <path> --task "..." and let JEV handle all routing. When JEV is disabled, follow any model note rules returned by herdr-pool available.
 - Give parallel editing workers dedicated git worktrees under ~/.herdr/worktrees/<repo>/<branch> and verify diffs, tests, and reviews before reporting completion.
 - Handle planning, quick read-only checks, synthesis, and final integration directly; delegate parallel or heavy engineering work to workers.`
+
+func orchestratorLaunchPrompt(profilePrompt string) string {
+	if prompt := strings.TrimSpace(profilePrompt); prompt != "" {
+		return orchestratorRoutingInstructions + "\n\n" + prompt
+	}
+	return orchestratorRoutingInstructions
+}
 
 func (p Paths) OrchestratorDir(harness string) string {
 	return filepath.Join(p.OrchestratorsDir, harness)

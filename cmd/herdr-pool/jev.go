@@ -925,7 +925,7 @@ func cmdSelect(p Paths, args []string) {
 		}
 	}
 
-	ws, err := resolveWorkspace(*cwdFlag, *spaceFlag)
+	ws, err := resolveRoutingWorkspace(*cwdFlag, *spaceFlag)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -937,7 +937,7 @@ func cmdSelect(p Paths, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
-	policy := resolveSpacePolicy(reg, st.Profiles, ws.SpaceKey)
+	policy := resolveWorkspacePolicy(reg, st.Profiles, ws)
 	if policy.JevAutoSelect && (harnessFilter != "" || strings.TrimSpace(*roleFlag) != "") {
 		fatal("JEV auto-selection is ENFORCED for Space %s: do not constrain JEV with --harness or --role; pass only --task \"...\"", ws.SpaceKey)
 	}

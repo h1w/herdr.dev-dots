@@ -39,7 +39,7 @@ func TestAccountModelAllowlistDefaultsAndProviderUpdates(t *testing.T) {
 }
 
 func TestModelAllowlistUsesCanonicalProviderID(t *testing.T) {
-	policy := ResolvedSpacePolicy{GlobalEnabledModels: map[string][]string{"opencode-1": {"opencode/shared"}}}
+	policy := ResolvedSpacePolicy{EffectiveEnabledModels: map[string][]string{"opencode-1": {"opencode/shared"}}}
 	if isModelIDDisabledOnAccount(policy, "opencode-1", "opencode", "opencode/shared", "shared") {
 		t.Fatal("enabled model was rejected")
 	}

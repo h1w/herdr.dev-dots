@@ -2,14 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func isUnderHostSysRoot(p string) bool {
@@ -1205,6 +1208,9 @@ func extractOpencodeHandoffSummary(sessionStateDir string, maxChars int) (string
 		maxChars = 4000
 	}
 	root := filepath.Join(sessionStateDir, "opencode-data")
+	if tail := readOpencodeSQLiteSummary(root, maxChars); tail != "" {
+		return "### Recent OpenCode session\n" + tail, nil
+	}
 	newestPath := findNewestMatchingFile(root, ".jsonl")
 	if newestPath == "" {
 		return "", nil
@@ -1214,6 +1220,54 @@ func extractOpencodeHandoffSummary(sessionStateDir string, maxChars int) (string
 		return "", nil
 	}
 	return "### Recent OpenCode session\n" + tail, nil
+}
+
+// OpenCode stores transcripts in SQLite. Read only visible text from the
+// newest root session, never credentials, system instructions, or tool output.
+func readOpencodeSQLiteSummary(root string, maxChars int) string {
+	sqlite, err := exec.LookPath("sqlite3")
+	if err != nil {
+		return ""
+	}
+	dbs, _ := filepath.Glob(filepath.Join(root, "opencode*.db"))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, db := range dbs {
+		for _, query := range []string{
+			`SELECT substr(json_extract(part.data, '$.text'), 1, 1200) AS text FROM session_part AS part
+			JOIN session_message AS msg ON part.message_id = msg.id
+			WHERE part.type = 'text' AND msg.type = 'assistant'
+			AND part.session_id = (SELECT id FROM session_v2 WHERE parent_id IS NULL ORDER BY time_updated DESC LIMIT 1)
+			ORDER BY msg.seq DESC, part.ordinal DESC LIMIT 20`,
+			`SELECT substr(json_extract(part.data, '$.text'), 1, 1200) AS text FROM part
+			JOIN message ON part.message_id = message.id
+			WHERE json_extract(part.data, '$.type') = 'text' AND json_extract(message.data, '$.role') = 'assistant'
+			AND part.session_id = (SELECT id FROM session WHERE parent_id IS NULL ORDER BY time_updated DESC LIMIT 1)
+			ORDER BY message.time_created DESC, part.id DESC LIMIT 20`,
+		} {
+			raw, err := exec.CommandContext(ctx, sqlite, "-batch", "-readonly", "-json", db, query).Output()
+			if err != nil {
+				continue
+			}
+			var rows []struct{ Text string }
+			if err := json.Unmarshal(raw, &rows); err != nil || len(rows) == 0 {
+				continue
+			}
+			var lines []string
+			for i := len(rows) - 1; i >= 0; i-- {
+				if line := summarizeTranscriptObj(map[string]any{"role": "assistant", "text": rows[i].Text}); line != "" {
+					lines = append(lines, line)
+				}
+			}
+			for len(lines) > 1 && len(strings.Join(lines, "\n")) > maxChars {
+				lines = lines[1:]
+			}
+			if len(lines) > 0 {
+				return truncateRunes(strings.Join(lines, "\n"), maxChars)
+			}
+		}
+	}
+	return ""
 }
 
 // --- KIMI CODE (Moonshot AI native CLI) ---

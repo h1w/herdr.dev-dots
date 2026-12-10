@@ -67,10 +67,10 @@ type SandboxBuildCtx struct {
 // directories, but never start with the previous launch's staged credentials
 // or profile files (including when the new account has no vault file yet).
 func (ctx SandboxBuildCtx) runtimeStateDir(name string, restage ...string) (string, error) {
-	if ctx.OrchestratorStateRoot == "" {
-		return filepath.Join(ctx.SessionDir, "state", name), nil
+	dir := filepath.Join(ctx.SessionDir, "state", name)
+	if ctx.OrchestratorStateRoot != "" {
+		dir = filepath.Join(ctx.OrchestratorStateRoot, name)
 	}
-	dir := filepath.Join(ctx.OrchestratorStateRoot, name)
 	for _, rel := range restage {
 		if err := os.Remove(filepath.Join(dir, rel)); err != nil && !os.IsNotExist(err) {
 			return "", fmt.Errorf("clear previous launch's %s: %w", rel, err)
@@ -199,12 +199,14 @@ var harnessSpecs = []HarnessSpec{
 		ExtractHandoffSummary:      extractZcodeHandoffSummary,
 	},
 	{
-		Meta:                       HarnessMeta{ID: "opencode", Label: "OPENCODE", Prefix: "OPENCODE", InputKind: "api_key"},
-		DefaultBin:                 "opencode",
-		RequireHTTPProxyBridge:     true,
-		APIDomains:                 []string{"opencode.ai", "anthropic.com", "openai.com", "googleapis.com", "openrouter.ai", "z.ai", "kimi.com", "moonshot.ai"},
-		UsePlanTierForSorting:      false,
-		SupportsCrossAccountResume: true,
+		Meta:                   HarnessMeta{ID: "opencode", Label: "OPENCODE", Prefix: "OPENCODE", InputKind: "api_key"},
+		DefaultBin:             "opencode",
+		RequireHTTPProxyBridge: true,
+		APIDomains:             []string{"opencode.ai", "anthropic.com", "openai.com", "googleapis.com", "openrouter.ai", "z.ai", "kimi.com", "moonshot.ai"},
+		UsePlanTierForSorting:  false,
+		// Newer OpenCode versions can keep auth in the same store as sessions.
+		// Never reuse that store under a different account.
+		SupportsCrossAccountResume: false,
 		VaultAuthRelPath:           filepath.Join(".local", "share", "opencode", "auth.json"),
 		NormalizeOAuth:             normalizeOpencodeOAuth,
 		InitProfileDir:             initOpencodeProfileDir,
@@ -1023,22 +1025,7 @@ func extractCodexHandoffSummary(sessionStateDir string, maxChars int) (string, e
 	if maxChars <= 0 {
 		maxChars = 4000
 	}
-	codexRoot := filepath.Join(sessionStateDir, "codex")
-	var newestPath string
-	var newestMod int64
-
-	_ = filepath.Walk(codexRoot, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-		if strings.HasSuffix(strings.ToLower(info.Name()), ".jsonl") {
-			if info.ModTime().UnixNano() > newestMod {
-				newestMod = info.ModTime().UnixNano()
-				newestPath = path
-			}
-		}
-		return nil
-	})
+	newestPath := findNewestMatchingFile(filepath.Join(sessionStateDir, "codex", "sessions"), ".jsonl")
 	if newestPath == "" {
 		return "", nil
 	}
@@ -1057,31 +1044,43 @@ func readJSONLTailSummary(path string, maxEntries int, maxChars int) string {
 	defer f.Close()
 
 	var lines []string
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, more, err := reader.ReadLine()
+		if err != nil {
+			break
+		}
+		if more {
+			// Skip oversized records (usually tool output) without losing
+			// the following events or allocating their payloads.
+			for more && err == nil {
+				_, more, err = reader.ReadLine()
+			}
 			continue
 		}
 		var obj map[string]any
-		if json.Unmarshal([]byte(line), &obj) != nil {
+		if json.Unmarshal(line, &obj) != nil {
 			continue
 		}
 		entry := summarizeTranscriptObj(obj)
 		if entry != "" {
+			if len(lines) == maxEntries {
+				copy(lines, lines[1:])
+				lines = lines[:len(lines)-1]
+			}
 			lines = append(lines, entry)
 		}
 	}
 	if len(lines) == 0 {
 		return ""
 	}
-	if len(lines) > maxEntries {
-		lines = lines[len(lines)-maxEntries:]
-	}
 	out := strings.Join(lines, "\n")
 	if maxChars > 0 && len(out) > maxChars {
-		out = out[len(out)-maxChars:]
+		if i := strings.IndexByte(out[len(out)-maxChars:], '\n'); i >= 0 {
+			out = out[len(out)-maxChars+i+1:]
+		} else {
+			out = truncateRunes(out, maxChars)
+		}
 	}
 	return out
 }
@@ -1089,6 +1088,34 @@ func readJSONLTailSummary(path string, maxEntries int, maxChars int) string {
 func summarizeTranscriptObj(obj map[string]any) string {
 	role, _ := obj["role"].(string)
 	typ, _ := obj["type"].(string)
+	if typ == "response_item" || typ == "event_msg" {
+		payload, _ := obj["payload"].(map[string]any)
+		kind, _ := payload["type"].(string)
+		switch kind {
+		case "message":
+			if payload["role"] != "assistant" {
+				return ""
+			}
+		case "plan_update":
+			return summarizeSavedPlan(payload)
+		case "function_call":
+			if payload["name"] != "update_plan" {
+				return ""
+			}
+			args, _ := payload["arguments"].(string)
+			var plan map[string]any
+			if json.Unmarshal([]byte(args), &plan) != nil {
+				return ""
+			}
+			return summarizeSavedPlan(plan)
+		case "agent_message", "error":
+		default:
+			return ""
+		}
+	}
+	if role == "system" || role == "developer" || role == "tool" || typ == "reasoning" {
+		return ""
+	}
 	label := role
 	if label == "" {
 		label = typ
@@ -1125,13 +1152,45 @@ func summarizeTranscriptObj(obj map[string]any) string {
 		return ""
 	}
 	text = strings.ReplaceAll(text, "\n", " ")
-	if len(text) > 280 {
-		text = text[:280] + "..."
-	}
+	text = truncateRunes(text, 600)
 	if label == "" {
 		return "- " + text
 	}
 	return fmt.Sprintf("- [%s] %s", label, text)
+}
+
+func summarizeSavedPlan(plan map[string]any) string {
+	items, _ := plan["plan"].([]any)
+	var steps []string
+	for _, item := range items {
+		step, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		text, _ := step["step"].(string)
+		if text = strings.Join(strings.Fields(text), " "); text == "" {
+			continue
+		}
+		status, _ := step["status"].(string)
+		if status == "pending" || status == "in_progress" || status == "completed" {
+			text = status + ": " + text
+		}
+		steps = append(steps, truncateRunes(text, 160))
+	}
+	if len(steps) == 0 {
+		return ""
+	}
+	return "- [saved plan] " + truncateRunes(strings.Join(steps, " | "), 900)
+}
+
+func truncateRunes(text string, limit int) string {
+	for i := range text {
+		if limit == 0 {
+			return text[:i] + "..."
+		}
+		limit--
+	}
+	return text
 }
 
 func copyReaderLimited(r io.Reader, limit int64) ([]byte, error) {
