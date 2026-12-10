@@ -504,7 +504,9 @@ func buildBwrapArgs(
 	}
 
 	if netMode == NetModeHost {
-		args = append(args, "--share-net")
+		// Expose the TUN device when present, without granting network capabilities.
+		const tunDevice = "/dev/net/tun"
+		args = append(args, "--share-net", "--dev-bind-try", tunDevice, tunDevice)
 	} else {
 		// isolated (wrapped by pasta) or offline (no pasta)
 		if netMode == NetModeOffline {
