@@ -49,10 +49,7 @@ func setupTestRouter(t *testing.T, goURL, zenURL string, numAccounts int) *Route
 	r := NewRouter(cfgDir, dataDir, false)
 	r.goBaseURL = goURL
 	r.zenBaseURL = zenURL
-	r.chatPool = []ModelTarget{
-		{Endpoint: "go", Model: "model-best"},
-		{Endpoint: "zen", Model: "model-fallback"},
-	}
+	replaceConfig(t, cfgDir, "opencode-router.json", `{"chat_models":["go:model-best","zen:model-fallback"]}`)
 	return r
 }
 
@@ -199,11 +196,7 @@ func TestFailoverFromOpenCodeGoToOpenRouter(t *testing.T) {
 		},
 	})
 	_ = os.WriteFile(filepath.Join(router.configDir, "openrouter.json"), orCfg, 0o600)
-	router.chatPool = []ModelTarget{
-		{Endpoint: "go", Model: "beam-contributor", Tier: 1},
-		{Endpoint: "openrouter", Model: "google/gemma-4-31b-it:free", Tier: 2},
-	}
-	router.reloadIfStale(true)
+	replaceConfig(t, router.configDir, "opencode-router.json", `{"chat_models":["go:beam-contributor","openrouter:google/gemma-4-31b-it:free"]}`)
 
 	ts := httptest.NewServer(router.Handler())
 	defer ts.Close()
@@ -234,11 +227,15 @@ func TestCallerContextCancelDoesNotPoisonPool(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // already canceled caller context
 
-	_, _, _, _, err := router.executeFailover(
+	chat, err := router.chatRoutes(router.loadSources(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, _, err = router.executeFailover(
 		ctx,
 		"/chat/completions",
 		map[string]any{"messages": []any{}},
-		router.chatPool,
+		chat,
 		http.Header{},
 		5*time.Second,
 	)
@@ -272,12 +269,7 @@ func TestProviderToggleDisablesOpenCodeGoAndUsesOpenRouterOnly(t *testing.T) {
 		},
 	})
 	_ = os.WriteFile(filepath.Join(router.configDir, "openrouter.json"), orCfg, 0o600)
-	_ = os.WriteFile(filepath.Join(router.configDir, "opencode-router.json"), []byte(`{"enable_opencode_go":false,"enable_openrouter":true}`), 0o600)
-	router.chatPool = []ModelTarget{
-		{Endpoint: "go", Model: "beam-contributor", Tier: 1},
-		{Endpoint: "openrouter", Model: "google/gemma-4-31b-it:free", Tier: 2},
-	}
-	router.reloadIfStale(true)
+	replaceConfig(t, router.configDir, "opencode-router.json", `{"enable_opencode_go":false,"enable_openrouter":true,"chat_models":["go:beam-contributor","openrouter:google/gemma-4-31b-it:free"]}`)
 
 	ts := httptest.NewServer(router.Handler())
 	defer ts.Close()
@@ -319,14 +311,14 @@ func TestOpenRouterKeyScopesAndSameModelFailover(t *testing.T) {
 
 	r := setupTestRouter(t, server.URL, server.URL, 0)
 	r.openRouterBaseURL = server.URL
-	r.chatPool = []ModelTarget{{Endpoint: "openrouter", Model: "first:free"}, {Endpoint: "openrouter", Model: "second:free"}}
+	replaceConfig(t, r.configDir, "opencode-router.json", `{"chat_models":["openrouter:first:free","openrouter:second:free"]}`)
 	file := filepath.Join(r.configDir, "openrouter.json")
-	cfg := diskOpenRouterConfig{
-		Keys: []diskOpenRouterKey{
+	cfg := diskAPIKeyConfig{
+		Keys: []diskAPIKey{
 			{ID: "or-1", APIKey: "shared-limited", Enabled: true},
 			{ID: "or-2", APIKey: "shared-ready", Enabled: true},
 		},
-		OverrideKeys: []diskOpenRouterKey{
+		OverrideKeys: []diskAPIKey{
 			{ID: "or-3", APIKey: "override-only", Enabled: true},
 		},
 	}

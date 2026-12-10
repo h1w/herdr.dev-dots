@@ -4,8 +4,8 @@ import test from "node:test";
 import vm from "node:vm";
 
 const modDir = new URL("../herdr/mods/usage-bar/", import.meta.url);
-const [barSource, machineSource] = await Promise.all(
-  ["main.js", "machine.js"].map((file) => readFile(new URL(file, modDir), "utf8")),
+const [barSource, machineSource, prioritySource, panelSource] = await Promise.all(
+  ["main.js", "machine.js", "model-priority.js", "priority-panel.js"].map((file) => readFile(new URL(file, modDir), "utf8")),
 );
 const sidebarSource = await readFile(new URL("../herdr/mods/pool-side/machine-scope.js", import.meta.url), "utf8");
 const STREAMER = "http://127.0.0.1:18701";
@@ -26,7 +26,31 @@ function quota(label) {
   return { accounts: { "codex-1": { status: "ok", models: [{ id: `${label}-model` }] } } };
 }
 
-async function fixture() {
+// Capture the callbacks the mod binds to native elements without emulating GPUI layout.
+function element(id) {
+  const node = { key: id, items: [], events: {} };
+  return new Proxy(node, {
+    get(target, name, el) {
+      if (name in target) return target[name];
+      if (name === "id") return (value) => { target.key = value; return el; };
+      if (name === "child") return (child) => { target.items.push(child); return el; };
+      if (name === "children") return (children) => { target.items.push(...children); return el; };
+      if (name === "when") return (condition, fn) => condition ? fn(el) : el;
+      if (name.startsWith("on_")) return (...args) => { target.events[name] = args.at(-1); return el; };
+      return () => el;
+    },
+  });
+}
+
+function eventFor(tree, id, type) {
+  const find = (node) => typeof node === "object" && node &&
+    (node.key === id ? node : node.items.map(find).find(Boolean));
+  const cb = find(tree)?.events[type];
+  assert.equal(typeof cb, "function", `${id} binds ${type}`);
+  return cb;
+}
+
+async function fixture(props = {}) {
   let active = [{ id: "local-space", active: true, machine: null, folder: "/projects/repo" }];
   let livePanes = [];
   const calls = [];
@@ -58,7 +82,7 @@ async function fixture() {
     openOverlay: (overlay) => overlays.push(overlay),
     panes: () => livePanes,
     pickFiles() {},
-    props: () => ({}),
+    props: () => props,
     run: (command, args) => commands.push({ command, args }),
     setShared: (key, value) => refs.set(key, value),
     settings() {},
@@ -77,21 +101,36 @@ async function fixture() {
     for (const [k, v] of Object.entries(exports)) this.setExport(k, v);
   }, { context });
   const machine = new vm.SourceTextModule(machineSource, { context });
+  const priority = new vm.SourceTextModule(prioritySource, { context });
+  const panel = new vm.SourceTextModule(panelSource, { context });
   const bar = new vm.SourceTextModule(barSource, { context });
   const deps = {
-    "gpui-kit": shim({ View: class {}, div() {} }),
-    "gpui-base": shim({ h_flex() {}, v_flex() {}, InputState: {}, Input: {}, TextareaState: {}, Textarea: {}, Popover: {}, ScrollHandle: { new: () => ({}) } }),
+    "gpui-kit": shim({ View: class {}, div: () => element() }),
+    "gpui-base": shim({
+      h_flex: () => element(), v_flex: () => element(),
+      Input: { new: () => element() }, Textarea: {}, Popover: {},
+      Button: { new: element }, Checkbox: { new: element },
+      InputState: { new: () => ({ on() {}, set_value() {}, set_masked() {} }) },
+      TextareaState: { new: () => ({ on() {}, set_value() {} }) },
+      ScrollHandle: { new: () => ({}) },
+    }),
     herdr: shim(api),
     "./machine.js": machine,
+    "./model-priority.js": priority,
+    "./priority-panel.js": panel,
   };
+  await panel.link((name) => deps[name]);
+  await panel.evaluate();
   await bar.link((name) => deps[name]);
   await bar.evaluate();
   const cx = {
+    focus_handle: () => ({}),
+    timer: { after() {} },
     notify() {},
     spawn(fn) { tasks.push(fn(cx)); },
   };
   const view = new bar.namespace.default();
-  view.init({}, cx);
+  view.init(props, cx);
   return {
     view, cx, calls, refs, stubs, tasks, overlays, commands,
     target: (on) => machine.namespace.createPoolMachine(on, { ...api, fetch }),
@@ -234,3 +273,70 @@ test("a missing remote Pool offers installation in the captured remote Space", a
   assert.equal(f.commands.at(-1).args.space, "vps/space");
   assert.match(f.commands.at(-1).args.argv.at(-1), /\/install-pool-headless\.sh$/);
 });
+
+test("Accounts discover shared cards for extra registered providers on the selected machine", async () => {
+  const f = await fixture({ view: "settings", machine: "vps" });
+  f.stubs.status = (on, args) => {
+    assert.equal(on, "vps");
+    if (args[1] === "providers") return ok({ providers: [{ id: "new-api", label: "New API" }] });
+    return ok({ keys: [] });
+  };
+  f.view.refreshAPIKeyConfigs(f.cx);
+  await f.tasks.at(-1);
+  assert.equal(f.view.extraAPIKeyProviders[0].label, "New API");
+  assert.ok(f.view.apiKeyForms["new-api-shared"]);
+  assert.equal(f.view.apiKeyForms["new-api-override"], undefined);
+  assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys new-api list"));
+  assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys openrouter list"));
+  assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys typesafe list"));
+});
+
+test("native grip handlers mark insertion during motion and save exactly once on a valid release", async () => {
+  const f = await fixture({ view: "settings", tab: "hindsight" });
+  const state = f.view.hsPriority;
+  state.snapshot = {
+    revision: 3,
+    providers: [{ id: "p", label: "Provider", available: true, models: [] }],
+    entries: ["a", "b", "c"].map((id) => ({ id, model: id, provider: "p", enabled: true })),
+  };
+  const writes = [];
+  state.target = {
+    async pool(args) {
+      assert.deepEqual(Array.from(args.slice(0, 3)), ["router", "set-models", "--revision=3"]);
+      const next = JSON.parse(args[3].slice("--entries-json=".length));
+      writes.push(next.map((row) => row.id));
+      return { ...state.snapshot, revision: 4, entries: next };
+    },
+    async request() {
+      return replyStatus(4);
+    },
+  };
+  const panel = f.view.hsPanel;
+  const tree = panel.render({});
+  const scroll = panel.observeViewport(element("scroll"));
+  const list = { x: 10, y: 30, width: 400, height: 126 };
+  const viewport = { x: 0, y: 15, width: 440, height: 180 };
+  const coords = (x, y) => ({ position: { x, y }, bounds: list, pressed_button: "left" });
+  const down = eventFor(tree, "hs-grip-a", "on_mouse_down");
+  const move = eventFor(tree, "hs-priority-list", "on_window_mouse_move");
+  const up = eventFor(tree, "hs-priority-list", "on_window_mouse_up");
+  eventFor(scroll, "scroll", "on_window_mouse_move")({ bounds: viewport }, f.cx);
+  down(coords(20, 50), f.cx);
+  move(coords(50, 150), f.cx);
+  assert.equal(panel.drag.slot, 3, "the rendered insertion slot is after the last row");
+  assert.deepEqual(writes, [], "motion does not save");
+  up(coords(450, 150), f.cx);
+  assert.equal(panel.drag, null);
+  assert.deepEqual(writes, [], "releasing outside the viewport cancels");
+
+  down(coords(20, 50), f.cx);
+  move(coords(50, 150), f.cx);
+  up(coords(50, 150), f.cx);
+  await f.tasks.at(-1);
+  assert.deepEqual(writes, [["b", "c", "a"]]);
+  assert.deepEqual(state.snapshot.entries.map((row) => row.id), ["b", "c", "a"]);
+});
+
+function replyStatus(revision) {
+  return { ok: true, json: async () => ({ status: "ok", model_priority_revision: revision }) };
+}

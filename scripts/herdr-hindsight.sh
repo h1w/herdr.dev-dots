@@ -27,10 +27,7 @@ check_llm_gate() {
   if echo "$json" | grep -q '"can_start"[[:space:]]*:[[:space:]]*true'; then
     return 0
   fi
-  echo "Blocked: Hindsight requires at least one enabled LLM source:" >&2
-  echo "  1) Custom LLM configured in ${ENV_FILE}, OR" >&2
-  echo "  2) OpenCode Go free models enabled with >=1 authorized OPENCODE account, OR" >&2
-  echo "  3) OpenRouter free models enabled with >=1 enabled API key." >&2
+  echo "Blocked: enable a model with a connected provider in Herdr Pool → Hindsight, or configure a direct LLM in ${ENV_FILE}." >&2
   exit 2
 }
 

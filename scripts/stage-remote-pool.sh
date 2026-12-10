@@ -10,7 +10,7 @@ if [[ ! -x "$hc_bin" ]]; then hc_bin=hc; fi
 # Read tracked source from this checkout, including any local source changes.
 # Do not archive .git, local profiles, vaults, compose .env, or other untracked files.
 {
-  git -C "$repo_dir" ls-files -z -- Containerfile go.mod go.sum cmd/herdr-pool cmd/opencode-router \
+  git -C "$repo_dir" ls-files -z -- Containerfile go.mod go.sum cmd/herdr-pool cmd/opencode-router internal/hindroute \
     daemon harnesses-default-dots skills/herdr-pool-orchestrator/SKILL.md scripts/herdr-hindsight.sh \
     compose/hindsight/Containerfile.router compose/hindsight/podman-compose.yml compose/hindsight/.env.example
   printf '%s\0' scripts/install-pool-headless.sh

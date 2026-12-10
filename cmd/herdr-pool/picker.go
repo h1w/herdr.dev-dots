@@ -507,8 +507,11 @@ func chooseFallbackFreeModel(freeModels []string) string {
 }
 
 func fetchAllQuotaSnapshots(st PoolStatus) map[string]AccountQuotaSnap {
+	return fetchQuotaSnapshots(st, &http.Client{Timeout: 3 * time.Second})
+}
+
+func fetchQuotaSnapshots(st PoolStatus, client *http.Client) map[string]AccountQuotaSnap {
 	out := make(map[string]AccountQuotaSnap, len(st.Accounts))
-	client := &http.Client{Timeout: 3 * time.Second}
 
 	var mu sync.Mutex
 	var wg sync.WaitGroup

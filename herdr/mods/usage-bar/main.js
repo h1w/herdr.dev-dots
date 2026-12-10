@@ -22,6 +22,8 @@ import {
   writeTextFile,
 } from "herdr";
 import { createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool } from "./machine.js";
+import { ModelPriority } from "./model-priority.js";
+import { PriorityPanel } from "./priority-panel.js";
 
 function activeSpace() {
   return spaces().find((s) => s.active);
@@ -1043,36 +1045,26 @@ export default class UsageBar extends View {
       this.hsBusyLabel = "";
       this.hsError = "";
       this.hsNotice = "";
-      this.hsContainerStatus = null; // { compose_file, router_container, hindsight_container }
+      this.hsContainerStatus = null; // { compose_file, env_file, router_container, hindsight_container }
       this.hsHealthOk = false;
-      this.hsRouterStatus = null;
-      this.hsReadiness = null;
+      this.hsPriority = new ModelPriority(this.target, OPENCODE_ROUTER_URL);
+      this.hsPanel = new PriorityPanel(this.hsPriority, () => !this.hsBusy && !this.apiKeyBusy &&
+        this.settingsTab === "hindsight" && selectedMachine(spaces()) === this.target.machine);
+      this.hsRefreshing = false;
+      this.hsShowStats = false;
       this.hsTestResult = null;
-      this.apiKeyConfigs = {};
-      this.apiKeyErrors = {};
+      this.extraAPIKeyProviders = [];
+      this.apiKeyConfigs = Object.create(null);
+      this.apiKeyErrors = Object.create(null);
       this.apiKeyBusy = false;
+      this.apiKeyRefresh = 0;
       this.apiKeyForms = {};
       this.apiKeyProxyPickerId = null;
       this.apiKeyConfirmDeleteId = null;
       this.copyingAPIKeyId = null;
       this.copiedAPIKeyId = null;
-      for (const provider of ["openrouter", "typesafe"]) {
-        for (const scope of ["shared", "override"]) {
-          const label = provider === "openrouter" ? "OpenRouter" : "TypeSafe";
-          const placeholder = `Paste ${label} ${scope === "override" ? "override key" : "API key"}`;
-          const form = { input: InputState.new({ placeholder }), focused: false };
-          form.input.set_masked(true);
-          form.input.on("submit", (_e, cx) => this.addAPIKey(cx, provider, scope));
-          form.input.on("focus", (_e, cx) => {
-            form.focused = true;
-            cx.notify();
-          });
-          form.input.on("blur", (_e, cx) => {
-            form.focused = false;
-            cx.notify();
-          });
-          this.apiKeyForms[`${provider}-${scope}`] = form;
-        }
+      for (const [provider, label] of [["openrouter", "OpenRouter"], ["typesafe", "TypeSafe"]]) {
+        for (const scope of ["shared", "override"]) this.ensureAPIKeyForm(provider, scope, label);
       }
       this.profilePromptValue = "";
       this.profileNameFocused = false;
@@ -1313,6 +1305,7 @@ export default class UsageBar extends View {
   }
 
   async close() {
+    this.hsPanel?.close();
     if (this.barScrollHandle) {
       try {
         this.barScrollHandle.release();
@@ -2756,138 +2749,116 @@ export default class UsageBar extends View {
 
   // --- Hindsight & opencode-router actions ---
 
-  refreshHindsightStatus(cx) {
+  refreshHindsightStatus(cx, forceModels = false) {
+    if (forceModels) this.hsForceModels = true;
+    if (this.hsRefreshing) return;
+    this.hsRefreshing = true;
     cx.spawn(async (cx) => {
       try {
-        const res = await this.target.program("herdr-hindsight", ["status"], { timeout: 10000 });
-        if (res.code === 0 && (res.stdout || "").trim()) {
-          try {
-            this.hsContainerStatus = JSON.parse(res.stdout.trim());
-          } catch (_e) {}
-        }
-      } catch (_e) {}
-
-      try {
-        const rd = await this.target.pool(["router", "status"]);
-        if (rd && typeof rd === "object") {
-          this.hsReadiness = rd;
-        }
-      } catch (_e) {}
-
-      try {
-        const r = await this.target.request(`${HINDSIGHT_URL}/health`);
-        this.hsHealthOk = r.ok;
-      } catch (_e) {
-        this.hsHealthOk = false;
-      }
-
-      try {
-        const r = await this.target.request(`${OPENCODE_ROUTER_URL}/status`);
-        if (r.ok) {
-          this.hsRouterStatus = await r.json();
-        } else {
-          this.hsRouterStatus = null;
-        }
-      } catch (_e) {
-        this.hsRouterStatus = null;
-      }
-      cx.notify();
-    });
-  }
-
-  async reloadOpencodeRouterLive() {
-    try {
-      const r = await this.target.request(`${OPENCODE_ROUTER_URL}/admin/reload`, { method: "POST" });
-      if (r.ok) {
-        this.hsRouterStatus = await r.json();
-      }
-    } catch (_e) {}
-  }
-
-  async enforceHindsightGateAfterChange(cx) {
-    try {
-      const rd = await this.target.pool(["router", "status"]);
-      if (rd && typeof rd === "object") {
-        this.hsReadiness = rd;
-      }
-      await this.reloadOpencodeRouterLive();
-      // If all 3 LLM sources are now inactive while Hindsight is running, stop Hindsight automatically
-      if (rd && !rd.can_start && (this.hsHealthOk || this.hsContainerStatus?.hindsight_container === "running")) {
-        await this.target.program("herdr-hindsight", ["stop"], { timeout: 60000 });
-        this.hsHealthOk = false;
-        this.hsNotice = "All 3 LLM sources disabled — Hindsight stopped automatically.";
-      }
-    } catch (_e) {}
-    this.refreshHindsightStatus(cx);
-  }
-
-  toggleRouterSource(cx, sourceFlag, nextVal) {
-    if (this.hsBusy) return;
-    this.hsBusy = true;
-    this.hsBusyLabel = "Updating LLM sources…";
-    this.hsError = "";
-    this.hsNotice = "";
-    cx.notify();
-
-    cx.spawn(async (cx) => {
-      try {
-        const rd = await this.target.pool(["router", "set", `--${sourceFlag}=${nextVal ? "true" : "false"}`]);
-        if (rd && typeof rd === "object") {
-          this.hsReadiness = rd;
-        }
-        await this.enforceHindsightGateAfterChange(cx);
-      } catch (err) {
-        this.hsError = String(err?.message || err);
+        const service = this.target.program("herdr-hindsight", ["status"], { timeout: 10000 })
+          .then((res) => res.code === 0 ? JSON.parse(res.stdout) : null).catch(() => null);
+        const health = this.target.request(`${HINDSIGHT_URL}/health`)
+          .then((res) => res.ok).catch(() => false);
+        this.hsContainerStatus = await service;
+        const includeModels = this.hsForceModels ||
+          (this.settingsTab === "hindsight" && !this.hsPanel.draft && !this.hsPanel.drag);
+        this.hsForceModels = false;
+        const status = this.hsPriority.refresh({ envFile: this.hsContainerStatus?.env_file, includeModels });
+        this.hsHealthOk = await health;
+        await status;
       } finally {
-        this.hsBusy = false;
-        this.hsBusyLabel = "";
+        this.hsRefreshing = false;
+        if (this.hsForceModels) this.refreshHindsightStatus(cx, true);
         cx.notify();
       }
     });
   }
 
+  ensureAPIKeyForm(provider, scope, label) {
+    const id = `${provider}-${scope}`;
+    if (this.apiKeyForms[id]) return;
+    const placeholder = `Paste ${label} ${scope === "override" ? "override key" : "API key"}`;
+    const form = { input: InputState.new({ placeholder }), focused: false };
+    form.input.set_masked(true);
+    form.input.on("submit", (_e, cx) => this.addAPIKey(cx, provider, scope));
+    form.input.on("focus", (_e, cx) => {
+      form.focused = true;
+      cx.notify();
+    });
+    form.input.on("blur", (_e, cx) => {
+      form.focused = false;
+      cx.notify();
+    });
+    this.apiKeyForms[id] = form;
+  }
+
   refreshAPIKeyConfigs(cx) {
     if (this.apiKeyBusy) return;
+    const refresh = ++this.apiKeyRefresh;
     cx.spawn(async (cx) => {
-      await Promise.all(["openrouter", "typesafe"].map(async (provider) => {
+      const current = () => refresh === this.apiKeyRefresh && !this.apiKeyBusy;
+      const load = async (provider) => {
         try {
           const cfg = await this.target.pool(["api-keys", provider, "list"]);
-          if (!this.apiKeyBusy) {
+          if (current()) {
             if (!this.apiKeyConfigs[provider]) this.apiKeyErrors[provider] = "";
             this.apiKeyConfigs[provider] = cfg;
           }
         } catch (err) {
-          if (!this.apiKeyConfigs[provider] && !this.apiKeyBusy) {
+          if (!this.apiKeyConfigs[provider] && current()) {
             this.apiKeyErrors[provider] = String(err?.message || err);
           }
         }
-      }));
+      };
+      const discover = async () => {
+        try {
+          const data = await this.target.pool(["api-keys", "providers"]);
+          if (!current() || !Array.isArray(data?.providers)) return;
+          const providers = new Map();
+          for (const { id, label } of data.providers) {
+            if (!/^[a-z][a-z0-9-]{0,47}$/.test(id) || id === "openrouter" || id === "typesafe") continue;
+            providers.set(id, { id, label: label || id });
+          }
+          this.extraAPIKeyProviders = [...providers.values()];
+          for (const { id, label } of this.extraAPIKeyProviders) this.ensureAPIKeyForm(id, "shared", label);
+          await Promise.all(this.extraAPIKeyProviders.map(({ id }) => load(id)));
+        } catch (_e) {
+          // Older Pool versions have no provider discovery. Their cards still load.
+        }
+      };
+      await Promise.all([load("openrouter"), load("typesafe"), discover()]);
       cx.notify();
     });
   }
 
   updateAPIKeys(cx, provider, update) {
-    if (this.apiKeyBusy) return;
+    if (this.apiKeyBusy || this.hsPriority.saving) return;
     this.apiKeyBusy = true;
+    ++this.apiKeyRefresh;
     this.apiKeyErrors[provider] = "";
     this.apiKeyConfirmDeleteId = null;
     this.apiKeyProxyPickerId = null;
     cx.notify();
 
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
         this.apiKeyConfigs[provider] = await update();
+        changed = true;
         if (provider === "openrouter") {
           const status = await this.target.pool(["status"]);
           if (Array.isArray(status.accounts)) this.accounts = status.accounts;
-          await this.enforceHindsightGateAfterChange(cx);
           run("usage-bar.sync");
-        } else {
+        } else if (provider === "typesafe") {
           this.jevStatus = await this.target.pool(["jev", "status"]);
         }
       } catch (err) {
         this.apiKeyErrors[provider] = String(err?.message || err);
       } finally {
+        if (changed && provider !== "typesafe") {
+          await this.hsPriority.readRuntime("/admin/reload", { method: "POST" });
+          this.refreshHindsightStatus(cx, true);
+        }
         this.apiKeyBusy = false;
         cx.notify();
       }
@@ -3045,7 +3016,7 @@ export default class UsageBar extends View {
   }
 
   runHindsightAction(cx, action, label) {
-    if (this.hsBusy) return;
+    if (this.hsBusy || this.hsPriority.saving) return;
     this.hsBusy = true;
     this.hsBusyLabel = label;
     this.hsError = "";
@@ -3071,9 +3042,9 @@ export default class UsageBar extends View {
   }
 
   testOpencodeRouter(cx) {
-    if (this.hsBusy) return;
+    if (this.hsBusy || this.hsPriority.saving) return;
     this.hsBusy = true;
-    this.hsBusyLabel = "Testing free model pool…";
+    this.hsBusyLabel = "Testing model priority…";
     this.hsError = "";
     this.hsNotice = "";
     cx.notify();
@@ -3092,24 +3063,24 @@ export default class UsageBar extends View {
         }
         const data = JSON.parse((res.stdout || "{}").trim());
         this.hsTestResult = data;
-        if (data?.status) this.hsRouterStatus = data.status;
         if (data?.ok) {
           this.hsNotice = `Test OK via ${data.account_id} · ${data.model}`;
         } else {
-          this.hsError = data?.error || "All models failed or are in cooldown";
+          this.hsError = data?.error || "No enabled model succeeded";
         }
       } catch (err) {
         this.hsError = `Router unreachable: ${err?.message || err}`;
       } finally {
         this.hsBusy = false;
         this.hsBusyLabel = "";
+        this.refreshHindsightStatus(cx);
         cx.notify();
       }
     });
   }
 
   resetOpencodeCooldowns(cx) {
-    if (this.hsBusy) return;
+    if (this.hsBusy || this.hsPriority.saving) return;
     this.hsBusy = true;
     this.hsBusyLabel = "Resetting cooldowns…";
     this.hsError = "";
@@ -3120,13 +3091,13 @@ export default class UsageBar extends View {
       try {
         const r = await this.target.request(`${OPENCODE_ROUTER_URL}/admin/reset-cooldowns`, { method: "POST" });
         const data = await r.json();
-        if (data?.status) this.hsRouterStatus = data.status;
         this.hsNotice = `Cleared ${data?.cleared ?? 0} cooldown${(data?.cleared ?? 0) === 1 ? "" : "s"}`;
       } catch (err) {
         this.hsError = `Router unreachable: ${err?.message || err}`;
       } finally {
         this.hsBusy = false;
         this.hsBusyLabel = "";
+        this.refreshHindsightStatus(cx);
         cx.notify();
       }
     });
@@ -6882,8 +6853,9 @@ export default class UsageBar extends View {
     const override = Boolean(view.override_enabled);
     const error = this.apiKeyErrors[provider];
     const form = this.apiKeyForms[`${provider}-${scope}`];
-    const label = provider === "openrouter" ? "OpenRouter" : "TypeSafe";
-    const service = provider === "openrouter" ? "Hindsight" : "JEV";
+    const label = provider === "openrouter" ? "OpenRouter" : provider === "typesafe" ? "TypeSafe"
+      : this.extraAPIKeyProviders.find((item) => item.id === provider)?.label || provider;
+    const service = provider === "typesafe" ? "JEV" : "Hindsight";
     const id = `${provider}-${scope}-api-key`;
     const mode = status?.source === "env"
       ? "Environment fallback"
@@ -6893,7 +6865,7 @@ export default class UsageBar extends View {
       ? (override ? `${service} override is on` : `Shared with ${service}`)
       : `${mode}${status?.inactive ? ` · ${status.inactive}` : ""}`;
     const liveById = provider === "openrouter"
-      ? new Map((this.hsRouterStatus?.openrouter_accounts ?? []).map((entry) => [entry.id, entry]))
+      ? new Map((this.hsPriority.runtime.data?.openrouter_accounts ?? []).map((entry) => [entry.id, entry]))
       : undefined;
 
     return v_flex()
@@ -6901,7 +6873,7 @@ export default class UsageBar extends View {
       .child(
         h_flex().w_full().items_center().justify_between().gap(8)
           .child(div().text_size(11.5).font_semibold().text_color(t.foreground)
-            .child(shared ? `${label} (${keys.length})` : `${label} API Keys`))
+            .child(shared ? `${label} (${keys.length})` : provider === "openrouter" ? "OpenRouter · Hindsight override keys" : `${label} API Keys`))
           .child(div().text_size(10).text_color(t.muted).child(message))
           .when(shared && provider === "openrouter", (el) => el.child(
             this.renderAccountModelRefresh(t, "openrouter-catalog-refresh", { provider: "openrouter" })
@@ -6938,26 +6910,31 @@ export default class UsageBar extends View {
   }
 
   renderSharedAPIKeys(t, actionBtn) {
+    const openrouter = this.apiKeyConfigs.openrouter;
+    const readiness = this.hsPriority.readiness;
+    const runtime = this.hsPriority.runtime.data;
+    const override = openrouter?.override_enabled || openrouter?.override_keys?.length > 0;
     return v_flex().w_full().flex_shrink_0().pt(10).gap(7).border_t(1).border_color(t.border)
       .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("API Keys"))
       .child(this.renderAPIKeyCard(t, actionBtn, "openrouter", "shared"))
-      .child(this.renderAPIKeyCard(t, actionBtn, "typesafe", "shared"));
+      .when(Boolean(override), (el) => el.child(this.renderAPIKeyCard(t, actionBtn, "openrouter", "override", {
+        source: runtime?.openrouter_source ?? readiness?.openrouter_source,
+        keys: runtime?.openrouter_accounts ?? readiness?.openrouter_keys,
+      })))
+      .child(this.renderAPIKeyCard(t, actionBtn, "typesafe", "shared"))
+      .children(this.extraAPIKeyProviders.map(({ id }) => this.renderAPIKeyCard(t, actionBtn, id, "shared")));
   }
 
   renderHindsightTab(t, actionBtn) {
-    const hsState = this.hsContainerStatus?.hindsight_container || "stopped";
-    const rtState = this.hsContainerStatus?.router_container || "stopped";
-    const rt = this.hsRouterStatus;
-    const rd = this.hsReadiness;
-    const canStart = rd ? Boolean(rd.can_start) : true;
-    const enGo = rd ? Boolean(rd.enable_opencode_go) : true;
-    const enZen = rd ? Boolean(rd.enable_opencode_zen) : true;
-    const enOR = rd ? Boolean(rd.enable_openrouter) : true;
-    const rtOnline = Boolean(rt && rt.status === "ok");
-    const hsOnline = Boolean(this.hsHealthOk);
+    const hsState = this.hsContainerStatus?.hindsight_container || "unknown";
+    const rtState = this.hsContainerStatus?.router_container || "unknown";
+    const rt = this.hsPriority.runtime.data;
+    const rd = this.hsPriority.readiness;
+    const canStart = rd?.can_start !== false;
+    const busy = this.hsBusy || this.hsPriority.saving;
+    const rtOnline = rt?.status === "ok";
+    const hsOnline = this.hsHealthOk;
     const accounts = Array.isArray(rt?.accounts) ? rt.accounts : [];
-    const orKeys = rt?.openrouter_accounts ?? rd?.openrouter_keys ?? [];
-    const chatPool = Array.isArray(rt?.chat_pool) ? rt.chat_pool : [];
     const attempts = Array.isArray(this.hsTestResult?.attempts) ? this.hsTestResult.attempts : [];
 
     const pill = (text, color) =>
@@ -6977,10 +6954,7 @@ export default class UsageBar extends View {
     const hsColor = hsOnline ? t.done : hsState === "running" ? t.working : t.dim;
     const hsLabel = hsOnline ? "Hindsight · healthy" : hsState === "running" ? "Hindsight · starting" : `Hindsight · ${hsState}`;
     const rtColor = rtOnline ? t.done : rtState === "running" ? t.working : t.dim;
-    const enabledORCount = orKeys.filter((k) => k.enabled).length;
-    const rtLabel = rtOnline
-      ? `opencode-router · ok (${accounts.length} Go · ${enabledORCount} OR)`
-      : `opencode-router · ${rtState}`;
+    const rtLabel = rtOnline ? "Router · healthy" : `Router · ${rtState}`;
 
     const stackCard = v_flex()
       .w_full()
@@ -7020,17 +6994,17 @@ export default class UsageBar extends View {
           .items_center()
           .flex_wrap()
           .child(
-            actionBtn("hs-start-btn", "Start", true, this.hsBusy || !canStart, (_e, cx) =>
+            actionBtn("hs-start-btn", "Start", true, busy || !canStart, (_e, cx) =>
               this.runHindsightAction(cx, "start", "Starting Hindsight + opencode-router…")
             )
           )
           .child(
-            actionBtn("hs-restart-btn", "Restart", false, this.hsBusy || !canStart, (_e, cx) =>
+            actionBtn("hs-restart-btn", "Restart", false, busy || !canStart, (_e, cx) =>
               this.runHindsightAction(cx, "restart", "Restarting stack…")
             )
           )
           .child(
-            actionBtn("hs-stop-btn", "Stop", false, this.hsBusy, (_e, cx) =>
+            actionBtn("hs-stop-btn", "Stop", false, busy, (_e, cx) =>
               this.runHindsightAction(cx, "stop", "Stopping stack…")
             )
           )
@@ -7040,68 +7014,18 @@ export default class UsageBar extends View {
             )
           )
           .child(
-            actionBtn("hs-test-btn", "Test pool", false, this.hsBusy || !rtOnline, (_e, cx) =>
+            actionBtn("hs-test-btn", "Test pool", false, busy || !rtOnline, (_e, cx) =>
               this.testOpencodeRouter(cx)
             )
           )
           .child(
-            actionBtn("hs-reset-cd-btn", "Reset cooldowns", false, this.hsBusy || !rtOnline, (_e, cx) =>
+            actionBtn("hs-reset-cd-btn", "Reset cooldowns", false, busy || !rtOnline, (_e, cx) =>
               this.resetOpencodeCooldowns(cx)
             )
           )
           .child(
-            actionBtn("hs-refresh-btn", "↻", false, this.hsBusy, (_e, cx) =>
-              this.refreshHindsightStatus(cx)
-            )
-          )
-      )
-      .child(
-        h_flex()
-          .w_full()
-          .pt(4)
-          .border_t(1)
-          .border_color(t.border)
-          .gap(10)
-          .items_center()
-          .flex_wrap()
-          .child(div().text_size(10.5).font_semibold().text_color(t.muted).child("LLM sources (need ≥1):"))
-          .child(
-            pill(
-              rd?.env_configured ? `.env LLM: ${rd.env_detail || "ready"}` : ".env LLM: off",
-              rd?.env_configured ? t.done : t.dim
-            )
-          )
-          .child(
-            this.renderCheckbox(
-              t,
-              "hs-src-go",
-              enGo,
-              `OpenCode Go (${rd?.opencode_go_accounts ?? accounts.length})`,
-              "Allow Hindsight to use free OpenCode Go Plus models",
-              this.hsBusy,
-              (_e, cx) => this.toggleRouterSource(cx, "opencode-go", !enGo)
-            )
-          )
-          .child(
-            this.renderCheckbox(
-              t,
-              "hs-src-zen",
-              enZen,
-              `OpenCode Zen (${rd?.opencode_go_accounts ?? accounts.length})`,
-              "Allow Hindsight to use OpenCode Zen API models (opencode.ai/zen/v1)",
-              this.hsBusy,
-              (_e, cx) => this.toggleRouterSource(cx, "opencode-zen", !enZen)
-            )
-          )
-          .child(
-            this.renderCheckbox(
-              t,
-              "hs-src-or",
-              enOR,
-              `OpenRouter (${rd?.openrouter_enabled_keys ?? enabledORCount})`,
-              "Allow Hindsight to use OpenRouter :free fallback models",
-              this.hsBusy,
-              (_e, cx) => this.toggleRouterSource(cx, "openrouter", !enOR)
+            actionBtn("hs-refresh-btn", "↻", false, busy, (_e, cx) =>
+              this.refreshHindsightStatus(cx, true)
             )
           )
       )
@@ -7116,7 +7040,7 @@ export default class UsageBar extends View {
             .border_color(t.blocked)
             .text_size(10.5)
             .text_color(t.blocked)
-            .child(rd.block_reason || "Hindsight blocked: configure .env, enable OpenCode Go free, or add an OpenRouter key.")
+            .child(rd.block_reason || "Hindsight cannot start without an available LLM source.")
         )
       )
       .when(rtOnline, (el) =>
@@ -7183,147 +7107,6 @@ export default class UsageBar extends View {
                   .child(`ok ${a.successes ?? 0} · err ${a.errors ?? 0} · 429 ${a.rate_limits ?? 0}`)
               )
           )
-        )
-      );
-
-    const poolCard = v_flex()
-      .w_full()
-      .flex_shrink_0()
-      .p(10)
-      .gap(6)
-      .rounded(7)
-      .bg(t.surface)
-      .border_1()
-      .border_color(t.border)
-      .child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child(`Free LLM Failover Pool (${chatPool.length})`))
-          .child(div().text_size(10).text_color(t.dim).child("Best → Fallback · auto-skip on 429 / 5xx"))
-      )
-      .when(!rtOnline, (el) =>
-        el.child(div().text_size(11).text_color(t.dim).child("Router offline · click Start to launch opencode-router + Hindsight."))
-      )
-      .when(rtOnline, (el) =>
-        el.children(
-          chatPool.map((m) => {
-            const st = m.status || "ready";
-            const stColor =
-              st === "no_key" || st === "disabled"
-                ? t.dim
-                : st === "cooldown" || st === "no_accounts"
-                ? t.blocked
-                : st === "degraded"
-                ? t.working
-                : m.active
-                ? t.accent
-                : t.done;
-            const stText =
-              st === "disabled"
-                ? "disabled"
-                : st === "no_key"
-                ? "add OR key"
-                : st === "cooldown"
-                ? `cooldown ${m.cooldown_sec || 0}s`
-                : st === "degraded"
-                ? `partial cd ${m.cooldown_sec || 0}s`
-                : m.active
-                ? "active"
-                : st;
-            const detail = m.cooldown_reason || m.last_error || m.label || "";
-            const epLabel = m.endpoint === "openrouter" ? "OPENROUTER" : String(m.endpoint || "").toUpperCase();
-            return h_flex()
-              .id(`hs-mod-${m.key}`)
-              .w_full()
-              .min_w(0)
-              .flex_shrink_0()
-              .px(8)
-              .py(6)
-              .gap(8)
-              .items_center()
-              .rounded(5)
-              .bg(t.background)
-              .border_1()
-              .border_color(m.active ? t.accent : t.border)
-              .child(
-                div()
-                  .w(26)
-                  .flex_none()
-                  .text_size(10.5)
-                  .font_semibold()
-                  .text_color(t.dim)
-                  .child(`#${m.rank}`)
-              )
-              .child(
-                v_flex()
-                  .flex_1()
-                  .min_w(0)
-                  .gap(2)
-                  .child(
-                    h_flex()
-                      .gap(6)
-                      .items_center()
-                      .child(div().text_size(11.5).font_semibold().text_color(t.foreground).truncate().child(m.model))
-                      .when(Boolean(m.tier), (e2) =>
-                        e2.child(
-                          div()
-                            .px(4)
-                            .py(1)
-                            .rounded(4)
-                            .bg(t.surface)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_size(9)
-                            .text_color(m.tier === 1 ? t.done : m.tier === 2 ? t.accent : t.dim)
-                            .flex_none()
-                            .child(`T${m.tier}`)
-                        )
-                      )
-                      .child(
-                        div()
-                          .px(5)
-                          .py(1)
-                          .rounded(4)
-                          .bg(t.surface)
-                          .border_1()
-                          .border_color(t.border)
-                          .text_size(9)
-                          .text_color(t.dim)
-                          .flex_none()
-                          .child(epLabel)
-                      )
-                  )
-                  .when(Boolean(detail), (e2) =>
-                    e2.child(
-                      div()
-                        .text_size(10)
-                        .text_color(st === "cooldown" ? t.blocked : t.dim)
-                        .truncate()
-                        .tooltip(detail)
-                        .child(detail)
-                    )
-                  )
-              )
-              .child(
-                h_flex()
-                  .gap(8)
-                  .items_center()
-                  .flex_none()
-                  .when((m.requests ?? 0) > 0, (e2) =>
-                    e2.child(
-                      div()
-                        .text_size(10)
-                        .text_color(t.muted)
-                        .child(
-                          `${m.successes ?? 0}/${m.requests ?? 0}${m.avg_latency_ms ? ` · ${m.avg_latency_ms}ms` : ""}`
-                        )
-                    )
-                  )
-                  .child(pill(stText, stColor))
-              );
-          })
         )
       );
 
@@ -7402,25 +7185,24 @@ export default class UsageBar extends View {
         )
       )
       .child(
-        div()
+        this.hsPanel.observeViewport(div()
           .id("settings-hindsight-scroll")
           .w_full()
           .flex_1()
           .min_h(0)
-          .overflow_y_scroll()
+          .overflow_y_scroll())
           .child(
             v_flex()
               .w_full()
               .gap(8)
               .pb(4)
               .child(stackCard)
-              .child(accountsCard)
-              .child(this.renderAPIKeyCard(t, actionBtn, "openrouter", "override", rd || rt ? {
-                source: rt?.openrouter_source ?? rd?.openrouter_source,
-                keys: orKeys,
-                inactive: enOR ? "" : "OpenRouter disabled",
-              } : null))
-              .child(poolCard)
+              .child(this.hsPanel.render(t))
+              .when(rtOnline || this.hsShowStats, (el) => el.child(
+                actionBtn("hs-stats-btn", this.hsShowStats ? "Hide router account stats" : "Show router account stats",
+                  false, false, (_e, cx) => { this.hsShowStats = !this.hsShowStats; cx.notify(); })
+              ))
+              .when(this.hsShowStats, (el) => el.child(accountsCard))
               .when(Boolean(traceCard), (el) => el.child(traceCard))
           )
       );
@@ -9433,6 +9215,7 @@ export default class UsageBar extends View {
         .cursor_pointer()
         .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
+          this.hsPanel.cancelDrag(cx);
           this.settingsTab = tabKey;
           this.addHarnessMenu = null;
           this.proxyPickerAccountId = null;
@@ -9441,7 +9224,7 @@ export default class UsageBar extends View {
           this.apiKeyProxyPickerId = null;
           this.apiKeyConfirmDeleteId = null;
           this.refreshAPIKeyConfigs(cx);
-          if (tabKey === "hindsight") this.refreshHindsightStatus(cx);
+          if (tabKey === "hindsight") this.refreshHindsightStatus(cx, true);
           if (tabKey === "jev") this.refreshJevStatus(cx);
           cx.notify();
         })
@@ -9637,7 +9420,7 @@ export default class UsageBar extends View {
               .text_color(t.dim)
               .child(
                 this.settingsTab === "hindsight"
-                  ? "opencode-router (:8787) → Hindsight (:8888 MCP / :9999 UI) · override pool via opencode-router.json"
+                  ? "Router (:8787) · Hindsight (:8888 MCP / :9999 UI)"
                   : this.settingsTab === "jev"
                   ? "TypeSafe JEV System One auto-router · Typesafe API or OpenCode Zen/Go · per-Space override in Space Policy"
                   : this.settingsTab === "profiles"

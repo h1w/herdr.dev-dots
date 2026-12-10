@@ -147,7 +147,7 @@ to switch back to the shared keys.
 
 ## Hindsight Persistent Memory + `opencode-router` (`podman-compose`)
 
-To enable persistent cross-session memory, add `http://127.0.0.1:8888/mcp/` as an MCP server in the desired profile ([compose/hindsight/podman-compose.yml](compose/hindsight/podman-compose.yml)). Hindsight routes LLM calls through the built-in pure-Go `opencode-router` sidecar ([cmd/opencode-router/](cmd/opencode-router/)), which automatically loads all `opencode` accounts & per-account SOCKS5 proxies from `herdr-pool` and fails over across a ranked pool of free OpenCode models on `429` / `5xx` / timeouts:
+To enable persistent cross-session memory, add `http://127.0.0.1:8888/mcp/` as an MCP server in the desired profile ([compose/hindsight/podman-compose.yml](compose/hindsight/podman-compose.yml)). The built-in Go sidecar ([cmd/opencode-router/](cmd/opencode-router/)) routes Hindsight chat requests through an ordered list of models. It tries enabled models from top to bottom, using eligible keys and their assigned proxies, and falls back on rate limits, upstream failures, and timeouts.
 
 Built-in AGY, Codex, ZCode, OpenCode, and Kimi orchestrator profiles already
 include this Hindsight MCP. Each launch uses its Space's dedicated memory bank.
@@ -165,5 +165,47 @@ podman-compose -f compose/hindsight/podman-compose.yml up -d
 - **MCP endpoint (loopback-only):** `http://127.0.0.1:8888/mcp/` (or per-project bank `http://127.0.0.1:8888/mcp/<bank>/`, editable in **Herdr Pool → Profiles → Edit → MCP Servers**)
 - **Hindsight Web UI:** `http://127.0.0.1:9999`
 - **Router live status & UI tab:** `http://127.0.0.1:8787/status` and **Herdr Pool → Hindsight** tab
-- **Model pool override:** optional `~/.config/herdr-pool/opencode-router.json` (`{"chat_models":["go:beam-contributor","zen:deepseek-v4.1-flash-free",...]}`) or `OPENCODE_ROUTER_MODELS` in `compose/hindsight/.env`.
+- **Model priority:** use **Herdr Pool → Hindsight → Add model** to select a provider, model, and supported reasoning level. Drag rows to reorder them or disable them without deleting them. Completed edits take effect on the next routed request without a restart. Requests already in flight keep their original order, including for fallbacks.
 - **Data volume:** named Podman volume `hindsight-data` mounted at `/home/hindsight/.pg0` (rootless UID-1000 safe).
+
+On upgrade, rebuild the router image once with `herdr-hindsight rebuild`. The
+tab starts with the existing models, in their current order, including rows
+disabled by the former provider switches. The first edit saves the full ordered
+list in `~/.config/herdr-pool/hindsight-model-priority.json`. Legacy
+`chat_models` and `OPENCODE_ROUTER_MODELS` are consulted only until that first
+edit. The ordered chat list does not change embedding routes or a Hindsight
+instance configured in `.env` to bypass the sidecar.
+
+`herdr-pool router models` shows the current entries, revision, and provider
+catalogs without exposing credentials. To replace the list from a script, use
+`herdr-pool router set-models --revision=N --entries-json='<array>'`, where
+`N` is the revision you read. A concurrent edit invalidates the old revision.
+An empty array is an explicit empty list, not a reset to defaults.
+
+OpenCode Go and Zen are the only built-in OAuth sources for this list.
+OpenRouter and additional API-key providers use their Accounts key stores.
+For a new OpenAI-compatible provider integration, register its metadata and
+catalog in `~/.config/herdr-pool/hindsight-api-providers.json`. The provider
+then gets its own **Accounts → API Keys** card. Keys added there are stored
+separately in `<provider-id>.json`. No Hindsight tab changes are needed for a
+provider registered this way. For example:
+
+```json
+{
+  "providers": [{
+    "id": "example-api",
+    "label": "Example API",
+    "base_url": "https://api.example.com/v1",
+    "reasoning_format": "openai",
+    "models": [{
+      "id": "example-model",
+      "name": "Example Model",
+      "reasoning_levels": ["low", "medium", "high"]
+    }]
+  }]
+}
+```
+
+Set `reasoning_format` to `openai` for `reasoning_effort`, `openrouter` for
+`reasoning.effort`, or omit it if the provider does not accept a reasoning
+setting. TypeSafe remains a JEV-only provider.

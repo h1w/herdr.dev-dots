@@ -1,8 +1,10 @@
 FROM docker.io/library/golang:1.23-alpine AS builder
 WORKDIR /src
-COPY cmd/opencode-router/go.mod cmd/opencode-router/*.go ./
+COPY go.mod go.sum ./
+COPY cmd/opencode-router/ ./cmd/opencode-router/
+COPY internal/hindroute/ ./internal/hindroute/
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-    go build -trimpath -ldflags="-s -w" -o /opencode-router .
+    go build -trimpath -ldflags="-s -w" -o /opencode-router ./cmd/opencode-router
 
 FROM scratch
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/

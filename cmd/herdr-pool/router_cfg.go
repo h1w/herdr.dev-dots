@@ -7,9 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"herdr-pool/internal/hindroute"
 )
 
 type RouterSettings struct {
@@ -87,36 +90,64 @@ func parseDotEnvFile(path string) map[string]string {
 			continue
 		}
 		k := strings.TrimSpace(t[:eq])
-		v := strings.TrimSpace(t[eq+1:])
-		v = strings.Trim(v, `"'`)
 		if k != "" {
-			out[k] = v
+			out[k] = routerDotEnvValue(strings.TrimSpace(t[eq+1:]))
 		}
 	}
 	return out
 }
 
-func defaultHindsightEnvPath() string {
-	home, _ := os.UserHomeDir()
-	if home == "" {
+func routerDotEnvValue(raw string) string {
+	if raw == "" {
 		return ""
 	}
-	helper := filepath.Join(home, ".local", "bin", "herdr-hindsight")
-	if resolved, err := filepath.EvalSymlinks(helper); err == nil && resolved != "" {
-		repoDir := filepath.Dir(filepath.Dir(resolved))
-		return filepath.Join(repoDir, "compose", "hindsight", ".env")
+	quote := raw[0]
+	if quote == '\'' || quote == '"' {
+		for i := 1; i < len(raw); i++ {
+			if quote == '"' && raw[i] == '\\' {
+				i++
+				continue
+			}
+			if raw[i] == quote {
+				if quote == '"' {
+					if value, err := strconv.Unquote(raw[:i+1]); err == nil {
+						return value
+					}
+				}
+				return raw[1:i]
+			}
+		}
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '#' && (i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t') {
+			return strings.TrimSpace(raw[:i])
+		}
+	}
+	return raw
+}
+
+func defaultHindsightEnvPath() string {
+	var helpers []string
+	if home, err := os.UserHomeDir(); err == nil {
+		helpers = append(helpers, filepath.Join(home, ".local", "bin", "herdr-hindsight"))
+	}
+	if helper, err := exec.LookPath("herdr-hindsight"); err == nil {
+		helpers = append(helpers, helper)
+	}
+	for _, helper := range helpers {
+		if resolved, err := filepath.EvalSymlinks(helper); err == nil && filepath.Base(filepath.Dir(resolved)) == "scripts" {
+			repoDir := filepath.Dir(filepath.Dir(resolved))
+			return filepath.Join(repoDir, "compose", "hindsight", ".env")
+		}
 	}
 	return ""
 }
 
 func detectEnvLLMConfig(envPath string) (configured bool, provider string, model string, detail string) {
-	if strings.TrimSpace(envPath) == "" {
-		envPath = defaultHindsightEnvPath()
-	}
-	if envPath == "" {
-		return false, "", "", ""
-	}
-	vals := parseDotEnvFile(envPath)
+	return detectEnvLLMConfigValues(routerRuntimeEnv(envPath))
+}
+
+func detectEnvLLMConfigValues(vals map[string]string) (configured bool, provider string, model string, detail string) {
 	if len(vals) == 0 {
 		return false, "", "", ""
 	}
@@ -150,16 +181,43 @@ func detectEnvLLMConfig(envPath string) (configured bool, provider string, model
 func countAuthorizedOpencodeAccounts(p Paths, reg Registry) int {
 	n := 0
 	for _, a := range reg.Accounts {
-		if strings.ToLower(strings.TrimSpace(a.Harness)) != "opencode" {
+		if !isRouterOpencodeAccount(a) {
 			continue
 		}
 		authPath := filepath.Join(p.VaultPath(a.ID), ".local", "share", "opencode", "auth.json")
-		goKey, zenKey := extractOpencodeKeysFromFile(authPath)
-		if goKey != "" || zenKey != "" {
+		if hasRouterOpencodeAuth(authPath) {
 			n++
 		}
 	}
 	return n
+}
+
+// The sidecar tries either OpenCode key for either endpoint when the
+// endpoint-specific key is absent. Other BYOK providers cannot authorize it.
+func hasRouterOpencodeAuth(path string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var auth map[string]any
+	if err := json.Unmarshal(raw, &auth); err != nil {
+		return false
+	}
+	for _, provider := range []string{"opencode-go", "opencode", "zen"} {
+		switch value := auth[provider].(type) {
+		case string:
+			if strings.TrimSpace(value) != "" {
+				return true
+			}
+		case map[string]any:
+			for _, field := range []string{"key", "access", "access_token", "token", "apiKey", "api_key"} {
+				if token, ok := value[field].(string); ok && strings.TrimSpace(token) != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 type RouterReadiness struct {
@@ -181,39 +239,58 @@ type RouterReadiness struct {
 }
 
 func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadiness, error) {
-	rs, err := loadRouterSettings(p)
+	priority, explicit, err := hindroute.ReadPriority(p.ConfigDir)
 	if err != nil {
 		return RouterReadiness{}, err
 	}
+	sources := map[string]bool{}
+	if explicit {
+		for _, entry := range priority.Entries {
+			if entry.Enabled {
+				sources[entry.Provider] = true
+			}
+		}
+	} else {
+		rs, err := loadRouterSettings(p)
+		if err != nil {
+			return RouterReadiness{}, err
+		}
+		sources["go"] = boolDefaultTrue(rs.EnableOpencodeGo)
+		sources["zen"] = boolDefaultTrue(rs.EnableOpencodeZen)
+		sources["openrouter"] = boolDefaultTrue(rs.EnableOpenRouter)
+	}
+
 	orCfg, err := loadAPIKeyConfig(p, openRouterKeys, "")
 	if err != nil {
 		return RouterReadiness{}, err
 	}
-	enGo := boolDefaultTrue(rs.EnableOpencodeGo)
-	enZen := boolDefaultTrue(rs.EnableOpencodeZen)
-	enOR := boolDefaultTrue(rs.EnableOpenRouter)
-
 	if strings.TrimSpace(envPath) == "" {
 		envPath = defaultHindsightEnvPath()
 	}
-	envOK, _, _, envDetail := detectEnvLLMConfig(envPath)
+	env := parseDotEnvFile(envPath)
+	envOK, _, _, envDetail := detectEnvLLMConfigValues(env)
 	goCount := countAuthorizedOpencodeAccounts(p, reg)
-	orKeys, orSource := orCfg.effective(openRouterKeys)
-	if len(orKeys) == 0 && orSource == "shared" {
-		if key := strings.TrimSpace(parseDotEnvFile(envPath)[openRouterKeys.Env]); key != "" {
-			orKeys = []APIKeyEntry{{ID: "or-env", Label: openRouterKeys.Env, APIKey: key, Enabled: true}}
-			orSource = "env"
-		}
-	}
+	orKeys, orSource := effectiveRouterOpenRouterKeys(orCfg, env)
+	enGo, enZen, enOR := sources["go"], sources["zen"], sources["openrouter"]
 	orEnabledCount := len(orKeys)
 	goReady := enGo && goCount > 0
 	zenReady := enZen && goCount > 0
 	orReady := enOR && orEnabledCount > 0
 	canStart := envOK || goReady || zenReady || orReady
+	if explicit && !canStart && len(sources) > 0 {
+		apiReady, err := routerRegisteredAPIReady(p, sources)
+		if err != nil {
+			return RouterReadiness{}, err
+		}
+		canStart = apiReady
+	}
 
 	reason := ""
 	if !canStart {
 		reason = "Hindsight requires at least one LLM source: configure compose/hindsight/.env, enable an authorized OpenCode Go/Zen account, or enable an OpenRouter free API key."
+		if explicit {
+			reason = "Hindsight requires an enabled model with available provider credentials, or an external LLM configured in compose/hindsight/.env."
+		}
 	}
 
 	return RouterReadiness{
@@ -235,11 +312,36 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 	}, nil
 }
 
+func routerRegisteredAPIReady(p Paths, enabled map[string]bool) (bool, error) {
+	providers, err := hindroute.Providers(p.ConfigDir)
+	if err != nil {
+		return false, err
+	}
+	for _, provider := range providers {
+		if !enabled[provider.ID] {
+			continue
+		}
+		ready, err := routerAPIProviderAvailable(p, provider.ID)
+		if err != nil || ready {
+			return ready, err
+		}
+	}
+	return false, nil
+}
+
+const routerUsage = "usage: herdr-pool router <status|set|models|set-models|openrouter> ..."
+
 func cmdRouter(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool router <status|set|openrouter> ...")
+		fatal("%s", routerUsage)
 	}
 	switch args[0] {
+	case "models", "set-models":
+		status, err := runRouterModelsCommand(p, args)
+		if err != nil {
+			fatal("%v", err)
+		}
+		printJSON(status)
 	case "status":
 		fs := flag.NewFlagSet("router status", flag.ExitOnError)
 		envFile := fs.String("env-file", "", "optional path to compose/hindsight/.env")
@@ -308,6 +410,6 @@ func cmdRouter(p Paths, args []string) {
 		// Compatibility alias for scripts using the original shared OpenRouter store.
 		cmdAPIKeys(p, args)
 	default:
-		fatal("usage: herdr-pool router <status|set|openrouter> ...")
+		fatal("%s", routerUsage)
 	}
 }

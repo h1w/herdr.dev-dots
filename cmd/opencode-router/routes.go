@@ -1,0 +1,201 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+
+	"herdr-pool/internal/hindroute"
+)
+
+type routeProvider struct {
+	baseURL         string
+	reasoningFormat string
+	credentials     []providerCredential
+}
+
+type configuredRoute struct {
+	target   ModelTarget
+	provider routeProvider
+}
+
+type routePlan struct {
+	revision     int64
+	routes       []configuredRoute
+	retryCooling bool
+}
+
+func enabled(flag *bool) bool {
+	return flag == nil || *flag
+}
+
+func hasModelSpecs(specs []string) bool {
+	for _, raw := range specs {
+		for _, spec := range strings.Split(raw, ",") {
+			if strings.TrimSpace(spec) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (src sourceSnapshot) legacyTargets(specs []string) []ModelTarget {
+	return modelTargets(hindroute.LegacyEntries(specs,
+		enabled(src.legacy.EnableOpencodeGo),
+		enabled(src.legacy.EnableOpencodeZen),
+		enabled(src.legacy.EnableOpenRouter),
+	))
+}
+
+func modelTargets(entries []hindroute.Entry) []ModelTarget {
+	targets := make([]ModelTarget, 0, len(entries))
+	for _, e := range entries {
+		targets = append(targets, ModelTarget{
+			ID: e.ID, Endpoint: e.Provider, Model: e.Model, Effort: e.Effort, Enabled: e.Enabled,
+		})
+	}
+	return targets
+}
+
+func apiCredentials(accounts []apiKeyAccount) []providerCredential {
+	creds := make([]providerCredential, 0, len(accounts))
+	for _, a := range accounts {
+		creds = append(creds, providerCredential{AccountID: a.ID, APIKey: a.APIKey, ProxyURL: a.ProxyURL})
+	}
+	return creds
+}
+
+func (r *Router) builtinProviders(src sourceSnapshot) map[string]routeProvider {
+	opencodeCredentials := func(endpoint string) []providerCredential {
+		creds := make([]providerCredential, 0, len(src.accounts))
+		for _, a := range src.accounts {
+			if key := a.KeyFor(endpoint); key != "" {
+				creds = append(creds, providerCredential{AccountID: a.ID, APIKey: key, ProxyURL: a.ProxyURL})
+			}
+		}
+		return creds
+	}
+	return map[string]routeProvider{
+		"go":         {r.goBaseURL, "openai", opencodeCredentials("go")},
+		"zen":        {r.zenBaseURL, "openai", opencodeCredentials("zen")},
+		"openrouter": {r.openRouterBaseURL, "openrouter", apiCredentials(src.orAccounts)},
+	}
+}
+
+func (r *Router) chatRoutes(src sourceSnapshot, rotate bool) (routePlan, error) {
+	policy, present, err := hindroute.ReadPriority(r.configDir)
+	if err != nil {
+		// A broken policy must not reactivate the legacy free pool or ack a revision.
+		return routePlan{}, errors.New("could not read Hindsight model priority")
+	}
+	providers := r.builtinProviders(src)
+	if !present {
+		specs := src.legacy.ChatModels
+		if !hasModelSpecs(specs) {
+			specs = []string{os.Getenv("OPENCODE_ROUTER_MODELS")}
+		}
+		targets := src.legacyTargets(specs)
+		if !hasModelSpecs(specs) {
+			tiers := map[string]int{"go": 1, "zen": 2, "openrouter": 3}
+			for i := range targets {
+				targets[i].Tier = tiers[targets[i].Endpoint]
+			}
+		}
+		return routePlan{routes: r.planRoutes(targets, providers, rotate), retryCooling: true}, nil
+	}
+
+	// The shared reader validates IDs and base URLs. An invalid manifest leaves
+	// registered API routes unavailable but does not stop Go, Zen or OpenRouter.
+	if registered, err := hindroute.Providers(r.configDir); err == nil {
+		referenced := make(map[string]bool)
+		for _, e := range policy.Entries {
+			referenced[e.Provider] = true
+		}
+		for _, p := range registered {
+			if referenced[p.ID] {
+				keys, _ := r.loadAPIKeys(p.ID, src.proxies)
+				providers[p.ID] = routeProvider{p.BaseURL, p.ReasoningFormat, apiCredentials(keys)}
+			}
+		}
+	}
+	return routePlan{revision: policy.Revision, routes: r.planRoutes(modelTargets(policy.Entries), providers, rotate)}, nil
+}
+
+func (r *Router) embeddingRoutes(src sourceSnapshot, rotate bool) routePlan {
+	var targets []ModelTarget
+	if hasModelSpecs(src.legacy.EmbeddingModels) {
+		targets = src.legacyTargets(src.legacy.EmbeddingModels)
+	} else {
+		targets = append([]ModelTarget(nil), defaultEmbeddingPool...)
+		for i := range targets {
+			targets[i].ID = targets[i].Key()
+			targets[i].Enabled = enabled(src.legacy.EnableOpencodeGo)
+		}
+	}
+	return routePlan{routes: r.planRoutes(targets, r.builtinProviders(src), rotate), retryCooling: true}
+}
+
+// All routes and provider credentials (including their proxy and order) are
+// fixed before any upstream call. Only shared cooldowns stay live during retry.
+func (r *Router) planRoutes(targets []ModelTarget, providers map[string]routeProvider, rotate bool) []configuredRoute {
+	if rotate {
+		r.mu.Lock()
+		rotated := make(map[string]bool)
+		for _, target := range targets {
+			id := target.Endpoint
+			p := providers[id]
+			if !target.Enabled || len(p.credentials) == 0 || rotated[id] {
+				continue
+			}
+			n := len(p.credentials)
+			offset := int(r.nextCredential[id] % uint64(n))
+			r.nextCredential[id]++
+			if offset != 0 {
+				ordered := make([]providerCredential, 0, n)
+				ordered = append(ordered, p.credentials[offset:]...)
+				p.credentials = append(ordered, p.credentials[:offset]...)
+				providers[id] = p
+			}
+			rotated[id] = true
+		}
+		r.mu.Unlock()
+	}
+	pool := make([]configuredRoute, 0, len(targets))
+	for _, target := range targets {
+		pool = append(pool, configuredRoute{target: target, provider: providers[target.Endpoint]})
+	}
+	return pool
+}
+
+func applyReasoning(body map[string]any, format, effort string) {
+	effort = strings.TrimSpace(effort)
+	if effort == "" || strings.EqualFold(effort, "default") {
+		return
+	}
+	switch format {
+	case "openai":
+		body["reasoning_effort"] = effort
+	case "openrouter":
+		// The outer request copy is shallow. Preserve unrelated settings without
+		// writing into the original nested object used by other fallback routes.
+		old, _ := body["reasoning"].(map[string]any)
+		reasoning := make(map[string]any, len(old)+1)
+		for key, value := range old {
+			reasoning[key] = value
+		}
+		reasoning["effort"] = effort
+		body["reasoning"] = reasoning
+	}
+}
+
+func redactUpstreamKey(body []byte, key string) []byte {
+	// Upstream errors can echo the Authorization value, possibly JSON escaped.
+	quoted, _ := json.Marshal(key)
+	if escaped := quoted[1 : len(quoted)-1]; string(escaped) != key {
+		body = bytes.ReplaceAll(body, escaped, []byte("[redacted]"))
+	}
+	return bytes.ReplaceAll(body, []byte(key), []byte("[redacted]"))
+}

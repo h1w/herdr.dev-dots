@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"herdr-pool/internal/hindroute"
 )
 
 type apiKeyProvider struct {
@@ -165,8 +167,8 @@ func (cfg *APIKeyConfig) add(provider apiKeyProvider, override bool, raw, label,
 	id := max(cfg.NextID, 1)
 	for _, keys := range [][]APIKeyEntry{cfg.Keys, cfg.OverrideKeys} {
 		for _, k := range keys {
-			_, n, _ := strings.Cut(k.ID, "-")
-			if num, err := strconv.Atoi(n); err == nil {
+			n, matches := strings.CutPrefix(k.ID, provider.Prefix+"-")
+			if num, err := strconv.Atoi(n); matches && err == nil {
 				id = max(id, num+1)
 			}
 		}
@@ -212,16 +214,34 @@ func applyAPIKeyProxy(reg Registry, flagValue string) (string, error) {
 }
 
 func cmdAPIKeys(p Paths, args []string) {
+	if len(args) == 1 && args[0] == "providers" {
+		providers, err := hindroute.Providers(p.ConfigDir)
+		if err != nil {
+			fatal("%v", err)
+		}
+		views := make([]map[string]string, 0, len(providers))
+		for _, pr := range providers {
+			views = append(views, map[string]string{"id": pr.ID, "label": pr.Label})
+		}
+		printJSON(map[string]any{"providers": views})
+		return
+	}
 	if len(args) < 2 {
-		fatal("usage: herdr-pool api-keys <openrouter|typesafe> <list|add|set|remove|override|reveal> ...")
+		fatal("usage: herdr-pool api-keys providers | <provider> <list|add|set|remove|override|reveal> ...")
 	}
 	provider := openRouterKeys
+	sharedOnly := false
 	switch args[0] {
 	case "openrouter":
 	case "typesafe":
 		provider = typesafeKeys
 	default:
-		fatal("unknown API key provider %q", args[0])
+		var err error
+		provider, err = registeredAPIKeyProvider(p, args[0])
+		if err != nil {
+			fatal("%v", err)
+		}
+		sharedOnly = true
 	}
 	action, rest := args[1], args[2:]
 	if provider == openRouterKeys && action == "models" {
@@ -271,6 +291,9 @@ func cmdAPIKeys(p Paths, args []string) {
 	_ = fs.Parse(rest)
 	if fs.NArg() != 0 {
 		fatal("unexpected API key arguments")
+	}
+	if sharedOnly && (override || action == "override") {
+		fatal("%s uses the shared Accounts key set", provider.Label)
 	}
 	if action == "reveal" {
 		key, err := readSavedAPIKey(p, provider, id, override)
@@ -382,6 +405,19 @@ func cmdAPIKeys(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	printJSON(view)
+}
+
+func registeredAPIKeyProvider(p Paths, id string) (apiKeyProvider, error) {
+	providers, err := hindroute.Providers(p.ConfigDir)
+	if err != nil {
+		return apiKeyProvider{}, err
+	}
+	for _, pr := range providers {
+		if pr.ID == id {
+			return apiKeyProvider{ID: id, Label: pr.Label, Prefix: "api-" + id}, nil
+		}
+	}
+	return apiKeyProvider{}, fmt.Errorf("unknown API key provider %q", id)
 }
 
 func readSavedAPIKey(p Paths, provider apiKeyProvider, id string, override bool) (string, error) {

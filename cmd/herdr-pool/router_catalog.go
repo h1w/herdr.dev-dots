@@ -1,0 +1,207 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"herdr-pool/internal/hindroute"
+)
+
+// Only ask the existing loopback Accounts usage servers for cached snapshots.
+// An absent usage server must not prevent reading or editing model priority.
+func routerCatalog(p Paths, reg Registry, env map[string]string, priority hindroute.Priority) ([]routerModelProvider, error) {
+	_, byAccount := computePlans(p, reg, "")
+	var st PoolStatus
+	ports := map[int]bool{}
+	for _, a := range reg.Accounts {
+		if plan, ok := byAccount[a.ID]; ok && isRouterOpencodeAccount(a) && !ports[plan.Port] {
+			ports[plan.Port] = true
+			st.Containers = append(st.Containers, ContainerStatus{BaseURL: fmt.Sprintf("http://127.0.0.1:%d", plan.Port)})
+		}
+	}
+	client := &http.Client{
+		Timeout:       500 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return buildRouterCatalog(p, reg, env, priority, fetchQuotaSnapshots(st, client))
+}
+
+func isRouterOpencodeAccount(a Account) bool {
+	return strings.EqualFold(strings.TrimSpace(a.Harness), "opencode") && a.Provider == ""
+}
+
+func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority hindroute.Priority, snaps map[string]AccountQuotaSnap) ([]routerModelProvider, error) {
+	cfg, err := loadAPIKeyConfig(p, openRouterKeys, "")
+	if err != nil {
+		return nil, err
+	}
+	keys, _ := effectiveRouterOpenRouterKeys(cfg, env)
+	hasOpencode := countAuthorizedOpencodeAccounts(p, reg) > 0
+	providers := []routerModelProvider{
+		{ID: "go", Label: "OpenCode Go", Available: hasOpencode},
+		{ID: "zen", Label: "OpenCode Zen", Available: hasOpencode},
+		{ID: "openrouter", Label: "OpenRouter", Available: len(keys) > 0},
+	}
+	apiProviders, err := hindroute.Providers(p.ConfigDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, api := range apiProviders {
+		available, err := routerAPIProviderAvailable(p, api.ID)
+		if err != nil {
+			return nil, err
+		}
+		providers = append(providers, routerModelProvider{ID: api.ID, Label: api.Label, Available: available})
+	}
+
+	catalogs := make(map[string]map[string]hindroute.Model, len(providers))
+	for i := range providers {
+		providers[i].listed = map[string]hindroute.Model{}
+		catalogs[providers[i].ID] = providers[i].listed
+	}
+	add := func(provider, model, name string, effort []string) {
+		catalog, ok := catalogs[provider]
+		if !ok || model == "" {
+			return
+		}
+		known := catalog[model]
+		if name = strings.TrimSpace(name); name == "" || (name == model && known.Name != "") {
+			name = known.Name
+		}
+		if name == "" {
+			name = model
+		}
+		catalog[model] = hindroute.Model{ID: model, Name: name, ReasoningLevels: mergeReasoningLevels(known.ReasoningLevels, effort)}
+	}
+
+	for _, account := range reg.Accounts {
+		if !isRouterOpencodeAccount(account) {
+			continue
+		}
+		for _, model := range account.EnabledModels {
+			provider, id := routerOpencodeModelSource(ModelInfoSnap{ID: model})
+			if isRouterChatModel(ModelInfoSnap{ID: id}) {
+				add(provider, id, "", nil)
+			}
+		}
+		for _, model := range snaps[account.ID].Models {
+			provider, id := routerOpencodeModelSource(model)
+			if isRouterChatModel(model) {
+				add(provider, id, model.Name, model.ReasoningLevels)
+			}
+		}
+	}
+	for _, model := range loadOpenRouterCatalog(p) {
+		if id := routerOpenRouterModelID(model.ID); strings.HasPrefix(model.ID, "openrouter/") && isRouterChatModel(model) {
+			add("openrouter", id, model.Name, model.ReasoningLevels)
+		}
+	}
+	for _, keySet := range [][]APIKeyEntry{cfg.Keys, cfg.OverrideKeys} {
+		for _, key := range keySet {
+			for _, model := range key.EnabledModels {
+				if isRouterChatModel(ModelInfoSnap{ID: model}) {
+					add("openrouter", routerOpenRouterModelID(model), "", nil)
+				}
+			}
+		}
+	}
+	for _, api := range apiProviders {
+		for _, model := range api.Models {
+			add(api.ID, model.ID, model.Name, model.ReasoningLevels)
+		}
+	}
+	for _, entry := range hindroute.LegacyEntries(nil, true, true, true) {
+		add(entry.Provider, entry.Model, "", nil)
+	}
+	if legacy, err := legacyRouterEntries(p, env); err == nil {
+		for _, entry := range legacy {
+			add(entry.Provider, entry.Model, "", nil)
+		}
+	}
+	for i := range providers {
+		fillRouterModelOptions(&providers[i], priority.Entries)
+	}
+	return providers, nil
+}
+
+func fillRouterModelOptions(p *routerModelProvider, current []hindroute.Entry) {
+	p.Models = make([]hindroute.Model, 0, len(p.listed))
+	for _, model := range p.listed {
+		p.Models = append(p.Models, model)
+	}
+	// Keep retired models visible on existing rows, but do not use those rows
+	// as capability evidence when validating a new selection.
+	for _, entry := range current {
+		if entry.Provider == p.ID && p.listed[entry.Model].ID == "" &&
+			!slices.ContainsFunc(p.Models, func(m hindroute.Model) bool { return m.ID == entry.Model }) {
+			p.Models = append(p.Models, hindroute.Model{ID: entry.Model, Name: entry.Model})
+		}
+	}
+	sort.Slice(p.Models, func(i, j int) bool { return p.Models[i].ID < p.Models[j].ID })
+}
+
+func routerAPIProviderAvailable(p Paths, id string) (bool, error) {
+	provider := apiKeyProvider{ID: id}
+	cfg, err := loadAPIKeyConfig(p, provider, "")
+	if err != nil {
+		return false, err
+	}
+	// Generic adapters share the Accounts keys. Only OpenRouter has a
+	// Hindsight-specific override set or environment fallback.
+	for _, key := range cfg.Keys {
+		if key.Enabled && strings.TrimSpace(key.APIKey) != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func routerOpencodeModelSource(model ModelInfoSnap) (string, string) {
+	id := strings.TrimSpace(model.ID)
+	if prefix, modelID, ok := strings.Cut(id, "/"); ok {
+		switch strings.ToLower(prefix) {
+		case "opencode-go":
+			return "go", modelID
+		case "opencode", "opencode-zen", "zen":
+			return "zen", modelID
+		}
+		return "", ""
+	}
+	switch strings.ToLower(strings.TrimSpace(model.Group)) {
+	case "opencode go", "opencode go · free":
+		return "go", id
+	case "opencode zen", "opencode zen · free", "opencode zen · paid":
+		return "zen", id
+	}
+	return "", ""
+}
+
+func routerOpenRouterModelID(raw string) string {
+	id := strings.TrimPrefix(strings.TrimSpace(raw), "openrouter/")
+	vendor, model, ok := strings.Cut(id, "/")
+	if !ok || vendor == "" || model == "" || strings.Contains(model, "/") {
+		return ""
+	}
+	return id
+}
+
+func isRouterChatModel(m ModelInfoSnap) bool {
+	if isDecisionOnlyModel(m) {
+		return false
+	}
+	id := strings.ToLower(m.ID)
+	if strings.Contains(id, "embedding") || strings.Contains(id, "rerank") ||
+		strings.HasPrefix(id, "whisper") || strings.Contains(id, "/whisper") {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(m.Type)) {
+	case "embedding", "embeddings", "rerank", "reranker", "image", "image_generation",
+		"audio", "video", "speech", "transcription", "tts", "asr", "moderation":
+		return false
+	}
+	return true
+}
