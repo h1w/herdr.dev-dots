@@ -1621,9 +1621,18 @@ export default class UsageBar extends View {
     this.refreshStartedAt = now;
     cx.notify();
     try {
-      const st = reloadTopology || !this.loadedPool
-        ? await target.pool([doReconcile ? "reconcile" : "status"])
-        : null;
+      let st = null;
+      let repairError = "";
+      if (reloadTopology || !this.loadedPool) {
+        if (doReconcile) {
+          try {
+            st = await target.pool(["reconcile"]);
+          } catch (err) {
+            repairError = String(err?.message || err);
+          }
+        }
+        if (!st) st = await target.pool(["status"]);
+      }
       if (!isCurrent()) return;
       const accounts = st ? (Array.isArray(st.accounts) ? st.accounts : []) : this.accounts;
       const containers = st ? (Array.isArray(st.containers) ? st.containers : []) : this.containers;
@@ -1640,7 +1649,7 @@ export default class UsageBar extends View {
         if (st.spaces) publishSpaceOverrides(st.spaces, target.machine);
       }
       this.snapshots = snapshots;
-      this.poolError = "";
+      this.poolError = repairError;
       this.loadedPool = true;
     } catch (err) {
       if (!isCurrent()) return;
@@ -1750,7 +1759,14 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const st = await this.target.pool(["reconcile"]);
+        let st;
+        try {
+          st = await this.target.pool(["reconcile"]);
+        } catch (err) {
+          // A repair may fix some containers before failing on another.
+          this.settingsError = String(err?.message || err);
+          st = await this.target.pool(["status"]);
+        }
         if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
@@ -1759,15 +1775,24 @@ export default class UsageBar extends View {
         if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.defaults) this.defaults = st.defaults;
         if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
-        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, true);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         run("usage-bar.sync");
+        if (this.settingsError) return;
+        // Older remote CLI versions can return success for a stale Podman state.
+        const offline = [...new Set(this.accounts
+          .filter((acc) => acc.container && this.snapshots[acc.id]?.status === "offline")
+          .map((acc) => acc.container))];
+        if (offline.length) {
+          this.settingsError = `Still unreachable: ${offline.join(", ")}`;
+          return;
+        }
         notify({
           title: "Containers reconciled",
-          body: `${this.containers.length} usage-streamer container${this.containers.length === 1 ? "" : "s"} synced and running.`,
+          body: `${this.containers.length} usage-streamer container${this.containers.length === 1 ? "" : "s"} checked.`,
           level: "info",
         });
       } catch (err) {
-        this.settingsError = String(err?.message || err);
+        this.settingsError ||= String(err?.message || err);
       } finally {
         this.busy = false;
         this.busyLabel = "";
@@ -4394,7 +4419,9 @@ export default class UsageBar extends View {
                 .tooltip(this.poolError)
                 .child(this.poolMissing
                   ? `Pool not installed on ${this.target.label} (click ⚙)`
-                  : `Pool unavailable on ${this.target.label} (click ⚙)`)
+                  : this.loadedPool
+                    ? "Container repair failed (click ⚙)"
+                    : `Pool unavailable on ${this.target.label} (click ⚙)`)
             )
           )
           .when(this.refreshing && !this.loadedPool, (el) =>
@@ -9277,19 +9304,15 @@ export default class UsageBar extends View {
               .border_color(t.border)
               .child(
                 div()
+                  .id(`settings-err-text-${acc.id}`)
                   .flex_1()
                   .min_w(0)
-                  .child(
-                    this.nestedScrollBox(
-                      `settings-err-scroll-${acc.id}`,
-                      64,
-                      div()
-                        .text_size(10.5)
-                        .text_color(PROXY_COLORS.red)
-                        .tooltip(errorDetail)
-                        .child(errorDetail)
-                    )
-                  )
+                  .max_h(64)
+                  .overflow_hidden()
+                  .text_size(10.5)
+                  .text_color(PROXY_COLORS.red)
+                  .tooltip(errorDetail)
+                  .child(errorDetail)
               )
               .when(Boolean(verificationURL), (row) =>
                 row.child(
@@ -9406,7 +9429,7 @@ export default class UsageBar extends View {
             actionBtn("reconcile-containers-btn", "↻ Repair containers", false, this.busy, (_e, cx) =>
               this.reconcileContainers(cx)
             ).tooltip(
-              "Run herdr-pool reconcile: restart/recreate stopped, missing or broken Podman usage-streamer containers and refresh limits"
+              "Check usage-streamer health and repair broken containers without signing accounts out"
             )
           )
           .child(div().flex_1())

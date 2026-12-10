@@ -1,0 +1,321 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestPoolReconcileCommandHelper(t *testing.T) {
+	if os.Getenv("HERDR_POOL_TEST_RECONCILE") != "1" {
+		return
+	}
+	for i, arg := range os.Args {
+		if arg == "--" {
+			os.Args = append(os.Args[:1], os.Args[i+1:]...)
+			main()
+			os.Exit(0)
+		}
+	}
+	t.Fatal("missing pool command")
+}
+
+func TestPoolReconcileRepair(t *testing.T) {
+	const one, two, three = "usage-streamer-1", "usage-streamer-2", "usage-streamer-3"
+	for _, tt := range []struct {
+		name       string
+		args       []string
+		state      []string
+		surplus    bool
+		actions    []string
+		probed     []bool
+		wantErrors []string
+	}{
+		{
+			name: "healthy and unauthenticated slots are left alone",
+			args: []string{"reconcile"}, state: []string{"ready", "oauth"},
+			probed: []bool{true, true},
+		},
+		{
+			name: "transient endpoint failure does not restart healthy streamer",
+			args: []string{"reconcile"}, state: []string{"slow"},
+			probed: []bool{true},
+		},
+		{
+			name: "status reconcile restarts broken streamer only",
+			args: []string{"status", "--reconcile"}, state: []string{"ready", "restart-recovers"},
+			actions: []string{"restart " + two}, probed: []bool{true, true},
+		},
+		{
+			name:  "targeted repair recreates on restart failure and skips neighbors and surplus",
+			args:  []string{"reconcile", "--container", two},
+			state: []string{"restart-recovers", "restart-fails"}, surplus: true,
+			actions: []string{"restart " + two, "rm -f --ignore " + two, "run " + two},
+			probed:  []bool{false, true},
+		},
+		{
+			name: "restart command success without HTTP recovery also recreates",
+			args: []string{"reconcile"}, state: []string{"restart-unresponsive"},
+			actions: []string{"restart " + one, "rm -f --ignore " + one, "run " + one},
+			probed:  []bool{true},
+		},
+		{
+			name:  "reports several independent failures and still repairs next plan",
+			args:  []string{"reconcile"},
+			state: []string{"remove-fails", "recreate-unresponsive", "restart-recovers"},
+			actions: []string{
+				"restart " + one, "rm -f --ignore " + one,
+				"restart " + two, "rm -f --ignore " + two, "run " + two, "restart " + three,
+			},
+			probed: []bool{true, true, true},
+			wantErrors: []string{
+				one, two, "OCI runtime container is not running", "storage is busy",
+				"verify after recreation", "/health", "503 Service Unavailable",
+			},
+		},
+		{
+			name: "invalid target fails without side effects",
+			args: []string{"reconcile", "--container", two}, state: []string{"ready"},
+			surplus: true, probed: []bool{false}, wantErrors: []string{two, "no configured usage-streamer"},
+		},
+		{
+			name: "empty target does not turn into all containers",
+			args: []string{"reconcile", "--container="}, state: []string{"restart-recovers"},
+			surplus: true, probed: []bool{false}, wantErrors: []string{"--container requires"},
+		},
+		{
+			name: "plain status does not probe or repair",
+			args: []string{"status"}, state: []string{"restart-recovers"},
+			probed: []bool{false},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, reg, root, probes := setupPoolReconcileTest(t, tt.state, tt.surplus)
+			cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestPoolReconcileCommandHelper$", "--"}, tt.args...)...)
+			out, err := cmd.CombinedOutput()
+			if len(tt.wantErrors) != 0 {
+				if err == nil {
+					t.Errorf("expected nonzero exit, got %s", out)
+				}
+				for _, want := range tt.wantErrors {
+					if !strings.Contains(string(out), want) {
+						t.Errorf("output missing %q: %s", want, out)
+					}
+				}
+			} else {
+				var status PoolStatus
+				if err != nil || json.Unmarshal(out, &status) != nil || len(status.Containers) != len(tt.state) {
+					t.Fatalf("expected full pool status, got %v: %s", err, out)
+				}
+			}
+
+			actions, err := os.ReadFile(filepath.Join(root, "actions"))
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if got, want := strings.TrimSpace(string(actions)), strings.Join(tt.actions, "\n"); got != want {
+				t.Errorf("Podman mutations = %q, want %q", got, want)
+			}
+			for i, want := range tt.probed {
+				if got := probes[i].Load(); (got > 0) != want || (tt.state[i] == "slow" && got < 2) {
+					t.Errorf("probe count for streamer %d = %d, want probed %t", i+1, got, want)
+				}
+			}
+			for _, a := range reg.Accounts {
+				got, err := os.ReadFile(filepath.Join(p.VaultPath(a.ID), "fixture"))
+				if err != nil || string(got) != a.ID {
+					t.Errorf("vault for %s changed: %q, %v", a.ID, got, err)
+				}
+			}
+			for _, action := range tt.actions {
+				if name, ok := strings.CutPrefix(action, "run "); ok {
+					args, err := os.ReadFile(filepath.Join(root, name+".args"))
+					if err != nil {
+						t.Error(err)
+						continue
+					}
+					plans, _ := computePlans(p, reg, "test-image")
+					var mounts []string
+					for _, arg := range strings.Split(string(args), "\n") {
+						if strings.Contains(arg, ":/vaults/") {
+							mounts = append(mounts, arg)
+						}
+					}
+					var want []string
+					for _, plan := range plans {
+						if plan.Name == name {
+							for to, from := range plan.VaultMaps {
+								want = append(want, from+":"+to+":rw")
+							}
+						}
+					}
+					if !reflect.DeepEqual(mounts, want) {
+						t.Errorf("recreated %s with mounts %q, want %q", name, mounts, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestWaitHealthyReportsClosedPort(t *testing.T) {
+	listener := reconcileTestListeners(t, 1)[0]
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	plan := ContainerPlan{Name: "usage-streamer-1", Port: port}
+	err := waitHealthy(newStreamerHealthClient(), plan, 150*time.Millisecond)
+	url := fmt.Sprintf("http://127.0.0.1:%d/health", port)
+	if !errors.Is(err, syscall.ECONNREFUSED) || !strings.Contains(err.Error(), url) {
+		t.Fatalf("want actionable connection refusal for %s, got %v", url, err)
+	}
+}
+
+func setupPoolReconcileTest(t *testing.T, states []string, surplus bool) (Paths, Registry, string, []atomic.Int32) {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("HERDR_POOL_TEST_RECONCILE", "1")
+	t.Setenv("HERDR_POOL_TEST_PODMAN_DIR", root)
+	t.Setenv("HERDR_POOL_CONFIG_DIR", filepath.Join(root, "config"))
+	t.Setenv("HERDR_POOL_DATA_DIR", filepath.Join(root, "data"))
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+	write := func(name, contents string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(contents), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err := resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listeners := reconcileTestListeners(t, len(states))
+	reg := defaultRegistry()
+	reg.AgyBin = filepath.Join(root, "unused-agy")
+	reg.BasePort = listeners[0].Addr().(*net.TCPAddr).Port
+	for i := range states {
+		id := fmt.Sprintf("codex-%d", i+1)
+		reg.Accounts = append(reg.Accounts, Account{ID: id, Harness: "codex", Number: i + 1, ShowUsage: true})
+		if err := os.MkdirAll(p.VaultPath(id), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		write(filepath.Join(p.VaultPath(id), "fixture"), id, 0o600)
+	}
+	if err := saveRegistry(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	plans, _ := computePlans(p, reg, "test-image")
+	probes := make([]atomic.Int32, len(states))
+	var items []podmanPSItem
+	for i, pl := range plans {
+		statePath := filepath.Join(root, pl.Name)
+		write(statePath, states[i], 0o600)
+		items = append(items, podmanPSItem{Names: []string{pl.Name}, State: "running",
+			Labels: map[string]string{"herdr.pool.spec_hash": pl.SpecHash}})
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/health" {
+				http.NotFound(w, r)
+				return
+			}
+			n := probes[i].Add(1)
+			state, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Error(err)
+			}
+			slotStatus := "ok"
+			switch string(state) {
+			case "ready":
+			case "slow":
+				if n == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+			case "oauth":
+				slotStatus = "unauthenticated"
+			default:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprintf(w, `{"ok":true,"container":%q,"slots":[{"status":%q}]}`, pl.Name, slotStatus)
+		})}
+		t.Cleanup(func() { _ = srv.Close() })
+		go func() { _ = srv.Serve(listeners[i]) }()
+	}
+	if surplus {
+		items = append(items, podmanPSItem{Names: []string{"usage-streamer-99"}, State: "running"})
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(root, "ps.json"), string(raw), 0o600)
+	write(filepath.Join(root, "podman"), `#!/bin/sh
+set -eu
+cd "$HERDR_POOL_TEST_PODMAN_DIR"
+case "$1" in
+  image) printf 'test-image\n' ;;
+  ps) cat ps.json ;;
+  restart)
+    printf '%s\n' "$*" >> actions
+    case "$(cat "$2")" in
+      restart-recovers) printf ready > "$2" ;;
+      restart-fails|remove-fails) echo 'OCI runtime container is not running' >&2; exit 125 ;;
+    esac ;;
+  rm)
+    printf '%s\n' "$*" >> actions
+    for name; do :; done
+    if [ "$(cat "$name")" = remove-fails ]; then
+      echo 'storage is busy' >&2; exit 125
+    fi ;;
+  run)
+    name="$4"
+    printf 'run %s\n' "$name" >> actions
+    printf '%s\n' "$@" > "$name.args"
+    if [ "$(cat "$name")" != recreate-unresponsive ]; then printf ready > "$name"; fi ;;
+  *) echo "unexpected Podman operation: $1" >&2; exit 125 ;;
+esac
+`, 0o700)
+	return p, reg, root, probes
+}
+
+func reconcileTestListeners(t *testing.T, n int) []net.Listener {
+	t.Helper()
+	for range 30 {
+		first, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := first.Addr().(*net.TCPAddr).Port
+		listeners := []net.Listener{first}
+		for i := 1; i < n; i++ {
+			l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", base+i))
+			if err != nil {
+				break
+			}
+			listeners = append(listeners, l)
+		}
+		if len(listeners) == n {
+			for _, l := range listeners {
+				t.Cleanup(func() { _ = l.Close() })
+			}
+			return listeners
+		}
+		for _, l := range listeners {
+			_ = l.Close()
+		}
+	}
+	t.Fatal("could not reserve consecutive loopback test ports")
+	return nil
+}

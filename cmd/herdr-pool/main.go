@@ -364,14 +364,6 @@ func nextAccountNumber(accs []Account, harness string) int {
 	}
 }
 
-func inspectImageID(image string) string {
-	out, err := exec.Command("podman", "image", "inspect", "--format", "{{.Id}}", image).Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
-
 func computePlans(p Paths, reg Registry, imageID string) ([]ContainerPlan, map[string]ContainerPlan) {
 	sorted := append([]Account(nil), reg.Accounts...)
 	sortAccounts(sorted)
@@ -470,153 +462,12 @@ func computePlans(p Paths, reg Registry, imageID string) ([]ContainerPlan, map[s
 	return plans, byAccount
 }
 
-type podmanPSItem struct {
-	Names  []string          `json:"Names"`
-	State  string            `json:"State"`
-	Labels map[string]string `json:"Labels"`
-}
-
-func listManagedContainers() (map[string]podmanPSItem, error) {
-	out, err := exec.Command("podman", "ps", "-a", "--filter", "label=herdr.pool.managed=true", "--format", "json").Output()
-	if err != nil {
-		return nil, fmt.Errorf("podman ps: %w", err)
-	}
-	res := map[string]podmanPSItem{}
-	trimmed := bytes.TrimSpace(out)
-	if len(trimmed) == 0 || string(trimmed) == "null" {
-		return res, nil
-	}
-	var items []podmanPSItem
-	if err := json.Unmarshal(trimmed, &items); err != nil {
-		return nil, fmt.Errorf("parse podman ps json: %w", err)
-	}
-	for _, it := range items {
-		if len(it.Names) > 0 {
-			res[it.Names[0]] = it
-		}
-	}
-	return res, nil
-}
-
-func waitHealthy(port int, timeout time.Duration) {
-	client := &http.Client{Timeout: 600 * time.Millisecond}
-	deadline := time.Now().Add(timeout)
-	url := fmt.Sprintf("http://127.0.0.1:%d/health", port)
-	for time.Now().Before(deadline) {
-		resp, err := client.Get(url)
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return
-			}
-		}
-		time.Sleep(120 * time.Millisecond)
-	}
-}
-
-func reconcile(p Paths, reg Registry) (PoolStatus, error) {
-	imageID := inspectImageID(reg.Image)
-	if imageID == "" {
-		return PoolStatus{}, fmt.Errorf("container image %q not found; build it first with: podman build -t %s .", reg.Image, reg.Image)
-	}
-
-	plans, byAccount := computePlans(p, reg, imageID)
-	existing, err := listManagedContainers()
-	if err != nil {
-		return PoolStatus{}, err
-	}
-
-	desiredNames := map[string]bool{}
-	for _, pl := range plans {
-		desiredNames[pl.Name] = true
-	}
-
-	// Remove surplus managed containers
-	for name := range existing {
-		if !desiredNames[name] {
-			_ = exec.Command("podman", "rm", "-f", name).Run()
-		}
-	}
-
-	var startedPorts []int
-	for _, pl := range plans {
-		cur, exists := existing[pl.Name]
-		running := exists && strings.EqualFold(cur.State, "running")
-		sameSpec := exists && cur.Labels["herdr.pool.spec_hash"] == pl.SpecHash
-		if running && sameSpec {
-			continue
-		}
-
-		// Ensure vault dirs exist with user-only permissions
-		for _, hostDir := range pl.VaultMaps {
-			if err := os.MkdirAll(hostDir, 0o700); err != nil {
-				return PoolStatus{}, fmt.Errorf("mkdir vault %s: %w", hostDir, err)
-			}
-		}
-
-		// Remove stale container (including any legacy podman-compose container with same name)
-		_ = exec.Command("podman", "rm", "-f", pl.Name).Run()
-
-		args := []string{
-			"run", "-d",
-			"--name", pl.Name,
-			"--label", "herdr.pool.managed=true",
-			"--label", "herdr.pool.index=" + strconv.Itoa(pl.Index),
-			"--label", "herdr.pool.spec_hash=" + pl.SpecHash,
-			"--restart", "unless-stopped",
-			"--read-only",
-			"--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
-			"--cap-drop", "ALL",
-			"--security-opt", "no-new-privileges:true",
-			"--memory", "512m",
-			"--pids-limit", "128",
-			"-p", fmt.Sprintf("127.0.0.1:%d:8080", pl.Port),
-			"-e", "CONTAINER_NAME=" + pl.Name,
-			"-e", "POLL_INTERVAL=" + reg.PollInterval,
-			"-e", "UNAUTH_POLL_INTERVAL=" + reg.PollInterval,
-			"-e", "SLOTS_JSON=" + pl.SlotsJSON,
-		}
-		if pl.NeedsHostLoopback {
-			args = append(args, "--network", "pasta:--map-host-loopback,169.254.1.2")
-		}
-
-		if reg.AgyBin != "" {
-			if _, stErr := os.Stat(reg.AgyBin); stErr == nil {
-				args = append(args, "-v", reg.AgyBin+":/usr/local/bin/agy:ro")
-			}
-		}
-
-		// Deterministic mount order
-		var mountKeys []string
-		for k := range pl.VaultMaps {
-			mountKeys = append(mountKeys, k)
-		}
-		sort.Strings(mountKeys)
-		for _, containerPath := range mountKeys {
-			hostPath := pl.VaultMaps[containerPath]
-			args = append(args, "-v", hostPath+":"+containerPath+":rw")
-		}
-
-		args = append(args, reg.Image)
-		cmd := exec.Command("podman", args...)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return PoolStatus{}, fmt.Errorf("start %s: %w (%s)", pl.Name, err, strings.TrimSpace(stderr.String()))
-		}
-		startedPorts = append(startedPorts, pl.Port)
-	}
-
-	for _, port := range startedPorts {
-		waitHealthy(port, 4*time.Second)
-	}
-
-	return buildStatus(p, reg, plans, byAccount)
-}
-
 func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[string]ContainerPlan) (PoolStatus, error) {
 	existing, _ := listManagedContainers()
+	return assemblePoolStatus(p, reg, plans, byAccount, existing), nil
+}
 
+func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[string]ContainerPlan, existing map[string]podmanPSItem) PoolStatus {
 	containers := make([]ContainerStatus, 0, len(plans))
 	for _, pl := range plans {
 		slotIDs := make([]string, 0, len(pl.Slots))
@@ -715,11 +566,11 @@ func buildStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount map[str
 		Orchestrators: orchestrators,
 		Spaces:        resolvedSpaces,
 		ActiveLeases:  activeLeases,
-	}, nil
+	}
 }
 
 func computeCurrentStatus(p Paths, reg Registry) (PoolStatus, error) {
-	imageID := inspectImageID(reg.Image)
+	imageID, _ := inspectImageID(reg.Image)
 	plans, byAccount := computePlans(p, reg, imageID)
 	return buildStatus(p, reg, plans, byAccount)
 }
@@ -747,7 +598,7 @@ func cmdStatus(p Paths, args []string) {
 			if err != nil {
 				return err
 			}
-			st, err = reconcile(p, reg)
+			st, err = reconcilePool(p, reg, reconcileOptions{repairRunning: true})
 			return err
 		})
 		if err != nil {
@@ -768,14 +619,25 @@ func cmdStatus(p Paths, args []string) {
 	printJSON(st)
 }
 
-func cmdReconcile(p Paths, _ []string) {
+func cmdReconcile(p Paths, args []string) {
+	fs := flag.NewFlagSet("reconcile", flag.ExitOnError)
+	target := fs.String("container", "", "only reconcile the configured streamer with this name")
+	_ = fs.Parse(args)
+	if fs.NArg() != 0 {
+		fatal("usage: herdr-pool reconcile [--container NAME]")
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "container" && strings.TrimSpace(*target) == "" {
+			fatal("--container requires a configured usage-streamer name")
+		}
+	})
 	var st PoolStatus
 	err := p.withLock(func() error {
 		reg, err := loadRegistry(p)
 		if err != nil {
 			return err
 		}
-		st, err = reconcile(p, reg)
+		st, err = reconcilePool(p, reg, reconcileOptions{repairRunning: true, target: *target})
 		return err
 	})
 	if err != nil {
@@ -1544,7 +1406,7 @@ func usage() {
 
 Usage:
   herdr-pool status [--reconcile]
-  herdr-pool reconcile
+  herdr-pool reconcile [--container NAME]
   herdr-pool add <%s> [--label NAME] [--show-usage=true] [--allow-herdr=true]
   herdr-pool import <%s> (--file <path> | --stdin) [--label NAME] [--show-usage=true] [--allow-herdr=true]
   herdr-pool set-auth <account-id> (--file <path> | --stdin)

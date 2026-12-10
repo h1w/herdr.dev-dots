@@ -28,7 +28,7 @@ function quota(label) {
 
 // Capture the callbacks the mod binds to native elements without emulating GPUI layout.
 function element(id) {
-  const node = { key: id, items: [], events: {} };
+  const node = { key: id, items: [], events: {}, styles: new Set() };
   return new Proxy(node, {
     get(target, name, el) {
       if (name in target) return target[name];
@@ -37,7 +37,7 @@ function element(id) {
       if (name === "children") return (children) => { target.items.push(...children); return el; };
       if (name === "when") return (condition, fn) => condition ? fn(el) : el;
       if (name.startsWith("on_")) return (...args) => { target.events[name] = args.at(-1); return el; };
-      return () => el;
+      return () => { target.styles.add(name); return el; };
     },
   });
 }
@@ -61,6 +61,7 @@ async function fixture(props = {}) {
   const tasks = [];
   const overlays = [];
   const commands = [];
+  const notifications = [];
   const stubs = {
     status: (on) => ok(topology(on ? "VPS" : "Laptop")),
     remoteRequest: (url) => ({ code: 0, stderr: "", stdout: `${JSON.stringify(quota("VPS"))}\n200` }),
@@ -81,7 +82,7 @@ async function fixture(props = {}) {
     },
     home: () => LOCAL_HOME,
     nextCommand() {},
-    notify() {},
+    notify: (message) => notifications.push(message),
     openOverlay: (overlay) => overlays.push(overlay),
     panes: () => livePanes,
     pickFiles() {},
@@ -91,7 +92,7 @@ async function fixture(props = {}) {
     settings() {},
     shared: (key) => refs.get(key),
     spaces: () => active,
-    theme() {},
+    theme: () => ({}),
     window: () => ({ visible: true }),
     writeTextFile() {},
   };
@@ -135,7 +136,7 @@ async function fixture(props = {}) {
   const view = new bar.namespace.default();
   view.init(props, cx);
   return {
-    view, cx, calls, refs, stubs, tasks, overlays, commands,
+    view, cx, calls, refs, stubs, tasks, overlays, commands, notifications,
     target: (on) => machine.namespace.createPoolMachine(on, { ...api, fetch }),
     select(on) {
       active = [{ id: on ? `${on}/space` : "local-space", active: true, machine: on, folder: "/projects/repo" }];
@@ -146,6 +147,64 @@ async function fixture(props = {}) {
     },
   };
 }
+
+test("settings error text leaves the account list scrollable and retains the full error", async () => {
+  const settings = { view: "settings", ...topology("Laptop") };
+  const error = "container unreachable";
+  settings.snapshots = { "codex-1": { status: "offline", error } };
+  const { view, cx } = await fixture(settings);
+  const tree = view.renderSettingsDialog(cx);
+  const list = findNode(tree, "settings-accounts-list");
+  const detail = findNode(list, "settings-err-text-codex-1");
+  assert.ok(list.styles.has("overflow_y_scroll"));
+  assert.deepEqual(detail.items, [error]);
+  assert.equal(detail.styles.has("overflow_y_scroll"), false);
+  assert.equal(detail.events.on_scroll_wheel, undefined);
+  let copied;
+  view.copyErrorText = (_cx, id, text) => { copied = [id, text]; };
+  eventFor(tree, "settings-err-copy-codex-1", "on_click")(null, cx);
+  assert.deepEqual(copied, ["codex-1", error]);
+
+  const modelList = view.nestedScrollBox("models", 220, element());
+  let stopped = false;
+  modelList.events.on_scroll_wheel(null, { stop_propagation() { stopped = true; } });
+  assert.equal(stopped, true);
+});
+
+test("repair shows partially recovered accounts without hiding the command error", async () => {
+  const { view, cx, calls, tasks, stubs, notifications, commands } =
+    await fixture({ view: "settings", machine: "vps" });
+  stubs.status = (_on, args) => args[0] === "reconcile"
+    ? { code: 1, stderr: "usage-streamer-2 still unreachable" }
+    : ok(topology("VPS"));
+  view.reconcileContainers(cx);
+  await tasks.at(-1);
+  assert.equal(view.settingsError, "vps: usage-streamer-2 still unreachable");
+  assert.equal(view.snapshots["codex-1"].status, "ok");
+  assert.deepEqual(notifications, []);
+  assert.deepEqual(calls.map((call) => call.args.at(-1)), ["reconcile", "status", `${STREAMER}/usage`]);
+  assert.equal(commands.at(-1).command, "usage-bar.sync");
+});
+
+test("repair does not show success when an older CLI leaves the container offline", async () => {
+  const { view, cx, stubs, tasks, notifications } = await fixture({ view: "settings", machine: "vps" });
+  stubs.remoteRequest = () => ({ code: 7 });
+  view.reconcileContainers(cx);
+  await tasks.at(-1);
+  assert.equal(view.settingsError, "Still unreachable: usage-streamer-1");
+  assert.deepEqual(notifications, []);
+});
+
+test("startup repair failure does not hide healthy accounts", async () => {
+  const f = await fixture();
+  f.stubs.status = (_on, args) => args[0] === "reconcile"
+    ? { code: 1, stderr: "usage-streamer-2 still unreachable" }
+    : ok(topology("Laptop"));
+  await f.view.doRefreshAll(f.cx, false, true, true);
+  assert.equal(f.view.poolError, "usage-streamer-2 still unreachable");
+  assert.equal(f.view.loadedPool, true);
+  assert.equal(f.view.snapshots["codex-1"].status, "ok");
+});
 
 test("the switch changes the source for accounts, profiles, models, and Space badges", async () => {
   const f = await fixture();

@@ -111,6 +111,13 @@ herdr-pool pick agy      # returns highest-quota allow_herdr account + vault_pat
 herdr-pool pick codex
 ```
 
+**Settings → Accounts → Repair containers** checks each usage-streamer's HTTP
+health endpoint. Podman may report a container as running even when that
+endpoint is unreachable. Repair restarts or recreates the failed streamer
+using the same account vaults, so accounts sharing it recover together
+without signing in again. A provider sign-in error does not trigger a restart.
+To repair just one container, use `herdr-pool reconcile --container usage-streamer-2`.
+
 ### Account models
 
 Use **Settings → Accounts → Models** to enable models for an account. New
