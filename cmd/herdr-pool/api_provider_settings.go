@@ -1,0 +1,301 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"herdr-pool/internal/hindroute"
+)
+
+type manualAPIModels struct {
+	Providers map[string][]hindroute.Model `json:"providers"`
+}
+
+var providerSlug = regexp.MustCompile(`[^a-z0-9]+`)
+
+func cmdAddAPIProvider(p Paths, args []string) {
+	fs := flag.NewFlagSet("api-keys add-provider", flag.ExitOnError)
+	label := fs.String("label", "", "provider display name")
+	baseURL := fs.String("base-url", "", "OpenAI-compatible API base URL")
+	filename := fs.String("file", "", "optionally add the first API key from a file")
+	stdin := fs.Bool("stdin", false, "optionally add the first API key from stdin")
+	_ = fs.Parse(args)
+	if fs.NArg() != 0 || strings.TrimSpace(*label) == "" {
+		fatal("usage: herdr-pool api-keys add-provider --label=<name> --base-url=<url> [--file=<private-key-file>|--stdin]")
+	}
+	baseURLValue, err := canonicalAPIBaseURL(*baseURL)
+	if err != nil {
+		fatal("invalid --base-url: %v", err)
+	}
+	if *stdin && *filename != "" {
+		fatal("use only one API key source, --file or --stdin")
+	}
+	var keyBytes []byte
+	switch {
+	case *stdin:
+		keyBytes, err = io.ReadAll(os.Stdin)
+	case *filename != "":
+		keyBytes, err = os.ReadFile(*filename)
+	}
+	if err != nil {
+		fatal("read API key: %v", err)
+	}
+	key := strings.TrimSpace(string(keyBytes))
+	if (*stdin || *filename != "") && !validAPIKey(key) {
+		fatal("a valid API key is required")
+	}
+	labelValue := strings.TrimSpace(*label)
+	var result struct {
+		Provider hindroute.APIProvider `json:"provider"`
+		Config   APIKeyConfigView      `json:"config"`
+	}
+	err = p.withLock(func() error {
+		providers, err := hindroute.Providers(p.ConfigDir)
+		if err != nil {
+			return err
+		}
+		provider, err := newCustomAPIProvider(p.ConfigDir, providers, labelValue, baseURLValue)
+		if err != nil {
+			return err
+		}
+		keyProvider := registeredAPIKeyProviderFrom(provider)
+		cfg := APIKeyConfig{Keys: []APIKeyEntry{}}
+		keyPath := filepath.Join(p.ConfigDir, provider.ID+".json")
+		var added *APIKeyAccountsView
+		if key != "" {
+			entry := cfg.add(keyProvider, false, key, "", "")
+			if err := saveAPIKeyConfig(p, keyProvider, cfg); err != nil {
+				return err
+			}
+			added = &APIKeyAccountsView{APIKeyView: apiKeyView(entry, nil)}
+		}
+		providers = append(providers, provider)
+		if err := saveAPIProviders(p.ConfigDir, providers); err != nil {
+			if added == nil {
+				return err
+			}
+			rollbackErr := os.Remove(keyPath)
+			if errors.Is(rollbackErr, os.ErrNotExist) {
+				rollbackErr = nil
+			}
+			return errors.Join(err, rollbackErr)
+		}
+		result.Provider = provider
+		result.Config = APIKeyConfigView{
+			Keys: apiKeyAccountViews(cfg.Keys, nil), OverrideKeys: []APIKeyAccountsView{},
+			ShareModels: boolPtr(true), Added: added, Path: keyPath,
+		}
+		return nil
+	})
+	if err != nil {
+		fatal("add API provider: %v", err)
+	}
+	printJSON(result)
+}
+
+func newCustomAPIProvider(configDir string, existing []hindroute.APIProvider, label, baseURL string) (hindroute.APIProvider, error) {
+	slug := strings.Trim(providerSlug.ReplaceAllString(strings.ToLower(label), "-"), "-")
+	if slug == "" {
+		slug = "provider"
+	}
+	if len(slug) > 24 {
+		slug = strings.TrimRight(slug[:24], "-")
+	}
+	used := map[string]bool{}
+	for _, provider := range existing {
+		used[provider.ID] = true
+	}
+	for tries := 0; tries < 8; tries++ {
+		suffix := make([]byte, 4)
+		if _, err := rand.Read(suffix); err != nil {
+			return hindroute.APIProvider{}, err
+		}
+		id := "custom-" + slug + "-" + hex.EncodeToString(suffix)
+		if used[id] {
+			continue
+		}
+		path := filepath.Join(configDir, id+".json")
+		if _, err := os.Lstat(path); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return hindroute.APIProvider{}, err
+		}
+		return hindroute.APIProvider{ID: id, Label: label, BaseURL: baseURL, Models: []hindroute.Model{}}, nil
+	}
+	return hindroute.APIProvider{}, fmt.Errorf("could not allocate a collision-free provider ID")
+}
+
+func canonicalAPIBaseURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u == nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("expected an http(s) URL without credentials, query, or fragment")
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func saveAPIProviders(configDir string, providers []hindroute.APIProvider) error {
+	data, err := json.MarshalIndent(struct {
+		Providers []hindroute.APIProvider `json:"providers"`
+	}{providers}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeSettingsFile(configDir, hindroute.ProvidersFile, data)
+}
+
+func writeSettingsFile(dir, name string, data []byte) error {
+	f, err := os.CreateTemp(dir, ".settings-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	_, writeErr := f.Write(append(data, '\n'))
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filepath.Join(dir, name))
+}
+
+func cmdAPIAddModel(p Paths, providerID, rawID string) error {
+	if !hindroute.ValidModelID(rawID) {
+		return fmt.Errorf("invalid model ID")
+	}
+	if providerID == googleStudioKeys.ID && googleStudioModelID(googleOpencodeProvider+"/"+rawID) == "" {
+		return fmt.Errorf("use an unprefixed Gemini or Gemma chat model ID, for example gemini-2.5-flash")
+	}
+	return p.withLock(func() error {
+		if providerID == "go" || providerID == "zen" || providerID == "openrouter" || providerID == hindroute.GoogleAIStudioID {
+			return addManualAPIModel(p, providerID, rawID)
+		}
+		providers, err := hindroute.Providers(p.ConfigDir)
+		if err != nil {
+			return err
+		}
+		for i := range providers {
+			if providers[i].ID != providerID {
+				continue
+			}
+			for _, model := range providers[i].Models {
+				if model.ID == rawID {
+					return nil
+				}
+			}
+			providers[i].Models = append(providers[i].Models, hindroute.Model{ID: rawID, Name: rawID})
+			return saveAPIProviders(p.ConfigDir, providers)
+		}
+		return fmt.Errorf("unknown API key provider %q", providerID)
+	})
+}
+
+func addManualAPIModel(p Paths, provider, id string) error {
+	if !hindroute.ValidModelID(id) {
+		return fmt.Errorf("invalid model ID")
+	}
+	data, err := readManualAPIModels(p.ConfigDir)
+	if err != nil {
+		return err
+	}
+	if data.Providers == nil {
+		data.Providers = map[string][]hindroute.Model{}
+	}
+	models := data.Providers[provider]
+	for _, model := range models {
+		if model.ID == id {
+			return nil
+		}
+	}
+	data.Providers[provider] = append(models, hindroute.Model{ID: id, Name: id})
+	raw, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeSettingsFile(p.ConfigDir, hindroute.ManualModelsFile, raw)
+}
+
+func readManualAPIModels(configDir string) (manualAPIModels, error) {
+	data := manualAPIModels{Providers: map[string][]hindroute.Model{}}
+	raw, err := os.ReadFile(filepath.Join(configDir, hindroute.ManualModelsFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return data, nil
+	}
+	if err != nil {
+		return data, err
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return data, fmt.Errorf("parse %s: %w", hindroute.ManualModelsFile, err)
+	}
+	if data.Providers == nil {
+		data.Providers = map[string][]hindroute.Model{}
+	}
+	for provider, models := range data.Providers {
+		if !manualModelProvider(provider) {
+			return data, fmt.Errorf("%s: unsupported provider %q", hindroute.ManualModelsFile, provider)
+		}
+		seen := map[string]bool{}
+		for _, model := range models {
+			if !hindroute.ValidModelID(model.ID) || seen[model.ID] {
+				return data, fmt.Errorf("%s: invalid or duplicate model for %s", hindroute.ManualModelsFile, provider)
+			}
+			seen[model.ID] = true
+		}
+	}
+	return data, nil
+}
+
+func manualModelProvider(provider string) bool {
+	switch provider {
+	case "go", "zen", "openrouter", hindroute.GoogleAIStudioID:
+		return true
+	}
+	return false
+}
+
+// loadManualAPIModels reads user-authored model additions for first-party routes.
+// A malformed settings file contributes no models; mutations report the error.
+func loadManualAPIModels(p Paths, provider string) []hindroute.Model {
+	if !manualModelProvider(provider) {
+		return nil
+	}
+	data, err := readManualAPIModels(p.ConfigDir)
+	if err != nil {
+		return nil
+	}
+	return append([]hindroute.Model(nil), data.Providers[provider]...)
+}
+
+// Keep manual entries separate from the downloaded cache so refreshing a
+// provider can't remove them or overwrite the metadata of a discovered model.
+func loadWorkerAPICatalogWithManual(p Paths, provider apiKeyProvider) []ModelInfoSnap {
+	models := loadWorkerAPICatalog(p, provider)
+	prefix := provider.ID
+	if provider.ID == googleStudioKeys.ID {
+		prefix = googleOpencodeProvider
+	}
+	seen := make(map[string]bool, len(models))
+	for _, model := range models {
+		seen[model.ID] = true
+	}
+	for _, model := range loadManualAPIModels(p, provider.ID) {
+		id := prefix + "/" + model.ID
+		if !seen[id] && workerAPIModelID(provider, id) != "" {
+			models = append(models, ModelInfoSnap{ID: id, Name: model.Name, Group: provider.Label})
+			seen[id] = true
+		}
+	}
+	return models
+}

@@ -11,11 +11,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 const (
-	PriorityFile  = "hindsight-model-priority.json"
-	ProvidersFile = "hindsight-api-providers.json"
+	PriorityFile     = "hindsight-model-priority.json"
+	ProvidersFile    = "hindsight-api-providers.json"
+	ManualModelsFile = "manual-api-models.json"
 )
 
 type Entry struct {
@@ -111,9 +113,10 @@ func Providers(configDir string) ([]APIProvider, error) {
 	}
 	used := map[string]bool{
 		"go": true, "zen": true, "openrouter": true, "typesafe": true,
-		GoogleAIStudioID: true, GoogleAIStudioID + "-models": true,
+		GoogleAIStudioID: true, GoogleAIStudioID + "-models": true, "openrouter-models": true,
 		"accounts": true, "opencode-router": true,
 		"hindsight-model-priority": true, "hindsight-api-providers": true,
+		"manual-api-models": true,
 	}
 	for i := range reg.Providers {
 		p := &reg.Providers[i]
@@ -147,6 +150,13 @@ func Providers(configDir string) ([]APIProvider, error) {
 		}
 	}
 	return reg.Providers, nil
+}
+
+// ValidModelID rejects values which the comma-separated routing CLI cannot
+// represent unambiguously while retaining provider namespaces and colons.
+func ValidModelID(id string) bool {
+	return id != "" && len(id) <= 256 && strings.TrimSpace(id) == id && !strings.ContainsAny(id, ",#") &&
+		!strings.ContainsFunc(id, unicode.IsControl)
 }
 
 var legacyModels = [...]string{

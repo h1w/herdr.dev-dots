@@ -20,12 +20,16 @@ import (
 
 type apiKeyProvider struct {
 	ID, Label, Prefix, Env string
+	BaseURL                string
+	ReasoningFormat        string
+	Models                 []hindroute.Model
+	OpenCode               bool
 }
 
 var (
-	openRouterKeys   = apiKeyProvider{"openrouter", "OpenRouter", "or", "OPENROUTER_API_KEY"}
-	googleStudioKeys = apiKeyProvider{hindroute.GoogleAIStudioID, hindroute.GoogleAIStudioLabel, "gai", "GOOGLE_GENERATIVE_AI_API_KEY"}
-	typesafeKeys     = apiKeyProvider{"typesafe", "TypeSafe", "ts", "TYPESAFE_API_KEY"}
+	openRouterKeys   = apiKeyProvider{ID: "openrouter", Label: "OpenRouter", Prefix: "or", Env: "OPENROUTER_API_KEY", OpenCode: true}
+	googleStudioKeys = apiKeyProvider{ID: hindroute.GoogleAIStudioID, Label: hindroute.GoogleAIStudioLabel, Prefix: "gai", Env: "GOOGLE_GENERATIVE_AI_API_KEY", BaseURL: hindroute.GoogleGeminiBaseURL, OpenCode: true}
+	typesafeKeys     = apiKeyProvider{ID: "typesafe", Label: "TypeSafe", Prefix: "ts", Env: "TYPESAFE_API_KEY"}
 )
 
 type APIKeyEntry struct {
@@ -106,7 +110,7 @@ func loadAPIKeyConfig(p Paths, provider apiKeyProvider, legacy string) (APIKeyCo
 	}
 	// Keep routing without a write on reads. The first Accounts read/edit persists
 	// this import under the registry lock and clears the old location.
-	if legacy = strings.TrimSpace(legacy); provider == typesafeKeys && legacy != "" && !cfg.LegacyImported {
+	if legacy = strings.TrimSpace(legacy); provider.ID == typesafeKeys.ID && legacy != "" && !cfg.LegacyImported {
 		if !slices.ContainsFunc(cfg.Keys, func(k APIKeyEntry) bool { return k.APIKey == legacy }) {
 			newKey := cfg.add(provider, false, legacy, "", "")
 			cfg.Keys = append([]APIKeyEntry{newKey}, cfg.Keys[:len(cfg.Keys)-1]...)
@@ -217,7 +221,7 @@ func validAPIKey(raw string) bool {
 }
 
 func clearLegacyTypesafeKey(p Paths, reg *Registry, provider apiKeyProvider) error {
-	if provider != typesafeKeys || reg.Defaults.JevConfig.TypesafeKey == "" {
+	if provider.ID != typesafeKeys.ID || reg.Defaults.JevConfig.TypesafeKey == "" {
 		return nil
 	}
 	reg.Defaults.JevConfig.TypesafeKey = ""
@@ -237,20 +241,38 @@ func applyAPIKeyProxy(reg Registry, flagValue string) (string, error) {
 }
 
 func cmdAPIKeys(p Paths, args []string) {
+	if len(args) > 0 && args[0] == "add-provider" && (len(args) == 1 || strings.HasPrefix(args[1], "-")) {
+		cmdAddAPIProvider(p, args[1:])
+		return
+	}
+	if len(args) > 1 && args[1] == "add-model" {
+		fs := flag.NewFlagSet("api-keys "+args[0]+" add-model", flag.ExitOnError)
+		modelID := fs.String("id", "", "raw provider model ID")
+		_ = fs.Parse(args[2:])
+		if fs.NArg() != 0 || !hindroute.ValidModelID(*modelID) {
+			fatal("usage: herdr-pool api-keys <provider> add-model --id=<raw-model-id>")
+		}
+		if err := cmdAPIAddModel(p, args[0], *modelID); err != nil {
+			fatal("add API model: %v", err)
+		}
+		printJSON(map[string]any{"provider": args[0], "model": hindroute.Model{ID: *modelID, Name: *modelID}})
+		return
+	}
 	if len(args) == 1 && args[0] == "providers" {
 		providers, err := hindroute.ChatAPIProviders(p.ConfigDir)
-		if err != nil {
-			fatal("%v", err)
-		}
 		views := make([]map[string]string, 0, len(providers))
 		for _, pr := range providers {
-			views = append(views, map[string]string{"id": pr.ID, "label": pr.Label})
+			views = append(views, map[string]string{"id": pr.ID, "label": pr.Label, "base_url": pr.BaseURL})
 		}
-		printJSON(map[string]any{"providers": views})
+		result := map[string]any{"providers": views, "custom_model_discovery": true}
+		if err != nil {
+			result["warning"] = fmt.Sprintf("Could not load custom API providers: %v", err)
+		}
+		printJSON(result)
 		return
 	}
 	if len(args) < 2 {
-		fatal("usage: herdr-pool api-keys providers | <provider> <list|add|set|remove|override|reveal|share-models> ...")
+		fatal("usage: herdr-pool api-keys providers | add-provider ... | <provider> <list|add|set|remove|override|reveal|share-models|add-model> ...")
 	}
 	provider := openRouterKeys
 	sharedOnly := false
@@ -269,18 +291,22 @@ func cmdAPIKeys(p Paths, args []string) {
 		sharedOnly = true
 	}
 	action, rest := args[1], args[2:]
-	if provider == googleStudioKeys && action == "models" {
+	if provider.ID == googleStudioKeys.ID && action == "models" {
 		if len(rest) > 1 {
 			fatal("usage: herdr-pool api-keys google-ai-studio models [key-id]")
 		}
 		cmdRefreshGoogleStudioCatalog(p, rest)
 		return
 	}
-	if provider == openRouterKeys && action == "models" {
+	if provider.ID == openRouterKeys.ID && action == "models" {
 		if len(rest) != 0 {
 			fatal("usage: herdr-pool api-keys openrouter models")
 		}
 		cmdRefreshOpenRouterCatalog(p)
+		return
+	}
+	if provider.ID != openRouterKeys.ID && provider.ID != googleStudioKeys.ID && provider.ID != typesafeKeys.ID && action == "models" {
+		cmdRefreshRegisteredProviderCatalog(p, provider, rest)
 		return
 	}
 	switch action {
@@ -290,7 +316,7 @@ func cmdAPIKeys(p Paths, args []string) {
 		action = "remove"
 	case "list", "add", "set", "remove", "override", "reveal":
 	case "share-models":
-		if !isOpencodeAPIProvider(provider.ID) {
+		if !provider.OpenCode {
 			fatal("%s has no OpenCode model selection to share", provider.Label)
 		}
 	default:
@@ -325,7 +351,7 @@ func cmdAPIKeys(p Paths, args []string) {
 		fs.StringVar(&label, "label", "", "display label")
 		fs.StringVar(&proxy, "proxy", "", "proxy ID or 'none'")
 	}
-	if action == "set" && (isOpencodeAPIProvider(provider.ID) || provider == typesafeKeys) {
+	if action == "set" && (provider.OpenCode || provider.ID == typesafeKeys.ID) {
 		fs.Func("note", "personal Accounts note (empty to clear)", func(value string) error {
 			trimmed := strings.TrimSpace(value)
 			note = &trimmed
@@ -444,7 +470,7 @@ func cmdAPIKeys(p Paths, args []string) {
 			}
 			cfg.ShareModels = boolPtr(share)
 		}
-		if action != "list" || (provider == typesafeKeys && legacy != "") {
+		if action != "list" || (provider.ID == typesafeKeys.ID && legacy != "") {
 			if err := saveAPIKeyConfig(p, provider, cfg); err != nil {
 				return err
 			}
@@ -455,7 +481,7 @@ func cmdAPIKeys(p Paths, args []string) {
 		view.Keys = apiKeyAccountViews(cfg.Keys, reg.Proxies)
 		view.OverrideKeys = apiKeyAccountViews(cfg.OverrideKeys, reg.Proxies)
 		view.OverrideEnabled = cfg.OverrideEnabled
-		if isOpencodeAPIProvider(provider.ID) {
+		if provider.OpenCode {
 			view.ShareModels = boolPtr(boolDefaultTrue(cfg.ShareModels))
 		}
 		view.Path = filepath.Join(p.ConfigDir, provider.ID+".json")
@@ -474,10 +500,49 @@ func registeredAPIKeyProvider(p Paths, id string) (apiKeyProvider, error) {
 	}
 	for _, pr := range providers {
 		if pr.ID == id {
-			return apiKeyProvider{ID: id, Label: pr.Label, Prefix: "api-" + id}, nil
+			return registeredAPIKeyProviderFrom(pr), nil
 		}
 	}
 	return apiKeyProvider{}, fmt.Errorf("unknown API key provider %q", id)
+}
+
+func registeredAPIKeyProviderFrom(pr hindroute.APIProvider) apiKeyProvider {
+	return apiKeyProvider{ID: pr.ID, Label: pr.Label, Prefix: "api-" + pr.ID,
+		Env: apiKeyEnvironmentName(pr.ID), BaseURL: pr.BaseURL, ReasoningFormat: pr.ReasoningFormat,
+		Models: slices.Clone(pr.Models), OpenCode: true}
+}
+
+func apiKeyEnvironmentName(id string) string {
+	var b strings.Builder
+	b.WriteString("HERDR_API_KEY_")
+	for _, r := range strings.ToUpper(id) {
+		if r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+func findAPIKeyAccount(p Paths, reg Registry, id string) (apiKeyProvider, APIKeyConfig, int, bool, error) {
+	for _, account := range reg.OpenCodeAPIAccounts {
+		if account.ID != id {
+			continue
+		}
+		provider, ok := reg.apiKeyProvider(account.Provider)
+		if !ok {
+			continue
+		}
+		cfg, err := loadAPIKeyConfig(p, provider, "")
+		if err != nil {
+			return apiKeyProvider{}, APIKeyConfig{}, -1, false, err
+		}
+		if i := slices.IndexFunc(cfg.Keys, func(key APIKeyEntry) bool { return key.ID == id }); i >= 0 {
+			return provider, cfg, i, true, nil
+		}
+	}
+	return apiKeyProvider{}, APIKeyConfig{}, -1, false, nil
 }
 
 func readSavedAPIKey(p Paths, provider apiKeyProvider, id string, override bool) (string, error) {

@@ -382,12 +382,14 @@ function isWorkerKeyProvider(provider) {
   return WORKER_KEY_LABELS.has(provider);
 }
 
-function canRefreshAccountModels(acc) {
-  return isWorkerKeyProvider(acc?.provider) || Boolean(acc?.id && acc?.base_url);
+function isAPIKeyAccount(account) {
+  // Pool exposes API-key accounts as OpenCode accounts with a provider ID.
+  // The key-card discovery list is only populated in Accounts settings.
+  return isWorkerKeyProvider(account?.provider) || (account?.harness === "opencode" && Boolean(account.provider));
 }
 
-function modelCatalogKey(acc) {
-  return isWorkerKeyProvider(acc?.provider) ? acc.provider : acc?.id;
+function canRefreshAccountModels(acc) {
+  return isWorkerKeyProvider(acc?.provider) || Boolean(acc?.id && acc?.base_url);
 }
 
 function makeDisabledModelSet(list) {
@@ -638,8 +640,9 @@ async function fetchAccountSnapshot(target, account, forceRefresh) {
   }
 }
 
-async function fetchAllSnapshots(target, containers, accounts, forceRefresh) {
+async function fetchAllSnapshots(target, containers, accounts, forceRefresh, customProviders = []) {
   const out = {};
+  const providerLabels = new Map(customProviders.map(({ id, label }) => [id, label]));
   const byContainer = new Map();
   for (const c of containers ?? []) {
     byContainer.set(c.name, c);
@@ -664,12 +667,12 @@ async function fetchAllSnapshots(target, containers, accounts, forceRefresh) {
   const byName = new Map(results.map((r) => [r.name, r]));
 
   for (const acc of accounts ?? []) {
-    if (isWorkerKeyProvider(acc.provider)) {
+    if (isAPIKeyAccount(acc)) {
       out[acc.id] = {
         account_id: acc.id, account_name: acc.label, harness: acc.harness,
         status: acc.catalog_models?.length ? "ok" : "No model catalog",
         models: acc.catalog_models ?? [],
-        plan_type: WORKER_KEY_LABELS.get(acc.provider),
+        plan_type: WORKER_KEY_LABELS.get(acc.provider) || providerLabels.get(acc.provider) || acc.provider,
       };
       continue;
     }
@@ -748,6 +751,7 @@ export default class UsageBar extends View {
     this.overlayId = p.overlay ?? null;
     this.modelsScrollHandle = null;
     this.refreshingModelCatalogs = new Set();
+    this.autoModelCatalogAttempts = new Set();
     this.catalogPageIndex = 0;
     this.proxyListScrollHandle = null;
 
@@ -1138,9 +1142,15 @@ export default class UsageBar extends View {
       this.extraAPIKeyProviders = [];
       this.apiKeyConfigs = Object.create(null);
       this.apiKeyErrors = Object.create(null);
+      this.apiKeyDiscoveryWarning = "";
+      this.customAPIModelDiscovery = false;
       this.apiKeyBusy = false;
       this.apiKeyRefresh = 0;
       this.apiKeyForms = {};
+      this.customAPIProviderName = InputState.new({ placeholder: "Provider name" });
+      this.customAPIProviderBaseURL = InputState.new({ placeholder: "Base URL (e.g. https://api.example.com/v1)" });
+      this.customAPIModelInputs = new Map();
+      this.ensureAPIModelInput("openrouter");
       this.apiKeyProxyPickerId = null;
       this.apiKeyConfirmDeleteId = null;
       this.editingAPIKeyNote = null;
@@ -1473,6 +1483,9 @@ export default class UsageBar extends View {
     }
     for (const st of [
       this.apiKeyNoteInput,
+      this.customAPIProviderName,
+      this.customAPIProviderBaseURL,
+      ...(this.customAPIModelInputs?.values() ?? []),
       this.modelNoteInput,
       this.settingsModelSearch,
       this.peNameInput,
@@ -1565,7 +1578,7 @@ export default class UsageBar extends View {
         if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.defaults) this.defaults = st.defaults;
         if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
-        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
       } catch (err) {
         this.orchError = String(err?.message || err);
       } finally {
@@ -1594,7 +1607,7 @@ export default class UsageBar extends View {
           Date.now() - this.limitsTopologyReadAt >= DIALOG_TOPOLOGY_POLL_MS;
         const st = readTopology ? await this.target.pool(["status"]) : null;
         const [accounts, containers] = st ? this.poolRows(st) : [this.accounts, this.containers];
-        const snapshots = await fetchAllSnapshots(this.target, containers, accounts, forceRefresh);
+        const snapshots = await fetchAllSnapshots(this.target, containers, accounts, forceRefresh, this.extraAPIKeyProviders);
         if (st) {
           this.limitsTopologyReadAt = Date.now();
           changed = this.applyPoolTopology(st, accounts, containers);
@@ -1752,7 +1765,7 @@ export default class UsageBar extends View {
       }
       if (!isCurrent()) return;
       const [accounts, containers] = st ? this.poolRows(st) : [this.accounts, this.containers];
-      const snapshots = await fetchAllSnapshots(target, containers, accounts, forceRefresh);
+      const snapshots = await fetchAllSnapshots(target, containers, accounts, forceRefresh, this.extraAPIKeyProviders);
       if (!isCurrent()) return;
       if (st) changed = this.applyPoolTopology(st, accounts, containers);
       changed = this.replacePolled("snapshots", snapshots) || changed;
@@ -1798,7 +1811,7 @@ export default class UsageBar extends View {
       try {
         const st = readTopology ? await this.target.pool([doReconcile ? "reconcile" : "status"]) : null;
         const [accounts, containers] = st ? this.poolRows(st) : [this.accounts, this.containers];
-        const snapshots = readUsage ? await fetchAllSnapshots(this.target, containers, accounts, false) : null;
+        const snapshots = readUsage ? await fetchAllSnapshots(this.target, containers, accounts, false, this.extraAPIKeyProviders) : null;
         if (this.busy || this.apiKeyBusy || this.accounts !== previousAccounts ||
             this.snapshots !== previousSnapshots) return;
         const wasMissing = this.poolMissing;
@@ -2432,7 +2445,7 @@ export default class UsageBar extends View {
   selectedAccountForProfile(profile) {
     const chosen = this.profileAccountChoice?.[profile.id];
     const matching = this.accounts.filter((a) => a.harness === profile.harness &&
-      !isWorkerKeyProvider(a.provider));
+      !isAPIKeyAccount(a));
     if (chosen && matching.some((a) => a.id === chosen)) return chosen;
     const authed = matching.find((a) => this.snapshots[a.id]?.status === "ok");
     return authed?.id || matching[0]?.id || "auto";
@@ -2976,13 +2989,18 @@ export default class UsageBar extends View {
         try {
           const data = await this.target.pool(["api-keys", "providers"]);
           if (!current() || !Array.isArray(data?.providers)) return;
+          this.apiKeyDiscoveryWarning = typeof data.warning === "string" ? data.warning : "";
+          this.customAPIModelDiscovery = data.custom_model_discovery === true;
           const providers = new Map();
-          for (const { id, label } of data.providers) {
+          for (const { id, label, base_url } of data.providers) {
             if (!/^[a-z][a-z0-9-]{0,47}$/.test(id) || id === "openrouter" || id === "typesafe") continue;
-            providers.set(id, { id, label: label || id });
+            providers.set(id, { id, label: label || id, ...(base_url ? { base_url } : {}) });
           }
           this.extraAPIKeyProviders = [...providers.values()];
-          for (const { id, label } of this.extraAPIKeyProviders) this.ensureAPIKeyForm(id, "shared", label);
+          for (const { id, label } of this.extraAPIKeyProviders) {
+            this.ensureAPIKeyForm(id, "shared", label);
+            this.ensureAPIModelInput(id);
+          }
           await Promise.all(this.extraAPIKeyProviders.map(({ id }) => load(id)));
         } catch (_e) {
           // Older Pool versions have no provider discovery. Their cards still load.
@@ -2990,6 +3008,100 @@ export default class UsageBar extends View {
       };
       await Promise.all([load("openrouter"), load("typesafe"), discover()]);
       cx.notify();
+    });
+  }
+
+  isAPIKeyWorkerProvider(provider) {
+    return isWorkerKeyProvider(provider) || (this.extraAPIKeyProviders ?? []).some((item) => item.id === provider);
+  }
+
+  canRefreshAccountModelCatalog(account) {
+    return this.isAPIKeyWorkerProvider(account?.provider)
+      ? this.canDiscoverAPIModels(account.provider) : canRefreshAccountModels(account);
+  }
+
+  canDiscoverAPIModels(provider) {
+    return isWorkerKeyProvider(provider) || (this.customAPIModelDiscovery && this.isAPIKeyWorkerProvider(provider));
+  }
+
+  modelCatalogKey(account) {
+    return this.isAPIKeyWorkerProvider(account?.provider) ? account.provider : account?.id;
+  }
+
+  ensureAPIModelInput(provider) {
+    this.customAPIModelInputs ??= new Map();
+    if (!this.customAPIModelInputs.has(provider)) {
+      this.customAPIModelInputs.set(provider, InputState.new({ placeholder: "Raw model ID (e.g. vendor/model-name)" }));
+    }
+    return this.customAPIModelInputs.get(provider);
+  }
+
+  addCustomAPIProvider(cx) {
+    if (this.apiKeyBusy) return;
+    const label = this.customAPIProviderName.value().trim();
+    const baseURL = this.customAPIProviderBaseURL.value().trim();
+    if (!label || !baseURL) {
+      this.apiKeyErrors["add-provider"] = "Enter a provider name and Base URL.";
+      cx.notify();
+      return;
+    }
+    this.apiKeyBusy = true;
+    this.apiKeyErrors["add-provider"] = "";
+    ++this.apiKeyRefresh;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const result = await this.target.pool(["api-keys", "add-provider", `--label=${label}`, `--base-url=${baseURL}`]);
+        const provider = result?.provider;
+        if (!provider?.id) throw new Error("Herdr Pool returned an invalid provider response.");
+        this.apiKeyConfigs[provider.id] = result.config ?? {};
+        this.extraAPIKeyProviders = [...this.extraAPIKeyProviders.filter((item) => item.id !== provider.id), {
+          id: provider.id, label: provider.label || label, base_url: provider.base_url || baseURL,
+        }];
+        this.ensureAPIKeyForm(provider.id, "shared", provider.label || label);
+        this.ensureAPIModelInput(provider.id);
+        this.customAPIProviderName.set_value("");
+        this.customAPIProviderBaseURL.set_value("");
+        this.refreshHindsightStatus(cx, true);
+      } catch (err) {
+        this.apiKeyErrors["add-provider"] = String(err?.message || err);
+      } finally {
+        this.apiKeyBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  addAPIKeyModel(cx, provider) {
+    if (this.apiKeyBusy) return;
+    const input = this.ensureAPIModelInput(provider);
+    const id = input.value().trim();
+    if (!id) {
+      this.apiKeyErrors[provider] = "Enter a model ID first.";
+      cx.notify();
+      return;
+    }
+    this.apiKeyBusy = true;
+    this.apiKeyErrors[provider] = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.target.pool(["api-keys", provider, "add-model", `--id=${id}`]);
+        input.set_value("");
+        const status = await this.target.pool(["status"]);
+        if (Array.isArray(status.accounts)) this.accounts = status.accounts;
+        if (Array.isArray(status.containers)) this.containers = status.containers;
+        if (status.spaces) publishSpaceOverrides(status.spaces, this.target.machine);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
+        run("usage-bar.sync");
+        await this.hsPriority.readRuntime("/admin/reload", { method: "POST" }).catch(() => {});
+        this.refreshHindsightStatus(cx, true);
+      } catch (err) {
+        this.apiKeyErrors[provider] = String(err?.message || err);
+      } finally {
+        this.apiKeyBusy = false;
+        cx.notify();
+      }
     });
   }
 
@@ -3012,8 +3124,8 @@ export default class UsageBar extends View {
           return;
         }
         changed = true;
-        if (isWorkerKeyProvider(provider)) {
-          if (provider === GOOGLE_STUDIO && config.added?.id) {
+        if (this.isAPIKeyWorkerProvider(provider)) {
+          if (provider !== "openrouter" && config.added?.id && this.canDiscoverAPIModels(provider)) {
             try {
               await this.target.pool(["api-keys", provider, "models", config.added.id]);
             } catch (err) {
@@ -3022,7 +3134,9 @@ export default class UsageBar extends View {
           }
           const status = await this.target.pool(["status"]);
           if (Array.isArray(status.accounts)) this.accounts = status.accounts;
+          if (Array.isArray(status.containers)) this.containers = status.containers;
           if (status.spaces) publishSpaceOverrides(status.spaces, this.target.machine);
+          this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
           run("usage-bar.sync");
         } else if (provider === "typesafe") {
           this.jevStatus = await this.target.pool(["jev", "status"]);
@@ -3062,7 +3176,7 @@ export default class UsageBar extends View {
         await writeTextFile(path, raw, null);
         const args = ["api-keys", provider, "add", "--file", path];
         if (scope === "override") args.push("--override");
-        if (isWorkerKeyProvider(provider)) {
+        if (this.isAPIKeyWorkerProvider(provider)) {
           const proxy = (this.proxies ?? []).find((p) => p.status === "ok") ?? this.proxies?.[0];
           if (proxy) args.push(`--proxy=${proxy.id}`);
         }
@@ -3141,15 +3255,16 @@ export default class UsageBar extends View {
   }
 
   refreshAccountModels(cx, acc) {
-    const key = modelCatalogKey(acc);
-    if (!canRefreshAccountModels(acc) || this.refreshingModelCatalogs.has(key)) return;
+    const key = this.modelCatalogKey(acc);
+    const apiProvider = this.isAPIKeyWorkerProvider(acc.provider);
+    if (!this.canRefreshAccountModelCatalog(acc) || this.refreshingModelCatalogs.has(key)) return;
     this.refreshingModelCatalogs.add(key);
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (isWorkerKeyProvider(acc.provider)) {
+        if (apiProvider) {
           const args = ["api-keys", acc.provider, "models"];
-          if (acc.provider === GOOGLE_STUDIO && acc.id) args.push(acc.id);
+          if (acc.provider !== "openrouter" && acc.id) args.push(acc.id);
           await this.target.pool(args);
           const status = await this.target.pool(["status"]);
           const catalogs = new Map((status.accounts ?? [])
@@ -3158,7 +3273,7 @@ export default class UsageBar extends View {
           const update = (a) => catalogs.has(a?.id) ? { ...a, catalog_models: catalogs.get(a.id) } : a;
           if (this.accounts) this.accounts = this.accounts.map(update);
           if (this.view === "popup") this.account = update(this.account);
-          if (acc.provider === GOOGLE_STUDIO) this.apiKeyErrors[acc.provider] = "";
+          if (this.apiKeyErrors) this.apiKeyErrors[acc.provider] = "";
           if (this.view !== "popup") this.refreshHindsightStatus(cx, true);
         } else {
           const url = `${acc.base_url}/models/refresh?account=${encodeURIComponent(acc.id)}`;
@@ -3180,7 +3295,9 @@ export default class UsageBar extends View {
         run("usage-bar.sync");
         notify({ title: "Models refreshed", body: acc.label || WORKER_KEY_LABELS.get(acc.provider), level: "success" });
       } catch (err) {
-        notify({ title: "Could not refresh models", body: String(err?.message || err), level: "error" });
+        const message = String(err?.message || err);
+        if (apiProvider && this.apiKeyErrors) this.apiKeyErrors[acc.provider] = `Could not refresh models: ${message}`;
+        notify({ title: "Could not refresh models", body: message, level: "error" });
       } finally {
         this.refreshingModelCatalogs.delete(key);
         cx.notify();
@@ -3695,7 +3812,7 @@ export default class UsageBar extends View {
           ? `Updated proxy and applied to ${parts.join(" & ")}${res.reconciled ? " (containers reconciled)" : ""}.`
           : "Updated proxy.";
         if (res.reconciled) {
-          this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
+          this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
         }
         run("usage-bar.sync");
       } catch (err) {
@@ -3731,7 +3848,7 @@ export default class UsageBar extends View {
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         this.checkingProxyIds.delete(proxy.id);
-        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
+          this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
         run("usage-bar.sync");
       } catch (err) {
         this.proxyError = String(err?.message || err);
@@ -5617,7 +5734,7 @@ export default class UsageBar extends View {
       const isEditing = this.editingProfile?.id === pr.id;
       const isAccOpen = this.profileAccPickerId === pr.id;
       const matchingAccs = isAccOpen ? this.accounts.filter((a) => a.harness === pr.harness &&
-        (!isWorkerKeyProvider(a.provider) || (isOrch && a.allow_herdr && a.enabled_models?.length))) : [];
+        (!isAPIKeyAccount(a) || (isOrch && a.allow_herdr && a.enabled_models?.length))) : [];
       const preview = promptPreview(pr.system_prompt);
       const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
         (cx, value) => this.assignProfileProxy(cx, pr, value));
@@ -6951,7 +7068,7 @@ export default class UsageBar extends View {
     const live = liveById?.get(k.id);
     const isConfirming = this.apiKeyConfirmDeleteId === k.id;
     const isPxOpen = this.apiKeyProxyPickerId === k.id;
-    const workerKey = isWorkerKeyProvider(provider) && scope === "shared";
+    const workerKey = this.isAPIKeyWorkerProvider(provider) && scope === "shared";
     const prepared = workerKey ? this.settingsAccountModels?.get(k.id) : null;
     const modelInfo = prepared?.account.provider === provider ? prepared : EMPTY_MODEL_SELECTION;
     const acc = workerKey
@@ -6961,7 +7078,7 @@ export default class UsageBar extends View {
     const modelsOpen = acc && this.expandedAccountModelsId === acc.id;
     const copying = this.copyingAPIKeyId === k.id;
     const copied = this.copiedAPIKeyId === k.id;
-    const canNote = isWorkerKeyProvider(provider) || provider === "typesafe";
+    const canNote = this.isAPIKeyWorkerProvider(provider) || provider === "typesafe";
     const editingNote = this.editingAPIKeyNote?.id === k.id &&
       this.editingAPIKeyNote.provider === provider && this.editingAPIKeyNote.scope === scope;
 
@@ -7149,8 +7266,10 @@ export default class UsageBar extends View {
     const override = Boolean(view.override_enabled);
     const error = this.apiKeyErrors[provider];
     const form = this.apiKeyForms[`${provider}-${scope}`];
+    const registration = this.extraAPIKeyProviders.find((item) => item.id === provider);
+    const endpoint = shared && provider !== GOOGLE_STUDIO ? registration?.base_url : "";
     const label = provider === "openrouter" ? "OpenRouter" : provider === "typesafe" ? "TypeSafe"
-      : this.extraAPIKeyProviders.find((item) => item.id === provider)?.label || provider;
+      : registration?.label || provider;
     const service = provider === "typesafe" ? "JEV" : "Hindsight";
     const id = `${provider}-${scope}-api-key`;
     const mode = status?.source === "env"
@@ -7171,10 +7290,12 @@ export default class UsageBar extends View {
           .child(div().text_size(11.5).font_semibold().text_color(t.foreground)
             .child(shared ? `${label} (${keys.length})` : provider === "openrouter" ? "OpenRouter · Hindsight override keys" : `${label} API Keys`))
           .child(div().text_size(10).text_color(t.muted).child(message))
-          .when(shared && isWorkerKeyProvider(provider), (el) => el.child(
-            this.renderAccountModelRefresh(t, `${provider}-catalog-refresh`, { provider })
+          .when(shared && this.canDiscoverAPIModels(provider) && (isWorkerKeyProvider(provider) || keys.length > 0), (el) => el.child(
+            this.renderAccountModelRefresh(t, `${provider}-catalog-refresh`, { provider, label })
           ))
       )
+      .when(Boolean(endpoint), (el) => el.child(div().id(`api-key-base-url-${provider}`).min_w(0).truncate().tooltip(endpoint)
+        .text_size(10).text_color(t.muted).child(endpoint)))
       .when(shared && typeof view.share_models === "boolean", (el) => el.child(
         this.renderCheckbox(t, `${provider}-share-models`, view.share_models, "Share model selection across keys",
           "Use one OpenCode model list for this provider. Spaces can override this. Hindsight is unaffected.",
@@ -7219,6 +7340,17 @@ export default class UsageBar extends View {
     const override = openrouter?.override_enabled || openrouter?.override_keys?.length > 0;
     return v_flex().w_full().flex_shrink_0().pt(10).gap(7).border_t(1).border_color(t.border)
       .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child("API Keys"))
+      .when(Boolean(this.apiKeyDiscoveryWarning), (el) => el.child(
+        div().text_size(10.5).text_color(t.blocked).child(this.apiKeyDiscoveryWarning)))
+      .child(v_flex().w_full().gap(6).p(8).rounded(6).bg(t.surface).border_1().border_color(t.border)
+        .child(div().text_size(11).font_semibold().text_color(t.foreground).child("Add OpenAI-compatible provider"))
+        .child(h_flex().w_full().gap(6).flex_wrap()
+          .child(Input.new(this.customAPIProviderName).flex_1().min_w(110).h(26).px(7).rounded(5).border_1().border_color(t.input).bg(t.background).text_size(10.5))
+          .child(Input.new(this.customAPIProviderBaseURL).flex_1().min_w(180).h(26).px(7).rounded(5).border_1().border_color(t.input).bg(t.background).text_size(10.5)))
+        .child(div().text_size(10.5).text_color(t.muted).child("Add API keys on the provider card after creating it."))
+        .child(actionBtn("custom-api-provider-add", "+ Add provider", true, this.apiKeyBusy,
+          (_e, cx) => this.addCustomAPIProvider(cx)))
+        .when(Boolean(this.apiKeyErrors["add-provider"]), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(this.apiKeyErrors["add-provider"]))))
       .child(this.renderAPIKeyCard(t, actionBtn, "openrouter", "shared"))
       .when(Boolean(override), (el) => el.child(this.renderAPIKeyCard(t, actionBtn, "openrouter", "override", {
         source: runtime?.openrouter_source ?? readiness?.openrouter_source,
@@ -7520,7 +7652,7 @@ export default class UsageBar extends View {
     const curModel = cfg.model || "";
     const curAccount = cfg.account_id || "";
     const curProxy = cfg.proxy_id || "auto";
-    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && !isWorkerKeyProvider(a.provider));
+    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && !this.isAPIKeyWorkerProvider(a.provider));
 
     const segBtn = (id, label, active, onClick) =>
       h_flex()
@@ -7808,8 +7940,10 @@ export default class UsageBar extends View {
   renderSpaceAPIModelSharing(t, segBtn) {
     const global = this.policy?.global_api_model_sharing ?? {};
     const overrides = this.policy?.raw_policy?.api_model_sharing ?? {};
-    const providers = [...WORKER_KEY_LABELS].filter(([id]) =>
-      Object.hasOwn(global, id) && this.accounts.some((a) => a.provider === id));
+    const providers = [
+      ...WORKER_KEY_LABELS,
+      ...(this.extraAPIKeyProviders ?? []).map(({ id, label }) => [id, label]),
+    ].filter(([id]) => Object.hasOwn(global, id) && this.accounts.some((a) => a.provider === id));
     return v_flex().when(providers.length > 0, (el) => el.gap(5).p(7).rounded(5).bg(t.background)
       .child(div().text_size(10.5).text_color(t.muted).child("API key model selection"))
       .children(providers.map(([id, label]) => {
@@ -8444,7 +8578,7 @@ export default class UsageBar extends View {
                           if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
                           if (freeCount > 0) qParts.push(`${freeCount} free`);
                           if (snap?.plan_type) qParts.push(snap.plan_type);
-                          const globallyOff = isWorkerKeyProvider(acc.provider) && !acc.allow_herdr;
+                          const globallyOff = this.isAPIKeyWorkerProvider(acc.provider) && !acc.allow_herdr;
                           if (globallyOff) qParts.push("Herdr off globally");
                           const detail = qParts.join(" · ") || snap?.status || "";
 
@@ -8479,7 +8613,7 @@ export default class UsageBar extends View {
                                     .truncate()
                                     .child(detail)
                                 )
-                                .when(accModels.length > 0 || canRefreshAccountModels(acc), (el) =>
+                                .when(accModels.length > 0 || this.canRefreshAccountModelCatalog(acc), (el) =>
                                   el.child(
                                     h_flex()
                                       .id(`sp-acc-models-btn-${acc.id}`)
@@ -8539,7 +8673,7 @@ export default class UsageBar extends View {
                                           .gap(4)
                                           .items_center()
                                           .flex_none()
-                                          .when(canRefreshAccountModels(acc), (e2) =>
+                                          .when(this.canRefreshAccountModelCatalog(acc), (e2) =>
                                             e2.child(this.renderAccountModelRefresh(t, `sp-mod-refresh-${acc.id}`, acc))
                                           )
                                           .when(accModels.length > 0, (e2) => e2
@@ -8857,7 +8991,7 @@ export default class UsageBar extends View {
   }
 
   renderAccountModelRefresh(t, id, acc) {
-    return this.renderModelRefreshButton(t, id, modelCatalogKey(acc),
+    return this.renderModelRefreshButton(t, id, this.modelCatalogKey(acc),
       (_e, cx) => this.refreshAccountModels(cx, acc),
       "Fetch the latest model list from the provider without changing model selections");
   }
@@ -8870,12 +9004,17 @@ export default class UsageBar extends View {
       .border_color(open || enabled < models.length ? t.accent : t.border)
       .bg(open ? t.selected : t.background).text_size(10).text_color(t.foreground)
       .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(acc.share_models ? `Manage shared models for ${WORKER_KEY_LABELS.get(acc.provider)}` : `Manage available models for ${acc.label}`)
+      .tooltip(acc.share_models ? `Manage shared models for ${WORKER_KEY_LABELS.get(acc.provider) || this.extraAPIKeyProviders.find((item) => item.id === acc.provider)?.label || acc.provider}` : `Manage available models for ${acc.label}`)
       .on_click((_e, cx) => {
         this.expandedAccountModelsId = open ? null : acc.id;
         this.settingsModelsFilter = "all";
         this.catalogPageIndex = 0;
         this.settingsModelSearch?.set_value("");
+        if (!open && !models.length && !this.apiKeyBusy && this.canDiscoverAPIModels(acc.provider) &&
+            !isWorkerKeyProvider(acc.provider) && !this.autoModelCatalogAttempts.has(acc.provider)) {
+          this.autoModelCatalogAttempts.add(acc.provider);
+          this.refreshAccountModels(cx, acc);
+        }
         cx.notify();
       })
       .child(`${acc.share_models ? "Shared models" : "Models"}${models.length ? ` ${enabled}/${models.length}` : ""}`)
@@ -8888,7 +9027,7 @@ export default class UsageBar extends View {
     const stActiveFilter = stFilterOpts.some((o) => o.key === this.settingsModelsFilter)
       ? this.settingsModelsFilter
       : "all";
-    const search = isWorkerKeyProvider(acc.provider) ? this.settingsModelSearch.value().trim().toLowerCase() : "";
+    const search = this.isAPIKeyWorkerProvider(acc.provider) ? this.settingsModelSearch.value().trim().toLowerCase() : "";
     const stVisibleModels = filterModelsByKey(acc.harness, accModels, stActiveFilter)
       .filter((m) => !search || `${m._fid} ${m.name || ""}`.toLowerCase().includes(search));
     const page = this.catalogPage(stVisibleModels.length);
@@ -8908,13 +9047,13 @@ export default class UsageBar extends View {
               div().min_w(0).flex_1()
                 .text_size(10)
                 .text_color(t.dim)
-                .child(`${acc.share_models ? `Shared models · ${WORKER_KEY_LABELS.get(acc.provider)}` : `Global models on ${acc.label}`} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
+                .child(`${acc.share_models ? `Shared models · ${WORKER_KEY_LABELS.get(acc.provider) || this.extraAPIKeyProviders.find((item) => item.id === acc.provider)?.label || acc.provider}` : `Global models on ${acc.label}`} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
             )
             .child(
               h_flex()
                 .gap(5)
                 .flex_none()
-                .when(canRefreshAccountModels(acc), (el) =>
+                .when(this.canRefreshAccountModelCatalog(acc), (el) =>
                   el.child(this.renderAccountModelRefresh(t, `settings-mod-refresh-${acc.id}`, acc))
                 )
                 .when(accModels.length > 0, (el) => el
@@ -8963,9 +9102,23 @@ export default class UsageBar extends View {
             )
         )
         .when(accModels.length === 0, (el) =>
-          el.child(div().text_size(10.5).text_color(t.dim).child("No models reported yet."))
+          el.child(div().text_size(10.5).text_color(t.dim).child(
+            this.canDiscoverAPIModels(acc.provider) ? "No models loaded. Refresh the catalog or add a model ID."
+              : this.isAPIKeyWorkerProvider(acc.provider) ? "No models loaded. Add a model ID." : "No models reported yet."
+          ))
         )
-        .when(isWorkerKeyProvider(acc.provider), (el) => el.child(
+        .when(this.isAPIKeyWorkerProvider(acc.provider), (el) => el.child(
+          h_flex().w_full().gap(6).items_center()
+            .child(Input.new(this.ensureAPIModelInput(acc.provider)).id(`settings-model-id-${acc.provider}`).flex_1().min_w(0).h(24).px(7)
+              .rounded(4).border_1().border_color(t.input).bg(t.surface).text_size(10.5).disabled(this.apiKeyBusy))
+            .child(h_flex().id(`settings-model-add-${acc.provider}`).h(24).px(7).items_center().rounded(4)
+              .border_1().border_color(t.border).bg(t.surface).text_size(10).text_color(t.foreground)
+              .when(this.apiKeyBusy, (button) => button.opacity(0.5))
+              .when(!this.apiKeyBusy, (button) => button.cursor_pointer().hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.addAPIKeyModel(cx, acc.provider)))
+              .child("Add model ID"))
+        ))
+        .when(this.isAPIKeyWorkerProvider(acc.provider), (el) => el.child(
           Input.new(this.settingsModelSearch).w_full().h(24).px(7).rounded(4)
             .border_1().border_color(t.border).bg(t.surface).text_size(10.5)
         ))
@@ -9193,7 +9346,7 @@ export default class UsageBar extends View {
   renderSettingsDialog(cx) {
     const t = theme();
     if (this.poolMissing && this.target.machine) return this.renderPoolSetup(t);
-    const oauthAccounts = this.accounts.filter((account) => !isWorkerKeyProvider(account.provider));
+    const oauthAccounts = this.accounts.filter((account) => !this.isAPIKeyWorkerProvider(account.provider));
     const cCount = this.containers.length;
     const cBadge = `${cCount} container${cCount === 1 ? "" : "s"}`;
 
@@ -9309,7 +9462,7 @@ export default class UsageBar extends View {
             .items_center()
             .flex_none()
             .child(this.renderAccountProxyPicker(t, acc))
-            .when(accModels.length > 0 || canRefreshAccountModels(acc), (el) => el.child(this.renderModelsToggle(t, acc, modelInfo)))
+                                .when(accModels.length > 0 || this.canRefreshAccountModelCatalog(acc), (el) => el.child(this.renderModelsToggle(t, acc, modelInfo)))
             .child(
               this.renderCheckbox(
                 t,
@@ -10920,7 +11073,7 @@ export default class UsageBar extends View {
       serviceMap.set(h.id, { id: h.id, label: harnessDisplayName(h.id), badge: harnessBadgeLabel(h.id), accounts: [] });
     }
     for (const acc of this.accounts ?? []) {
-      if (isWorkerKeyProvider(acc.provider)) continue; // API keys are managed in Accounts, not usage streamers.
+      if (this.isAPIKeyWorkerProvider(acc.provider)) continue; // API keys are managed in Accounts, not usage streamers.
       if (!serviceMap.has(acc.harness)) {
         serviceMap.set(acc.harness, {
           id: acc.harness,
@@ -11044,7 +11197,7 @@ export default class UsageBar extends View {
                       .child(`Proxy: ${acc.proxy_label || acc.proxy_host || acc.proxy_id}`)
                   )
                 )
-                .when(accModels.length > 0 || canRefreshAccountModels(acc), (el) =>
+                .when(accModels.length > 0 || this.canRefreshAccountModelCatalog(acc), (el) =>
                   el.child(
                     h_flex()
                       .id(`limits-acc-models-btn-${acc.id}`)
@@ -11271,7 +11424,7 @@ export default class UsageBar extends View {
                       .gap(5)
                       .items_center()
                       .flex_none()
-                      .when(canRefreshAccountModels(acc), (e2) =>
+                      .when(this.canRefreshAccountModelCatalog(acc), (e2) =>
                         e2.child(this.renderAccountModelRefresh(t, `limits-mod-refresh-${acc.id}`, acc))
                       )
                       .when(accModels.length > 0, (e2) => e2
@@ -11651,7 +11804,7 @@ export default class UsageBar extends View {
               : t.blocked;
       const quotaText =
         status === "ok"
-          ? parts.join(" · ") || "ok"
+          ? parts.join(" · ") || (isAPIKeyAccount(acc) ? "API key" : "ok")
           : status === "unauthenticated"
             ? "sign in"
             : status === "loading"
@@ -11777,7 +11930,7 @@ export default class UsageBar extends View {
             orchs.map((orch) => {
               const matchingAccs = (this.accounts ?? []).filter((a) =>
                 a.harness === orch.harness &&
-                (!isWorkerKeyProvider(a.provider) || (a.allow_herdr && a.enabled_models?.length))
+                (!isAPIKeyAccount(a) || (a.allow_herdr && a.enabled_models?.length))
               );
               const hasAccs = matchingAccs.length > 0;
               const proxyLabel = sandboxProxyLabel(orch.sandbox_proxy || "same_as_account", this.proxies);

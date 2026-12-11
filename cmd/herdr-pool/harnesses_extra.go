@@ -1013,18 +1013,39 @@ func stageOpencodeAPIConfig(path string, keyProvider apiKeyProvider, model Model
 		return o
 	}
 	nativeProvider, _, _ := strings.Cut(model.ID, "/")
-	provider := object(object(cfg, "providers"), nativeProvider)
+	registeredProvider := keyProvider.ID != googleStudioKeys.ID && keyProvider.ID != openRouterKeys.ID
+	providers := object(cfg, "providers")
+	provider := map[string]any{}
+	if registeredProvider {
+		providers[nativeProvider] = provider
+		provider["name"] = keyProvider.Label
+		// Registered providers use OpenCode's built-in OpenAI Chat Completions
+		// adapter. Replace same-ID profile entries so stale options, headers,
+		// models, or credentials cannot cross to the registered base URL.
+		provider["package"] = "@opencode/ai/providers/openai-compatible"
+		provider["settings"] = map[string]any{}
+		provider["models"] = map[string]any{}
+	} else {
+		provider = object(providers, nativeProvider)
+	}
 	// OpenCode v2 imports legacy auth.json only on the first database
 	// migration. Take the key from the private environment for every launch
 	// so it works with both fresh and previously migrated databases.
-	settings := object(provider, "settings")
+	settings := map[string]any{}
+	if registeredProvider {
+		settings = provider["settings"].(map[string]any)
+	} else {
+		settings = object(provider, "settings")
+	}
 	settings["apiKey"] = "{env:" + keyProvider.Env + "}"
-	if keyProvider == googleStudioKeys {
+	if keyProvider.ID == googleStudioKeys.ID {
 		provider["package"] = "@opencode/ai/providers/google"
 		settings["baseURL"] = hindroute.GoogleGeminiBaseURL
+	} else if keyProvider.ID != openRouterKeys.ID {
+		settings["baseURL"] = keyProvider.BaseURL
 	}
 	models := object(provider, "models")
-	if _, exists := models[modelID]; !exists {
+	if registeredProvider || models[modelID] == nil {
 		modelCfg := map[string]any{"name": model.Name}
 		if model.Name == "" {
 			modelCfg["name"] = modelID

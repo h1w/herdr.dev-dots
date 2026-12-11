@@ -2,6 +2,7 @@
 """Verify CLI -> disk -> running router, using only a local fake provider.
 
 Run after building the CLI and router and pass their executable paths.
+Add --opencode to also exercise a native, sandboxed OpenCode v2 installation.
 """
 
 import json
@@ -19,13 +20,25 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def main(pool, router):
+def main(pool, router, check_opencode=False):
     entered_first = threading.Event()
     release_first = threading.Event()
     calls = []
+    catalog_auth = []
+    discovered = "vendor/Model:discovered"
 
     class Upstream(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert self.path == "/v1/models", self.path
+            catalog_auth.append(self.headers["Authorization"])
+            body = json.dumps({"object": "list", "data": [{"id": discovered, "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self):
+            assert self.path == "/v1/chat/completions", self.path
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             model = payload["model"]
             calls.append((model, payload.get("reasoning_effort"), self.headers["Authorization"]))
@@ -36,9 +49,20 @@ def main(pool, router):
                     return
                 self.send_error(503)
                 return
-            body = json.dumps({"model": model, "choices": []}).encode()
+            if payload.get("stream"):
+                base = {"id": "chatcmpl-fixture", "object": "chat.completion.chunk", "model": model, "created": 1}
+                chunks = [
+                    {"delta": {"role": "assistant", "content": "MANUAL_MODEL_OK"}, "finish_reason": None},
+                    {"delta": {}, "finish_reason": "stop"},
+                ]
+                body = "".join(
+                    f"data: {json.dumps(dict(base, choices=[dict(chunk, index=0)]))}\n\n"
+                    for chunk in chunks
+                ).encode() + b"data: [DONE]\n\n"
+            else:
+                body = json.dumps({"model": model, "choices": []}).encode()
             self.send_response(200)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "text/event-stream" if payload.get("stream") else "application/json")
             self.end_headers()
             self.wfile.write(body)
 
@@ -64,22 +88,22 @@ def main(pool, router):
             }]}))
             env = dict(os.environ, HOME=tmp, HERDR_POOL_CONFIG_DIR=str(config),
                        HERDR_POOL_DATA_DIR=str(Path(tmp, "data")))
-            for name in ("OPENROUTER_API_KEY", "OPENCODE_ROUTER_MODELS"):
+            for name in ("OPENROUTER_API_KEY", "OPENCODE_ROUTER_MODELS", "HERDR_POOL_SPACE",
+                         "HERDR_POOL_SPACE_ID", "HERDR_POOL_SESSION_ID", "HC_TERMINAL_ID"):
                 env.pop(name, None)
 
             def cli(*args, stdin=None, expect=True):
                 result = subprocess.run([pool, *args], input=stdin, env=env, text=True,
                                         capture_output=True, timeout=10)
                 assert (result.returncode == 0) == expect, (args, result.stderr)
-                assert "fixture-secret" not in result.stdout, "CLI exposed a key"
+                for secret in ("fixture-secret", "fixture-manual-key", "fixture-extra-key"):
+                    assert secret not in (result.stdout + result.stderr), "CLI exposed a key"
                 return json.loads(result.stdout) if expect else result.stderr
 
-            assert cli("api-keys", "providers") == {
-                "providers": [
-                    {"id": "google-ai-studio", "label": "Google AI Studio"},
-                    {"id": "test-provider", "label": "Test Provider"},
-                ],
-            }
+            providers = {p["id"]: p for p in cli("api-keys", "providers")["providers"]}
+            assert providers["google-ai-studio"]["label"] == "Google AI Studio"
+            assert providers["test-provider"]["label"] == "Test Provider"
+            assert providers["test-provider"]["base_url"] == f"http://127.0.0.1:{upstream.server_port}/v1"
             cli("api-keys", "test-provider", "add", "--stdin", stdin="fixture-secret\n")
             google = cli("api-keys", "google-ai-studio", "add", "--stdin", stdin="fixture-secret\n")
             assert google["added"]["id"] == "gai-1"
@@ -152,6 +176,71 @@ def main(pool, router):
                         ("new-first", "high", "Bearer fixture-secret"),
                         ("old-backup", None, "Bearer fixture-secret"),
                     ], calls
+
+                    base_url = f"http://127.0.0.1:{upstream.server_port}/v1"
+                    added = cli("api-keys", "add-provider", "--label=Manual API", f"--base-url={base_url}")
+                    provider = added["provider"]["id"]
+                    assert added["provider"]["base_url"] == base_url
+                    assert added["config"]["keys"] == [] and "added" not in added["config"]
+                    assert not config.joinpath(f"{provider}.json").exists()
+                    assert cli("api-keys", provider, "list")["keys"] == []
+                    empty_catalog = next(p for p in cli("router", "models")["providers"] if p["id"] == provider)
+                    assert not empty_catalog["available"]
+                    first_key = cli("api-keys", provider, "add", "--stdin", stdin="fixture-manual-key\n")["added"]
+                    assert first_key["enabled"]
+                    key = first_key["id"]
+                    extra = cli("api-keys", provider, "add", "--stdin", stdin="fixture-extra-key\n")
+                    extra_key = extra["added"]["id"]
+                    cli("api-keys", provider, "set", extra_key, "--enabled=false")
+                    model = "vendor/Model:manual"
+                    cli("api-keys", provider, "add-model", f"--id={model}")
+                    assert cli("api-keys", "providers")["custom_model_discovery"] is True
+                    assert cli("api-keys", provider, "models", key)["models"] == 1
+                    assert catalog_auth == ["Bearer fixture-manual-key"]
+                    catalog = next(p for p in cli("router", "models")["providers"] if p["id"] == provider)
+                    assert catalog["available"] and {m["id"] for m in catalog["models"]} == {model, discovered}, catalog
+
+                    # The worker account and the Hindsight route use the same
+                    # credential but their opt-in switches are independent.
+                    worker_id = f"{provider}/{discovered}"
+                    status = cli("set", key, "--allow-herdr=true", f"--enable-model={worker_id}")
+                    account = next(a for a in status["accounts"] if a["id"] == key)
+                    assert account["allow_herdr"] and account["harness"] == "opencode"
+                    assert worker_id in account["enabled_models"]
+                    assert {m["id"] for m in account["catalog_models"]} == {worker_id, f"{provider}/{model}"}
+                    revision = save(emptied, [dict(id="manual", model=model, enabled=True, provider=provider)])["revision"]
+                    assert api("/v1/chat/completions", request_body)["model"] == model
+                    assert calls[-1] == (model, None, "Bearer fixture-manual-key")
+                    save(revision, [dict(id="discovered", model=discovered, enabled=True, provider=provider)])
+                    assert api("/v1/chat/completions", request_body)["model"] == discovered
+                    cli("api-keys", provider, "set", key, "--enabled=false")
+                    account = next(a for a in cli("status")["accounts"] if a["id"] == key)
+                    assert account["allow_herdr"], account
+                    hit_count = len(calls)
+                    try:
+                        api("/v1/chat/completions", request_body)
+                    except urllib.error.HTTPError as error:
+                        assert error.code == 503, error.code
+                    else:
+                        raise AssertionError("a Herdr-only API key must not serve Hindsight")
+                    assert len(calls) == hit_count
+                    if check_opencode:
+                        workspace = Path(tmp, "opencode-smoke")
+                        workspace.mkdir()
+                        cli("profile", "add", "opencode", "smoke", "--sandbox-proxy=direct")
+                        cli("space", "set", str(workspace), "--jev-auto-select=false", "--network-mode=host",
+                            "--sandbox-proxy=direct", "--use-default-accounts=false", f"--allowed-accounts={key}")
+                        run = subprocess.run([pool, "run", "--profile=opencode/smoke", "--account=auto",
+                                              f"--space={workspace}", f"--cwd={workspace}", f"--model={worker_id}",
+                                              "--autonomous=false", "--task=Reply with a short greeting."],
+                                             env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                             text=True, timeout=70)
+                        assert "fixture-manual-key" not in run.stdout + run.stderr
+                        assert run.returncode == 0, (run.stdout, run.stderr)
+                        assert "MANUAL_MODEL_OK" in run.stdout, (run.stdout, run.stderr)
+                        assert len(calls) > hit_count
+                        assert all(call == (discovered, None, "Bearer fixture-manual-key") for call in calls[hit_count:])
+                        print("Native OpenCode called the discovered model using the custom base URL and key")
                 finally:
                     release_first.set()
                     if process.poll() is None:
@@ -163,10 +252,10 @@ def main(pool, router):
     finally:
         upstream.shutdown()
         upstream.server_close()
-    print("Hindsight priority integration passed: migration, credential lookup, live edits, in-flight fallback, CAS, and explicit empty list")
+    print("Hindsight priority integration passed, including custom API discovery, manual models and independent key access")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        sys.exit(f"usage: {sys.argv[0]} <herdr-pool> <opencode-router>")
-    main(*(str(Path(path).resolve()) for path in sys.argv[1:]))
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--opencode"):
+        sys.exit(f"usage: {sys.argv[0]} <herdr-pool> <opencode-router> [--opencode]")
+    main(*(str(Path(path).resolve()) for path in sys.argv[1:3]), check_opencode=len(sys.argv) == 4)

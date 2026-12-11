@@ -278,11 +278,7 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 	orReady := enOR && orEnabledCount > 0
 	canStart := envOK || goReady || zenReady || orReady
 	if explicit && !canStart && len(sources) > 0 {
-		apiReady, err := routerRegisteredAPIReady(p, sources)
-		if err != nil {
-			return RouterReadiness{}, err
-		}
-		canStart = apiReady
+		canStart = routerRegisteredAPIReady(p, sources)
 	}
 
 	reason := ""
@@ -312,21 +308,14 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 	}, nil
 }
 
-func routerRegisteredAPIReady(p Paths, enabled map[string]bool) (bool, error) {
-	providers, err := hindroute.ChatAPIProviders(p.ConfigDir)
-	if err != nil {
-		return false, err
-	}
+func routerRegisteredAPIReady(p Paths, enabled map[string]bool) bool {
+	providers, _ := hindroute.ChatAPIProviders(p.ConfigDir)
 	for _, provider := range providers {
-		if !enabled[provider.ID] {
-			continue
-		}
-		ready, err := routerAPIProviderAvailable(p, provider.ID)
-		if err != nil || ready {
-			return ready, err
+		if enabled[provider.ID] && routerAPIProviderAvailable(p, provider.ID) {
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 const routerUsage = "usage: herdr-pool router <status|set|models|set-models|openrouter> ..."

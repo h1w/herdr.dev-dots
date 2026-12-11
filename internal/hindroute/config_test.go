@@ -3,6 +3,7 @@ package hindroute
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -57,10 +58,25 @@ func TestProvidersRegistry(t *testing.T) {
 		`{"id":"new-api","label":"New","base_url":"file:///tmp/foo"}`,
 		`{"id":"new-api","label":"New","base_url":"https://example.test?ignore=1"}`,
 		`{"id":"new-api","label":"New","base_url":"https://example.test","models":[{"id":"a"},{"id":"a"}]}`,
+		`{"id":"manual-api-models","label":"Collision","base_url":"https://example.test"}`,
+		`{"id":"openrouter-models","label":"Collision","base_url":"https://example.test"}`,
 	} {
 		writeFixture(t, dir, ProvidersFile, `{"providers":[`+invalid+`]}`)
 		if _, err := Providers(dir); err == nil {
 			t.Errorf("invalid provider not rejected: %s", invalid)
+		}
+	}
+}
+
+func TestValidModelIDMatchesRouterRoutingLimits(t *testing.T) {
+	for _, id := range []string{"vendor/model:free", "gemini/custom:latest", strings.Repeat("x", 256)} {
+		if !ValidModelID(id) {
+			t.Errorf("rejected routeable ID %q", id)
+		}
+	}
+	for _, id := range []string{"", " leading", "trailing ", "ambiguous,model", "variant#thinking", strings.Repeat("x", 257), "line\nbreak"} {
+		if ValidModelID(id) {
+			t.Errorf("accepted unrouteable ID %q", id)
 		}
 	}
 }

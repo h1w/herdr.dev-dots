@@ -46,16 +46,9 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 		{ID: "zen", Label: "OpenCode Zen", Available: hasOpencode},
 		{ID: "openrouter", Label: "OpenRouter", Available: len(keys) > 0},
 	}
-	apiProviders, err := hindroute.ChatAPIProviders(p.ConfigDir)
-	if err != nil {
-		return nil, err
-	}
+	apiProviders, _ := hindroute.ChatAPIProviders(p.ConfigDir)
 	for _, api := range apiProviders {
-		available, err := routerAPIProviderAvailable(p, api.ID)
-		if err != nil {
-			return nil, err
-		}
-		providers = append(providers, routerModelProvider{ID: api.ID, Label: api.Label, Available: available})
+		providers = append(providers, routerModelProvider{ID: api.ID, Label: api.Label, Available: routerAPIProviderAvailable(p, api.ID)})
 	}
 
 	catalogs := make(map[string]map[string]hindroute.Model, len(providers))
@@ -116,9 +109,22 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 		for _, model := range api.Models {
 			add(api.ID, model.ID, model.Name, model.ReasoningLevels)
 		}
+		if api.ID != hindroute.GoogleAIStudioID {
+			registered := registeredAPIKeyProviderFrom(api)
+			for _, model := range loadRegisteredProviderCatalog(p, registered) {
+				if raw, ok := strings.CutPrefix(model.ID, api.ID+"/"); ok && isRouterChatModel(model) {
+					add(api.ID, raw, model.Name, model.ReasoningLevels)
+				}
+			}
+		}
 	}
 	for _, entry := range hindroute.LegacyEntries(nil, true, true, true) {
 		add(entry.Provider, entry.Model, "", nil)
+	}
+	for _, provider := range []string{"go", "zen", "openrouter", hindroute.GoogleAIStudioID} {
+		for _, model := range loadManualAPIModels(p, provider) {
+			add(provider, model.ID, model.Name, model.ReasoningLevels)
+		}
 	}
 	if legacy, err := legacyRouterEntries(p, env); err == nil {
 		for _, entry := range legacy {
@@ -147,20 +153,20 @@ func fillRouterModelOptions(p *routerModelProvider, current []hindroute.Entry) {
 	sort.Slice(p.Models, func(i, j int) bool { return p.Models[i].ID < p.Models[j].ID })
 }
 
-func routerAPIProviderAvailable(p Paths, id string) (bool, error) {
+func routerAPIProviderAvailable(p Paths, id string) bool {
 	provider := apiKeyProvider{ID: id}
 	cfg, err := loadAPIKeyConfig(p, provider, "")
 	if err != nil {
-		return false, err
+		return false
 	}
 	// Generic adapters share the Accounts keys. Only OpenRouter has a
 	// Hindsight-specific override set or environment fallback.
 	for _, key := range cfg.Keys {
 		if key.Enabled && strings.TrimSpace(key.APIKey) != "" {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 func routerOpencodeModelSource(model ModelInfoSnap) (string, string) {

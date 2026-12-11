@@ -22,7 +22,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
 - **Herdr Mods & Layout** (`herdr/mods/usage-bar/`, `herdr/mods/pool-side/`, `herdr/layouts/main-usage.json`):
   - Leftmost `⚙` Settings button opens the **Herdr Pool dialog** (`Accounts` | `Proxy Pools` | `Profiles` | `JEV Router` | `Hindsight`):
     - **Accounts**: `+ Add AGY / CODEX / ZCODE / OPENCODE / KIMI`, `↑ Import OAuth`, `↻ Repair containers`, per-account **Proxy picker popover**, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
-    - **API Keys**, below the OAuth list in **Accounts**, manages shared OpenRouter, Google AI Studio, and TypeSafe keys. Each key can be enabled or disabled and assigned a proxy.
+    - **API Keys**, below the OAuth list in **Accounts**, manages OpenRouter, Google AI Studio, TypeSafe, and custom OpenAI-compatible providers. Each key can be enabled or disabled and assigned a proxy.
     - **Proxy Pools (SOCKS5)**: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
     - **Profiles**: manage harness profiles in `~/.config/herdr-pool/harnesses/<harness>/<name>/`, global orchestration defaults (`Smallest first` / `Largest first`, `Host` / `Isolated (pasta)` / `Offline`, `Sandbox internet proxy`), `Open in tab` (`--edit-profile` interactive sandbox), `Folder`, `Delete`, and `Sync hc templates`.
   - **Per-Space Policy (`⚙` in `pool-side` sidebar)**: override accounts, models, reasoning levels, profiles, and sandbox settings. Explicit Space settings win over machine defaults. Orchestrator launches carry the Space folder separately from the worker worktree.
@@ -96,6 +96,34 @@ and `herdr-pool api-keys google-ai-studio models`. An existing Hindsight
 sidecar needs the updated image (`herdr-hindsight rebuild`) before it can
 serve the new provider.
 
+### Custom OpenAI-compatible providers
+
+In **Settings → Accounts → API Keys**, choose **Add provider** and enter its
+name and the OpenAI API base URL (for example `https://api.example.com/v1`).
+Use the base URL without `/chat/completions` and use HTTPS for remote
+endpoints to encrypt the key in transit. The new card starts without keys.
+Add keys, notes, and proxies on the card.
+
+Use **Refresh models** on the provider card or under **Models** on a key to
+load the provider's `/models` catalog with the key's assigned proxy. If the
+provider has no catalog or omits a model, enter its exact ID under **Models**,
+for example `vendor/model:tag`. For an OpenCode worker, enable the model and
+**Herdr** on the key, then allow the key under the Space policy. **Hindsight**
+is independent.
+Enable it on at least one key and add the model to **Hindsight → Model
+priority** to use it for memory. You can also enter a model ID directly in
+the Hindsight model picker.
+
+For headless setup, use the provider ID returned by the first command to add
+a key and model. Key creation reads from standard input.
+
+```bash
+herdr-pool api-keys add-provider --label='Example API' --base-url='https://api.example.com/v1'
+herdr-pool api-keys <provider-id> add --stdin
+herdr-pool api-keys <provider-id> models
+herdr-pool api-keys <provider-id> add-model --id='vendor/model:tag'
+```
+
 ## CLI Commands (`herdr-pool`)
 
 ```bash
@@ -146,21 +174,21 @@ systemctl --user enable --now podman-restart.service
 
 ## Shared API Keys
 
-**Accounts → API Keys** holds the shared OpenRouter and TypeSafe keys. Existing
+**Accounts → API Keys** holds built-in and custom provider keys. Existing
 OpenRouter keys stay in the shared list. The legacy JEV TypeSafe settings key
 is moved into that list for TypeSafe when it is first opened or edited. Key
 files (`openrouter.json` and `typesafe.json` under `~/.config/herdr-pool/`) are
 written with mode `0600`. The app and status commands show only masked keys.
 Click a masked key in Accounts or an override list to copy the full key.
-Use **+ Note** beside any OpenRouter, Google AI Studio, or TypeSafe key to record its
+Use **+ Note** beside an API key to record its
 owner, email, phone number, or other context. These notes are visible in
 Accounts only and do not influence routing.
 
-OpenRouter and Google AI Studio share one OpenCode model list across their
-keys by default, separately for each provider. Change **Share model selection
+OpenRouter, Google AI Studio, and custom OpenAI-compatible providers share
+one OpenCode model list across their keys by default. Change **Share model selection
 across keys** on the provider card to edit keys individually. In **Space
 Policy → Allowed Accounts → API key model selection**, choose **Inherit**,
-**Shared**, or **Separate** for either provider. Changing modes preserves the
+**Shared**, or **Separate** per provider. Changing modes preserves the
 lists and overrides from the other mode. Key permissions, proxy settings,
 and Hindsight model priority are independent of this setting.
 
@@ -222,11 +250,10 @@ An empty array is an explicit empty list, not a reset to defaults.
 
 OpenCode Go and Zen are the only built-in OAuth sources for this list.
 OpenRouter and additional API-key providers use their Accounts key stores.
-For a new OpenAI-compatible provider integration, register its metadata and
-catalog in `~/.config/herdr-pool/hindsight-api-providers.json`. The provider
-then gets its own **Accounts → API Keys** card. Keys added there are stored
-separately in `<provider-id>.json`. No Hindsight tab changes are needed for a
-provider registered this way. For example:
+The settings flow stores custom provider metadata and catalog in
+`~/.config/herdr-pool/hindsight-api-providers.json` and stores keys
+separately in `<provider-id>.json`. Existing hand-written manifests still
+work. For example:
 
 ```json
 {

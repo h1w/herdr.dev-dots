@@ -83,6 +83,8 @@ async function fixture(props = {}) {
     exec: async (command, args, options) => {
       const on = options?.on ?? null;
       calls.push({ command, args, on });
+      if (command === "mktemp") return { code: 0, stdout: "/tmp/private-key-dir\n", stderr: "" };
+      if (command === "rm" || command === "rmdir") return { code: 0, stdout: "", stderr: "" };
       if (command === "curl") return stubs.remoteRequest(args.at(-1), on);
       if (command === "bash") return stubs.stage(args.at(-1));
       if (command === "sh") assert.equal(args[2], "herdr-pool");
@@ -282,6 +284,57 @@ test("Hindsight constructs router account stats only while shown", async () => {
   eventFor(tree, "hs-stats-btn", "on_click")(null, cx);
   render();
   assert.equal(builtStats(), false);
+});
+
+test("Hindsight Add model registers raw IDs for the selected Go and Zen providers without saving the draft", async () => {
+  const f = await fixture({ view: "settings", tab: "hindsight" });
+  const state = f.view.hsPriority;
+  const panel = f.view.hsPanel;
+  const providers = ["go", "zen"].map((id) => ({
+    id, label: id, available: true, models: [],
+  }));
+  state.snapshot = { revision: 17, entries: [], providers };
+  const refreshes = [];
+  const readiness = { env_configured: true };
+  state.readiness = readiness;
+  state.readModels = async () => {
+    refreshes.push(panel.draft.provider);
+    return { ...state.snapshot, providers: state.snapshot.providers.map((provider) => ({
+      ...provider,
+      models: provider.id === panel.draft.provider ? [{ id: `${provider.id}/manual` }] : provider.models,
+    })) };
+  };
+  const writes = [];
+  state.save = async (...args) => { writes.push(args); return true; };
+  f.stubs.status = (_on, args) => {
+    if (args[0] === "api-keys" && args[2] === "add-model") return ok({});
+    return ok({});
+  };
+
+  for (const provider of providers) {
+    panel.beginEditor(null, f.cx);
+    if (provider.id === "zen") {
+      let editor = panel.renderEditor({});
+      eventFor(editor, "hs-field-provider", "on_click")(null, f.cx);
+      editor = panel.renderEditor({});
+      eventFor(editor, "hs-choice-provider-zen", "on_click")(null, f.cx);
+    }
+    const editor = panel.renderEditor({});
+    eventFor(editor, "hs-field-model", "on_click")(null, f.cx);
+    panel.manualModelInput?.set_value(`  ${provider.id}/manual  `);
+    const tree = panel.renderEditor({});
+    assert.ok(findNode(tree, "hs-model-manual-id"));
+    eventFor(tree, "hs-model-add-manual", "on_click")(null, f.cx);
+    await f.tasks.at(-1);
+    assert.ok(f.calls.some((call) => call.args?.join(" ") ===
+      `api-keys ${provider.id} add-model --id=${provider.id}/manual`));
+    assert.equal(panel.draft.provider, provider.id);
+    assert.equal(panel.draft.model, `${provider.id}/manual`);
+    assert.equal(panel.draft.revision, 17);
+    assert.equal(refreshes.at(-1), provider.id);
+    assert.equal(state.readiness, readiness);
+  }
+  assert.deepEqual(writes, [], "adding a catalog model must not save the priority draft");
 });
 
 test("Limits builds filter options only for the open account without changing model counts", async () => {
@@ -784,17 +837,163 @@ test("Accounts discover shared cards for extra registered providers on the selec
   const f = await fixture({ view: "settings", machine: "vps" });
   f.stubs.status = (on, args) => {
     assert.equal(on, "vps");
-    if (args[1] === "providers") return ok({ providers: [{ id: "new-api", label: "New API" }] });
+    if (args[1] === "providers") return ok({ custom_model_discovery: true,
+      providers: [{ id: "new-api", label: "New API", base_url: "https://api.example.test/v1" }] });
     return ok({ keys: [] });
   };
   f.view.refreshAPIKeyConfigs(f.cx);
   await f.tasks.at(-1);
   assert.equal(f.view.extraAPIKeyProviders[0].label, "New API");
+  assert.equal(f.view.extraAPIKeyProviders[0].base_url, "https://api.example.test/v1");
+  assert.equal(f.view.customAPIModelDiscovery, true);
   assert.ok(f.view.apiKeyForms["new-api-shared"]);
   assert.equal(f.view.apiKeyForms["new-api-override"], undefined);
   assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys new-api list"));
   assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys openrouter list"));
   assert.ok(f.calls.some((c) => c.args.slice(-3).join(" ") === "api-keys typesafe list"));
+});
+
+test("custom providers open the model editor from the shared key row", async () => {
+  const f = await fixture({ view: "settings", machine: "vps" });
+  const provider = { id: "custom-api", label: "Custom API", base_url: "https://api.example.test/v1" };
+  const key = { id: "custom-1", enabled: true, allow_herdr: true, proxy_id: "px", note: "team" };
+  f.view.extraAPIKeyProviders = [provider];
+  f.view.customAPIModelDiscovery = true;
+  f.view.apiKeyConfigs[provider.id] = { keys: [key], share_models: false };
+  f.view.ensureAPIKeyForm(provider.id, "shared", provider.label);
+  f.view.accounts = [{ ...key, provider: provider.id, harness: "opencode", catalog_models: [{ id: "provider/model" }] }];
+  const row = f.view.renderAPIKeyRow({}, provider.id, "shared", key);
+  assert.ok(findNode(row, "api-key-hindsight-custom-1"));
+  assert.ok(findNode(row, "settings-acc-models-custom-1"));
+  assert.ok(findNode(row, "api-key-note-custom-1"));
+  assert.ok(findNode(row, "api-key-px-pop-custom-1"));
+  eventFor(row, "settings-acc-models-custom-1", "on_click")(null, f.cx);
+  const editor = f.view.renderAPIKeyRow({}, provider.id, "shared", key);
+  assert.ok(findNode(editor, "settings-model-id-custom-api"));
+  assert.ok(findNode(editor, "settings-model-add-custom-api"));
+  assert.ok(findNode(editor, "settings-mod-refresh-custom-1"));
+  const card = f.view.renderAPIKeyCard({}, (id) => element(id), provider.id, "shared");
+  assert.ok(findNode(card, "custom-api-catalog-refresh"));
+  assert.ok(findNode(card, "api-key-base-url-custom-api").items.includes(provider.base_url));
+  f.view.customAPIModelDiscovery = false;
+  assert.equal(findNode(f.view.renderAPIKeyCard({}, (id) => element(id), provider.id, "shared"),
+    "custom-api-catalog-refresh"), undefined, "do not call an older Pool CLI that has no custom discovery");
+  assert.ok(findNode(f.view.renderAPIKeyRow({}, provider.id, "shared", key), "settings-model-add-custom-api"));
+});
+
+test("the launcher recognizes custom API keys without Accounts provider discovery", async () => {
+  const provider = "custom-fixture-api";
+  const model = { id: `${provider}/vendor/fixture` };
+  const key = { id: "eligible-key", label: "Fixture 1", harness: "opencode", provider,
+    allow_herdr: true, enabled_models: [model.id], catalog_models: [model] };
+  const disabled = { ...key, id: "disabled-key", allow_herdr: false };
+  const unselected = { ...key, id: "empty-selection-key", enabled_models: [] };
+  const accounts = [key, disabled, unselected, { id: "oauth", label: "OAuth", harness: "opencode" }];
+  const f = await fixture({ view: "orchestrator-launcher" });
+  f.stubs.status = () => ok({ accounts, containers: [] });
+  f.view.reloadOrchestratorLauncher(f.cx);
+  await f.tasks.at(-1);
+  assert.equal(f.view.extraAPIKeyProviders, undefined);
+  assert.equal(f.view.snapshots[key.id].status, "ok");
+  assert.equal(f.view.snapshots[key.id].models[0].id, model.id);
+  const tree = f.view.renderOrchestratorLauncher(f.cx);
+  assert.ok(findNode(tree, "orch-launch-acc-eligible-key"));
+  assert.ok(findNode(tree, "orch-launch-acc-eligible-key").items.some((child) => child.items?.includes("API key")));
+  assert.ok(findNode(tree, "orch-launch-acc-oauth"));
+  assert.equal(findNode(tree, "orch-launch-acc-disabled-key"), undefined);
+  assert.equal(findNode(tree, "orch-launch-acc-empty-selection-key"), undefined);
+  eventFor(tree, "orch-launch-acc-eligible-key", "on_click")(null, f.cx);
+  const launch = f.commands.at(-1);
+  assert.equal(launch.command, "tab.new");
+  assert.equal(launch.args.argv[launch.args.argv.indexOf("--account") + 1], key.id);
+});
+
+test("opening an empty custom model list fetches through that key and refreshes the other rows", async () => {
+  const f = await fixture({ view: "settings", machine: "vps" });
+  const provider = { id: "custom-api", label: "Custom API", base_url: "https://api.example.test/v1" };
+  const keys = [1, 2].map((n) => ({ id: `custom-${n}`, label: `Custom ${n}`, enabled: true }));
+  const accounts = keys.map((key) => ({ ...key, provider: provider.id, harness: "opencode",
+    share_models: true, allow_herdr: false, enabled_models: [], catalog_models: [] }));
+  f.view.extraAPIKeyProviders = [provider];
+  f.view.customAPIModelDiscovery = true;
+  f.view.apiKeyConfigs[provider.id] = { keys, share_models: true };
+  f.view.ensureAPIKeyForm(provider.id, "shared", provider.label);
+  f.view.ensureAPIModelInput(provider.id);
+  f.view.accounts = accounts;
+  f.view.refreshHindsightStatus = () => {};
+  const model = { id: "custom-api/vendor/Exact:tag" };
+  const commands = [];
+  f.stubs.status = (on, args) => {
+    assert.equal(on, "vps");
+    commands.push(Array.from(args));
+    if (args[0] === "api-keys") return ok({ models: 1 });
+    return ok({ accounts: accounts.map((a) => ({ ...a, catalog_models: [model] })) });
+  };
+  const row = () => f.view.renderAPIKeyRow({}, provider.id, "shared", keys[1]);
+  eventFor(row(), "settings-acc-models-custom-2", "on_click")(null, f.cx);
+  assert.ok(findNode(row(), "settings-model-id-custom-api"), "manual entry stays available during discovery");
+  await f.tasks.at(-1);
+  assert.deepEqual(commands[0], ["api-keys", provider.id, "models", "custom-2"]);
+  assert.ok(f.view.accounts.every((a) => a.catalog_models[0].id === model.id && !a.allow_herdr && !a.enabled_models.length));
+  assert.ok(findNode(row(), "settings-acc-models-custom-2").items.includes("Shared models 0/1"));
+
+  f.stubs.status = (_on, args) => {
+    commands.push(Array.from(args));
+    return { code: 1, stderr: "catalog temporarily unavailable", stdout: "" };
+  };
+  const card = f.view.renderAPIKeyCard({}, (id) => element(id), provider.id, "shared");
+  eventFor(card, "custom-api-catalog-refresh", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.deepEqual(commands.at(-1), ["api-keys", provider.id, "models"]);
+  assert.match(f.view.apiKeyErrors[provider.id], /catalog temporarily unavailable/);
+  assert.equal(f.view.accounts[0].catalog_models[0].id, model.id);
+  assert.ok(findNode(row(), "settings-model-add-custom-api"), "manual entry stays available on error");
+});
+
+test("Accounts can create an empty provider card on the selected machine", async () => {
+  const f = await fixture({ view: "settings", machine: "vps" });
+  f.view.customAPIProviderName.set_value("Custom API");
+  f.view.customAPIProviderBaseURL.set_value("https://api.example.test/v1");
+  f.stubs.status = (_on, args) => {
+    if (args[1] === "add-provider") return ok({
+      provider: { id: "custom-api", label: "Custom API", base_url: "https://api.example.test/v1" },
+      config: { keys: [], share_models: true },
+    });
+    return ok({});
+  };
+  f.view.addCustomAPIProvider(f.cx);
+  await f.tasks.at(-1);
+  const addCall = f.calls.find((call) => call.args?.includes("add-provider"));
+  assert.equal(addCall?.on, "vps");
+  assert.deepEqual(Array.from(addCall.args.slice(-4)),
+    ["api-keys", "add-provider", "--label=Custom API", "--base-url=https://api.example.test/v1"]);
+  assert.ok(!f.calls.some((call) => call.command === "mktemp"));
+  assert.equal(f.view.apiKeyConfigs["custom-api"].keys.length, 0);
+  assert.ok(f.view.apiKeyForms["custom-api-shared"]);
+  assert.equal(f.view.extraAPIKeyProviders[0].label, "Custom API");
+  assert.equal(f.view.customAPIProviderName.value(), "");
+});
+
+test("manual provider model IDs use the CLI and refresh Accounts and Hindsight catalogs", async () => {
+  const f = await fixture({ view: "settings", machine: "vps" });
+  f.view.showRemoteSetupHint = () => false;
+  const provider = { id: "custom-api", label: "Custom API", base_url: "https://api.example.test/v1" };
+  f.view.extraAPIKeyProviders = [provider];
+  let modelID = "  vendor/raw-model  ";
+  f.view.customAPIModelInputs = new Map([[provider.id, { value: () => modelID, set_value: (value) => { modelID = value; } }]]);
+  let hindsightRefresh = false;
+  f.view.hsPriority.readRuntime = async () => {};
+  f.view.refreshHindsightStatus = (_cx, forceModels) => { hindsightRefresh = forceModels; };
+  f.stubs.status = (_on, args) => {
+    if (args[0] === "api-keys" && args[2] === "add-model") return ok({});
+    if (args[0] === "status") return ok({ accounts: [] });
+    return ok({});
+  };
+  f.view.addAPIKeyModel(f.cx, provider.id);
+  await f.tasks.at(-1);
+  assert.ok(f.calls.some((call) => call.args?.includes("--id=vendor/raw-model")));
+  assert.ok(hindsightRefresh, f.view.apiKeyErrors[provider.id] || "Hindsight catalog was not refreshed");
+  assert.equal(modelID, "");
 });
 
 test("Google AI Studio is discovered and refreshes the new key's model catalog", async () => {
@@ -811,6 +1010,7 @@ test("Google AI Studio is discovered and refreshes the new key's model catalog",
   f.view.refreshAPIKeyConfigs(f.cx);
   await f.tasks.at(-1);
   assert.ok(f.view.apiKeyForms["google-ai-studio-shared"]);
+  assert.ok(findNode(f.view.renderAPIKeyCard({}, (id) => element(id), google.id, "shared"), "google-ai-studio-catalog-refresh"));
 
   f.view.hsPriority.readRuntime = async () => {};
   let refreshedHindsight = false;
@@ -915,6 +1115,23 @@ test("API model sharing offers a global checkbox and an independent three-way Sp
   eventFor(space, "sp-api-model-sharing-openrouter-separate", "on_click")(null, f.cx);
   eventFor(space, "sp-api-model-sharing-google-ai-studio-inherit", "on_click")(null, f.cx);
   assert.deepEqual(policyWrites, [["--api-model-sharing=openrouter=separate"], ["--api-model-sharing=google-ai-studio=inherit"]]);
+});
+
+test("Space API model sharing includes discovered custom providers", async () => {
+  const f = await fixture({ view: "settings" });
+  f.view.extraAPIKeyProviders = [{ id: "custom-api", label: "Custom API" }];
+  f.view.accounts = [{ provider: "custom-api" }];
+  f.view.policy = {
+    global_api_model_sharing: { "custom-api": true },
+    raw_policy: { api_model_sharing: {} },
+  };
+  const segment = (id, name, active, onClick) => element(id).child(name).child(active).on_click(onClick);
+  const space = f.view.renderSpaceAPIModelSharing({}, segment);
+  assert.ok(findNode(space, "sp-api-model-sharing-custom-api-inherit"));
+  const writes = [];
+  f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
+  eventFor(space, "sp-api-model-sharing-custom-api-separate", "on_click")(null, f.cx);
+  assert.deepEqual(writes, [["--api-model-sharing=custom-api=separate"]]);
 });
 
 test("native grip handlers mark insertion during motion and save exactly once on a valid release", async () => {

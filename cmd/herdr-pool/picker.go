@@ -43,14 +43,15 @@ type AccountQuotaLimitsSnap struct {
 }
 
 type AccountQuotaSnap struct {
-	AccountID string                 `json:"account_id"`
-	Harness   string                 `json:"harness"`
-	Status    string                 `json:"status"`
-	Error     string                 `json:"error,omitempty"`
-	Email     string                 `json:"email,omitempty"`
-	PlanType  string                 `json:"plan_type,omitempty"`
-	Limits    AccountQuotaLimitsSnap `json:"limits"`
-	Models    []ModelInfoSnap        `json:"models,omitempty"`
+	AccountID     string                 `json:"account_id"`
+	Harness       string                 `json:"harness"`
+	APIKeyAccount bool                   `json:"-"`
+	Status        string                 `json:"status"`
+	Error         string                 `json:"error,omitempty"`
+	Email         string                 `json:"email,omitempty"`
+	PlanType      string                 `json:"plan_type,omitempty"`
+	Limits        AccountQuotaLimitsSnap `json:"limits"`
+	Models        []ModelInfoSnap        `json:"models,omitempty"`
 }
 
 type RankedAccount struct {
@@ -414,7 +415,7 @@ func extractUsableModelsForAccount(harness, accID string, snap AccountQuotaSnap,
 				continue
 			}
 		}
-		if !isModelFree(m) && !isOpencodeAPIProvider(snap.PlanType) {
+		if !isModelFree(m) && !snap.APIKeyAccount {
 			qg, _ := quotaGroupForModel(harness, snap, &m)
 			if qg == nil {
 				continue
@@ -516,7 +517,8 @@ func fetchQuotaSnapshots(st PoolStatus, client *http.Client) map[string]AccountQ
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, a := range st.Accounts {
-		if provider, ok := opencodeAPIProvider(a.Provider); ok {
+		if isOpencodeAPIAccount(a.Harness, a.Provider) {
+			provider := apiKeyProvider{ID: a.Provider, Label: a.Provider, OpenCode: true}
 			out[a.ID] = workerAPISnapshot(a, provider)
 		}
 	}
@@ -723,7 +725,7 @@ func rankAccountsForHarness(
 			continue
 		}
 
-		if snap.Limits.Primary == nil && !isOpencodeAPIProvider(acc.Provider) {
+		if snap.Limits.Primary == nil && !isOpencodeAPIAccount(acc.Harness, acc.Provider) {
 			if policy.KeepFreeModelAccounts && len(freeModels) > 0 {
 				ra := RankedAccount{
 					AccountID:       acc.ID,
@@ -763,7 +765,7 @@ func rankAccountsForHarness(
 		}
 
 		p5, pw, pm, minP, reset, unlockReset, isExh := evalQuotaGroup(snap.Limits.Primary, policy.MinQuotaPct)
-		if isOpencodeAPIProvider(acc.Provider) {
+		if isOpencodeAPIAccount(acc.Harness, acc.Provider) {
 			p5, pw, pm, minP, isExh = -1, -1, -1, -1, false
 		}
 		freeModelsOnly := false
@@ -1081,7 +1083,7 @@ func rankCandidatesForModelWithEffort(
 		}
 
 		modelIsFree := matched && isModelFree(modInfo)
-		if qg == nil && !isOpencodeAPIProvider(acc.Provider) {
+		if qg == nil && !isOpencodeAPIAccount(acc.Harness, acc.Provider) {
 			if modelIsFree && policy.KeepFreeModelAccounts {
 				ra := RankedAccount{
 					AccountID:      acc.ID,
@@ -1121,7 +1123,7 @@ func rankCandidatesForModelWithEffort(
 		}
 
 		p5, pw, pm, minP, reset, unlockReset, isExh := evalQuotaGroup(qg, policy.MinQuotaPct)
-		if isOpencodeAPIProvider(acc.Provider) {
+		if isOpencodeAPIAccount(acc.Harness, acc.Provider) {
 			p5, pw, pm, minP, isExh, poolName = -1, -1, -1, -1, false, acc.Provider
 		}
 		freeModelsOnly := false
@@ -1227,7 +1229,7 @@ func buildModelsByHarness(
 				continue
 			}
 			qg, _ := quotaGroupForModel(acc.Harness, snap, &m)
-			qgHealthy := isOpencodeAPIProvider(acc.Provider)
+			qgHealthy := isOpencodeAPIAccount(acc.Harness, acc.Provider)
 			if qg != nil {
 				_, _, _, _, _, _, exh := evalQuotaGroup(qg, policy.MinQuotaPct)
 				qgHealthy = !exh
@@ -1365,7 +1367,7 @@ func buildOrchestratorCatalog(
 				if ra.FreeModelsOnly && !free {
 					continue
 				}
-				if !free && !isOpencodeAPIProvider(ra.PlanType) {
+				if !free && !snap.APIKeyAccount {
 					qg, _ := quotaGroupForModel(h, snap, &m)
 					if qg == nil {
 						continue

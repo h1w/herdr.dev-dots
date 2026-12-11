@@ -51,6 +51,8 @@ export class PriorityPanel {
     this.picker = "";
     this.query = "";
     this.page = 0;
+    this.addingModel = false;
+    this.manualModelError = "";
     this.search = InputState.new({ placeholder: "Search by model name or ID" });
     this.search.on("change", (_e, cx) => {
       this.query = this.search.value();
@@ -62,14 +64,27 @@ export class PriorityPanel {
       const model = this.matchingModels()[this.page * PAGE_SIZE];
       if (model) this.selectModel(model.id, cx);
     });
+    this.manualModelInput = InputState.new({ placeholder: "Raw model ID (e.g. vendor/model-name)" });
+    this.manualModelInput.on("change", (_e, cx) => {
+      if (!this.manualModelError) return;
+      this.manualModelError = "";
+      cx.notify();
+    });
+    this.manualModelInput.on("submit", (_e, cx) => {
+      if (this.picker === "model") this.addManualModel(cx);
+    });
   }
 
-  get editable() { return this.state.canWrite && this.allowChanges(); }
+  get editable() { return !this.addingModel && this.state.canWrite && this.allowChanges(); }
   get providers() { return this.state.snapshot?.providers ?? []; }
   get entries() { return this.state.snapshot?.entries ?? []; }
   get draftProvider() { return this.providers.find((p) => p.id === this.draft?.provider); }
 
-  close() { this.search.release(); }
+  close() {
+    this.draft = null;
+    this.search.release();
+    this.manualModelInput.release();
+  }
 
   beginEditor(entry, cx) {
     if (!this.editable) return;
@@ -87,6 +102,7 @@ export class PriorityPanel {
     };
     this.picker = "";
     this.resetSearch();
+    this.resetManualModel();
     cx.notify();
   }
 
@@ -102,6 +118,11 @@ export class PriorityPanel {
     this.search.set_value("");
   }
 
+  resetManualModel() {
+    this.manualModelError = "";
+    this.manualModelInput.set_value("");
+  }
+
   matchingModels() {
     return modelMatches(this.draftProvider?.models ?? [], this.query);
   }
@@ -111,6 +132,37 @@ export class PriorityPanel {
     this.draft.model = id;
     this.picker = "";
     cx.notify();
+  }
+
+  addManualModel(cx) {
+    const draft = this.draft;
+    const provider = draft?.provider;
+    const id = this.manualModelInput.value().trim();
+    if (!this.editable || !draft || !provider || !id || this.addingModel) return;
+    this.manualModelError = "";
+    this.addingModel = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.state.target.pool(["api-keys", provider, "add-model", `--id=${id}`]);
+        const catalog = await this.state.readModels();
+        if (draft !== this.draft) return;
+        // A catalog-only read leaves the running router and readiness alone.
+        // Otherwise a background readiness poll can supersede this model read.
+        this.state.acceptSnapshot(catalog);
+        const refreshedProvider = this.providers.find((item) => item.id === provider);
+        if (!refreshedProvider?.models.some((model) => model.id === id)) {
+          throw new Error(this.state.catalogError || "Provider catalog did not include the added model.");
+        }
+        this.resetManualModel();
+        this.selectModel(id, cx);
+      } catch (error) {
+        if (draft === this.draft) this.manualModelError = String(error?.message || error);
+      } finally {
+        this.addingModel = false;
+        cx.notify();
+      }
+    });
   }
 
   save(next, cx, { revision = this.state.snapshot?.revision, closeEditor = false } = {}) {
@@ -217,6 +269,7 @@ export class PriorityPanel {
           draft.model = "";
           draft.effort = "";
           this.resetSearch();
+          this.resetManualModel();
         }))));
     }
     if (this.picker === "reasoning") {
@@ -250,7 +303,20 @@ export class PriorityPanel {
           .on_click((_e, cx) => this.selectModel(m.id, cx))
           .child(div().min_w(0).truncate().child(m.name || m.id))
           .when(Boolean(m.name && m.name !== m.id), (el) =>
-            el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(m.id)))));
+            el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(m.id)))))
+      .child(fieldLabel(t, `Add a model ID to ${providerLabel(this.draftProvider)}'s catalog`))
+      .child(h_flex().w_full().gap(5).items_center()
+        .child(Input.new(this.manualModelInput).id("hs-model-manual-id").flex_1().min_w(0).h(26).px(7)
+          .rounded(5).border_1().border_color(t.input).bg(t.surface).text_size(11)
+          .disabled(!this.editable || this.addingModel))
+        .child(button(t, "hs-model-add-manual", this.addingModel ? "Adding…" : "Add model ID",
+          (_e, cx) => this.addManualModel(cx), {
+            primary: true,
+            disabled: !this.editable || this.addingModel || !this.draftProvider,
+            description: `Add model ID to ${providerLabel(this.draftProvider)}`,
+          })))
+      .when(Boolean(this.manualModelError), (el) => el.child(
+        div().text_size(10.5).text_color(t.blocked).child(this.manualModelError)));
   }
 
   renderEditor(t) {
@@ -285,8 +351,8 @@ export class PriorityPanel {
     return v_flex().gap(7).p(9).bg(t.selected).border_t(1).border_color(t.border)
       .child(div().text_size(12).font_semibold().text_color(t.foreground).child(original ? "Edit model" : "Add model"))
       .child(h_flex().gap(7).flex_wrap()
-        .child(field("provider", "Provider", provider ? providerLabel(provider) : draft.provider || "Choose provider"))
-        .child(field("model", "Model", model?.name || draft.model || "Search models…", !provider?.models.length))
+        .child(field("provider", "Provider", provider ? providerLabel(provider) : draft.provider || "Choose provider", this.addingModel))
+        .child(field("model", "Model", model?.name || draft.model || "Search models…", !provider || this.addingModel))
         .child(field("reasoning", "Reasoning", effortLabel(draft.effort), !draft.model || (levels.length === 1 && !draft.effort)))
         .when(!original, (el) => el.child(field("position", "Position", draft.position === "first" ? "First priority" : "Bottom"))))
       .when(Boolean(this.picker), (el) => el.child(this.renderChoices(t, levels)))
@@ -298,7 +364,7 @@ export class PriorityPanel {
         .when(Boolean(original), (el) => el.child(button(t, "hs-editor-remove", "Remove", (_e, cx) => this.removeEntry(cx),
           { disabled: !this.editable || !isCurrent, description: `Remove ${model?.name || draft.model}` })))
         .child(div().flex_1())
-        .child(button(t, "hs-editor-cancel", "Cancel", (_e, cx) => this.dismissEditor(cx), { disabled: this.state.saving }))
+        .child(button(t, "hs-editor-cancel", "Cancel", (_e, cx) => this.dismissEditor(cx), { disabled: this.state.saving || this.addingModel }))
         .child(button(t, "hs-editor-save", original ? "Save model" : "Add model", (_e, cx) => this.submitEditor(cx),
           { primary: true, disabled: !canSubmit })));
   }

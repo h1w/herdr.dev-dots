@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"herdr-pool/internal/hindroute"
 )
 
 const openRouterProvider = "openrouter"
@@ -24,7 +26,23 @@ type apiModelSelection struct {
 }
 
 func (r Registry) sharesAPIModels(provider string) bool {
-	return isOpencodeAPIProvider(provider) && !r.APIModelSelections[provider].separate
+	_, ok := r.apiKeyProvider(provider)
+	return ok && !r.APIModelSelections[provider].separate
+}
+
+func (r Registry) apiKeyProvider(id string) (apiKeyProvider, bool) {
+	provider, ok := r.APIKeyProviders[id]
+	return provider, ok && provider.OpenCode
+}
+
+func (r Registry) opencodeAPIKeyProviders() []apiKeyProvider {
+	providers := make([]apiKeyProvider, 0, len(r.APIKeyProviderOrder))
+	for _, id := range r.APIKeyProviderOrder {
+		if provider, ok := r.apiKeyProvider(id); ok {
+			providers = append(providers, provider)
+		}
+	}
+	return providers
 }
 
 func (r Registry) sharedAPIModels(provider string) []string {
@@ -54,15 +72,26 @@ func isOpencodeAPIProvider(id string) bool {
 	return ok
 }
 
+func isOpencodeAPIAccount(harness, provider string) bool {
+	return strings.EqualFold(strings.TrimSpace(harness), "opencode") && strings.TrimSpace(provider) != ""
+}
+
 func workerAPIModelID(provider apiKeyProvider, id string) string {
-	if provider == googleStudioKeys {
+	if provider.ID == googleStudioKeys.ID {
 		return googleStudioModelID(id)
 	}
-	if provider == openRouterKeys {
+	if provider.ID == openRouterKeys.ID {
 		raw, _ := strings.CutPrefix(id, openRouterProvider+"/")
 		if raw != id {
 			return raw
 		}
+	}
+	if provider.OpenCode && provider.ID != googleStudioKeys.ID && provider.ID != openRouterKeys.ID {
+		raw, ok := strings.CutPrefix(id, provider.ID+"/")
+		if !ok || !hindroute.ValidModelID(raw) {
+			return ""
+		}
+		return raw
 	}
 	return ""
 }
@@ -80,11 +109,46 @@ func opencodeAPIAccount(provider apiKeyProvider, key APIKeyEntry) Account {
 	}
 }
 
+func opencodeAPIModelCatalog(p Paths, provider apiKeyProvider) []ModelInfoSnap {
+	if provider.ID == openRouterKeys.ID || provider.ID == googleStudioKeys.ID {
+		return loadWorkerAPICatalogWithManual(p, provider)
+	}
+	discovered := loadRegisteredProviderCatalog(p, provider)
+	byID := make(map[string]int, len(discovered))
+	for i, model := range discovered {
+		byID[model.ID] = i
+	}
+	models := append([]ModelInfoSnap(nil), discovered...)
+	for _, model := range provider.Models {
+		id := provider.ID + "/" + model.ID
+		if i, ok := byID[id]; ok {
+			// Keep manifest-authored labels and reasoning choices while retaining
+			// metadata supplied by the upstream catalog.
+			if model.Name != "" {
+				models[i].Name = model.Name
+			}
+			if len(model.ReasoningLevels) != 0 {
+				models[i].ReasoningLevels = slices.Clone(model.ReasoningLevels)
+			}
+			continue
+		}
+		models = append(models, ModelInfoSnap{ID: id, Name: model.Name, ReasoningLevels: slices.Clone(model.ReasoningLevels)})
+	}
+	return models
+}
+
 func (r Registry) routingAccounts() []Account {
 	return slices.Concat(r.Accounts, r.OpenCodeAPIAccounts)
 }
 
 func (r *Registry) setOpenCodeAPIAccounts(provider apiKeyProvider, cfg APIKeyConfig) {
+	if r.APIKeyProviders == nil {
+		r.APIKeyProviders = map[string]apiKeyProvider{}
+	}
+	if _, exists := r.APIKeyProviders[provider.ID]; !exists {
+		r.APIKeyProviderOrder = append(r.APIKeyProviderOrder, provider.ID)
+	}
+	r.APIKeyProviders[provider.ID] = provider
 	if r.APIModelSelections == nil {
 		r.APIModelSelections = make(map[string]apiModelSelection)
 	}
@@ -201,7 +265,7 @@ func cmdRefreshOpenRouterCatalog(p Paths) {
 
 func workerAPISnapshot(acc AccountStatus, provider apiKeyProvider) AccountQuotaSnap {
 	snap := AccountQuotaSnap{
-		AccountID: acc.ID, Harness: acc.Harness, Status: "ok", PlanType: provider.ID, Models: acc.CatalogModels,
+		AccountID: acc.ID, Harness: acc.Harness, APIKeyAccount: true, Status: "ok", PlanType: provider.ID, Models: acc.CatalogModels,
 	}
 	if len(snap.Models) == 0 {
 		snap.Status = "unavailable"

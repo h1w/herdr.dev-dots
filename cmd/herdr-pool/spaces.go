@@ -908,7 +908,8 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 
 	accountExists := map[string]bool{}
 	for _, a := range reg.routingAccounts() {
-		accountExists[a.ID] = !isOpencodeAPIProvider(a.Provider) || a.AllowHerdr
+		_, isAPIKeyAccount := reg.apiKeyProvider(a.Provider)
+		accountExists[a.ID] = !isAPIKeyAccount || a.AllowHerdr
 	}
 	var allowedAccounts []string
 	if sp.UseDefaultAccounts {
@@ -1559,7 +1560,7 @@ func cmdSpaceSet(p Paths, args []string) {
 			sp.JevAutoSelect = v
 		}
 		if *apiSharingFlag != "" {
-			if err := setSpaceAPIModelSharing(&sp, *apiSharingFlag); err != nil {
+			if err := reg.setSpaceAPIModelSharing(&sp, *apiSharingFlag); err != nil {
 				return err
 			}
 		}
@@ -1619,7 +1620,7 @@ func cmdSpaceSet(p Paths, args []string) {
 				if !ok {
 					return fmt.Errorf("account %q not found", aid)
 				}
-				if provider, ok := opencodeAPIProvider(account.Provider); ok && workerAPIModelID(provider, mid) == "" {
+				if provider, ok := reg.apiKeyProvider(account.Provider); ok && workerAPIModelID(provider, mid) == "" {
 					return fmt.Errorf("model %q is not a %s model ID", mid, provider.Label)
 				}
 				if reg.sharesAPIModelsInSpace(sp, account.Provider) {

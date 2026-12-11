@@ -19,6 +19,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"herdr-pool/internal/hindroute"
 )
 
 type HarnessMeta struct {
@@ -66,6 +68,8 @@ func (a Account) IsActive() bool {
 type Registry struct {
 	OpenCodeAPIAccounts []Account                    `json:"-"`
 	APIModelSelections  map[string]apiModelSelection `json:"-"`
+	APIKeyProviders     map[string]apiKeyProvider    `json:"-"`
+	APIKeyProviderOrder []string                     `json:"-"`
 	Version             int                          `json:"version"`
 	Image               string                       `json:"image"`
 	BasePort            int                          `json:"base_port"`
@@ -257,10 +261,33 @@ func defaultRegistry() Registry {
 
 func loadRegistry(p Paths) (Registry, error) {
 	reg := defaultRegistry()
+	reg.APIKeyProviders = map[string]apiKeyProvider{
+		openRouterKeys.ID: openRouterKeys, googleStudioKeys.ID: googleStudioKeys,
+	}
+	reg.APIKeyProviderOrder = []string{openRouterKeys.ID, googleStudioKeys.ID}
+	registered, err := hindroute.Providers(p.ConfigDir)
+	if err != nil {
+		// Registered adapters are optional. A stale or malformed manifest must
+		// not stop the built-in Pool runtime from loading.
+		registered = nil
+	}
+	for _, pr := range registered {
+		provider := registeredAPIKeyProviderFrom(pr)
+		reg.APIKeyProviders[provider.ID] = provider
+		reg.APIKeyProviderOrder = append(reg.APIKeyProviderOrder, provider.ID)
+	}
 	for _, provider := range opencodeAPIKeyProviders {
 		if cfg, err := loadAPIKeyConfig(p, provider, ""); err == nil {
 			reg.setOpenCodeAPIAccounts(provider, cfg)
 		}
+	}
+	for _, pr := range registered {
+		provider := reg.APIKeyProviders[pr.ID]
+		cfg, err := loadAPIKeyConfig(p, provider, "")
+		if err != nil {
+			continue
+		}
+		reg.setOpenCodeAPIAccounts(provider, cfg)
 	}
 	raw, err := os.ReadFile(p.RegistryFile)
 	if errors.Is(err, os.ErrNotExist) {
@@ -508,14 +535,14 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 			EnabledModels:   cleanModelIDList(a.EnabledModels),
 			DisabledEfforts: cleanEffortMap(a.DisabledEfforts),
 		}
-		if provider, ok := opencodeAPIProvider(a.Provider); ok {
+		if provider, ok := reg.apiKeyProvider(a.Provider); ok {
 			as.VaultPath = "" // Raw key stays in the API-key store, not an OAuth vault.
 			as.ShareModels = boolPtr(reg.sharesAPIModels(provider.ID))
 			if *as.ShareModels {
 				as.EnabledModels = reg.sharedAPIModels(provider.ID)
 			}
 			if _, loaded := apiCatalogs[provider.ID]; !loaded {
-				apiCatalogs[provider.ID] = loadWorkerAPICatalog(p, provider)
+				apiCatalogs[provider.ID] = opencodeAPIModelCatalog(p, provider)
 			}
 			as.CatalogModels = apiCatalogs[provider.ID]
 		}
@@ -838,24 +865,16 @@ func cmdSet(p Paths, args []string) {
 		var keyProvider apiKeyProvider
 		var apiKey *APIKeyEntry
 		if account == nil {
-			for _, provider := range opencodeAPIKeyProviders {
-				if !strings.HasPrefix(targetID, provider.Prefix+"-") {
-					continue
-				}
-				keyCfg, err = loadAPIKeyConfig(p, provider, "")
-				if err != nil {
-					return err
-				}
-				for i := range keyCfg.Keys {
-					if keyCfg.Keys[i].ID == targetID {
-						keyProvider = provider
-						apiKey = &keyCfg.Keys[i]
-						acc := opencodeAPIAccount(provider, *apiKey)
-						account = &acc
-						break
-					}
-				}
-				break
+			var keyIndex int
+			var found bool
+			keyProvider, keyCfg, keyIndex, found, err = findAPIKeyAccount(p, reg, targetID)
+			if err != nil {
+				return err
+			}
+			if found {
+				apiKey = &keyCfg.Keys[keyIndex]
+				acc := opencodeAPIAccount(keyProvider, *apiKey)
+				account = &acc
 			}
 		}
 		if account == nil {

@@ -92,10 +92,13 @@ func TestGoogleStudioSharedKeysHaveIndependentWorkerAndHindsightPolicy(t *testin
 		priority.Providers[i].Models[0].ID != "gemini-text" {
 		t.Fatalf("wrong Google model source: %+v", priority.Providers)
 	}
+	routerTestFile(t, filepath.Join(p.ConfigDir, "hindsight-api-providers.json"), "{")
+	if !routerRegisteredAPIReady(p, map[string]bool{googleStudioKeys.ID: true}) {
+		t.Fatal("a malformed custom manifest must not prevent Google AI Studio from serving Hindsight")
+	}
 	routerTestFile(t, filepath.Join(p.ConfigDir, googleStudioKeys.ID+".json"), strings.ReplaceAll(data, `"enabled":true`, `"enabled":false`))
-	ready, err := routerRegisteredAPIReady(p, map[string]bool{googleStudioKeys.ID: true})
-	if err != nil || ready {
-		t.Fatalf("worker-only key authorized Hindsight: %t, %v", ready, err)
+	if routerRegisteredAPIReady(p, map[string]bool{googleStudioKeys.ID: true}) {
+		t.Fatal("worker-only key authorized Hindsight")
 	}
 }
 

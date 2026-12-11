@@ -7,7 +7,7 @@ import (
 )
 
 func (r Registry) sharesAPIModelsInSpace(sp SpacePolicy, provider string) bool {
-	if !isOpencodeAPIProvider(provider) {
+	if _, ok := r.apiKeyProvider(provider); !ok {
 		return false
 	}
 	if share, ok := sp.APIModelSharing[provider]; ok {
@@ -17,8 +17,20 @@ func (r Registry) sharesAPIModelsInSpace(sp SpacePolicy, provider string) bool {
 }
 
 func setSpaceAPIModelSharing(sp *SpacePolicy, arg string) error {
+	return setSpaceAPIModelSharingFor(sp, arg, nil)
+}
+
+func (r Registry) setSpaceAPIModelSharing(sp *SpacePolicy, arg string) error {
+	return setSpaceAPIModelSharingFor(sp, arg, &r)
+}
+
+func setSpaceAPIModelSharingFor(sp *SpacePolicy, arg string, reg *Registry) error {
 	provider, state, ok := strings.Cut(strings.TrimSpace(arg), "=")
-	if !ok || !isOpencodeAPIProvider(provider) {
+	validProvider := isOpencodeAPIProvider(provider)
+	if reg != nil {
+		_, validProvider = reg.apiKeyProvider(provider)
+	}
+	if !ok || !validProvider {
 		return fmt.Errorf("invalid --api-model-sharing %q (expected <provider>=<inherit|shared|separate>)", arg)
 	}
 	switch state {
@@ -57,7 +69,7 @@ func (r Registry) resolveSpaceAPIModels(sp SpacePolicy, accounts []Account) (map
 	global, effective := map[string]bool{}, map[string]bool{}
 	sharedOverrides, accountOverrides := map[string]AccountModelPolicy{}, map[string]AccountModelPolicy{}
 	common := map[string][]string{}
-	for _, provider := range opencodeAPIKeyProviders {
+	for _, provider := range r.opencodeAPIKeyProviders() {
 		id := provider.ID
 		global[id] = r.sharesAPIModels(id)
 		effective[id] = r.sharesAPIModelsInSpace(sp, id)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -1289,7 +1290,7 @@ func cmdRun(p Paths, args []string) {
 					if isOrchestrator || *editProfileFlag {
 						// For orchestrators or --edit-profile, fall back to first existing account of this harness
 						for _, a := range st.Accounts {
-							if a.Harness == harness && !isOpencodeAPIProvider(a.Provider) && !exclude[a.ID] {
+							if a.Harness == harness && !isOpencodeAPIAccount(a.Harness, a.Provider) && !exclude[a.ID] {
 								chosenAcc = a
 								break
 							}
@@ -1353,7 +1354,7 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
-		if provider, ok := opencodeAPIProvider(chosenAcc.Provider); ok {
+		if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
 			if *editProfileFlag || !chosenAcc.AllowHerdr || !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
 				return fmt.Errorf("%s key %q is not enabled for Herdr in this Space", provider.Label, chosenAcc.ID)
 			}
@@ -1449,7 +1450,7 @@ func cmdRun(p Paths, args []string) {
 					}
 				}
 			}
-			if defaultAllowed && isOpencodeAPIProvider(chosenAcc.Provider) {
+			if defaultAllowed && isOpencodeAPIAccount(chosenAcc.Harness, chosenAcc.Provider) {
 				effectiveModel = profModel
 			} else if !defaultAllowed {
 				effectiveModel = chooseFallbackFreeModel(chosenRanked.AvailableModels)
@@ -1457,7 +1458,7 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
-	apiProvider, isAPIKey := opencodeAPIProvider(chosenAcc.Provider)
+	apiProvider, isAPIKey := reg.apiKeyProvider(chosenAcc.Provider)
 	var launchAPIKey string
 	var launchAPIModel ModelInfoSnap
 	if isAPIKey {
@@ -1608,7 +1609,13 @@ func cmdRun(p Paths, args []string) {
 		}
 
 		if needSplitRouter {
-			router, err = startSplitProxyRouter(spec.APIDomains, chosenProxy, sandboxUpstream)
+			apiDomains := slices.Clone(spec.APIDomains)
+			if isAPIKey && apiProvider.BaseURL != "" {
+				if parsed, parseErr := url.Parse(apiProvider.BaseURL); parseErr == nil && parsed.Hostname() != "" {
+					apiDomains = append(apiDomains, parsed.Hostname())
+				}
+			}
+			router, err = startSplitProxyRouter(apiDomains, chosenProxy, sandboxUpstream)
 			if err != nil {
 				fatal("%v", err)
 			}
