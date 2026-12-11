@@ -1497,6 +1497,8 @@ func cmdRun(p Paths, args []string) {
 	effectiveSystemPrompt := profInfo.SystemPrompt
 	if isOrchestrator {
 		effectiveSystemPrompt = orchestratorLaunchPrompt(effectiveSystemPrompt)
+	} else {
+		effectiveSystemPrompt = workerLaunchPrompt(profInfo.Name, effectiveSystemPrompt)
 	}
 	if !*editProfileFlag && netMode != NetModeOffline {
 		if hsBaseHTTP, hasHindsight := profileHasHindsightMCP(harness, profInfo.Path); hasHindsight {

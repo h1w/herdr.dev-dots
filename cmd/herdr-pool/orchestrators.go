@@ -64,13 +64,15 @@ Plan architecture, break complex requests into scoped tasks, and follow the herd
 
 Core operating rules:
 - Give parallel editing workers dedicated git worktrees under ~/.herdr/worktrees/<repo>/<branch> and verify diffs, tests, and reviews before reporting completion.
-- Handle planning, quick read-only checks, synthesis, and final integration directly; delegate parallel or heavy engineering work to workers.`
+- Handle planning, quick read-only checks, synthesis, and final integration directly; delegate parallel or heavy engineering work to workers.` + "\n" + orchestratorWorktreeInstructions
 
 func orchestratorLaunchPrompt(profilePrompt string) string {
-	if prompt := strings.TrimSpace(profilePrompt); prompt != "" {
-		return orchestratorRoutingInstructions + "\n\n" + prompt
+	policy := orchestratorRoutingInstructions + "\n" + orchestratorWorktreeInstructions
+	// The default and some saved prompts also show this rule in the editor.
+	if prompt := strings.TrimSpace(strings.ReplaceAll(profilePrompt, orchestratorWorktreeInstructions, "")); prompt != "" {
+		return policy + "\n\n" + prompt
 	}
-	return orchestratorRoutingInstructions
+	return policy
 }
 
 func (p Paths) OrchestratorDir(harness string) string {

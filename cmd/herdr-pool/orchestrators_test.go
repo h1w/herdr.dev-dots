@@ -57,6 +57,7 @@ func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *t
 			"steer the same worker toward work it can still do within its subtask",
 			"Do not respawn workers to repeat the same blocked attempt",
 			"On a confirmed quota failure",
+			orchestratorWorktreeInstructions,
 		} {
 			if !strings.Contains(policy, want) {
 				t.Errorf("launch policy for profile %q is missing %q", profile, want)
@@ -64,6 +65,19 @@ func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *t
 		}
 		if profile != "" && !strings.HasSuffix(prompt, "\n\n"+profile) {
 			t.Errorf("launch prompt did not preserve the profile prompt: %q", prompt)
+		}
+	}
+}
+
+func TestOrchestratorWorktreePolicyIsNotDuplicated(t *testing.T) {
+	for _, profile := range []string{defaultOrchestratorSystemPrompt, "Custom team lead\n\n" + orchestratorWorktreeInstructions} {
+		prompt := orchestratorLaunchPrompt(profile)
+		if n := strings.Count(prompt, orchestratorWorktreeInstructions); n != 1 {
+			t.Errorf("launch prompt contains the worktree policy %d times", n)
+		}
+		custom, _, _ := strings.Cut(profile, "\n")
+		if !strings.Contains(prompt, custom) {
+			t.Errorf("launch prompt lost profile text %q", custom)
 		}
 	}
 }
@@ -96,6 +110,9 @@ func TestOrchestratorsIsolatedFromWorkerProfilesAndPolicy(t *testing.T) {
 		}
 		if !strings.Contains(o.SystemPrompt, "herdr-pool-orchestrator") {
 			t.Fatalf("orchestrator %s default prompt should mention herdr-pool-orchestrator skill", o.ID)
+		}
+		if !strings.Contains(o.SystemPrompt, orchestratorWorktreeInstructions) {
+			t.Errorf("orchestrator %s default prompt is missing worktree cleanup", o.ID)
 		}
 		skillLink := filepath.Join(profileSkillsDir(o.Harness, o.Path), orchestratorSkillName)
 		if _, err := os.Stat(filepath.Join(skillLink, "SKILL.md")); err != nil {

@@ -271,8 +271,8 @@ func cmdProfileList(p Paths) {
 		fatal("%v", err)
 	}
 	printJSON(map[string]any{
-		"profiles": st.Profiles,
-		"defaults": st.Defaults,
+		"profiles":  st.Profiles,
+		"defaults":  st.Defaults,
 		"harnesses": st.Harnesses,
 	})
 }
@@ -331,7 +331,7 @@ func cmdProfileAdd(p Paths, args []string) {
 		meta := ProfileMeta{
 			Harness:      spec.Meta.ID,
 			Name:         name,
-			SystemPrompt: strings.TrimSpace(*promptFlag),
+			SystemPrompt: workerLaunchPrompt(name, *promptFlag),
 			Enabled:      *enabledFlag,
 			SandboxProxy: normProxy,
 			ExtraROPaths: cleanPathList(splitCSV(*extraROFlag)),
