@@ -48,6 +48,10 @@ function findNode(tree, id) {
     (tree.key === id ? tree : tree.items.map((child) => findNode(child, id)).find(Boolean));
 }
 
+function hasText(tree, value) {
+  return tree === value || (tree?.items?.some((child) => hasText(child, value)) ?? false);
+}
+
 function eventFor(tree, id, type) {
   const cb = findNode(tree, id)?.events[type];
   assert.equal(typeof cb, "function", `${id} binds ${type}`);
@@ -879,6 +883,61 @@ test("custom providers open the model editor from the shared key row", async () 
   assert.equal(findNode(f.view.renderAPIKeyCard({}, (id) => element(id), provider.id, "shared"),
     "custom-api-catalog-refresh"), undefined, "do not call an older Pool CLI that has no custom discovery");
   assert.ok(findNode(f.view.renderAPIKeyRow({}, provider.id, "shared", key), "settings-model-add-custom-api"));
+});
+
+test("custom API model badges use the registered provider and not OpenCode or model metadata", async () => {
+  const { view, cx } = await fixture({ view: "settings" });
+  const provider = { id: "custom-sandbox-ai", label: "Sandbox.ai" };
+  const key = { id: "custom-1", enabled: true };
+  const models = [
+    { id: `${provider.id}/vendor/manual` },
+    { id: `${provider.id}/google/discovered`, group: "Google AI Studio" },
+    { id: `${provider.id}/opencode-go/free`, group: "OpenCode Go", is_free: true },
+  ];
+  view.extraAPIKeyProviders = [provider];
+  view.accounts = [{ ...key, provider: provider.id, harness: "opencode", share_models: true, catalog_models: models }];
+  const render = () => view.renderAPIKeyRow({}, provider.id, "shared", key);
+  eventFor(render(), "settings-acc-models-custom-1", "on_click")(null, cx);
+  let tree = render();
+  for (const [index, model] of models.entries()) {
+    const row = findNode(tree, `settings-acc-mod-${key.id}-${model.id}-${index}`);
+    assert.ok(hasText(row, model.is_free ? "SANDBOX.AI FREE" : "SANDBOX.AI"), model.id);
+  }
+  for (const label of ["ZEN", "ZEN FREE", "GO", "GO FREE", "GOOGLE"]) assert.ok(!hasText(tree, label));
+
+  eventFor(tree, "settings-mod-filter-custom-1-free", "on_click")(null, cx);
+  tree = render();
+  assert.ok(hasText(tree, models[2].id));
+  assert.ok(!hasText(tree, models[0].id));
+  assert.ok(!hasText(tree, models[1].id));
+});
+
+test("built-in provider badges and OpenCode Go/Zen tiers are unchanged", async () => {
+  const { view } = await fixture({ view: "settings" });
+  const cases = [
+    [undefined, "opencode/paid", "ZEN"],
+    [undefined, "opencode/free", "ZEN FREE", true],
+    [undefined, "opencode-go/paid", "GO"],
+    [undefined, "opencode-go/free", "GO FREE", true],
+    ["openrouter", "openrouter/paid", "OR"],
+    ["openrouter", "openrouter/free", "OR FREE", true],
+    ["google-ai-studio", "google/gemini-text", "GOOGLE"],
+  ];
+  for (const [provider, id, label, is_free] of cases) {
+    const account = { id: "fixture", harness: "opencode", provider };
+    const tree = view.renderGlobalModelEditor({}, account, [{ id, _fid: id, is_free }]);
+    assert.ok(hasText(findNode(tree, `settings-acc-mod-fixture-${id}-0`), label), id);
+  }
+});
+
+test("the popup never assigns Zen to a custom API key without provider discovery", async () => {
+  const account = { id: "custom-1", harness: "opencode", provider: "custom-sandbox-ai",
+    catalog_models: [{ id: "custom-sandbox-ai/vendor/model" }] };
+  const { view } = await fixture({ view: "popup", account });
+  const tree = view.renderPopupModels({}, { status: "ok" });
+  const row = findNode(tree, "popup-model-row-0-custom-sandbox-ai/vendor/model");
+  assert.ok(hasText(row, "API"));
+  assert.ok(!hasText(row, "ZEN"));
 });
 
 test("the launcher recognizes custom API keys without Accounts provider discovery", async () => {

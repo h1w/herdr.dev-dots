@@ -266,18 +266,27 @@ function formatPoolModelId(harness, m) {
   return id;
 }
 
-function modelTierBadge(harness, m) {
-  const h = String(harness || "").toLowerCase();
+function modelTierBadge(account, m, providerLabel) {
+  const h = String(account?.harness || "").toLowerCase();
+  const provider = account?.provider;
   const isFree = m?.is_free === true;
   if (h === "opencode") {
+    // The harness runs both OpenCode's catalog and independent API providers.
+    // An API-key account's provider takes precedence over model IDs and groups.
+    if (isCustomAPIKeyProvider(provider)) {
+      const label = (providerLabel || "API").toUpperCase();
+      return isFree
+        ? { key: "api", label: `${label} FREE`, bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
+        : { key: "api", label, bg: "#94a3b822", border: "#94a3b866", fg: "#94a3b8" };
+    }
     const grp = String(m?.group || "").trim().toLowerCase();
     const fid = String(m?._fid || m?.id || "").trim().toLowerCase();
-    if (grp === "openrouter" || fid.startsWith("openrouter/")) {
+    if (provider === "openrouter" || (!provider && (grp === "openrouter" || fid.startsWith("openrouter/")))) {
       return isFree
         ? { key: "or_free", label: "OR FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
         : { key: "or", label: "OR", bg: "#a855f722", border: "#a855f766", fg: "#c084fc" };
     }
-    if (grp === "google ai studio" || fid.startsWith("google/")) {
+    if (provider === GOOGLE_STUDIO || (!provider && (grp === "google ai studio" || fid.startsWith("google/")))) {
       return { key: "google", label: "GOOGLE", bg: "#3b82f622", border: "#3b82f666", fg: "#60a5fa" };
     }
     const isGo = grp === "opencode go" || fid.startsWith("opencode-go/");
@@ -309,16 +318,17 @@ function renderTierBadgeEl(badge) {
     .font_semibold()
     .text_color(badge.fg)
     .flex_none()
+    .when(badge.key === "api", (el) => el.max_w(120).truncate().tooltip(badge.label))
     .child(badge.label);
 }
 
-function modelFilterOptions(harness, models) {
+function modelFilterOptions(account, models) {
   const list = Array.isArray(models) ? models : [];
-  const h = String(harness || "").toLowerCase();
-  if (h === "opencode") {
+  const h = String(account?.harness || "").toLowerCase();
+  if (h === "opencode" && !isCustomAPIKeyProvider(account?.provider)) {
     const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0, or: 0, or_free: 0, google: 0 };
     for (const m of list) {
-      const b = modelTierBadge(h, m);
+      const b = modelTierBadge(account, m);
       if (b && counts[b.key] !== undefined) counts[b.key]++;
     }
     const opts = [{ key: "all", label: `All (${list.length})` }];
@@ -341,11 +351,11 @@ function modelFilterOptions(harness, models) {
   return [];
 }
 
-function filterModelsByKey(harness, models, filterKey) {
+function filterModelsByKey(account, models, filterKey) {
   const list = Array.isArray(models) ? models : [];
   if (!filterKey || filterKey === "all") return list;
   if (filterKey === "free") return list.filter((m) => m?.is_free === true);
-  return list.filter((m) => modelTierBadge(harness, m)?.key === filterKey);
+  return list.filter((m) => modelTierBadge(account, m)?.key === filterKey);
 }
 
 const EMPTY_MODEL_CATALOG = [];
@@ -380,6 +390,10 @@ const WORKER_KEY_LABELS = new Map([["openrouter", "OpenRouter"], [GOOGLE_STUDIO,
 
 function isWorkerKeyProvider(provider) {
   return WORKER_KEY_LABELS.has(provider);
+}
+
+function isCustomAPIKeyProvider(provider) {
+  return Boolean(provider) && !isWorkerKeyProvider(provider);
 }
 
 function isAPIKeyAccount(account) {
@@ -3013,6 +3027,10 @@ export default class UsageBar extends View {
 
   isAPIKeyWorkerProvider(provider) {
     return isWorkerKeyProvider(provider) || (this.extraAPIKeyProviders ?? []).some((item) => item.id === provider);
+  }
+
+  apiKeyProviderLabel(provider) {
+    return WORKER_KEY_LABELS.get(provider) || this.extraAPIKeyProviders?.find((item) => item.id === provider)?.label;
   }
 
   canRefreshAccountModelCatalog(account) {
@@ -8643,11 +8661,12 @@ export default class UsageBar extends View {
                                 )
                             )
                             .when(isModelsOpen, (el) => {
-                              const spFilterOpts = modelFilterOptions(acc.harness, accModels);
+                              const providerLabel = this.apiKeyProviderLabel(acc.provider);
+                              const spFilterOpts = modelFilterOptions(acc, accModels);
                               const spActiveFilter = spFilterOpts.some((o) => o.key === this.spModelsFilter)
                                 ? this.spModelsFilter
                                 : "all";
-                              const spVisibleModels = filterModelsByKey(acc.harness, accModels, spActiveFilter);
+                              const spVisibleModels = filterModelsByKey(acc, accModels, spActiveFilter);
                               const page = this.catalogPage(spVisibleModels.length);
                               return el.child(
                                 v_flex()
@@ -8666,7 +8685,7 @@ export default class UsageBar extends View {
                                         div().min_w(0).flex_1()
                                           .text_size(10)
                                           .text_color(t.dim)
-                                          .child(`${sharesModels ? `Shared models · ${WORKER_KEY_LABELS.get(acc.provider)}` : `Space models for ${acc.label}`} (${enabledCount}/${accModels.length} enabled)`)
+                                          .child(`${sharesModels ? `Shared models · ${providerLabel || acc.label || acc.provider}` : `Space models for ${acc.label}`} (${enabledCount}/${accModels.length} enabled)`)
                                       )
                                       .child(
                                         h_flex()
@@ -8758,7 +8777,7 @@ export default class UsageBar extends View {
                                               const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
                                               const effDisLvls = getDisabledEffortsForModel(effDisEffortsMap, acc.harness, m, m._fid);
                                               const globDisLvls = getDisabledEffortsForModel(globDisEffortsMap, acc.harness, m, m._fid);
-                                              const tierBadge = modelTierBadge(acc.harness, m);
+                                              const tierBadge = modelTierBadge(acc, m, providerLabel);
                                               const effNote = lookupModelNote(this.policy?.effective_model_notes, acc.harness, m, m._fid);
                                               const globNote = lookupModelNote(this.defaults?.model_notes, acc.harness, m, m._fid);
                                               const hasNoteOv = hasSpaceModelNoteOverride(raw.model_notes, acc.harness, m, m._fid);
@@ -9004,7 +9023,7 @@ export default class UsageBar extends View {
       .border_color(open || enabled < models.length ? t.accent : t.border)
       .bg(open ? t.selected : t.background).text_size(10).text_color(t.foreground)
       .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(acc.share_models ? `Manage shared models for ${WORKER_KEY_LABELS.get(acc.provider) || this.extraAPIKeyProviders.find((item) => item.id === acc.provider)?.label || acc.provider}` : `Manage available models for ${acc.label}`)
+      .tooltip(acc.share_models ? `Manage shared models for ${this.apiKeyProviderLabel(acc.provider) || acc.provider}` : `Manage available models for ${acc.label}`)
       .on_click((_e, cx) => {
         this.expandedAccountModelsId = open ? null : acc.id;
         this.settingsModelsFilter = "all";
@@ -9023,12 +9042,13 @@ export default class UsageBar extends View {
 
   renderGlobalModelEditor(t, acc, accModels, selection = modelSelection(acc, accModels)) {
     const { disabled: disSet, enabled: enabledModelCount } = selection;
-    const stFilterOpts = modelFilterOptions(acc.harness, accModels);
+    const providerLabel = this.apiKeyProviderLabel(acc.provider);
+    const stFilterOpts = modelFilterOptions(acc, accModels);
     const stActiveFilter = stFilterOpts.some((o) => o.key === this.settingsModelsFilter)
       ? this.settingsModelsFilter
       : "all";
     const search = this.isAPIKeyWorkerProvider(acc.provider) ? this.settingsModelSearch.value().trim().toLowerCase() : "";
-    const stVisibleModels = filterModelsByKey(acc.harness, accModels, stActiveFilter)
+    const stVisibleModels = filterModelsByKey(acc, accModels, stActiveFilter)
       .filter((m) => !search || `${m._fid} ${m.name || ""}`.toLowerCase().includes(search));
     const page = this.catalogPage(stVisibleModels.length);
     return v_flex()
@@ -9047,7 +9067,7 @@ export default class UsageBar extends View {
               div().min_w(0).flex_1()
                 .text_size(10)
                 .text_color(t.dim)
-                .child(`${acc.share_models ? `Shared models · ${WORKER_KEY_LABELS.get(acc.provider) || this.extraAPIKeyProviders.find((item) => item.id === acc.provider)?.label || acc.provider}` : `Global models on ${acc.label}`} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
+                .child(`${acc.share_models ? `Shared models · ${providerLabel || acc.provider}` : `Global models on ${acc.label}`} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
             )
             .child(
               h_flex()
@@ -9167,7 +9187,7 @@ export default class UsageBar extends View {
                     const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
                     const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
                     const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
-                    const tierBadge = modelTierBadge(acc.harness, m);
+                    const tierBadge = modelTierBadge(acc, m, providerLabel);
                     const globNote = lookupModelNote(this.defaults?.model_notes, acc.harness, m, m._fid);
                     const noteRowKey = `glob::${acc.id}::${m._fid}`;
                     const isEditingNote = this.editingModelNoteKey === noteRowKey;
@@ -10432,7 +10452,7 @@ export default class UsageBar extends View {
     const name = String(m?.name || id);
     const showId = Boolean(id) && id.toLowerCase() !== name.toLowerCase();
     const isFree = m?.is_free === true;
-    const tierBadge = modelTierBadge(harness, m);
+    const tierBadge = modelTierBadge({ harness, provider: this.account?.provider }, m);
     const costShort = !isFree ? formatModelCostShort(m) : "";
     const ctxShort = m?.context_window > 0 ? formatContextTokens(m.context_window) : "";
     const lvls = !decisionOnly && Array.isArray(m?.reasoning_levels) ? m.reasoning_levels : [];
@@ -10591,12 +10611,13 @@ export default class UsageBar extends View {
 
   renderPopupModels(t, snap) {
     const harness = String(this.account?.harness || snap?.harness || "");
+    const source = { harness, provider: this.account?.provider };
     const allModels = catalogModelsForAccount(this.account, snap);
     const disabledSet = globalDisabledModelSet(this.account, allModels);
     const disabledCount = allModels.filter((m) => isModelDisabledInSet(disabledSet, harness, m, m._fid)).length;
-    const filterOpts = modelFilterOptions(harness, allModels);
+    const filterOpts = modelFilterOptions(source, allModels);
     const filter = filterOpts.some((o) => o.key === this.popupModelsFilter) ? this.popupModelsFilter : "all";
-    const visible = filterModelsByKey(harness, allModels, filter);
+    const visible = filterModelsByKey(source, allModels, filter);
 
     if (allModels.length === 0) {
       return v_flex()
@@ -11355,11 +11376,12 @@ export default class UsageBar extends View {
           )
         )
         .when(isModelsOpen, (el) => {
-          const limitsFilterOpts = modelFilterOptions(acc.harness, accModels);
+          const providerLabel = this.apiKeyProviderLabel(acc.provider);
+          const limitsFilterOpts = modelFilterOptions(acc, accModels);
           const activeFilter = limitsFilterOpts.some((o) => o.key === this.limitsModelsFilter)
             ? this.limitsModelsFilter
             : "all";
-          const visibleModels = filterModelsByKey(acc.harness, accModels, activeFilter);
+          const visibleModels = filterModelsByKey(acc, accModels, activeFilter);
           const page = this.catalogPage(visibleModels.length);
           return el.child(
             v_flex()
@@ -11489,7 +11511,7 @@ export default class UsageBar extends View {
                         const enabled = !isModelDisabledInSet(disSet, acc.harness, m, m._fid);
                         const lvls = Array.isArray(m.reasoning_levels) ? m.reasoning_levels : [];
                         const disLvls = getDisabledEffortsForModel(acc.disabled_efforts, acc.harness, m, m._fid);
-                        const tierBadge = modelTierBadge(acc.harness, m);
+                        const tierBadge = modelTierBadge(acc, m, providerLabel);
                         const id = m.id || m._fid;
                         const copied = this.copiedModelId === id;
                         const costShort = m.is_free !== true ? formatModelCostShort(m) : "";
