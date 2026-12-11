@@ -44,6 +44,27 @@ func testOrchestratorPaths(t *testing.T) (Paths, string) {
 	return p, repoSkillDir
 }
 
+func TestOrchestratorLaunchPromptKeepsWorkerRotationPolicyWithExistingProfiles(t *testing.T) {
+	const profilePrompt = "Custom or previously seeded team lead prompt"
+	for _, profile := range []string{"", profilePrompt} {
+		prompt := orchestratorLaunchPrompt(profile)
+		policy, _, _ := strings.Cut(prompt, "\n\n")
+		for _, want := range []string{
+			"Start a fresh Pool worker",
+			"Do not send the next assignment with hc send",
+			"Do not respawn workers to repeat the same blocked attempt",
+			"On a confirmed quota failure",
+		} {
+			if !strings.Contains(policy, want) {
+				t.Errorf("launch policy for profile %q is missing %q", profile, want)
+			}
+		}
+		if profile != "" && !strings.HasSuffix(prompt, "\n\n"+profile) {
+			t.Errorf("launch prompt did not preserve the profile prompt: %q", prompt)
+		}
+	}
+}
+
 func TestOrchestratorsIsolatedFromWorkerProfilesAndPolicy(t *testing.T) {
 	p, _ := testOrchestratorPaths(t)
 

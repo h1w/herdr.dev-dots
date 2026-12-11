@@ -66,7 +66,17 @@ hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
 
 ---
 
-## 2. Supported Harnesses & Standard Roles
+## 2. Assigning Work and Rotating Workers
+
+- **Give each worker one bounded deliverable.** Specify the objective, allowed changes, prerequisites, completion checks, and what to report. Separate investigation, implementation, and independent review when they have distinct outputs. Parallelize only independent work. Give parallel writers separate worktrees.
+- **New assignment, new Pool worker.** When a worker finishes its phase, reports a final blocker and you can assign revised work, or needs to be replaced after an unproductive attempt, collect its result and launch a fresh chat with a descriptive terminal name and the standard capacity check and routing from §1. Do not use `hc send` or native resume to turn the old chat into an implementation, retry, or review assignment. Use `hc send` only for a narrow clarification needed for the same active deliverable or to ask for a handoff.
+- **Carry forward the work, not the chat.** Read the result and inspect Git before transferring ownership. Give the next worker a task that stands on its own, with the branch or base commit, relevant edits or report paths, verified findings, unresolved prerequisites, and the next acceptance checks. Use the same worktree for sequential continuation only after the previous writer has stopped. A reviewer can inspect a stable commit read-only.
+- **Split on the blocker.** If testing or landing is gated but a candidate can be prepared independently, assign candidate preparation to a fresh worker and keep the gate explicit. Never claim gated checks ran. If the prerequisite blocks all remaining work, wait for it when appropriate or report it. Do not rerun an unchanged blocked assignment or bypass Pool when fresh capacity is unavailable.
+- **Keep quota recovery separate.** For ordinary rotation, use a normal new `herdr-pool run ... --task` launch with the revised scope so JEV routes the actual next assignment. Use the native resume or `--handoff-from` flow in §4 for a confirmed quota failure. The quota handoff excludes the prior account and routes on the original task.
+
+---
+
+## 3. Supported Harnesses & Standard Roles
 
 | Harness ID | CLI | Auth / Quotas | `--autonomous` Behavior |
 |---|---|---|---|
@@ -80,7 +90,7 @@ Standard role profiles (when present): `<h>/developer` (full-stack coding, testi
 
 ---
 
-## 3. Quota Failover and Handoff
+## 4. Quota Failover and Handoff
 
 When `hc wait` returns with an error or blocked worker, confirm the provider quota error with `hc read`. If the worker process is still open, stop it after its turn has stopped and wait for it to exit before relaunching. Do not remove the worktree.
 
