@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -80,7 +81,17 @@ func cmdSessions(p Paths, args []string) {
 	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
 	activeOnly := fs.Bool("active", false, "show only currently active sessions")
 	limitFlag := fs.Int("limit", 30, "maximum sessions to list")
+	sidebar := fs.String("sidebar", "", "show display metadata for the supplied Herdr terminals (JSON)")
 	_ = fs.Parse(args)
+
+	if *sidebar != "" {
+		var terminals []sidebarTerminal
+		if err := json.Unmarshal([]byte(*sidebar), &terminals); err != nil {
+			fatal("read sidebar terminals: %v", err)
+		}
+		printJSON(collectSidebarSessions(p, terminals))
+		return
+	}
 
 	leases := pruneAndListLeases(p)
 	activeMap := make(map[string]bool, len(leases))

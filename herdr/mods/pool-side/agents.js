@@ -1,12 +1,34 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, hc, run, shared, setAgentOrder, window, layoutOptions } from "herdr";
-import { machineTerminals } from "./machine-scope.js";
+import { agents, terminals, panes, focused, exec, home, hc, run, shared, spaces, setAgentOrder, window, layoutOptions } from "herdr";
+import { machineTerminals, selectedMachine } from "./machine-scope.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
 const sections = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
 export const groupedBySpace = () => shared("agents.sort") === "grouped";
+
+function terminalRef(terminal, knownAgent) {
+  const argv = Array.isArray(terminal.argv) ? terminal.argv : [];
+  const pool = argv.findIndex((arg, i) => /(?:^|\/)herdr-pool$/.test(arg) && argv[i + 1] === "run");
+  if (pool < 0 && !knownAgent) return null;
+  const args = pool < 0 ? [] : argv.slice(pool + 2);
+  const option = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+  const orchestrator = option("--orchestrator");
+  return {
+    id: terminal.address.slice(terminal.address.indexOf("/") + 1),
+    created_ms: terminal.created_ms,
+    orchestrator,
+    space_id: orchestrator ? option("--space-id") : undefined,
+    cwd: orchestrator ? option("--cwd") ?? terminal.cwd : undefined,
+  };
+}
+
+function sessionLabel(session) {
+  const { harness, profile, account, model, effort } = session;
+  return [harness?.toUpperCase(), account ? `${profile} (${account})` : profile, model, effort]
+    .filter(Boolean).join(" · ");
+}
 
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
@@ -87,11 +109,45 @@ export class AgentList {
     this.pendingPins = new Map();
     this.writingPins = new Set();
     this.restoringPins = new Set();
+    this.poolDetails = new Map();
+    this.poolBusy = new Set();
     try { this.changed = JSON.parse(localStorage.getItem("agents.changed") ?? "{}"); }
     catch { this.changed = {}; }
     if (!this.changed || typeof this.changed !== "object" || Array.isArray(this.changed)) this.changed = {};
 
-    if (persist) cx.timer.every(30000, cx => { if (window()?.visible && agents().length) cx.notify(); });
+    if (persist) {
+      this.refreshPoolDetails(cx);
+      cx.timer.every(5000, cx => { if (window()?.visible) this.refreshPoolDetails(cx); });
+      cx.timer.every(30000, cx => { if (window()?.visible && agents().length) cx.notify(); });
+    }
+  }
+
+  refreshPoolDetails(cx) {
+    const machine = selectedMachine(spaces());
+    if (this.poolBusy.has(machine)) return;
+    const known = new Set(machineTerminals(agents(), machine).map(a => a.address));
+    const refs = machineTerminals(terminals(), machine)
+      .filter(terminal => terminal.state === "live")
+      .map(terminal => terminalRef(terminal, known.has(terminal.address)))
+      .filter(Boolean);
+    if (!refs.length) return;
+    const args = ["sessions", "--sidebar", JSON.stringify(refs)];
+    this.poolBusy.add(machine);
+    cx.spawn(async cx => {
+      try {
+        const reply = machine
+          ? await exec("sh", ["-c", 'if [ -x "$HOME/.local/bin/herdr-pool" ]; then exec "$HOME/.local/bin/herdr-pool" "$@"; fi; exec herdr-pool "$@"', "herdr-pool", ...args], { on: machine, timeout: 5000 })
+          : await exec(`${home()}/.local/bin/herdr-pool`, args, { timeout: 5000 });
+        if (reply.code !== 0 || reply.stdout === this.poolDetails.get(machine)?.raw) return;
+        const labels = new Map(Object.entries(JSON.parse(reply.stdout)).map(([id, session]) => [id, sessionLabel(session)]));
+        this.poolDetails.set(machine, { raw: reply.stdout, labels });
+        if (selectedMachine(spaces()) === machine) cx.notify();
+      } catch {
+        // A missing/unreachable Pool should not affect the native agent list.
+      } finally {
+        this.poolBusy.delete(machine);
+      }
+    });
   }
 
   restorePins(all) {
@@ -186,7 +242,7 @@ export class AgentList {
     if (this.persist) localStorage.setItem("agents.changed", JSON.stringify(this.changed));
   }
 
-  row(t, a, { label, detail }, members, now, byPriority, folded, forced) {
+  row(t, a, { label, detail }, metadata, members, now, byPriority, folded, forced) {
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -196,12 +252,13 @@ export class AgentList {
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
     const pic = appIcon(a.program, 15, t);
     const full = byPriority || a.pinned;
-    const title = full ? a.space_name || label : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
+    const generatedOrchestratorTab = metadata && /^\S+ · Orchestrator(?: \(.*\))?$/.test(detail ?? "");
+    const title = full || generatedOrchestratorTab ? a.space_name || label : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
-    return h_flex().id(`agent-${a.address}`).h(30).px(8).gap(7).rounded(7).flex_none().items_center()
+    return h_flex().id(`agent-${a.address}`).h(metadata ? 42 : 30).px(8).gap(7).rounded(7).flex_none().items_center()
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
-      .tooltip([a.space_name, detail, machine].filter(Boolean).join(" · "))
+      .tooltip([a.space_name, generatedOrchestratorTab ? null : detail, metadata, machine].filter(Boolean).join(" · "))
       .on_hover((over, cx) => {
         const next = over ? a.address : this.hovered === a.address ? null : this.hovered;
         if (next === this.hovered) return;
@@ -211,9 +268,12 @@ export class AgentList {
       .on_click(() => run("pane.focus", { pane: a.pane }))
       .when(Boolean(pic), el => el.child(div().id(`agent-icon-${a.address}`).flex_none().child(pic)
         .when(members.length > 0 && !forced, icon => icon.on_click(toggle))))
-      .child(h_flex().flex_1().min_w(0).items_center().gap(5)
-        .child(div().min_w(0).max_w(full && detail ? 112 : 200).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground).child(title))
-        .when(full && Boolean(detail), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
+      .child(div().flex_1().min_w(0).flex().flex_col()
+        .child(h_flex().min_w(0).items_center().gap(5)
+          .child(div().min_w(0).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground)
+            .when(!metadata || (full && detail && !generatedOrchestratorTab), el => el.max_w(full && detail ? 112 : 200)).child(title))
+          .when(full && Boolean(detail) && !generatedOrchestratorTab, el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
+        .when(Boolean(metadata), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(metadata))))
       .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
@@ -235,21 +295,27 @@ export class AgentList {
       .child(mark(t, a.status, byPriority && !a.pinned));
   }
 
-  subRow(t, parent, { terminal: k, status, lines }, shown, listed, byPriority) {
+  subRow(t, parent, { terminal: k, status, lines }, metadata, shown, listed, byPriority) {
     const pic = appIcon(k.program, 14, t);
-    return h_flex().id(`helper-${parent}-${k.address}`).h(26).pl(28).pr(8).rounded(7).flex_none().items_center()
+    const title = k.name || k.template || k.program?.name || k.address;
+    return h_flex().id(`helper-${parent}-${k.address}`).h(metadata ? 38 : 26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
+      .when(Boolean(metadata), el => el.tooltip(`${title} · ${metadata}`))
       .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
-      .children(lines.map(line => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
+      .children(lines.map(line => div().self_start().mt(-4).w(9).h(metadata ? 23 : 17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().min_w(0).truncate().text_color(k.address === shown ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+      .child(div().flex_1().min_w(0).flex().flex_col()
+        .child(div().min_w(0).truncate().text_color(k.address === shown ? t.foreground : t.muted).child(title))
+        .when(Boolean(metadata), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(metadata))))
       .child(mark(t, status, byPriority));
   }
 
   rows(t, rail, machine, shownAgents, allAgents, allSpaces, grouped) {
     const all = terminals();
+    const labels = this.poolDetails.get(machine)?.labels;
+    const metadata = address => labels?.get(address.slice(address.indexOf("/") + 1));
     if (this.persist) this.restorePins(all);
     const list = shownAgents.map(agent => {
       const request = this.pendingPins.get(agent.address);
@@ -294,7 +360,7 @@ export class AgentList {
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
       .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-      .tooltip(`${a.space_name} · ${a.tab_name}`).on_click(() => run("pane.focus", { pane: a.pane }))
+      .tooltip([a.space_name, metadata(a.address) ?? a.tab_name].filter(Boolean).join(" · ")).on_click(() => run("pane.focus", { pane: a.pane }))
       .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
       .child(mark(t, a.status, true))));
 
@@ -334,8 +400,8 @@ export class AgentList {
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? foldByDefault) && !forced;
-        return [this.row(t, a, titles.get(a.address), kids, now, byPriority, folded, forced),
-          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, shown, listed, byPriority)))];
+        return [this.row(t, a, titles.get(a.address), metadata(a.address), kids, now, byPriority, folded, forced),
+          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, metadata(k.terminal.address), shown, listed, byPriority)))];
       }) : [])];
     });
   }

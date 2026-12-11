@@ -34,6 +34,7 @@ type SessionMeta struct {
 	JevModel        string `json:"jev_model,omitempty"`
 	HindsightBank   string `json:"hindsight_bank,omitempty"`
 	SpaceKey        string `json:"space_key"`
+	SpaceID         string `json:"space_id,omitempty"`
 	Cwd             string `json:"cwd"`
 	Task            string `json:"task,omitempty"`
 	NetworkMode     string `json:"network_mode"`
@@ -1533,6 +1534,7 @@ func cmdRun(p Paths, args []string) {
 		JevModel:        jevModel,
 		HindsightBank:   hindsightBankID,
 		SpaceKey:        ws.SpaceKey,
+		SpaceID:         strings.TrimSpace(*spaceIDFlag),
 		Cwd:             ws.Cwd,
 		Task:            originalTask,
 		NetworkMode:     netMode,

@@ -1,0 +1,132 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type sidebarTerminal struct {
+	ID           string `json:"id"`
+	CreatedMS    int64  `json:"created_ms"`
+	Orchestrator string `json:"orchestrator"`
+	SpaceID      string `json:"space_id"`
+	Cwd          string `json:"cwd"`
+}
+
+// Keep this projection separate from session listings, which also contain task
+// prompts, paths and other data the sidebar does not need.
+type sidebarSession struct {
+	Harness string `json:"harness"`
+	Profile string `json:"profile"`
+	Account string `json:"account,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Effort  string `json:"effort,omitempty"`
+}
+
+func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sidebarSession {
+	result := make(map[string]sidebarSession)
+	if len(terminals) == 0 {
+		return result
+	}
+	type legacyKey struct{ harness, cwd string }
+	wanted := make(map[string]sidebarTerminal, len(terminals))
+	legacy := make(map[legacyKey][]sidebarTerminal)
+	for _, terminal := range terminals {
+		if terminal.ID == "" {
+			continue
+		}
+		wanted[terminal.ID] = terminal
+		if terminal.Orchestrator != "" && terminal.Cwd != "" && terminal.CreatedMS > 0 {
+			key := legacyKey{terminal.Orchestrator, filepath.Clean(terminal.Cwd)}
+			legacy[key] = append(legacy[key], terminal)
+		}
+	}
+	entries, err := os.ReadDir(p.SessionsDir)
+	if err != nil {
+		return result
+	}
+	exact := make(map[string]SessionMeta)
+	fallback := make(map[string]SessionMeta)
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		meta, err := loadSessionMeta(p.SessionDir(entry.Name()))
+		if err != nil || meta.EndedAt != "" {
+			continue
+		}
+		if meta.TerminalID != "" {
+			terminal, ok := wanted[meta.TerminalID]
+			if ok && sidebarLaunchDelay(meta, terminal) >= 0 && meta.StartedAt > exact[terminal.ID].StartedAt {
+				exact[terminal.ID] = meta
+			}
+		} else if meta.Orchestrator {
+			// Older Pool versions did not record terminal IDs. Only correlate
+			// an actual orchestrator launch in the same cwd and startup window.
+			for _, terminal := range legacy[legacyKey{meta.Harness, meta.Cwd}] {
+				if delay := sidebarLaunchDelay(meta, terminal); delay >= 0 && delay <= 30*time.Second &&
+					(fallback[terminal.ID].RunID == "" || meta.StartedAt < fallback[terminal.ID].StartedAt) {
+					fallback[terminal.ID] = meta
+				}
+			}
+		}
+	}
+	reg, _ := loadRegistry(p)
+	labels := make(map[string]string, len(reg.Accounts))
+	for _, account := range reg.Accounts {
+		labels[account.ID] = account.Label
+	}
+	for id, terminal := range wanted {
+		meta, ok := exact[id]
+		if !ok {
+			meta, ok = fallback[id]
+		}
+		if !ok {
+			continue
+		}
+		_, profile, found := strings.Cut(meta.Profile, "/")
+		if !found {
+			profile = meta.Profile
+		}
+		model, effort := meta.Model, meta.Effort
+		if meta.Orchestrator {
+			profile = "Orchestrator"
+			if model == "" || effort == "" {
+				spaceID := firstSidebarValue(meta.SpaceID, terminal.SpaceID)
+				root := orchestratorStateRoot(p, spaceID, meta.SpaceKey, meta.Harness)
+				savedModel, savedEffort := readOrchestratorModelDefaults(root, meta.Harness)
+				if meta.Harness == "opencode" && savedModel == "" {
+					savedModel, savedEffort = readOpencodeProfileModel(filepath.Join(p.SessionDir(meta.RunID), "state", "opencode-cfg"))
+				}
+				model = firstSidebarValue(model, savedModel)
+				effort = firstSidebarValue(effort, savedEffort)
+			}
+		}
+		result[id] = sidebarSession{
+			Harness: meta.Harness, Profile: profile, Account: firstSidebarValue(labels[meta.AccountID], meta.AccountID),
+			Model: model, Effort: effort,
+		}
+	}
+	return result
+}
+
+func sidebarLaunchDelay(meta SessionMeta, terminal sidebarTerminal) time.Duration {
+	if terminal.CreatedMS <= 0 {
+		return 0
+	}
+	started, err := time.Parse(time.RFC3339, meta.StartedAt)
+	if err != nil {
+		return -1
+	}
+	// Session timestamps have second precision, unlike terminal timestamps.
+	return started.Sub(time.UnixMilli(terminal.CreatedMS).Truncate(time.Second))
+}
+
+func firstSidebarValue(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}

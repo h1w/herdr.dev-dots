@@ -697,6 +697,66 @@ test("the sidebar shows only the selected machine's Spaces and agents", async ()
   assert.deepEqual(machineTerminals(terminals, null), [{ address: "t1" }]);
 });
 
+test("the sidebar shows Pool launch details for orchestrators and nested workers", async () => {
+  const agentSource = await readFile(new URL("../herdr/mods/pool-side/agents.js", import.meta.url), "utf8");
+  let machine = "vps";
+  const calls = [];
+  const jobs = [];
+  const data = (id, rest) => ({ address: `vps/${id}`, state: "live", ...rest });
+  const parent = data("t1", { space_name: "Remote project", space: "vps/space", tab: "tab", status: "working",
+    argv: ["/bin/sh", "-c", "exec …", "herdr-pool", "run", "--orchestrator", "codex", "--cwd", "/project", "--space-id", "vps/space"] });
+  const worker = data("t2", { name: "worker", parent: parent.address, argv: ["herdr-pool", "run", "--auto"], status: "working" });
+  const plain = data("t3", { name: "plain shell", parent: parent.address, argv: ["bash"], status: "idle" });
+  const tab = { id: parent.tab, named: true, name: "CODEX · Orchestrator (stale tab label)" };
+  const agentSpace = { tabs: [tab] };
+  const api = {
+    agents: () => [parent],
+    terminals: () => [parent, worker, plain, { ...parent, address: "t1" }],
+    panes: () => [], focused: () => null, shared() {}, hc() {}, run() {}, setAgentOrder() {},
+    spaces: () => [{ active: true, machine }], window: () => ({ visible: true }),
+    layoutOptions: () => ({}), home: () => LOCAL_HOME,
+    exec: async (cmd, args, { on }) => {
+      calls.push({ cmd, on, refs: JSON.parse(args.at(-1)) });
+      return ok(on ? {
+        t1: { harness: "codex", profile: "Orchestrator", account: "CODEX 1", model: "gpt-6.2-sol", effort: "high" },
+        t2: { harness: "opencode", profile: "reviewer", model: "provider/model" },
+      } : {});
+    },
+  };
+  const context = vm.createContext({ localStorage: { getItem() {}, setItem() {} } });
+  const shim = (exports) => new vm.SyntheticModule(Object.keys(exports), function () {
+    for (const [k, v] of Object.entries(exports)) this.setExport(k, v);
+  }, { context });
+  const deps = {
+    "gpui-kit": shim({ div: element, svg: element, image: element }),
+    "gpui-base": shim({ h_flex: element }),
+    herdr: shim(api),
+    "./machine-scope.js": new vm.SourceTextModule(sidebarSource, { context }),
+  };
+  const mod = new vm.SourceTextModule(agentSource, { context });
+  await mod.link(name => deps[name]);
+  await mod.evaluate();
+  const cx = { timer: { every() {} }, notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+  const list = new mod.namespace.AgentList(cx, true);
+  await jobs.at(-1);
+  assert.deepEqual(calls, [{ cmd: "sh", on: "vps", refs: [
+    { id: "t1", orchestrator: "codex", space_id: "vps/space", cwd: "/project" }, { id: "t2" },
+  ] }]);
+  const rows = list.rows({}, false, "vps", [parent], [parent], [agentSpace], false);
+  const rowText = (node) => typeof node === "string" ? node : node?.items.map(rowText).join(" ");
+  assert.match(rowText(rows[1]), /Remote project CODEX · Orchestrator \(CODEX 1\) · gpt-6.2-sol · high/);
+  assert.doesNotMatch(rowText(rows[1]), /stale tab label/);
+  assert.match(rowText(rows[2]), /worker OPENCODE · reviewer · provider\/model/);
+  assert.match(rowText(rows[3]), /plain shell/);
+  assert.doesNotMatch(rowText(rows[3]), /OPENCODE|CODEX/);
+
+  // The same terminal ID on a different machine cannot inherit these labels.
+  machine = null;
+  const local = { ...parent, address: "t1" };
+  const localRows = list.rows({}, false, null, [local], [local], [agentSpace], false);
+  assert.doesNotMatch(rowText(localRows[1]), /gpt-6\.2-sol/);
+});
+
 test("a missing remote Pool offers installation in the captured remote Space", async () => {
   const f = await fixture();
   f.stubs.status = () => ({ code: 127, stdout: "", stderr: "HERDR_POOL_PROGRAM_NOT_INSTALLED\n" });
