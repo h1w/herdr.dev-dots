@@ -130,6 +130,22 @@ func resolveHarnessBinary(reg Registry, spec HarnessSpec) (string, error) {
 	return "", fmt.Errorf("binary for harness %q (%s) not found on host", spec.Meta.ID, spec.DefaultBin)
 }
 
+// launchBinaryPath returns the fully resolved path used to exec a harness binary.
+// The sandbox mounts a symlink's resolved directory, but bwrap may bind-mount over a
+// directory on the symlink chain (Codex's ~/.codex becomes the session state dir).
+// Exec'ing the symlink path then fails with ENOENT even though the binary is mounted.
+func launchBinaryPath(binPath string) string {
+	binPath = strings.TrimSpace(binPath)
+	if binPath == "" {
+		return binPath
+	}
+	resolved, err := filepath.EvalSymlinks(binPath)
+	if err != nil || resolved == "" {
+		return binPath
+	}
+	return resolved
+}
+
 func syncSandboxFiles(p Paths, specs []SyncFileSpec) {
 	for i := range specs {
 		sf := &specs[i]
@@ -1591,6 +1607,9 @@ func cmdRun(p Paths, args []string) {
 	if err != nil {
 		fatal("prepare sandbox layout: %v", err)
 	}
+	// Exec the resolved binary: bwrap may replace a directory on the symlink chain
+	// (e.g. Codex's ~/.codex) with a bind mount, hiding intermediate symlinks.
+	layout.LaunchBin = launchBinaryPath(layout.LaunchBin)
 
 	// Resolve proxy env & optional in-process split-proxy router
 	var router *SplitProxyRouter
