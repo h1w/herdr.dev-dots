@@ -84,6 +84,16 @@ Core and opens an installer terminal on the selected machine. The installer
 can add missing dependencies with apt on Debian and Ubuntu. Nothing is
 synchronized. Set up harnesses and credentials separately on each machine.
 
+### OpenCode workers
+
+Pool checks the selected model and reasoning variant inside the worker sandbox
+before sending the task. This check uses `/usr/bin/python3` (standard library
+only) and a private, short-lived OpenCode server on loopback. It waits up to
+five seconds for provider plugins to populate the catalog. An unavailable
+model or unsupported variant stops the launch. A handoff creates a new
+session with the saved task and transcript. Only native resume reuses the
+previous OpenCode session ID.
+
 ### Google AI Studio
 
 Add a Gemini API key in **Accounts → API Keys → Google AI Studio**. Model

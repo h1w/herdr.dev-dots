@@ -16,6 +16,7 @@ packages=()
 for pair in git:git curl:curl go:golang-go podman:podman bwrap:bubblewrap pasta:passt flock:util-linux sqlite3:sqlite3; do
   command -v "${pair%:*}" >/dev/null 2>&1 || packages+=("${pair#*:}")
 done
+[[ -x /usr/bin/python3 ]] || packages+=(python3)
 if ((EUID == 0)) && ! command -v nft >/dev/null 2>&1; then
   # Rootful Podman uses the nft CLI for Netavark bridge networks on Ubuntu.
   # Pull in the utility omitted by apt's --no-install-recommends.

@@ -102,6 +102,39 @@ func TestGoogleStudioSharedKeysHaveIndependentWorkerAndHindsightPolicy(t *testin
 	}
 }
 
+func TestOpenCodeGoogleStudioNeverFallsBackToAntigravity(t *testing.T) {
+	const model = "google/gemini-text"
+	reg := defaultRegistry()
+	api := opencodeAPIAccount(googleStudioKeys, APIKeyEntry{ID: "gai-1", AllowHerdr: true, EnabledModels: []string{model}})
+	reg.Accounts = []Account{
+		{ID: "agy-1", Harness: "agy", AllowHerdr: true, EnabledModels: []string{model}},
+		api,
+	}
+	// Deliberately advertise the same model on both accounts. Only the
+	// harness, never the spelling of the model, identifies the credential.
+	st := PoolStatus{}
+	snaps := map[string]AccountQuotaSnap{}
+	for _, acc := range reg.Accounts {
+		st.Accounts = append(st.Accounts, AccountStatus{ID: acc.ID, Harness: acc.Harness, Provider: acc.Provider, AllowHerdr: true})
+		snaps[acc.ID] = AccountQuotaSnap{
+			AccountID: acc.ID, Harness: acc.Harness, Status: "ok", APIKeyAccount: acc.Provider != "",
+			Models: []ModelInfoSnap{{ID: model}},
+			Limits: AccountQuotaLimitsSnap{Gemini: &QuotaGroupSnap{Weekly: &QuotaBucketSnap{RemainingPercent: 100}}},
+		}
+	}
+	policy := resolveSpacePolicy(reg, nil, "")
+	for harness, id := range map[string]string{"opencode": "gai-1", "agy": "agy-1"} {
+		ranked, _, _ := rankCandidatesForModel(reg, st, snaps, policy, harness, "", model, nil, nil)
+		if len(ranked) != 1 || ranked[0].AccountID != id {
+			t.Fatalf("wrong %s routing for Gemini: %+v", harness, ranked)
+		}
+		ranked, _, _ = rankCandidatesForModel(reg, st, snaps, policy, harness, "", model, map[string]bool{id: true}, nil)
+		if len(ranked) != 0 {
+			t.Fatalf("%s switched to the other harness's account on exhaustion: %+v", harness, ranked)
+		}
+	}
+}
+
 func TestOpenCodeStagesGoogleNativeProvider(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "opencode.json")

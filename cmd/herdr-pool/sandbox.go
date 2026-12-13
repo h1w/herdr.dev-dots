@@ -51,6 +51,15 @@ func (p Paths) SessionDir(runID string) string {
 	return filepath.Join(p.SessionsDir, runID)
 }
 
+// A handoff carries the task and transcript into a fresh state directory.
+// Only a native resume reopens the original session database.
+func workerContinuationIDs(source SessionMeta, resume bool) (parentRunID, nativeSessionID string) {
+	if resume {
+		return source.ParentRunID, source.NativeSessionID
+	}
+	return source.RunID, ""
+}
+
 func generateRunID() string {
 	b := make([]byte, 3)
 	_, _ = rand.Read(b)
@@ -1345,9 +1354,6 @@ func cmdRun(p Paths, args []string) {
 				found := false
 				for _, a := range st.Accounts {
 					if a.ID == accReq {
-						if a.Harness != harness {
-							return fmt.Errorf("account %q is harness %q, expected %q", a.ID, a.Harness, harness)
-						}
 						chosenAcc = a
 						found = true
 						break
@@ -1371,6 +1377,11 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
+		// Check every selection path before acquiring a lease or staging
+		// credentials. Similar model names never make accounts interchangeable.
+		if chosenAcc.Harness != harness {
+			return fmt.Errorf("account %q is harness %q, expected %q", chosenAcc.ID, chosenAcc.Harness, harness)
+		}
 		if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
 			if *editProfileFlag || !chosenAcc.AllowHerdr || !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
 				return fmt.Errorf("%s key %q is not enabled for Herdr in this Space", provider.Label, chosenAcc.ID)
@@ -1545,14 +1556,11 @@ func cmdRun(p Paths, args []string) {
 	// Prepare session directory & metadata
 	interactiveTTY := isInteractiveTTY()
 	pinOpenCode := harness == "opencode" && !isOrchestrator && !*editProfileFlag && effectiveModel != ""
-	parentRunID := handoffFrom
-	if sessionID != "" {
-		parentRunID = source.ParentRunID
-	}
+	parentRunID, nativeSessionID := workerContinuationIDs(source, resumeSessionValid)
 	meta := SessionMeta{
 		ParentRunID:     parentRunID,
 		TerminalID:      os.Getenv("HC_TERMINAL_ID"),
-		NativeSessionID: source.NativeSessionID,
+		NativeSessionID: nativeSessionID,
 		RunID:           runID,
 		Harness:         harness,
 		Profile:         profInfo.ID,
@@ -1846,17 +1854,22 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 	if pinOpenCode {
-		if *resumeFlag && source.NativeSessionID == "" {
+		if *resumeFlag && meta.NativeSessionID == "" {
 			removeLease(p, runID)
 			if sourceID == "" {
 				fatal("resuming a pinned OpenCode worker requires --resume --session-id <run-id>")
 			}
 			fatal("this OpenCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
 		}
+		if _, err := exec.LookPath(opencodePython); err != nil {
+			removeLease(p, runID)
+			fatal("OpenCode worker model verification requires %s: %v", opencodePython, err)
+		}
 		preflightCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		requested := formatOpencodeModelWithEffort(effectiveModel, effortQuery)
 		nativeSession, err := prepareOpencodeSession(preflightCtx, func(ctx context.Context, args ...string) ([]byte, error) {
-			return runPreflight(ctx, append([]string{layout.LaunchBin, "api", "--standalone"}, args...)...)
-		}, ws.Cwd, effectiveModel, effortQuery, source.NativeSessionID)
+			return runPreflight(ctx, opencodePreflightArgs(layout.LaunchBin, requested, args...)...)
+		}, ws.Cwd, effectiveModel, effortQuery, meta.NativeSessionID)
 		cancel()
 		if err != nil {
 			removeLease(p, runID)

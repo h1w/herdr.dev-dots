@@ -94,6 +94,27 @@ func TestContinuationReadsWorkerMetadataAndRejectsAnotherWorktree(t *testing.T) 
 	}
 }
 
+func TestWorkerContinuationIDs(t *testing.T) {
+	source := SessionMeta{RunID: "previous", ParentRunID: "first", NativeSessionID: "ses_previous"}
+	for _, tt := range []struct {
+		name           string
+		source         SessionMeta
+		resume         bool
+		parent, native string
+	}{
+		{"new", SessionMeta{}, false, "", ""},
+		{"handoff", source, false, "previous", ""},
+		{"resume", source, true, "first", "ses_previous"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			parent, native := workerContinuationIDs(tt.source, tt.resume)
+			if parent != tt.parent || native != tt.native {
+				t.Fatalf("got parent %q, native session %q, want %q and %q", parent, native, tt.parent, tt.native)
+			}
+		})
+	}
+}
+
 func TestHandoffRetainsSavedFindingsWithoutWorkspaceChanges(t *testing.T) {
 	p, _ := testOrchestratorPaths(t)
 	cwd := t.TempDir()
@@ -124,10 +145,6 @@ func TestHandoffRetainsSavedFindingsWithoutWorkspaceChanges(t *testing.T) {
 }
 
 func TestOpenCodeHandoffReadsOnlyAssistantText(t *testing.T) {
-	sqlite, err := exec.LookPath("sqlite3")
-	if err != nil {
-		t.Skip("sqlite3 not installed")
-	}
 	root := t.TempDir()
 	schema := `
 	 CREATE TABLE session_v2(id, parent_id, time_updated);
@@ -140,11 +157,19 @@ func TestOpenCodeHandoffReadsOnlyAssistantText(t *testing.T) {
 	  ('a', 'root', 2, 'tool', '{"text":"tool output"}'),
 	  ('u', 'root', 1, 'text', '{"text":"user input"}'),
 	  ('a', 'child', 1, 'text', '{"text":"child result"}');`
-	if out, err := exec.Command(sqlite, filepath.Join(root, "opencode.db"), schema).CombinedOutput(); err != nil {
+	const createDB = `import sqlite3, sys
+sqlite3.connect(sys.argv[1]).executescript(sys.argv[2])`
+	if out, err := exec.Command(opencodePython, "-I", "-c", createDB, filepath.Join(root, "opencode.db"), schema).CombinedOutput(); err != nil {
 		t.Fatalf("sqlite3: %v: %s", err, out)
 	}
+	if _, err := exec.LookPath("sqlite3"); err == nil {
+		if got := readOpencodeSQLiteSummary(root, 8000); got != "- [assistant] Previous result" {
+			t.Fatalf("unexpected sqlite3 transcript: %q", got)
+		}
+	}
+	t.Setenv("PATH", t.TempDir())
 	if got := readOpencodeSQLiteSummary(root, 8000); got != "- [assistant] Previous result" {
-		t.Fatalf("unexpected transcript: %q", got)
+		t.Fatalf("unexpected transcript without sqlite3 CLI: %q", got)
 	}
 }
 

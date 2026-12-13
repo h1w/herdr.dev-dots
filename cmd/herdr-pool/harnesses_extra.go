@@ -1261,10 +1261,7 @@ func extractOpencodeHandoffSummary(sessionStateDir string, maxChars int) (string
 // OpenCode stores transcripts in SQLite. Read only visible text from the
 // newest root session, never credentials, system instructions, or tool output.
 func readOpencodeSQLiteSummary(root string, maxChars int) string {
-	sqlite, err := exec.LookPath("sqlite3")
-	if err != nil {
-		return ""
-	}
+	sqlite, _ := exec.LookPath("sqlite3")
 	dbs, _ := filepath.Glob(filepath.Join(root, "opencode*.db"))
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -1281,7 +1278,19 @@ func readOpencodeSQLiteSummary(root string, maxChars int) string {
 			AND part.session_id = (SELECT id FROM session WHERE parent_id IS NULL ORDER BY time_updated DESC LIMIT 1)
 			ORDER BY message.time_created DESC, part.id DESC LIMIT 20`,
 		} {
-			raw, err := exec.CommandContext(ctx, sqlite, "-batch", "-readonly", "-json", db, query).Output()
+			var cmd *exec.Cmd
+			if sqlite != "" {
+				cmd = exec.CommandContext(ctx, sqlite, "-batch", "-readonly", "-json", db, query)
+			} else {
+				// Minimal Fedora installations may have SQLite libraries but
+				// no CLI. Use the same read-only query via Python's stdlib.
+				const readRows = `import json, pathlib, sqlite3, sys
+uri = pathlib.Path(sys.argv[1]).absolute().as_uri() + "?mode=ro"
+db = sqlite3.connect(uri, uri=True, timeout=1)
+print(json.dumps([{"text": text} for text, in db.execute(sys.argv[2])]))`
+				cmd = exec.CommandContext(ctx, opencodePython, "-I", "-c", readRows, db, query)
+			}
+			raw, err := cmd.Output()
 			if err != nil {
 				continue
 			}
