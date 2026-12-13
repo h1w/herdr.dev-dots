@@ -294,3 +294,144 @@ export function createAccountRow(account, provider, key, override, sharing) {
     accountID: id, needsContainers: !provider && (payload.show_usage || payload.allow_herdr),
   };
 }
+
+const API_KEY_SYNC_HARNESSES = new Set(["zcode", "opencode", "kimi"]);
+const SAFE_SYNC_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const SAFE_SYNC_PROVIDER = /^[a-z][a-z0-9-]{0,47}$/;
+
+function apiKeyItemKey(item) {
+  return [item?.kind ?? "", item?.provider ?? "", item?.override === true ? "1" : "0", item?.harness ?? "", item?.id ?? ""].join("\u0000");
+}
+
+// Plan opt-in API-key-only secret transfers. OAuth accounts (agy, codex, and any
+// OAuth-backed zcode/opencode/kimi vault) and already-populated destination slots
+// are never included. No secrets or masked keys appear in returned rows.
+export function apiKeySyncRows(sourceKeys, destinationKeys, { absentProviders = new Set(), existingCreateIDs = null } = {}) {
+  const srcItems = Array.isArray(sourceKeys?.items) ? sourceKeys.items : [];
+  const dstItems = Array.isArray(destinationKeys?.items) ? destinationKeys.items : [];
+  const dstByKey = new Map(dstItems.map((item) => [apiKeyItemKey(item), item]));
+  const rows = [];
+  for (const item of srcItems) {
+    if (!item || item.has_key !== true || item.is_oauth === true) continue;
+    const kind = item.kind;
+    if (kind !== "provider" && kind !== "account" && kind !== "jev_opencode") continue;
+    if (typeof item.id !== "string" || !SAFE_SYNC_ID.test(item.id)) continue;
+    if (kind === "provider") {
+      if (typeof item.provider !== "string" || !SAFE_SYNC_PROVIDER.test(item.provider)) continue;
+      if (item.override === true && item.provider !== "openrouter" && item.provider !== "typesafe") continue;
+    } else if (kind === "account") {
+      if (!API_KEY_SYNC_HARNESSES.has(item.harness)) continue;
+    } else if (item.id !== "jev-opencode-key") {
+      continue;
+    }
+
+    const dst = dstByKey.get(apiKeyItemKey(item));
+    if (dst && (dst.has_key === true || dst.is_oauth === true)) continue;
+    const destExists = !!dst;
+    if (!destExists && kind !== "jev_opencode" && existingCreateIDs && !existingCreateIDs.has(item.id)) continue;
+
+    const cleanLabel = typeof item.label === "string" && item.label.trim() && !/[\r\n]/.test(item.label)
+      ? item.label.trim() : item.id;
+    const scope = kind === "provider"
+      ? `${item.provider}${item.override === true ? " override" : ""}`
+      : kind === "account" ? item.harness : "JEV";
+    const transfer = { kind, id: item.id };
+    if (kind === "provider") {
+      transfer.provider = item.provider;
+      if (item.override === true) transfer.override = true;
+    } else if (kind === "account") {
+      transfer.harness = item.harness;
+    }
+    rows.push({
+      group: "API keys (secrets · no OAuth)",
+      label: kind === "jev_opencode" ? "Copy API key · JEV OpenCode" : `Copy API key · ${item.id} · ${cleanLabel}`,
+      detail: `${scope} · ${destExists ? "Fill empty slot" : "Create & fill"} · API key only (no OAuth)`,
+      apiKeyTransfer: transfer,
+      requiresAccount: !destExists && kind !== "jev_opencode" ? item.id : undefined,
+      requires: kind === "provider" && absentProviders.has(item.provider) ? item.provider : undefined,
+      needsContainers: kind === "account" && !!(dst?.needs_containers || item.needs_containers),
+    });
+  }
+  return rows;
+}
+
+const TRANSFER_API_KEY_SCRIPT = [
+  "set -euo pipefail",
+  "from_machine=$1",
+  "to_machine=$2",
+  "shift 2",
+  'if [ -n "$from_machine" ] || [ -n "$to_machine" ]; then',
+  '  hc_bin="$HOME/.local/bin/hc"',
+  '  if [ ! -x "$hc_bin" ]; then hc_bin=$(command -v hc); fi',
+  "fi",
+  'if [ -z "$from_machine" ] || [ -z "$to_machine" ]; then',
+  '  local_pool="$HOME/.local/bin/herdr-pool"',
+  '  if [ ! -x "$local_pool" ]; then local_pool=$(command -v herdr-pool); fi',
+  "fi",
+  `run_installed='${RUN_INSTALLED.replace(/'/g, "'\\''")}'`,
+  "umask 077",
+  "err_dir=$(mktemp -d)",
+  'trap \'rm -rf -- "$err_dir"\' EXIT',
+  "run_from() {",
+  '  if [ -n "$from_machine" ]; then',
+  '    "$hc_bin" exec --on "$from_machine" --timeout 30 -- sh -c "$run_installed" herdr-pool "$@"',
+  "  else",
+  '    "$local_pool" "$@"',
+  "  fi",
+  "}",
+  "run_to() {",
+  '  if [ -n "$to_machine" ]; then',
+  '    "$hc_bin" exec --on "$to_machine" --stdin --timeout 30 -- sh -c "$run_installed" herdr-pool sync-api-keys import --stdin',
+  "  else",
+  '    "$local_pool" sync-api-keys import --stdin',
+  "  fi",
+  "}",
+  "set +e",
+  'run_from "$@" 2>"$err_dir/from.err" | run_to 2>"$err_dir/to.err"',
+  'statuses=("${PIPESTATUS[@]}")',
+  "set -e",
+  'if [ "${statuses[0]}" -ne 0 ]; then cat "$err_dir/from.err" >&2; exit "${statuses[0]}"; fi',
+  'if [ "${statuses[1]}" -ne 0 ]; then cat "$err_dir/to.err" >&2; exit "${statuses[1]}"; fi',
+].join("\n");
+
+export async function transferAPIKey(fromMachine, toMachine, spec, { exec }) {
+  const from = fromMachine ?? null;
+  const to = toMachine ?? null;
+  if (from === to) throw new Error("Choose two different machines.");
+  if (!spec || typeof spec !== "object") throw new Error("Invalid API key transfer spec.");
+  const { kind, id, provider, override, harness } = spec;
+  if (kind !== "provider" && kind !== "account" && kind !== "jev_opencode") {
+    throw new Error("Unsupported API key transfer kind.");
+  }
+  if (typeof id !== "string" || !SAFE_SYNC_ID.test(id)) throw new Error("Invalid API key slot ID.");
+  const exportArgs = ["sync-api-keys", "export", `--kind=${kind}`];
+  if (kind === "provider") {
+    if (typeof provider !== "string" || !SAFE_SYNC_PROVIDER.test(provider)) throw new Error("Invalid API key provider.");
+    if (override === true && provider !== "openrouter" && provider !== "typesafe") {
+      throw new Error("Provider does not support override keys.");
+    }
+    exportArgs.push(`--provider=${provider}`, `--id=${id}`);
+    if (override === true) exportArgs.push("--override");
+  } else if (kind === "account") {
+    if (!API_KEY_SYNC_HARNESSES.has(harness)) throw new Error("OAuth accounts cannot be transferred as API keys.");
+    exportArgs.push(`--id=${id}`);
+  } else {
+    if (id !== "jev-opencode-key") throw new Error("Invalid JEV OpenCode key ID.");
+    exportArgs.push(`--id=${id}`);
+  }
+
+  // Pipe export stdout straight into import stdin so raw API keys never enter JS
+  // memory, process arguments, or disk files.
+  const res = await exec("bash", [
+    "-c",
+    TRANSFER_API_KEY_SCRIPT,
+    "sync-api-key",
+    from ?? "",
+    to ?? "",
+    ...exportArgs,
+  ], { timeout: 30000 });
+  if (res.code !== 0) {
+    throw new Error((res.stderr || res.stdout || `API key sync exited ${res.code}`).trim());
+  }
+  return JSON.parse((res.stdout || "").trim() || "{}");
+}

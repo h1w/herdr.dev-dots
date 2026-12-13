@@ -90,7 +90,10 @@ async function fixture(props = {}) {
       if (command === "mktemp") return { code: 0, stdout: "/tmp/private-key-dir\n", stderr: "" };
       if (command === "rm" || command === "rmdir") return { code: 0, stdout: "", stderr: "" };
       if (command === "curl") return stubs.remoteRequest(args.at(-1), on);
-      if (command === "bash") return stubs.stage(args.at(-1));
+      if (command === "bash") {
+        if (args[2] === "sync-api-key" && stubs.transferAPIKey) return stubs.transferAPIKey(args);
+        return stubs.stage(args.at(-1));
+      }
       if (command === "sh") assert.equal(args[2], "herdr-pool");
       else assert.equal(command, `${LOCAL_HOME}/.local/bin/herdr-pool`);
       return stubs.status(on, command === "sh" ? args.slice(3) : args);
@@ -1285,6 +1288,7 @@ async function syncFixture() {
   stubs.status = (on, args) => {
     if (args[0] === "api-keys" && args[1] === "providers") return ok({ providers: [] });
     if (args[0] === "api-keys" && args[2] === "list") return ok({ keys: [] });
+    if (args[0] === "sync-api-keys" && args[1] === "list") return ok({ items: [] });
     if (args[0] === "router") return ok({ revision: 1, entries: [], providers: [] });
     if (args[0] !== "status") writes.push([on, ...args]);
     return ok({ defaults: on ? remote : local, accounts: [], profiles: [] });
@@ -1384,6 +1388,7 @@ test("Sync skips pending accounts without offering key input or opening a termin
     if (args[0] === "status") return { accounts: source ? [...accounts, { id: "or-1", provider: "openrouter", harness: "opencode" }] : created ? accounts.map(a => ({...a, pending:true})) : [] };
     if (args[1] === "providers") return { providers: [] };
     if (args[0] === "router") return { revision: 1, entries: [], providers: [] };
+    if (args[0] === "sync-api-keys" && args[1] === "list") return { items: [] };
     assert.equal(args[2], "list");
     return { keys: (source || created) && args[1] === "openrouter"
       ? [{ id: "or-1", label: "Team", pending: !source, key_masked: "private-mask" }] : [] };
@@ -1460,4 +1465,136 @@ test("Sync verifies the saved priority order even when a new catalog offers more
   assert.equal(view.syncFailed, false);
   assert.match(view.syncMessage, /1 of 1 changes verified/);
   assert.equal(view.syncPreview.rows[0].expectedRoutes.length, 2);
+});
+
+test("Sync all API keys checkbox copies only missing/empty API keys in order and skips OAuth accounts", async () => {
+  const { view, cx, click, stubs } = await syncFixture();
+  const dstAccounts = [
+    { id: "or-1", harness: "opencode", provider: "openrouter", number: 1, label: "OpenRouter 1", allow_herdr: true, pending: true },
+    { id: "gai-1", harness: "opencode", provider: "google-ai-studio", number: 1, label: "Google 1", allow_herdr: true },
+  ];
+  const dstKeys = {
+    openrouter: [{ id: "or-1", label: "OpenRouter 1", enabled: true, pending: true }],
+    "google-ai-studio": [{ id: "gai-1", label: "Google 1", enabled: true, pending: false }],
+  };
+  const dstAPIItems = [
+    { kind: "provider", provider: "openrouter", id: "or-1", label: "OpenRouter 1", has_key: false, pending: true },
+    { kind: "provider", provider: "google-ai-studio", id: "gai-1", label: "Google 1", has_key: true, pending: false },
+    { kind: "jev_opencode", id: "jev-opencode-key", label: "JEV OpenCode API key", has_key: false, pending: true },
+  ];
+  const srcAccounts = [
+    { id: "agy-1", harness: "agy", number: 1, label: "AGY 1", show_usage: true, allow_herdr: true },
+    { id: "codex-1", harness: "codex", number: 1, label: "CODEX 1", show_usage: true, allow_herdr: true },
+    { id: "zcode-1", harness: "zcode", number: 1, label: "ZCODE 1", show_usage: true, allow_herdr: true },
+    { id: "or-1", harness: "opencode", provider: "openrouter", number: 1, label: "OpenRouter 1", allow_herdr: true },
+    { id: "gai-1", harness: "opencode", provider: "google-ai-studio", number: 1, label: "Google 1", allow_herdr: true },
+    { id: "gai-2", harness: "opencode", provider: "google-ai-studio", number: 2, label: "Google 2", allow_herdr: true },
+  ];
+  const srcAPIItems = [
+    { kind: "provider", provider: "openrouter", id: "or-1", label: "OpenRouter 1", has_key: true, pending: false },
+    { kind: "provider", provider: "google-ai-studio", id: "gai-1", label: "Google 1", has_key: true, pending: false },
+    { kind: "provider", provider: "google-ai-studio", id: "gai-2", label: "Google 2", has_key: true, pending: false },
+    { kind: "account", harness: "zcode", id: "zcode-1", label: "ZCODE 1", has_key: true, pending: false, needs_containers: true },
+    { kind: "jev_opencode", id: "jev-opencode-key", label: "JEV OpenCode API key", has_key: true, pending: false },
+  ];
+  const log = [];
+  const base = stubs.status;
+  stubs.status = (on, args) => {
+    if (args[0] === "status") return ok({ accounts: on ? dstAccounts : srcAccounts });
+    if (args[0] === "api-keys" && args[1] === "providers") return ok({ providers: [] });
+    if (args[0] === "api-keys" && args[2] === "list") {
+      const prov = args[1];
+      if (!on) {
+        if (prov === "openrouter") return ok({ keys: [{ id: "or-1", label: "OpenRouter 1", enabled: true }] });
+        if (prov === "google-ai-studio") return ok({ keys: [{ id: "gai-1", label: "Google 1", enabled: true }, { id: "gai-2", label: "Google 2", enabled: true }] });
+        return ok({ keys: [] });
+      }
+      return ok({ keys: dstKeys[prov] || [] });
+    }
+    if (args[0] === "sync-api-keys" && args[1] === "list") return ok({ items: on ? dstAPIItems : srcAPIItems });
+    if (args[0] === "sync-account") {
+      const data = JSON.parse(args[1].slice(7));
+      log.push(["create", data.id]);
+      if (data.provider) {
+        (dstKeys[data.provider] ||= []).push({ id: data.id, label: data.label, enabled: data.enabled, pending: true });
+        dstAccounts.push({ ...data, pending: true });
+        dstAPIItems.push({ kind: "provider", provider: data.provider, id: data.id, label: data.label, has_key: false, pending: true });
+      } else {
+        dstAccounts.push({ ...data, pending: true });
+        dstAPIItems.push({ kind: "account", harness: data.harness, id: data.id, label: data.label, has_key: false, pending: true });
+      }
+      return ok({ created: true, id: data.id });
+    }
+    if (args[0] === "reconcile") {
+      log.push(["reconcile"]);
+      return ok({});
+    }
+    return base(on, args);
+  };
+  stubs.transferAPIKey = (args) => {
+    const idArg = args.find((a) => a.startsWith("--id="));
+    const id = idArg ? idArg.slice(5) : "jev-opencode-key";
+    log.push(["transfer", args[3], args[4], id]);
+    const item = dstAPIItems.find((i) => i.id === id);
+    if (item) { item.has_key = true; item.pending = false; }
+    for (const list of Object.values(dstKeys)) {
+      const k = list.find((e) => e.id === id);
+      if (k) k.pending = false;
+    }
+    return ok({ id, updated: true });
+  };
+
+  await click("sync-compare");
+  const keyRows = view.syncPreview.rows.filter((r) => r.apiKeyTransfer);
+  // gai-1 already exists with a key on destination, agy-1 and codex-1 are OAuth -> only 4 keys offered
+  assert.deepEqual([...keyRows.map((r) => r.apiKeyTransfer.id)], ["or-1", "gai-2", "zcode-1", "jev-opencode-key"]);
+  assert.ok(view.syncPreview.rows.every((r) => !r.checked), "all checkboxes start unchecked");
+
+  // Toggle Sync all API keys on -> checks 4 keys + auto-checks ONLY gai-2 and zcode-1 Create rows (NOT agy-1 or codex-1!)
+  await click("sync-api-keys-all");
+  const checkedIDs = [...view.syncPreview.rows.filter((r) => r.checked).map((r) => r.accountID || `key:${r.apiKeyTransfer.id}`)];
+  assert.deepEqual(checkedIDs, ["zcode-1", "gai-2", "key:or-1", "key:gai-2", "key:zcode-1", "key:jev-opencode-key"]);
+
+  // Toggling Sync all API keys off cleanly clears the auto-checked Create rows too
+  await click("sync-api-keys-all");
+  assert.equal(view.syncPreview.rows.filter((r) => r.checked).length, 0);
+
+  // Re-check Sync all API keys, then manually uncheck Create zcode-1 -> Apply must be blocked with clear message
+  await click("sync-api-keys-all");
+  const zcodeCreateIdx = view.syncPreview.rows.findIndex((r) => r.accountID === "zcode-1");
+  await click(`sync-item-${zcodeCreateIdx}`);
+  const blockedTree = view.render(cx);
+  assert.equal(findNode(blockedTree, "sync-apply").events.on_click, undefined);
+  assert.ok(hasText(blockedTree, "Select Create for zcode-1 before copying its API key."));
+
+  // Re-check Create zcode-1 and Apply -> Creates run before transfers, then reconcile runs once!
+  await click(`sync-item-${zcodeCreateIdx}`);
+  await click("sync-apply");
+  assert.equal(view.syncFailed, false);
+  assert.match(view.syncMessage, /6 of 6 changes verified/);
+  assert.deepEqual(log, [
+    ["create", "zcode-1"],
+    ["create", "gai-2"],
+    ["transfer", "", "vps", "or-1"],
+    ["transfer", "", "vps", "gai-2"],
+    ["transfer", "", "vps", "zcode-1"],
+    ["transfer", "", "vps", "jev-opencode-key"],
+    ["reconcile"],
+  ]);
+  // OAuth accounts agy-1 and codex-1 were never created or copied
+  assert.deepEqual([...view.syncPreview.rows.filter((r) => r.apiKeyTransfer)], []);
+  assert.deepEqual([...view.syncPreview.rows.filter((r) => r.accountID).map((r) => r.accountID)], ["agy-1", "codex-1"]);
+});
+
+test("Sync degrades gracefully with a warning when an older Pool CLI lacks sync-api-keys", async () => {
+  const { view, click, stubs } = await syncFixture();
+  const base = stubs.status;
+  stubs.status = (on, args) => {
+    if (args[0] === "sync-api-keys") return { code: 2, stderr: "unknown command" };
+    return base(on, args);
+  };
+  await click("sync-compare");
+  assert.equal(view.syncFailed, false);
+  assert.match(view.syncPreview.warning, /Update Herdr Pool/);
+  assert.equal(view.syncPreview.rows.length, 2);
 });

@@ -22,7 +22,7 @@ import {
   window,
   writeTextFile,
 } from "herdr";
-import { createAccountRow, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool } from "./machine.js";
+import { apiKeySyncRows, createAccountRow, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool, transferAPIKey } from "./machine.js";
 import { ModelPriority, prioritySyncRow, routesSaved } from "./model-priority.js";
 import { PriorityPanel } from "./priority-panel.js";
 
@@ -9474,6 +9474,14 @@ export default class UsageBar extends View {
       this.readKeySettings(from, to, provider, pendingIDs, source.accounts, absent.get(provider)).catch(() => null)));
     if (keyRows.includes(null)) warning += " Some API key settings could not be compared.";
     for (const changes of keyRows) if (changes) rows.push(...changes);
+    const existingCreateIDs = new Set(rows.filter(r => r.accountID).map(r => r.accountID));
+    const [srcKeys, dstKeys] = await Promise.all([from, to].map(m =>
+      m.pool(["sync-api-keys", "list"]).catch(() => null)));
+    if (!srcKeys || !dstKeys) {
+      warning += " Update Herdr Pool on both machines to sync API keys.";
+    } else {
+      rows.push(...apiKeySyncRows(srcKeys, dstKeys, { absentProviders: new Set(absent.keys()), existingCreateIDs }));
+    }
     return { rows, savedRoutes, missingCount: missing.filter(a => !pendingIDs.has(a.id)).length,
       missing: missing.filter(a => !pendingIDs.has(a.id) && !rows.some(r => r.accountID === a.id)).map(a => a.id), warning };
   }
@@ -9482,6 +9490,8 @@ export default class UsageBar extends View {
     if (this.syncBusy || this.busy || this.apiKeyBusy || from.machine === to.machine) return;
     const chosen = apply ? this.syncPreview.rows.filter(row => row.checked) : [];
     if (apply && !chosen.length) return;
+    const phase = row => row.registers ? 0 : row.accountID ? 1 : row.apiKeyTransfer ? 2 : 3;
+    const ordered = apply ? [...chosen].sort((a, b) => phase(a) - phase(b)) : [];
     this.syncFrom = from.machine;
     this.syncTo = to.machine;
     this.syncBusy = true;
@@ -9502,25 +9512,35 @@ export default class UsageBar extends View {
           this.syncMessage = preview.rows.length ? "Select settings to copy." : "No transferable differences.";
           return;
         }
-        if (chosen.some(row => !preview.rows.some(next =>
+        if (ordered.some(row => !preview.rows.some(next =>
           next.label === row.label && next.detail === row.detail &&
-          JSON.stringify(next.args) === JSON.stringify(row.args)))) {
+          JSON.stringify(next.args ?? null) === JSON.stringify(row.args ?? null) &&
+          JSON.stringify(next.apiKeyTransfer ?? null) === JSON.stringify(row.apiKeyTransfer ?? null)))) {
           throw new Error("Settings changed. Review the new comparison.");
         }
-        const dependency = chosen.find(row => row.requires && !chosen.some(r => r.registers === row.requires));
+        const dependency = ordered.find(row => row.requires && !ordered.some(r => r.registers === row.requires));
         if (dependency) throw new Error(`Also select provider registration for ${dependency.requires}.`);
-        for (const row of chosen) {
+        const missingCreate = ordered.find(row => row.requiresAccount && !ordered.some(r => r.accountID === row.requiresAccount));
+        if (missingCreate) throw new Error(`Also select Create for ${missingCreate.requiresAccount}.`);
+        for (const row of ordered) {
           checkTarget();
-          this.syncMessage = `Applying ${completed + 1} of ${chosen.length} · ${row.label}`;
+          this.syncMessage = `Applying ${completed + 1} of ${ordered.length} · ${row.label}`;
           cx.notify();
-          const result = await to.pool(row.args);
-          if (row.accountID && (result?.created !== true || result.id !== row.accountID)) {
-            throw new Error("Destination did not confirm account creation. Check the Pool version.");
+          if (row.apiKeyTransfer) {
+            const result = await transferAPIKey(from.machine, to.machine, row.apiKeyTransfer, { exec });
+            if (result?.id !== row.apiKeyTransfer.id || (result?.updated !== true && result?.already_set !== true)) {
+              throw new Error("Destination did not confirm API key sync. Check the Pool version.");
+            }
+          } else {
+            const result = await to.pool(row.args);
+            if (row.accountID && (result?.created !== true || result.id !== row.accountID)) {
+              throw new Error("Destination did not confirm account creation. Check the Pool version.");
+            }
           }
           completed++;
         }
         let containerWarning = "";
-        if (chosen.some(row => row.needsContainers)) {
+        if (ordered.some(row => row.needsContainers)) {
           checkTarget();
           this.syncMessage = `Updating containers on ${to.label}…`;
           cx.notify();
@@ -9531,13 +9551,17 @@ export default class UsageBar extends View {
           }
         }
         this.syncPreview = await this.readSyncPlan(from, to);
-        const pending = chosen.filter(row => {
+        const pending = ordered.filter(row => {
           if (row.expectedRoutes) return !routesSaved(row.expectedRoutes, this.syncPreview.savedRoutes);
+          if (row.apiKeyTransfer) {
+            return this.syncPreview.rows.some(next => next.apiKeyTransfer &&
+              JSON.stringify(next.apiKeyTransfer) === JSON.stringify(row.apiKeyTransfer));
+          }
           return this.syncPreview.rows.some(next => next.label === row.label && next.group === row.group) ||
             (row.accountID && this.syncPreview.missing.includes(row.accountID));
         });
         this.syncFailed = pending.length > 0 || !!containerWarning;
-        this.syncMessage = `${to.label} · ${completed - pending.length} of ${chosen.length} changes verified.` +
+        this.syncMessage = `${to.label} · ${completed - pending.length} of ${ordered.length} changes verified.` +
           (pending.length ? ` Still different · ${pending.map(row => row.label).join(", ")}` : "") + containerWarning;
       } catch (error) {
         this.syncFailed = true;
@@ -9545,7 +9569,7 @@ export default class UsageBar extends View {
         if (apply && selectedMachine(spaces()) === this.target.machine) {
           this.syncPreview = await this.readSyncPlan(from, to).catch(() => null);
         }
-        this.syncMessage = (apply ? `${completed} of ${chosen.length} confirmed. ${chosen[completed]?.label || "Refresh"} · ` : "") +
+        this.syncMessage = (apply ? `${completed} of ${ordered.length} confirmed. ${ordered[completed]?.label || "Refresh"} · ` : "") +
           String(error?.message || error).slice(0, 240);
       } finally {
         this.syncBusy = false;
@@ -9577,6 +9601,21 @@ export default class UsageBar extends View {
     const count = plan?.rows.filter(row => row.checked).length || 0;
     const required = plan?.rows.find(row => row.checked && row.requires &&
       !plan.rows.some(r => r.registers === row.requires && r.checked));
+    const requiredAccount = plan?.rows.find(row => row.checked && row.requiresAccount &&
+      !plan.rows.some(r => r.accountID === row.requiresAccount && r.checked));
+    const toggleKeyRow = (row, nextChecked) => {
+      row.checked = nextChecked;
+      if (!row.requiresAccount || !plan) return;
+      const createRow = plan.rows.find(r => r.accountID === row.requiresAccount);
+      if (!createRow) return;
+      if (nextChecked && !createRow.checked) {
+        createRow.checked = true;
+        createRow._autoForKey = true;
+      } else if (!nextChecked && createRow._autoForKey) {
+        createRow.checked = false;
+        createRow._autoForKey = false;
+      }
+    };
     const list = v_flex().id("sync-list").w_full().flex_1().min_h(0).gap(4).overflow_y_scroll();
     if (plan?.missingCount) list.child(div().py(5).text_color(t.foreground)
       .child(`${to.label} · ${plan.missingCount} missing accounts. Select Create to copy their settings.`));
@@ -9585,7 +9624,21 @@ export default class UsageBar extends View {
       const all = creates.every(row => row.checked);
       list.child(this.renderCheckbox(t, "sync-create-all", all, `Create all missing accounts (${creates.length})`,
         "Copies settings only. Check any required provider registration separately.", locked, (_e, cx) => {
-          for (const row of creates) row.checked = !all;
+          for (const row of creates) {
+            row.checked = !all;
+            row._autoForKey = false;
+          }
+          cx.notify();
+        }));
+    }
+    const apiKeys = plan?.rows.filter(row => row.apiKeyTransfer) || [];
+    if (apiKeys.length) {
+      const allKeys = apiKeys.every(row => row.checked);
+      list.child(this.renderCheckbox(t, "sync-api-keys-all", allKeys, `Sync all API keys (${apiKeys.length}) · no OAuth`,
+        "Copies missing or empty API keys only (providers, ZCode/OpenCode/Kimi API keys, JEV OpenCode key). OAuth files and existing destination keys are never copied or overwritten.",
+        locked, (_e, cx) => {
+          const next = !allKeys;
+          for (const row of apiKeys) toggleKeyRow(row, next);
           cx.notify();
         }));
     }
@@ -9598,7 +9651,15 @@ export default class UsageBar extends View {
       }
       list.child(v_flex().flex_shrink_0().bg(t.surface).rounded(5).p(4)
         .child(this.renderCheckbox(t, `sync-item-${i}`, !!row.checked, row.label.length > 95 ? row.label.slice(0, 94) + "…" : row.label, row.label, locked,
-          (_e, cx) => { row.checked = !row.checked; cx.notify(); }))
+          (_e, cx) => {
+            if (row.apiKeyTransfer) {
+              toggleKeyRow(row, !row.checked);
+            } else {
+              row.checked = !row.checked;
+              if (row.accountID) row._autoForKey = false;
+            }
+            cx.notify();
+          }))
         .child(div().px(6).text_size(10.5).text_color(t.dim).child(row.detail)));
     }
     if (plan?.missing.length) list.child(div().py(6).text_color(t.dim)
@@ -9613,13 +9674,18 @@ export default class UsageBar extends View {
           reset(cx);
         })));
     const panel = v_flex().w_full().flex_1().min_h(0).gap(8).text_size(11)
-      .child("One-way copy · Credentials stay local. Check account IDs and labels on both machines.")
+      .child("One-way copy · OAuth files stay local. Opt in below to copy missing API keys.")
       .child(picker("from", "From", source))
       .child(picker("to", "To", destination));
     if (names.length < 2) return panel.child("Connect another machine in Herdr to compare settings.");
     if (!names.includes(source) || !names.includes(destination) || source === destination) {
       return panel.child("Choose two different machines.");
     }
+    const blockedReason = required
+      ? `Select Register for ${required.requires} before creating its accounts.`
+      : requiredAccount
+      ? `Select Create for ${requiredAccount.requiresAccount} before copying its API key.`
+      : "";
     return panel
       .child(h_flex().w_full().gap(6).items_center()
         .child(div().flex_1().min_w(0).font_semibold().child(`${from.label} → ${to.label}`))
@@ -9630,9 +9696,9 @@ export default class UsageBar extends View {
         }))
         .child(button("sync-compare", "Compare", false, locked, (_e, cx) => this.runSettingsSync(cx, from, to, false)))
         .when(!!plan?.rows.length, el => el.child(button("sync-apply", `Apply settings (${count})`, true,
-          locked || !count || !!required, (_e, cx) => this.runSettingsSync(cx, from, to, true)))))
-      .child(div().text_color(this.syncFailed || required ? t.blocked : t.dim)
-        .child(required ? `Select Register for ${required.requires} before creating its accounts.` : this.syncMessage || "Compare to preview changes."))
+          locked || !count || !!blockedReason, (_e, cx) => this.runSettingsSync(cx, from, to, true)))))
+      .child(div().text_color(this.syncFailed || blockedReason ? t.blocked : t.dim)
+        .child(blockedReason || this.syncMessage || "Compare to preview changes."))
       .child(list);
   }
 
