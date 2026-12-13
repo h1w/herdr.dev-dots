@@ -28,6 +28,8 @@ services:
     container_name: hindsight-memory
     restart: unless-stopped
     stop_grace_period: 75s
+    # PostgreSQL may need ~510 MiB of shared memory to build a new bank's indexes.
+    shm_size: "2g"
     network_mode: "pasta:--map-host-loopback,169.254.1.2"
     depends_on:
       - opencode-router

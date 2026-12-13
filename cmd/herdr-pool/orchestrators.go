@@ -52,8 +52,9 @@ func lockOrchestratorState(root string) (*os.File, error) {
 
 const orchestratorRoutingInstructions = `Herdr Pool delegation policy (mandatory for this orchestrator):
 - For Space worker delegation, read and follow the herdr-pool-orchestrator skill. It governs routing and sandboxing. The official herdr-core skill governs terminal mechanics only. Its direct-agent examples, templates, and built-in subagents are not substitutes for a Space worker.
-- Run hc --skill before using hc. For a Space worker, first run herdr-pool available --space "$HERDR_POOL_SPACE" --cwd <worker-path>, then launch with hc run --bg --name <worker> --cwd <worker-path> -- herdr-pool run. Never launch a bare harness via hc, a shell, or a terminal template.
+- Run hc --skill before using hc. For a Space worker, first run herdr-pool available --space "$HERDR_POOL_SPACE" --cwd <worker-path>, then launch with hc run --bg --no-notify --name <worker> --cwd <worker-path> -- herdr-pool run. Never launch a bare harness via hc, a shell, or a terminal template.
 - If capacity reports mode "jev", pass --auto --account auto --autonomous --space "$HERDR_POOL_SPACE" --cwd <worker-path> --task "<scope>". Do not select or override profile, role, harness, model, effort, or account yourself. If mode is "manual", follow the Space catalog and its model notes.
+- Send plain text only. Put the initial prompt in --task. For follow-ups run env -u HC_TERMINAL_ID hc send <worker> "<text>" so Core does not wrap messages in tags. Keep HC_TERMINAL_ID for all other commands. Collect results and exit status with hc wait and hc read.
 - Assign one cohesive subtask per worker chat, not one message or phase. Keep the same chat through acceptance. Inspect the work after each turn and use hc send to steer that subtask: discuss the plan, adjust the approach, ask for tests, send review findings, or request fixes. A finished turn or blocker report is not grounds to close or replace the worker.
 - Start a fresh Pool worker for a genuinely separate subtask (including independent review) or when a deliberate replacement is necessary. For a replacement, pass the worktree state, verified findings, constraints, and remaining checks. Reuse an editing worktree only after its previous writer has stopped.
 - At a blocker, keep the missing prerequisite explicit and steer the same worker toward work it can still do within its subtask. If nothing can proceed, wait for the prerequisite or report it. Do not respawn workers to repeat the same blocked attempt.
@@ -201,13 +202,15 @@ func ensureOrchestratorHindsight(harness, dir string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	servers, err := readProfileMCPServers(harness, dir)
+	groups, err := profileMCPGroups(harness, dir)
 	if err != nil {
 		return err
 	}
-	for _, server := range servers {
-		if strings.EqualFold(server.Name, "hindsight") {
-			return os.WriteFile(marker, nil, 0o600)
+	for _, servers := range groups {
+		for name := range servers {
+			if strings.EqualFold(name, "hindsight") {
+				return os.WriteFile(marker, nil, 0o600)
+			}
 		}
 	}
 

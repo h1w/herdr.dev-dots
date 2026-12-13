@@ -34,6 +34,7 @@ type SessionMeta struct {
 	JevProvider     string `json:"jev_provider,omitempty"`
 	JevModel        string `json:"jev_model,omitempty"`
 	HindsightBank   string `json:"hindsight_bank,omitempty"`
+	HindsightDir    string `json:"hindsight_dir,omitempty"`
 	SpaceKey        string `json:"space_key"`
 	SpaceID         string `json:"space_id,omitempty"`
 	Cwd             string `json:"cwd"`
@@ -1492,19 +1493,30 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
-	// Auto-create & scope Hindsight memory bank for this Space (single-bank mode /mcp/<bankID>/)
-	hindsightBankID := ""
+	// Scope even offline runs so their staged files never refer to another project.
+	var hindsightBankID, hindsightProject string
 	effectiveSystemPrompt := profInfo.SystemPrompt
 	if isOrchestrator {
 		effectiveSystemPrompt = orchestratorLaunchPrompt(effectiveSystemPrompt)
 	} else {
 		effectiveSystemPrompt = workerLaunchPrompt(profInfo.Name, effectiveSystemPrompt)
 	}
-	if !*editProfileFlag && netMode != NetModeOffline {
-		if hsBaseHTTP, hasHindsight := profileHasHindsightMCP(harness, profInfo.Path); hasHindsight {
-			hindsightBankID = spaceHindsightBankID(ws.SpaceKey)
+	if !*editProfileFlag {
+		hsBaseHTTP, err := profileHindsightBaseURL(harness, profInfo.Path)
+		if err != nil {
+			fatal("read %s MCP config: %v", harness, err)
+		}
+		if hsBaseHTTP != "" {
+			hindsightProject = ws.hindsightProjectDir()
+			hindsightBankID, err = ws.resolveHindsightBank("")
+			if err != nil {
+				removeLease(p, runID)
+				fatal("resolve Hindsight bank: %v", err)
+			}
+		}
+		if hsBaseHTTP != "" && netMode != NetModeOffline {
 			hsCtx, hsCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			err := ensureHindsightBank(hsCtx, hsBaseHTTP, hindsightBankID, ws.SpaceKey)
+			err := ensureHindsightBank(hsCtx, hsBaseHTTP, hindsightBankID, hindsightProject)
 			hsCancel()
 			if err == nil {
 				effectiveSystemPrompt = appendHindsightPromptHint(effectiveSystemPrompt, hindsightBankID)
@@ -1536,6 +1548,7 @@ func cmdRun(p Paths, args []string) {
 		JevProvider:     jevProvider,
 		JevModel:        jevModel,
 		HindsightBank:   hindsightBankID,
+		HindsightDir:    hindsightProject,
 		SpaceKey:        ws.SpaceKey,
 		SpaceID:         strings.TrimSpace(*spaceIDFlag),
 		Cwd:             ws.Cwd,

@@ -74,6 +74,21 @@ func loadWorkerForContinuation(p Paths, id, cwd, space string) (SessionMeta, err
 			return SessionMeta{}, fmt.Errorf("worker %q is still running; stop it before continuing", id)
 		}
 	}
+	// A different project can occupy the same path after a move. Check the
+	// existing marker before preparing a handoff or resuming native history.
+	if projectBankIDPattern.MatchString(meta.HindsightBank) {
+		ws, err := resolveWorkspace(meta.Cwd, meta.SpaceKey)
+		if err != nil {
+			return SessionMeta{}, err
+		}
+		bank, err := ws.readHindsightBank()
+		if err != nil {
+			return SessionMeta{}, fmt.Errorf("cannot verify original project for %q: %w", id, err)
+		}
+		if bank != meta.HindsightBank {
+			return SessionMeta{}, fmt.Errorf("cannot continue %q: %s belongs to a different Hindsight project", id, meta.Cwd)
+		}
+	}
 	return meta, nil
 }
 

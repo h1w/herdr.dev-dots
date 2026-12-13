@@ -159,6 +159,10 @@ async function fixture(props = {}) {
       active[0].tabs = [{ id: "working-tab" }];
       livePanes = [{ tab: "working-tab", cwd }];
     },
+    setPanes(tabs, panes) {
+      active[0].tabs = tabs;
+      livePanes = panes;
+    },
   };
 }
 
@@ -686,6 +690,35 @@ test("the switch changes the source for accounts, profiles, models, and Space ba
   f.view.followSelectedMachine(f.cx);
   await f.tasks.at(-1);
   assert.equal(f.view.accounts[0].label, "Laptop");
+});
+
+test("launchers follow the selected pane and keep orchestrator Space routing separate", async () => {
+  for (const machine of [null, "vps"]) {
+    const f = await fixture();
+    f.select(machine);
+    if (f.view.followSelectedMachine(f.cx)) await f.tasks.at(-1);
+    const tabs = [{ id: "previous" }, { id: "current", active: true }];
+    const panes = [
+      { tab: "other-space", cwd: "/different-space", focused: true },
+      { tab: "previous", cwd: "/stale-tab" },
+      { tab: "current", cwd: "/first-split" },
+      { tab: "current", focused: true, cwd: "/selected-project" },
+    ];
+    for (const [count, want] of [[4, "/selected-project"], [3, "/first-split"], [2, "/projects/repo"]]) {
+      f.setPanes(tabs, panes.slice(0, count));
+      f.view.openOrchestratorInTab("codex");
+      const { argv, folder } = f.commands.at(-1).args;
+      assert.equal(folder, want);
+      assert.equal(argv[argv.indexOf("--cwd") + 1], want);
+      assert.equal(argv[argv.indexOf("--space") + 1], "/projects/repo");
+      assert.equal(argv[argv.indexOf("--space-id") + 1], machine ? "vps/space" : "local-space");
+      f.view.openProfileInTab({ id: "codex/example", harness: "codex", name: "example" });
+      const editor = f.commands.at(-1).args;
+      assert.equal(editor.folder, want);
+      assert.ok(editor.argv.includes("--edit-profile"));
+      assert.equal(editor.argv[editor.argv.indexOf("--cwd") + 1], want);
+    }
+  }
 });
 
 test("late replies cannot overwrite the selected machine, including A → B → A", async () => {

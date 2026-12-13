@@ -1444,6 +1444,7 @@ Usage:
   herdr-pool router models
   herdr-pool router set-models --revision=N --entries-json=<array>
   herdr-pool hindsight <bank|ensure> [--cwd <path>] [--space <path>] [--url <base-url>]
+  herdr-pool hindsight bind --bank-id <project-bank-id> [--cwd <path>]
   herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
   herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <harness/name> | --role <name>) [--account auto|<id>] [--cwd <path>] [--space <path>] [--edit-profile] [--resume] [--manual] [--task "..."]
   herdr-pool run --resume --session-id <run-id> [--exclude-account <id>] [--task "..."]

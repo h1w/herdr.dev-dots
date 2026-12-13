@@ -31,6 +31,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Launches isolated per-agent Bubblewrap (`bwrap`) sandboxes with read-only host tools, auto-mounted Space + Herdr worktrees (`~/.herdr/worktrees/<repo>`), copy-in/sync-back OAuth (no `EBUSY`), PID lease tracking, and a pure-Go HTTP CONNECT + SOCKS5h split-proxy router.
   - `Host` network mode passes through `/dev/net/tun` when the host device exists. `Isolated (pasta)` and `Offline` do not. This preserves existing device permissions and does not grant `CAP_NET_ADMIN`. Restart the sandbox to pick up the mount.
   - Each cohesive subtask gets a worker chat that stays open through acceptance. The orchestrator uses the same chat to steer the plan, narrow work around a partial blocker, and request tests or fixes. A completed turn is not a completed subtask. Independent work, including independent review, gets a separate Pool worker.
+  - To keep worker chats free of Core tags, launch with `hc run --bg --no-notify`, supply the first prompt via Pool's `--task`, and send follow-ups with `env -u HC_TERMINAL_ID hc send <worker> "<text>"`. Omit the terminal ID only for that send. Collect status and output with `hc wait` and `hc read`. To apply plain delivery and suppress automatic parent notes for all terminals on a machine, set `notes = false` at the top level of `~/.config/herdr-core/config.toml`.
   - At acceptance, the orchestrator preserves the worker's changes, artifacts, and review findings at the agreed destination. After the worker exits, the orchestrator removes its dedicated worktree with `git worktree remove` when it is clean and no longer needed. The branch and any worktree still needed for review or continuation are kept.
   - After a worker hits quota, the orchestrator can reuse its native session with `run --resume --session-id <run-id> --exclude-account <old-account>`. If native resume is unavailable, `run --auto --handoff-from <run-id>` gives an eligible replacement the original task, readable saved transcript excerpts, and current Git status in the same worktree. No commit is required. Install `sqlite3` if you want OpenCode SQLite transcript recovery on a manual install.
   - All Pool workers, including manual launches, pass an explicit model checked against their account and Space policy. AGY checks the native account catalog and stages a matching default. OpenCode verifies the model and effort against its native catalog and binds them to the session before sending the task. Use handoff for ZCode workers because ZCode native resume can restore a different model from its history.
@@ -217,8 +218,59 @@ to switch back to the shared keys.
 To enable persistent cross-session memory, add `http://127.0.0.1:8888/mcp/` as an MCP server in the desired profile ([compose/hindsight/podman-compose.yml](compose/hindsight/podman-compose.yml)). The built-in Go sidecar ([cmd/opencode-router/](cmd/opencode-router/)) routes Hindsight chat requests through an ordered list of models. It tries enabled models from top to bottom, using eligible keys and their assigned proxies, and falls back on rate limits, upstream failures, and timeouts.
 
 Built-in AGY, Codex, ZCode, OpenCode, and Kimi orchestrator profiles already
-include this Hindsight MCP. Each launch uses its Space's dedicated memory bank.
-Reopen a running orchestrator to pick up the profile change.
+include this Hindsight MCP. Pool finds the project from the launch directory
+(`--cwd`), using the focused pane in the active tab when available. Space
+policy and native chat history keep their existing keys.
+
+### Keeping project memory across moves
+
+The first launch with Hindsight saves a permanent bank ID with a random
+suffix in a local file. Only the ID travels with the project. Memories stay
+on the Hindsight server.
+
+| Project | Bank file | What shares the bank |
+|---|---|---|
+| Git | `herdr-hindsight-bank` in [Git's common directory](https://git-scm.com/docs/git-worktree#_details), usually `.git/herdr-hindsight-bank` | All subdirectories, branches and linked worktrees |
+| Outside Git | `.herdr-hindsight-bank` in the launch directory | Launches in that directory |
+
+Moving or renaming the whole project keeps the bank. If you move a main
+checkout with linked worktrees, run `git worktree repair` in its new location.
+A fresh clone or a different project at the old path gets a fresh ID. A full
+filesystem copy **including the bank file** shares memory with the original.
+For an independent copy, omit that file when copying.
+
+Run `herdr-pool hindsight bank --cwd /path/to/project` to initialize or read
+the local ID and see `project_dir`, `bank_file`, `bank_id` and the MCP URL.
+This command works offline. `herdr-pool hindsight ensure` also checks the
+server and creates the bank if missing. A damaged or unreadable ID file
+stops the launch so you can restore it. Pool scopes the staged MCP URL on
+each launch and leaves the shared profile unchanged. Relaunch running agents
+to load a changed binding. Worker resume and handoff still require the
+original working directory. For sessions with a project bank ID, Pool also
+checks that the directory still belongs to that project.
+
+**Reconnecting an existing project bank.** Before first use in a fresh
+clone, or when upgrading from a directory-based ID, verify the project bank
+ID in the Hindsight UI or the original checkout. Save it locally with
+`herdr-pool hindsight bind --cwd /path/to/project --bank-id <project-bank-id>`.
+This command accepts project IDs with a 24-character hex suffix. It works
+offline, leaves server data untouched and refuses to replace a different
+binding. Pool never picks an old bank from a reused path. Legacy Space banks
+with 8-character suffixes can contain records from several projects. Review
+those records before copying any of them to a project bank.
+
+### Running the memory service
+
+The memory container uses a 2 GiB shared-memory limit for PostgreSQL index
+builds. If an older container reports `could not resize shared memory segment`
+when creating a bank, recreate only the memory service during a quiet period.
+This keeps the existing data volume and leaves the router running.
+
+```bash
+podman-compose -f compose/hindsight/podman-compose.yml up -d --no-deps --no-build --force-recreate hindsight
+```
+
+For routine stack management, use `herdr-hindsight`.
 
 ```bash
 herdr-hindsight start     # builds opencode-router if needed + starts podman-compose stack
@@ -229,7 +281,7 @@ herdr-hindsight stop
 podman-compose -f compose/hindsight/podman-compose.yml up -d
 ```
 
-- **MCP endpoint (loopback-only):** `http://127.0.0.1:8888/mcp/` (or per-project bank `http://127.0.0.1:8888/mcp/<bank>/`, editable in **Herdr Pool → Profiles → Edit → MCP Servers**)
+- Configure the loopback MCP endpoint `http://127.0.0.1:8888/mcp/` under **Herdr Pool → Profiles → Edit → MCP Servers**. Pool supplies the project bank ID at launch.
 - **Hindsight Web UI:** `http://127.0.0.1:9999`
 - **Router live status & UI tab:** `http://127.0.0.1:8787/status` and **Herdr Pool → Hindsight** tab
 - **Model priority:** use **Herdr Pool → Hindsight → Add model** to select a provider, model, and supported reasoning level. Drag rows to reorder them or disable them without deleting them. Completed edits take effect on the next routed request without a restart. Requests already in flight keep their original order, including for fallbacks.

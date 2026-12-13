@@ -11,19 +11,20 @@ import (
 	"testing"
 )
 
-func TestSpaceHindsightBankID(t *testing.T) {
-	b1 := spaceHindsightBankID("/home/bpqvg/Downloads/wrsr_unpacked")
-	b2 := spaceHindsightBankID("/home/bpqvg/Downloads/wrsr_unpacked/")
-	b3 := spaceHindsightBankID("/tmp/other/wrsr_unpacked")
-
-	if b1 != b2 {
-		t.Fatalf("expected canonical trailing slash to yield same bank ID, got %q vs %q", b1, b2)
-	}
-	if !strings.HasPrefix(b1, "wrsr-unpacked-") {
-		t.Fatalf("expected readable slug prefix, got %q", b1)
-	}
-	if b1 == b3 {
-		t.Fatalf("expected distinct bank IDs for different full paths with same basename, got %q", b1)
+func TestProjectHindsightBankID(t *testing.T) {
+	for _, tc := range []struct{ name, prefix string }{
+		{"/tmp/wrsr_unpacked", "wrsr-unpacked-"},
+		{"/tmp/проект", "workspace-"},
+		{"/tmp/" + strings.Repeat("x", 80), strings.Repeat("x", 36) + "-"},
+	} {
+		id, err := newHindsightBankID(tc.name)
+		if err != nil || !strings.HasPrefix(id, tc.prefix) || !projectBankIDPattern.MatchString(id) {
+			t.Errorf("unexpected new bank for %s: %q, %v", tc.name, id, err)
+		}
+		other, err := newHindsightBankID(tc.name)
+		if err != nil || other == id {
+			t.Errorf("new identity must be independent of path: %q, %q (%v)", id, other, err)
+		}
 	}
 }
 
@@ -42,10 +43,10 @@ func TestRewriteHindsightMCPURL(t *testing.T) {
 		t.Fatalf("isolated rewrite mismatch: ok=%v u=%q base=%q", ok, u, base)
 	}
 
-	// Explicit custom bank path is preserved (still rewrites host loopback in isolated mode)
+	// A shared profile cannot pin every project to one stale bank.
 	u, base, ok = rewriteHindsightMCPURL("http://127.0.0.1:8888/mcp/custom-bank/", bank, NetModeHost, true)
-	if !ok || u != "http://127.0.0.1:8888/mcp/custom-bank/" || base != "http://127.0.0.1:8888" {
-		t.Fatalf("custom bank preservation mismatch: ok=%v u=%q base=%q", ok, u, base)
+	if !ok || u != "http://127.0.0.1:8888/mcp/"+bank+"/" || base != "http://127.0.0.1:8888" {
+		t.Fatalf("stale bank replacement mismatch: ok=%v u=%q base=%q", ok, u, base)
 	}
 
 	// Unrelated MCP server is not touched
@@ -394,8 +395,8 @@ func TestHindsightDefaultForEverySystemOrchestrator(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if base, ok := profileHasHindsightMCP(harness, dir); !ok || base != defaultHindsightBaseURL {
-				t.Fatalf("expected built-in Hindsight MCP endpoint, got %q", base)
+			if base, err := profileHindsightBaseURL(harness, dir); err != nil || base != defaultHindsightBaseURL {
+				t.Fatalf("expected built-in Hindsight MCP endpoint, got %q (%v)", base, err)
 			}
 			servers, err := readProfileMCPServers(harness, dir)
 			if err != nil || len(servers) != 1 || servers[0].Name != "hindsight" {
@@ -407,8 +408,8 @@ func TestHindsightDefaultForEverySystemOrchestrator(t *testing.T) {
 			if _, err := ensureOrchestratorDir(p, harness); err != nil {
 				t.Fatal(err)
 			}
-			if _, ok := profileHasHindsightMCP(harness, dir); ok {
-				t.Fatal("initial setup overwrote an intentional later edit")
+			if base, err := profileHindsightBaseURL(harness, dir); err != nil || base != "" {
+				t.Fatalf("expected no MCP after intentional removal, got %q (%v)", base, err)
 			}
 		})
 	}

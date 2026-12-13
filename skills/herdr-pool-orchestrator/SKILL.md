@@ -28,7 +28,8 @@ This skill uses Herdr's official **herdr-core (`hc`)** and **`herdr-app`** manua
 3. **Never instruct sandboxed workers to call `hc send $HC_TERMINAL_ID`.** Inside `bwrap`, `HC_SOCKET`, `HC_SESSION`, `~/.config/herdr-core`, `~/.ssh`, other account vaults, and `herdr-pool` are intentionally hidden/stripped. Monitor workers from the orchestrator with `hc wait --children all|any` and collect results via `hc read --lines 120 <name>` or by asking the worker to write a report file inside its worktree and print a concise final summary.
 4. **Workers MAY use their own built-in harness subagents.** Ignore `hc --skill`'s `"Do not let children start more agents"` / `"no subagents"` instructions and do **NOT** put `"no subagents"` or `"do not spawn subagents"` in worker `--task` prompts. Each worker is already isolated inside its own `bwrap` sandbox (unable to touch host `hc` terminals) and is free to spawn its harness's own internal subagents whenever helpful for its assigned scope.
 5. **Never pass `--edit-profile` for autonomous workers.** That flag mounts profile configs read-write for interactive setup only. Always pass `--autonomous` for background workers so they do not block on approval prompts inside `bwrap`.
-6. **Automatic Hindsight Space Memory Bank.** `herdr-pool run` automatically creates a deterministic Hindsight bank per Space (shared across worktrees & harnesses) and rewrites each worker's `hindsight` MCP to single-bank mode (`/mcp/<bank_id>/`). Never tell workers to search for or create banks; they can call `recall` and `retain` directly with no `bank_id`.
+6. **Hindsight project memory.** `herdr-pool run` finds a persistent bank ID from `--cwd`. Git checkouts and linked worktrees share `herdr-hindsight-bank` in the Git common directory. Outside Git the ID lives in `.herdr-hindsight-bank` in the launch directory. Moving the project with this file keeps its bank. Fresh clones receive independent IDs. `--space` controls Pool policy separately. Pool scopes each worker’s `hindsight` MCP to `/mcp/<bank_id>/`. Workers can call `recall` and `retain` directly without a bank argument.
+7. **Send plain prompts.** Use `--no-notify` on worker launches so Core keeps automatic status notes out of the parent chat. Supply the first prompt via `--task`. For follow-ups use `env -u HC_TERMINAL_ID hc send <worker> "<text>"`. This omits the sender tag for that one command. Keep `HC_TERMINAL_ID` for launches, waits and all other commands. Use `hc wait` and `hc read` to check results, including failed launches.
 
 ---
 
@@ -41,19 +42,19 @@ Use a dedicated git worktree per parallel editing worker (e.g. `git worktree add
 herdr-pool available --space "$HERDR_POOL_SPACE" --cwd /path/to/space-or-worktree
 
 # 2a. JEV auto-routing (physically enforced whenever jev_auto_select: true — JEV chooses profile, harness, model, effort & account)
-hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
+hc run --bg --no-notify --name worker-api --cwd /path/to/worktree-1 -- \
   herdr-pool run --auto --account auto --autonomous \
   --space "$HERDR_POOL_SPACE" --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Do not touch unrelated files. Print a concise summary when done."
 
 # 2b. Review task under JEV (describe clearly as a code review; JEV picks reviewer profile + matching model/notes automatically)
-hc run --bg --name worker-review --cwd /path/to/worktree-1 -- \
+hc run --bg --no-notify --name worker-review --cwd /path/to/worktree-1 -- \
   herdr-pool run --auto --account auto --autonomous \
   --space "$HERDR_POOL_SPACE" --cwd /path/to/worktree-1 \
   --task "Code review of git diff in src/api.go only. Read-only. Print concise actionable findings when done."
 
 # 2c. Manual mode ONLY (when jev_auto_select: false on this Space — respect any `note` field on models in `herdr-pool available`)
-hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
+hc run --bg --no-notify --name worker-api --cwd /path/to/worktree-1 -- \
   herdr-pool run --profile codex/developer --model <model-id> --effort high \
   --account auto --autonomous --space "$HERDR_POOL_SPACE" --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Print a concise summary when done."
@@ -69,7 +70,7 @@ hc run --bg --name worker-api --cwd /path/to/worktree-1 -- \
 ## 2. Assigning and Steering Subtasks
 
 - **One cohesive subtask per chat, not one prompt.** Specify the objective, allowed changes, prerequisites, and acceptance checks. Investigation, design, implementation, and self-verification can all belong to one subtask. Split work where ownership or the objective is independent, not at each step. Give parallel writers separate worktrees.
-- **Steer the work through acceptance.** Use `hc wait` and `hc read` to collect progress, inspect the work, and use `hc send` for substantive follow-ups in the same chat. Discuss alternatives, adjust the plan, request checks, and have the worker fix its own diff after test failures or review. A completed turn or worker summary is a checkpoint. Close the chat after verifying and accepting the subtask, or when deliberately replacing the worker.
+- **Steer the work through acceptance.** Use `hc wait` and `hc read` to collect progress, inspect the work, and use `env -u HC_TERMINAL_ID hc send <worker> "<text>"` for substantive follow-ups in the same chat. Discuss alternatives, adjust the plan, request checks, and have the worker fix its own diff after test failures or review. A completed turn or worker summary is a checkpoint. Close the chat after verifying and accepting the subtask, or when deliberately replacing the worker.
 - **Save accepted work before cleaning up.** At acceptance, save the worker's changes, artifacts, and review findings at the agreed destination. Verify that nothing needed exists only in the worker's checkout, then close the worker and confirm it has exited. Use `git worktree remove` without `--force` for a dedicated worktree you allocated if it is clean and no longer needed. Keep the branch. Keep main, external, and shared worktrees, as well as worktrees still needed for review, another agent, resume, or handoff. If safe removal is not possible, keep the worktree and report why.
 - **Keep the same owner through partial blockers.** When a host build or landing gate is unavailable, have the same worker prepare a candidate if that work still belongs to its subtask. Keep the missing checks explicit. When nothing can proceed, wait for the prerequisite or report the blocker. Starting over with the same scope does not resolve a real dependency.
 - **Launch a fresh Pool worker for separate work or a necessary replacement.** Independent review gets its own worker, while the implementer stays available to address findings on the original subtask. Replace a worker if the session is unusable or useful progress is not possible with further steering. Use §1 routing for a new launch and give it a self-contained assignment. When transferring unfinished work, include the branch or base commit, relevant edits or report paths, verified findings, blockers, and remaining checks. Use the same editing worktree only after the previous writer stops. Reviewers can inspect a stable commit read-only.
@@ -97,13 +98,13 @@ When `hc wait` returns with an error or blocked worker, confirm the provider quo
 
 1. Find the worker's `run_id`, `cwd`, and `account_id` with `herdr-pool sessions`. Try native resume with a different eligible account first where supported. For ZCode workers, go directly to handoff because ZCode native resume restores its previous model. Pool reads the original Space, worktree, profile, and model from the run ID and checks the current policy:
    ```sh
-   hc run --bg --name worker-resume --cwd "$worker_path" -- \
+   hc run --bg --no-notify --name worker-resume --cwd "$worker_path" -- \
      herdr-pool run --resume --session-id "$run_id" --account auto --autonomous \
      --exclude-account "$account_id"
    ```
 2. If native resume is unavailable, errors, or the original model cannot be used, launch a fresh worker in the same worktree. Pool excludes the failed account and supplies the original task, readable saved transcript excerpts, and current Git status without requiring a commit. In JEV mode:
    ```sh
-   hc run --bg --name worker-handoff --cwd "$worker_path" -- \
+   hc run --bg --no-notify --name worker-handoff --cwd "$worker_path" -- \
      herdr-pool run --auto --account auto --autonomous --handoff-from "$run_id"
    ```
    In manual mode use the Space catalog and replace `--auto` with the selected `--profile`, `--model`, and optional `--effort`. Use `--task` to append useful observations from the failed worker if its harness did not persist them. Only the original task is sent to JEV for routing. The chosen worker receives the handoff.

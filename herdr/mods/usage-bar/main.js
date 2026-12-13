@@ -33,12 +33,14 @@ function activeSpaceFolder(active) {
   try {
     active ??= activeSpace();
     if (!active) return home();
-    const ps = panes() ?? [];
-    const tabIds = new Set((active.tabs ?? []).map((tb) => tb.id));
-    const live = ps.find((p) => tabIds.has(p.tab) && p.cwd)?.cwd;
-    return live || active.folder || (active.machine ? "" : home());
+    const tabs = active.tabs ?? [];
+    const selected = tabs.find((tab) => tab.active);
+    const candidates = (panes() ?? []).filter((p) => p.cwd &&
+      (selected ? p.tab === selected.id : tabs.some((tab) => tab.id === p.tab)));
+    const live = candidates.find((p) => p.focused) ?? candidates[0];
+    return live?.cwd || active.folder || (active.machine ? "" : home());
   } catch (_e) {
-    return active?.machine ? "" : home();
+    return active?.folder || (active?.machine ? "" : home());
   }
 }
 

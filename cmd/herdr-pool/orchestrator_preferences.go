@@ -79,6 +79,17 @@ func readModelConfig(path string) (map[string]any, error) {
 	return out, nil
 }
 
+func writeModelConfig(path string, obj map[string]any) error {
+	if filepath.Ext(path) == ".json" {
+		return writeJSONMapFileAtomic(path, obj, 0o600)
+	}
+	raw, err := toml.Marshal(obj)
+	if err != nil {
+		return err
+	}
+	return writeTextFileAtomic(path, string(raw), 0o600)
+}
+
 func readOrchestratorConfig(root, harness string) map[string]any {
 	if root == "" || runtimeConfigPath(harness) == "" {
 		return nil
@@ -112,16 +123,7 @@ func stageModelConfig(src, dst, harness string, previous map[string]any) (string
 	for key, val := range prefs {
 		setConfigValue(obj, key, val)
 	}
-	if filepath.Ext(dst) == ".json" {
-		err = writeJSONMapFileAtomic(dst, obj, 0o600)
-	} else {
-		var raw []byte
-		raw, err = toml.Marshal(obj)
-		if err == nil {
-			err = writeTextFileAtomic(dst, string(raw), 0o600)
-		}
-	}
-	if err != nil {
+	if err := writeModelConfig(dst, obj); err != nil {
 		return "", 0, err
 	}
 	hash, mod, _ := fileSHA256AndMod(dst)

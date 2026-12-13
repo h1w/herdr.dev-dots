@@ -468,30 +468,27 @@ func injectAgyTrustedWorkspaces(settingsPath string, paths []string) {
 	}
 }
 
-func injectCodexTrustedProjects(configPath string, paths []string) {
-	cleaned := cleanPathList(paths)
-	raw, _ := os.ReadFile(configPath)
-	content := string(raw)
-	var extra strings.Builder
-	if !strings.Contains(content, "screen_reader_detection_done") && !strings.Contains(content, "[tui]") {
-		extra.WriteString("\n[tui]\nscreen_reader_detection_done = true\n")
+// Update the same parsed TOML that will receive the project MCP URL.
+// Comparing table names as text would duplicate single-quoted or inline projects.
+func injectCodexTrustedProjects(config map[string]any, paths []string) bool {
+	changed := false
+	if _, ok := config["tui"]; !ok {
+		config["tui"] = map[string]any{"screen_reader_detection_done": true}
+		changed = true
 	}
-	for _, p := range cleaned {
-		header := fmt.Sprintf(`[projects.%q]`, p)
-		if strings.Contains(content, header) {
+	projects, _ := config["projects"].(map[string]any)
+	for _, path := range cleanPathList(paths) {
+		if _, ok := projects[path]; ok {
 			continue
 		}
-		extra.WriteString("\n")
-		extra.WriteString(header)
-		extra.WriteString("\ntrust_level = \"trusted\"\n")
+		if projects == nil {
+			projects = map[string]any{}
+			config["projects"] = projects
+		}
+		projects[path] = map[string]any{"trust_level": "trusted"}
+		changed = true
 	}
-	if extra.Len() == 0 {
-		return
-	}
-	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
-		content += "\n"
-	}
-	_ = os.WriteFile(configPath, []byte(content+extra.String()), 0o600)
+	return changed
 }
 
 func copyFileWithMode(src, dst string, mode os.FileMode) (string, int64, error) {
@@ -751,11 +748,13 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 					})
 					continue
 				}
-				_, _, _ = copyFileWithMode(srcPath, filepath.Join(cfgStateDir, name), 0o600)
+				if _, _, err := copyFileWithMode(srcPath, filepath.Join(cfgStateDir, name), 0o600); err != nil && name == "mcp_config.json" {
+					return nil, fmt.Errorf("stage agy MCP config: %w", err)
+				}
 			}
 		}
-		if ctx.HindsightBankID != "" {
-			scopeHindsightInJSONMCPConfig(filepath.Join(cfgStateDir, "mcp_config.json"), ctx.HindsightBankID, ctx.NetworkMode, []string{"mcpServers"})
+		if err := ctx.stageMCPConfig("agy", filepath.Join(cfgStateDir, "mcp_config.json")); err != nil {
+			return nil, err
 		}
 		layout.Mounts = append(layout.Mounts, SandboxMount{
 			Src:      cfgStateDir,
@@ -848,11 +847,8 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 				OrigHash:    hash,
 				OrigModNano: modNano,
 			})
-		} else {
-			injectCodexTrustedProjects(runCfg, ctx.TrustedPaths)
-			if ctx.HindsightBankID != "" {
-				scopeHindsightInCodexTOML(runCfg, ctx.HindsightBankID, ctx.NetworkMode)
-			}
+		} else if err := ctx.stageMCPConfig("codex", runCfg); err != nil {
+			return nil, err
 		}
 	}
 

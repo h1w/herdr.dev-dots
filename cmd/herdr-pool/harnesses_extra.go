@@ -704,8 +704,8 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err != nil {
 		return nil, fmt.Errorf("stage zcode config: %w", err)
 	}
-	if !ctx.EditProfile && ctx.HindsightBankID != "" {
-		scopeHindsightInJSONMCPConfig(runCfg, ctx.HindsightBankID, ctx.NetworkMode, []string{"mcp", "servers"})
+	if err := ctx.stageMCPConfig("zcode", runCfg); err != nil {
+		return nil, err
 	}
 	if apiKey != "" {
 		layout.ExtraEnv = append(layout.ExtraEnv,
@@ -1122,8 +1122,8 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 				OrigHash:    hash,
 				OrigModNano: modNano,
 			})
-		} else if ctx.HindsightBankID != "" {
-			scopeHindsightInJSONMCPConfig(runCfg, ctx.HindsightBankID, ctx.NetworkMode, []string{"mcp", "servers"}, []string{"mcp"})
+		} else if err := ctx.stageMCPConfig("opencode", runCfg); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1534,9 +1534,11 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 				OrigHash:    hash,
 				OrigModNano: modNano,
 			})
-		} else if ctx.HindsightBankID != "" {
-			scopeHindsightInJSONMCPConfig(runMCP, ctx.HindsightBankID, ctx.NetworkMode, []string{"mcpServers"})
+		} else if err := ctx.stageMCPConfig("kimi", runMCP); err != nil {
+			return nil, err
 		}
+	} else if ctx.HindsightBankID != "" {
+		return nil, fmt.Errorf("stage kimi MCP config: %w", err)
 	}
 
 	// Keep AGENTS.md as workspace guidance. Kimi loads SYSTEM.md into the

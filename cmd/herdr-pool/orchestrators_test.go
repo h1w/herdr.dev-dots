@@ -50,6 +50,9 @@ func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *t
 		prompt := orchestratorLaunchPrompt(profile)
 		policy, _, _ := strings.Cut(prompt, "\n\n")
 		for _, want := range []string{
+			"hc run --bg --no-notify --name <worker>",
+			"env -u HC_TERMINAL_ID hc send <worker>",
+			"Keep HC_TERMINAL_ID for all other commands",
 			"one cohesive subtask per worker chat, not one message or phase",
 			"use hc send to steer that subtask",
 			"A finished turn or blocker report is not grounds to close or replace the worker",

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -96,6 +97,7 @@ type WorkspaceResolution struct {
 	Cwd           string `json:"cwd"`
 	IsGit         bool   `json:"is_git"`
 	IsWorktree    bool   `json:"is_worktree"`
+	gitCommonDir  string
 	explicitSpace bool
 }
 
@@ -685,6 +687,21 @@ func canonicalPath(p string) string {
 	return filepath.Clean(p)
 }
 
+func workspaceGitPath(cwd, flag string) string {
+	cmd := exec.Command("git", "-C", cwd, "rev-parse", "--path-format=absolute", flag)
+	// A caller such as a Git hook can export another repository. These
+	// variables take precedence over -C and would send the launch there.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		key, _, _ := strings.Cut(kv, "=")
+		return key == "GIT_DIR" || key == "GIT_WORK_TREE" || key == "GIT_COMMON_DIR"
+	})
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return canonicalPath(string(out))
+}
+
 func resolveWorkspace(cwdArg, spaceArg string) (WorkspaceResolution, error) {
 	cwd := strings.TrimSpace(cwdArg)
 	if cwd == "" {
@@ -709,36 +726,28 @@ func resolveWorkspace(cwdArg, spaceArg string) (WorkspaceResolution, error) {
 
 	// Git determines the worktree mounts. An explicit Herdr Space is a separate
 	// identity and must not be replaced by the Git root or the active pane's cwd.
-	out, err := exec.Command("git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
-	if err == nil {
-		common := filepath.Clean(strings.TrimSpace(string(out)))
-		if common != "" {
-			mainRepo := common
-			if strings.HasSuffix(mainRepo, string(os.PathSeparator)+".git") {
-				mainRepo = filepath.Dir(mainRepo)
-			}
-			mainRepo = canonicalPath(mainRepo)
-
-			repoName := filepath.Base(mainRepo)
-			if repoName == ".bare" {
-				repoName = filepath.Base(filepath.Dir(mainRepo))
-			}
-
-			topOut, topErr := exec.Command("git", "-C", cwd, "rev-parse", "--show-toplevel").Output()
-			topDir := cwd
-			if topErr == nil && strings.TrimSpace(string(topOut)) != "" {
-				topDir = canonicalPath(strings.TrimSpace(string(topOut)))
-			}
-
-			res.IsGit = true
-			res.MainRepo = mainRepo
-			res.RepoName = repoName
-			if !res.explicitSpace {
-				res.SpaceKey = mainRepo
-			}
-			res.IsWorktree = topDir != mainRepo
-			res.WorktreesDir = filepath.Join(herdrWorktreesBaseDir(), repoName)
+	if common := workspaceGitPath(cwd, "--git-common-dir"); common != "" {
+		mainRepo := common
+		if filepath.Base(common) == ".git" {
+			mainRepo = filepath.Dir(common)
 		}
+		repoName := filepath.Base(mainRepo)
+		if repoName == ".bare" {
+			repoName = filepath.Base(filepath.Dir(mainRepo))
+		}
+		topDir := workspaceGitPath(cwd, "--show-toplevel")
+		if topDir == "" {
+			topDir = cwd
+		}
+		res.IsGit = true
+		res.gitCommonDir = common
+		res.MainRepo = mainRepo
+		res.RepoName = repoName
+		if !res.explicitSpace {
+			res.SpaceKey = mainRepo
+		}
+		res.IsWorktree = topDir != mainRepo
+		res.WorktreesDir = filepath.Join(herdrWorktreesBaseDir(), repoName)
 	}
 
 	return res, nil
