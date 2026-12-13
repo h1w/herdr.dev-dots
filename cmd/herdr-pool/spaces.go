@@ -918,12 +918,12 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 	accountExists := map[string]bool{}
 	for _, a := range reg.routingAccounts() {
 		_, isAPIKeyAccount := reg.apiKeyProvider(a.Provider)
-		accountExists[a.ID] = !isAPIKeyAccount || a.AllowHerdr
+		accountExists[a.ID] = !a.Pending && (!isAPIKeyAccount || a.AllowHerdr)
 	}
 	var allowedAccounts []string
 	if sp.UseDefaultAccounts {
 		for _, a := range reg.routingAccounts() {
-			if a.AllowHerdr {
+			if !a.Pending && a.AllowHerdr {
 				allowedAccounts = append(allowedAccounts, a.ID)
 			}
 		}

@@ -22,6 +22,11 @@
       "words": "usage accounts settings agy codex podman containers oauth"
     },
     {
+      "title": "Sync settings between machines",
+      "command": "usage-bar.settings-sync",
+      "words": "sync transfer copy settings machines pool"
+    },
+    {
       "title": "Manage harness profiles & sandbox defaults",
       "command": "usage-bar.profiles",
       "words": "profiles harnesses bwrap sandbox agy codex strategy network proxy"

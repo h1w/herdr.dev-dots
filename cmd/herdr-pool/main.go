@@ -47,6 +47,7 @@ func harnessRank(id string) int {
 }
 
 type Account struct {
+	Pending         bool                `json:"pending,omitempty"`
 	Provider        string              `json:"provider,omitempty"`
 	ID              string              `json:"id"`
 	Harness         string              `json:"harness"`
@@ -62,7 +63,7 @@ type Account struct {
 }
 
 func (a Account) IsActive() bool {
-	return a.ShowUsage || a.AllowHerdr
+	return !a.Pending && (a.ShowUsage || a.AllowHerdr)
 }
 
 type Registry struct {
@@ -114,6 +115,7 @@ type ContainerStatus struct {
 }
 
 type AccountStatus struct {
+	Pending         bool                `json:"pending,omitempty"`
 	Provider        string              `json:"provider,omitempty"`
 	ShareModels     *bool               `json:"share_models,omitempty"`
 	CatalogModels   []ModelInfoSnap     `json:"catalog_models,omitempty"`
@@ -523,6 +525,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 	accounts := make([]AccountStatus, 0, len(sorted))
 	for _, a := range sorted {
 		as := AccountStatus{
+			Pending:         a.Pending,
 			Provider:        a.Provider,
 			ID:              a.ID,
 			Harness:         a.Harness,
@@ -1379,6 +1382,8 @@ func cmdSetAuth(p Paths, args []string) {
 			return fmt.Errorf("account %q not found", targetID)
 		}
 		acc := reg.Accounts[idx]
+		wasPending := acc.Pending
+		reg.Accounts[idx].Pending = false
 		normalized, em, err := normalizeAndValidateOAuth(acc.Harness, raw)
 		if err != nil {
 			return err
@@ -1390,6 +1395,11 @@ func cmdSetAuth(p Paths, args []string) {
 		}
 		if err := writeVaultOAuth(vault, acc.Harness, normalized); err != nil {
 			return err
+		}
+		if wasPending {
+			if err := saveRegistry(p, reg); err != nil {
+				return err
+			}
 		}
 		st, err = reconcile(p, reg)
 		if err != nil {
@@ -1472,6 +1482,8 @@ func main() {
 		cmdReconcile(p, os.Args[2:])
 	case "add":
 		cmdAdd(p, os.Args[2:])
+	case "sync-account":
+		cmdSyncAccount(p, os.Args[2:])
 	case "import":
 		cmdImport(p, os.Args[2:])
 	case "set-auth":

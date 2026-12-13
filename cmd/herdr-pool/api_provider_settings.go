@@ -26,6 +26,7 @@ var providerSlug = regexp.MustCompile(`[^a-z0-9]+`)
 func cmdAddAPIProvider(p Paths, args []string) {
 	fs := flag.NewFlagSet("api-keys add-provider", flag.ExitOnError)
 	label := fs.String("label", "", "provider display name")
+	syncID := fs.String("sync-id", "", "preserve a custom provider ID when copying settings")
 	baseURL := fs.String("base-url", "", "OpenAI-compatible API base URL")
 	filename := fs.String("file", "", "optionally add the first API key from a file")
 	stdin := fs.Bool("stdin", false, "optionally add the first API key from stdin")
@@ -39,6 +40,9 @@ func cmdAddAPIProvider(p Paths, args []string) {
 	}
 	if *stdin && *filename != "" {
 		fatal("use only one API key source, --file or --stdin")
+	}
+	if *syncID != "" && (*stdin || *filename != "") {
+		fatal("provider sync only accepts configuration")
 	}
 	var keyBytes []byte
 	switch {
@@ -64,7 +68,12 @@ func cmdAddAPIProvider(p Paths, args []string) {
 		if err != nil {
 			return err
 		}
-		provider, err := newCustomAPIProvider(p.ConfigDir, providers, labelValue, baseURLValue)
+		var provider hindroute.APIProvider
+		if *syncID != "" {
+			provider, err = syncedProvider(p.ConfigDir, providers, *syncID, labelValue, baseURLValue)
+		} else {
+			provider, err = newCustomAPIProvider(p.ConfigDir, providers, labelValue, baseURLValue)
+		}
 		if err != nil {
 			return err
 		}
@@ -101,6 +110,22 @@ func cmdAddAPIProvider(p Paths, args []string) {
 		fatal("add API provider: %v", err)
 	}
 	printJSON(result)
+}
+
+func syncedProvider(dir string, existing []hindroute.APIProvider, id, label, base string) (hindroute.APIProvider, error) {
+	var empty hindroute.APIProvider
+	if !regexp.MustCompile(`^custom-[a-z0-9-]{1,24}-[0-9a-f]{8}$`).MatchString(id) {
+		return empty, errors.New("invalid custom provider ID")
+	}
+	for _, pr := range existing {
+		if pr.ID == id || pr.BaseURL == base {
+			return empty, errors.New("provider ID or endpoint already configured")
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, id+".json")); !errors.Is(err, os.ErrNotExist) {
+		return empty, errors.New("provider settings path unavailable")
+	}
+	return hindroute.APIProvider{ID: id, Label: label, BaseURL: base, Models: []hindroute.Model{}}, nil
 }
 
 func newCustomAPIProvider(configDir string, existing []hindroute.APIProvider, label, baseURL string) (hindroute.APIProvider, error) {

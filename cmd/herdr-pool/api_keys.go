@@ -64,6 +64,7 @@ type APIKeyView struct {
 	Enabled    bool   `json:"enabled"`
 	CreatedAt  string `json:"created_at,omitempty"`
 	AllowHerdr bool   `json:"allow_herdr,omitempty"`
+	Pending    bool   `json:"pending,omitempty"`
 }
 
 type APIKeyConfigView struct {
@@ -178,7 +179,7 @@ func apiKeyView(k APIKeyEntry, proxies []ProxyEntry) APIKeyView {
 	if proxy, _, ok := findProxyByID(proxies, k.ProxyID); ok {
 		host = fmt.Sprintf("%s:%d", proxy.Host, proxy.Port)
 	}
-	return APIKeyView{k.ID, label, maskSecretKey(k.APIKey), k.ProxyID, host, k.Enabled, k.CreatedAt, k.AllowHerdr}
+	return APIKeyView{ID: k.ID, Label: label, KeyMasked: maskSecretKey(k.APIKey), ProxyID: k.ProxyID, ProxyHost: host, Enabled: k.Enabled, CreatedAt: k.CreatedAt, AllowHerdr: k.AllowHerdr, Pending: strings.TrimSpace(k.APIKey) == ""}
 }
 
 func apiKeyAccountViews(keys []APIKeyEntry, proxies []ProxyEntry) []APIKeyAccountsView {
@@ -324,7 +325,7 @@ func cmdAPIKeys(p Paths, args []string) {
 	}
 
 	fs := flag.NewFlagSet("api-keys "+provider.ID+" "+action, flag.ExitOnError)
-	var id, raw, label, proxy, enabled, filename string
+	var id, raw, label, proxy, enabled, filename, pendingID string
 	var override, stdin bool
 	var note *string
 	switch action {
@@ -344,6 +345,7 @@ func cmdAPIKeys(p Paths, args []string) {
 		fs.BoolVar(&override, "override", false, "add and enable a key in the service override")
 		fs.BoolVar(&stdin, "stdin", false, "read the key from stdin")
 		fs.StringVar(&filename, "file", "", "read the key from a file")
+		fs.StringVar(&pendingID, "pending-id", "", "fill an existing pending account")
 	case "set", "override", "share-models":
 		fs.StringVar(&enabled, "enabled", "", "true or false")
 	}
@@ -416,6 +418,18 @@ func cmdAPIKeys(p Paths, args []string) {
 		case "add":
 			if slices.ContainsFunc(*keys, func(k APIKeyEntry) bool { return k.APIKey == raw }) {
 				return fmt.Errorf("this %s API key is already in this set", provider.Label)
+			}
+			if pendingID != "" {
+				i := slices.IndexFunc(*keys, func(k APIKeyEntry) bool { return k.ID == pendingID })
+				if i < 0 {
+					return fmt.Errorf("%s pending API key %q not found in this set", provider.Label, pendingID)
+				}
+				if strings.TrimSpace((*keys)[i].APIKey) != "" {
+					return fmt.Errorf("%s API key %q is already occupied", provider.Label, pendingID)
+				}
+				(*keys)[i].APIKey = raw
+				view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView((*keys)[i], reg.Proxies)}
+				break
 			}
 			proxyID, err := applyAPIKeyProxy(reg, proxy)
 			if err != nil {

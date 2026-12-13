@@ -194,3 +194,71 @@ export class ModelPriority {
     return { kind: "saved", revision, runningRevision };
   }
 }
+
+// Pool stores this ordered list as a single revision. Compare settings only,
+// ignoring machine-local IDs, runtime availability and provider inventories.
+export function prioritySyncRow(source, destination) {
+  const values = snapshot => requireSnapshot(snapshot).entries.map(({ id, provider, model, effort, enabled }) =>
+    ({ id, provider, model, effort: effort || "", enabled }));
+  const next = values(source);
+  const old = values(destination);
+  const settings = entries => JSON.stringify(entries.map(({ id, ...rest }) => rest));
+  if (!next.length || settings(next) === settings(old)) return null;
+
+  // Preserve destination IDs for existing routes, including retired models.
+  // Never validate a new effort against the source machine's catalog.
+  const remaining = [...old];
+  const entries = [];
+  const skipped = [];
+  const defaults = [];
+  for (const entry of next) {
+    const name = `${entry.provider}/${entry.model}`;
+    const matches = e => e.provider === entry.provider && e.model === entry.model;
+    const model = destination.providers.find(p => p.id === entry.provider)?.models.find(m => m.id === entry.model);
+    let index = remaining.findIndex(e => matches(e) && e.effort === entry.effort);
+    if (index < 0 && !model) {
+      skipped.push(name);
+      continue;
+    }
+    if (index < 0 && entry.effort && !model.reasoning_levels?.includes(entry.effort)) {
+      defaults.push(`${name} (${entry.effort})`);
+      entry.effort = "";
+      index = remaining.findIndex(e => matches(e) && !e.effort);
+    }
+    if (index >= 0) entry.id = remaining.splice(index, 1)[0].id;
+    else if (old.some(e => e.id === entry.id) || entries.some(e => e.id === entry.id)) {
+      const base = "sync-" + entries.length;
+      entry.id = base;
+      while (old.some(e => e.id === entry.id) || entries.some(e => e.id === entry.id)) entry.id += "-";
+    }
+    entries.push(entry);
+  }
+  const warning = [
+    skipped.length ? `Unavailable models skipped · ${skipped.join(", ")}` : "",
+    defaults.length ? `Default reasoning instead of unsupported levels · ${defaults.join(", ")}` : "",
+  ].filter(Boolean).join("\n");
+  if (warning) entries.push(...remaining);
+  if (!entries.length || settings(entries) === settings(old)) return warning ? { warning } : null;
+  const describe = list => list.map(e =>
+    `${e.provider}/${e.model}${e.effort ? " · " + e.effort : ""}${e.enabled ? "" : " (off)"}`
+  ).join(", ") || "(empty)";
+  return {
+    group: "Hindsight",
+    expectedRoutes: entries,
+    label: warning ? "Prioritize compatible models and keep other destination routes" : "Replace the entire model priority list",
+    warning,
+    detail: `${describe(old)} → ${describe(entries)}`,
+    args: ["router", "set-models", `--revision=${destination.revision}`, `--entries-json=${JSON.stringify(entries)}`],
+  };
+}
+
+
+// A catalog refresh can offer a new plan immediately after a successful write.
+// Check the ordered routes that were actually submitted, including their IDs.
+export function routesSaved(expected, actual) {
+  return Array.isArray(actual) && expected.length === actual.length && expected.every((e, i) => {
+    const route = actual[i];
+    return route?.id === e.id && route.provider === e.provider && route.model === e.model &&
+      (route.effort || "") === (e.effort || "") && route.enabled === e.enabled;
+  });
+}

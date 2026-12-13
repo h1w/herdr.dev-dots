@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  ModelPriority, modelMatches, reasoningOptions, moveEntry, insertionAt, firstRoute,
+  ModelPriority, prioritySyncRow, modelMatches, reasoningOptions, moveEntry, insertionAt, firstRoute,
 } from "../herdr/mods/usage-bar/model-priority.js";
 
 const entries = [
@@ -203,4 +203,30 @@ test("a malformed catalog cannot replace a known-good list", async () => {
   await state.refresh();
   assert.equal(state.snapshot.revision, 4);
   assert.match(state.catalogError, /Invalid model priority/);
+});
+
+test("priority sync uses destination revision and only ordered model settings", () => {
+  const source = modelList(9, entries.map(e => ({ ...e, extra: "private" })));
+  const target = modelList(5, [...entries].reverse());
+  const row = prioritySyncRow(source, target);
+  assert.deepEqual(row.args.slice(0, 3), ["router", "set-models", "--revision=5"]);
+  assert.ok(!row.args[3].includes("private"));
+  assert.match(row.detail, /vendor\/two · high \(off\)/);
+  assert.equal(prioritySyncRow(source, modelList(3)), null);
+  assert.equal(prioritySyncRow(modelList(2, []), target), null);
+});
+
+test("priority sync handles an empty reasoning catalog and missing models before writing", () => {
+  const source = modelList(9, [
+    { ...entries[0], effort: "max" },
+    { ...entries[1], model: "missing" },
+  ]);
+  const destination = modelList(3, [entries[2], { ...entries[0], id: "local" }]);
+  const row = prioritySyncRow(source, destination);
+  assert.match(row.warning, /missing/);
+  assert.match(row.warning, /max/);
+  const applied = JSON.parse(row.args[3].slice("--entries-json=".length));
+  assert.deepEqual(applied.map(e => e.id), ["local", "three"]);
+  assert.equal(applied[0].effort, "");
+  assert.equal(prioritySyncRow(source, modelList(4, applied)).args, undefined);
 });

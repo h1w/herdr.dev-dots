@@ -27,6 +27,8 @@ func TestAPIKeysCommandHelper(t *testing.T) {
 		if arg == "--" {
 			args := os.Args[i+1:]
 			switch args[0] {
+			case "sync-account":
+				cmdSyncAccount(p, args[1:])
 			case "space":
 				cmdSpace(p, args[1:])
 			case "account-set":

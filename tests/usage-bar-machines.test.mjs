@@ -106,6 +106,7 @@ async function fixture(props = {}) {
     setShared: (key, value) => refs.set(key, value),
     settings() {},
     shared: (key) => refs.get(key),
+    machines: () => [{ name: "vps" }, { name: "office" }],
     spaces: () => active,
     theme: () => ({}),
     window: () => ({ visible: true }),
@@ -1275,3 +1276,188 @@ test("native grip handlers mark insertion during motion and save exactly once on
 function replyStatus(revision) {
   return { ok: true, json: async () => ({ status: "ok", model_priority_revision: revision }) };
 }
+
+async function syncFixture() {
+  const { view, cx, stubs, tasks, select } = await fixture({ view: "settings", ...topology("Laptop") });
+  const local = { gpu_access: true, min_quota_pct: 25 };
+  const remote = { gpu_access: false, min_quota_pct: 10 };
+  const writes = [];
+  stubs.status = (on, args) => {
+    if (args[0] === "api-keys" && args[1] === "providers") return ok({ providers: [] });
+    if (args[0] === "api-keys" && args[2] === "list") return ok({ keys: [] });
+    if (args[0] === "router") return ok({ revision: 1, entries: [], providers: [] });
+    if (args[0] !== "status") writes.push([on, ...args]);
+    return ok({ defaults: on ? remote : local, accounts: [], profiles: [] });
+  };
+  const click = async id => {
+    eventFor(view.render(cx), id, "on_click")(null, cx);
+    while (tasks.length) await tasks.shift();
+  };
+  await click("settings-tab-sync");
+  return { view, cx, click, local, remote, writes, select, stubs };
+}
+
+test("Sync previews both machines and sends only the checked setting to the selected destination", async () => {
+  const { view, cx, click, writes } = await syncFixture();
+  await click("sync-compare");
+  assert.equal(writes.length, 0);
+  assert.equal(view.syncPreview.rows.length, 2);
+  assert.ok(!findNode(view.render(cx), "sync-apply").events.on_click);
+  const index = view.syncPreview.rows.findIndex(row => row.args.includes("--min-quota-pct=25"));
+  await click(`sync-item-${index}`);
+  await click("sync-apply");
+  assert.deepEqual(writes, [["vps", "config", "set", "--min-quota-pct=25"]]);
+  await click("sync-reverse");
+  assert.equal(view.syncPreview, null);
+  await click("sync-compare");
+  const reverse = view.syncPreview.rows.findIndex(row => row.args.includes("--min-quota-pct=10"));
+  view.reloadSettings = view.refreshAPIKeyConfigs = view.refreshJevStatus = () => {};
+  await click(`sync-item-${reverse}`);
+  await click("sync-apply");
+  assert.deepEqual(writes.at(-1), [null, "config", "set", "--min-quota-pct=10"]);
+});
+
+test("Sync stops before writing if a checked difference disappears", async () => {
+  const { view, click, writes, remote, local } = await syncFixture();
+  await click("sync-compare");
+  await click("sync-item-0");
+  Object.assign(remote, local);
+  await click("sync-apply");
+  assert.match(view.syncMessage, /Settings changed/);
+  assert.equal(writes.length, 0);
+});
+
+test("Sync reports partial completion and refreshes the comparison on failure", async () => {
+  const { view, click, writes, stubs } = await syncFixture();
+  await click("sync-compare");
+  await click("sync-item-0");
+  await click("sync-item-1");
+  const original = stubs.status;
+  stubs.status = (on, args) => args[0] !== "status" && writes.length
+    ? { code: 1, stderr: "connection lost" } : original(on, args);
+  await click("sync-apply");
+  assert.ok(view.syncPreview.rows.every(row => !row.checked));
+  assert.match(view.syncMessage, /1 of 2 confirmed.*connection lost/);
+});
+
+test("Sync copies individual API settings without forwarding key material", async () => {
+  const { view } = await syncFixture();
+  const machine = enabled => ({ pool: async args => {
+    assert.equal(args.join(" "), "api-keys openrouter list");
+    return { keys: [{ id: "or-1", enabled, label: "Team", key_masked: "private", api_key: "private" }] };
+  } });
+  const rows = await view.readKeySettings(machine(true), machine(false), "openrouter");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].args.join(" "), "api-keys openrouter set or-1 --enabled=true");
+  assert.ok(!JSON.stringify(rows).includes("private"));
+});
+
+test("Sync can copy remote to remote, clears previous selections and never writes to the source", async () => {
+  const { view, cx, click, writes, stubs } = await syncFixture();
+  await click("sync-compare");
+  await click("sync-item-0");
+  await click("sync-from-1");
+  assert.equal(view.syncPreview, null);
+  assert.ok(!findNode(view.render(cx), "sync-compare"));
+  await click("sync-to-2");
+  const original = stubs.status;
+  stubs.status = (on, args) => args[0] === "status" ? ok({ defaults: { gpu_access: on === "vps" } }) : original(on, args);
+  await click("sync-compare");
+  assert.ok(!findNode(view.render(cx), "sync-apply").events.on_click);
+  await click("sync-item-0");
+  await click("sync-apply");
+  assert.deepEqual(writes, [["office", "config", "set", "--gpu-access=true"]]);
+});
+
+test("the footer Sync button opens the Sync tab directly", async () => {
+  const { view, cx, overlays } = await fixture({ view: "bar" });
+  eventFor(view.render(cx), "usage-sync-btn", "on_click")(null, cx);
+  assert.equal(overlays.at(-1).props.tab, "sync");
+});
+
+test("Sync skips pending accounts without offering key input or opening a terminal", async () => {
+  const { view, cx, commands } = await fixture({ view: "settings", tab: "sync" });
+  const accounts = ["codex", "agy", "opencode", "kimi", "zcode"].map(harness =>
+    ({ id: harness + "-1", harness, number: 1, label: harness, vault_path: "private-vault" }));
+  let created = false;
+  const machine = source => ({ pool: async args => {
+    if (args[0] === "status") return { accounts: source ? [...accounts, { id: "or-1", provider: "openrouter", harness: "opencode" }] : created ? accounts.map(a => ({...a, pending:true})) : [] };
+    if (args[1] === "providers") return { providers: [] };
+    if (args[0] === "router") return { revision: 1, entries: [], providers: [] };
+    assert.equal(args[2], "list");
+    return { keys: (source || created) && args[1] === "openrouter"
+      ? [{ id: "or-1", label: "Team", pending: !source, key_masked: "private-mask" }] : [] };
+  } });
+  const first = await view.readSyncPlan(machine(true), machine(false));
+  assert.equal(first.rows.filter(r => r.args[0] === "sync-account").length, 6);
+  assert.doesNotMatch(JSON.stringify(first.rows), /private-mask|private-vault/);
+  created = true;
+  const plan = await view.readSyncPlan(machine(true), machine(false));
+  assert.equal(plan.rows.length, 0);
+  assert.equal(plan.missingCount, 0);
+  assert.equal(plan.missing.length, 0);
+  view.syncPreview = plan;
+  const tree = view.render(cx);
+  for (const id of ["sync-setup-keys", "sync-key-all", "sync-key-0"]) assert.ok(!findNode(tree, id));
+  assert.equal(commands.length, 0);
+});
+
+test("one checked missing account keeps its number and settings, then reads back from the destination", async () => {
+  const { click, view, stubs } = await syncFixture();
+  const accounts = [1, 2].map(number => ({ number, harness: "codex", id: "codex-" + number,
+    label: "Account " + number, show_usage: true, allow_herdr: false, enabled_models: ["m"],
+    disabled_efforts: { m: ["low"] }, vault_path: "never-copy" }));
+  const saved = [];
+  let reconciles = 0;
+  const original = stubs.status;
+  stubs.status = (on, args) => {
+    if (args[0] === "status") return ok({accounts: on ? saved : accounts});
+    if (args[0] === "sync-account") {
+      assert.equal(on, "vps");
+      const data = JSON.parse(args[1].slice(7));
+      assert.ok(!args[1].includes("never-copy"));
+      saved.push(data);
+      return ok({created:true, id:data.id});
+    }
+    if (args[0] === "reconcile") {
+      assert.equal(on, "vps");
+      reconciles++;
+      return ok({});
+    }
+    return original(on, args);
+  };
+  await click("sync-compare");
+  await click("sync-create-all");
+  await click("sync-item-0");
+  await click("sync-apply");
+  assert.deepEqual(saved.map(a => a.id), ["codex-2"]);
+  assert.deepEqual(saved[0].disabled_efforts, { m: ["low"] });
+  assert.equal(reconciles, 1);
+  assert.match(view.syncMessage, /1 of 1 changes verified/);
+  assert.equal(view.syncPreview.rows[0].accountID, "codex-1");
+});
+
+test("Sync verifies the saved priority order even when a new catalog offers more routes", async () => {
+  const { view, click, stubs } = await syncFixture();
+  const base = stubs.status;
+  const routes = ["first", "later", "absent"].map(model => ({ id: model, model, provider: "go", enabled: true }));
+  let saved;
+  stubs.status = (on, args) => {
+    if (args[0] === "status") return ok({accounts: []});
+    if (args[0] !== "router") return base(on, args);
+    if (args[1] === "set-models") {
+      saved = JSON.parse(args[3].slice("--entries-json=".length));
+      assert.equal(saved.length, 1);
+      return ok({});
+    }
+    const models = saved ? [{id:"first"}, {id:"later"}] : [{id:"first"}];
+    return ok({ revision: saved ? 2 : 1, entries: on ? saved || [] : routes,
+      providers: [{id:"go", available:true, models}] });
+  };
+  await click("sync-compare");
+  await click("sync-item-0");
+  await click("sync-apply");
+  assert.equal(view.syncFailed, false);
+  assert.match(view.syncMessage, /1 of 1 changes verified/);
+  assert.equal(view.syncPreview.rows[0].expectedRoutes.length, 2);
+});

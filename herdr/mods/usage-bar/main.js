@@ -6,6 +6,7 @@ import {
   closeOverlay,
   exec,
   home,
+  machines,
   nextCommand,
   notify,
   openOverlay,
@@ -21,8 +22,8 @@ import {
   window,
   writeTextFile,
 } from "herdr";
-import { createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool } from "./machine.js";
-import { ModelPriority } from "./model-priority.js";
+import { createAccountRow, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool } from "./machine.js";
+import { ModelPriority, prioritySyncRow, routesSaved } from "./model-priority.js";
 import { PriorityPanel } from "./priority-panel.js";
 
 function activeSpace() {
@@ -993,7 +994,7 @@ export default class UsageBar extends View {
 
     if (this.view === "settings") {
       this.handle = cx.focus_handle();
-      this.settingsTab = p.tab || "accounts"; // "accounts" | "proxies" | "profiles"
+      this.settingsTab = p.tab || "accounts";
       this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0
         ? p.harnesses
         : DEFAULT_HARNESSES;
@@ -1384,6 +1385,8 @@ export default class UsageBar extends View {
           await this.doRefreshAll(cx, true, true, this.target.machine === null);
         } else if (cmd === "settings") {
           this.openSettingsDialog("accounts");
+        } else if (cmd === "settings-sync") {
+          this.openSettingsDialog("sync");
         } else if (cmd === "limits") {
           this.openLimitsDialog();
         } else if (cmd === "profiles") {
@@ -4606,6 +4609,15 @@ export default class UsageBar extends View {
           .child("⚙")
       )
       .child(
+        h_flex().id("usage-sync-btn").h(20).px(7).items_center().flex_none()
+          .rounded(5).bg(t.surface).border_1().border_color(t.border)
+          .text_size(11).font_semibold().text_color(t.foreground)
+          .hover((el) => el.bg(t.hover)).cursor_pointer()
+          .tooltip("Copy selected settings between machines")
+          .on_click(() => this.openSettingsDialog("sync"))
+          .child("⇄ Sync")
+      )
+      .child(
         h_flex()
           .id("usage-limits-overview-btn")
           .h(20)
@@ -7184,11 +7196,11 @@ export default class UsageBar extends View {
           .border_color(t.border)
           .text_size(9.5)
           .text_color(copied ? t.accent : t.muted)
-          .cursor_pointer()
-          .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .tooltip("Copy full API key")
-          .on_click((_e, cx) => this.copyAPIKey(cx, provider, scope, k))
-          .child(copying ? "Copying…" : copied ? "Copied" : k.key_masked || "••••")
+          .when(!k.pending, el => el.cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Copy full API key")
+            .on_click((_e, cx) => this.copyAPIKey(cx, provider, scope, k)))
+          .child(k.pending ? "Needs local key" : copying ? "Copying…" : copied ? "Copied" : k.key_masked || "••••")
       )
       .when(canNote, (el) => el.child(
         h_flex().id(`api-key-note-${k.id}`).h(18).px(5).flex_none().items_center()
@@ -9365,9 +9377,268 @@ export default class UsageBar extends View {
           .child(this.stagingPool ? "Uploading installer…" : "Install Herdr Pool")));
   }
 
+  async readKeySettings(from, to, provider, pendingIDs = new Set(), accounts = [], registration = null) {
+    const [source, destination] = await Promise.all([from, to].map(m => m === to && registration ? {} : m.pool(["api-keys", provider, "list"])));
+    const rows = [];
+    const group = "API key settings";
+    if (typeof source.share_models === "boolean" && destination.share_models === !source.share_models) {
+      rows.push({ group, label: `${provider} · Share model selection across keys`,
+        detail: `${destination.share_models} → ${source.share_models} · Compare again for individual models`,
+        args: ["api-keys", provider, "share-models", `--enabled=${source.share_models}`] });
+    }
+    for (const scope of ["keys", "override_keys"]) {
+      const override = scope === "override_keys";
+      for (const key of source[scope] || []) {
+        const current = destination[scope]?.find(item => item.id === key.id);
+        if (!/^[a-z0-9-]+$/.test(key.id)) continue;
+        if (!current) {
+          const account = accounts.find(a => a.provider === provider && a.id === key.id);
+          const row = createAccountRow(account, provider, key, override, source.share_models);
+          if (registration) row.requires = provider;
+          rows.push(row);
+          continue;
+        }
+        if (current.pending) pendingIDs.add(key.id);
+        const title = `${provider} · ${override ? "override " : ""}${key.id}`;
+        const labels = `${current.label} → ${key.label}`;
+        const add = (setting, detail, flag) => rows.push({
+          group, label: `${title} · ${setting}`, detail: `Labels ${labels} · ${detail}`,
+          args: ["api-keys", provider, "set", key.id, flag, ...(override ? ["--override"] : [])],
+        });
+        if (typeof key.enabled === "boolean" && current.enabled === !key.enabled) {
+          add(provider === "typesafe" ? "JEV" : "Hindsight", `${current.enabled} → ${key.enabled}`, `--enabled=${key.enabled}`);
+        }
+        // The account planner handles display labels for shared worker keys.
+        if ((override || provider === "typesafe") && key.label && key.label !== current.label) {
+          add("Label", "Update display name", `--label=${key.label}`);
+        }
+        if (key.note && key.note !== current.note) add("Note", key.note, `--note=${key.note}`);
+      }
+    }
+    return rows;
+  }
+
+  async readSyncPlan(from, to) {
+    const [source, destination] = await Promise.all([from.pool(["status"]), to.pool(["status"])]);
+    const missing = (source.accounts || []).filter(a => !(destination.accounts || []).some(b =>
+      a.id === b.id && a.harness === b.harness && a.provider === b.provider));
+    const rows = settingsSyncPlan(source, destination);
+    let warning = "";
+    let savedRoutes;
+    try {
+      const priorities = await Promise.all([from, to].map(machine => machine.pool(["router", "models"])));
+      const row = prioritySyncRow(...priorities);
+      savedRoutes = priorities[1].entries;
+      if (row?.warning) warning = row.warning;
+      if (row?.args) rows.push(row);
+    } catch {
+      warning = "Could not compare Hindsight model priorities.";
+    }
+    const pendingIDs = new Set();
+    const providers = new Set(["openrouter", GOOGLE_STUDIO]);
+    const absent = new Map();
+    const [src, dst] = await Promise.all([from, to].map(m =>
+      m.pool(["api-keys", "providers"]).catch(() => null)));
+    for (const p of src?.providers || []) {
+      if (!/^custom-[a-z0-9-]{1,24}-[a-f0-9]{8}$/.test(p.id)) continue;
+      const match = dst?.providers?.find(d => d.id === p.id);
+      if (match || !dst?.providers) continue;
+      if (!/^https?:\/\/[^\s?#@]+$/.test(p.base_url) || dst.providers.some(d => d.base_url === p.base_url)) {
+        warning += ` Check provider ${p.id} on the destination.`;
+        continue;
+      }
+      const registration = {
+        group: "API providers", label: `Register ${p.label}`, detail: p.base_url,
+        args: ["api-keys", "add-provider", `--sync-id=${p.id}`, `--label=${p.label}`, `--base-url=${p.base_url}`],
+        registers: p.id,
+      };
+      rows.push(registration);
+      absent.set(p.id, registration);
+      providers.add(p.id);
+    }
+    for (const account of missing) {
+      if (!account.provider && ["codex", "agy", "kimi", "opencode", "zcode"].includes(account.harness)) {
+        rows.push(createAccountRow(account));
+      }
+    }
+    // Listing TypeSafe keys migrates legacy JEV storage. Never trigger that during comparison.
+    if ([source, destination].some(s => s.defaults?.jev_config?.has_typesafe_key)) {
+      warning += " Skipped legacy TypeSafe storage.";
+    } else {
+      providers.add("typesafe");
+    }
+    for (const account of source.accounts || []) {
+      if (account.provider && account.provider !== "typesafe" && /^[a-z][a-z0-9-]{0,47}$/.test(account.provider)) providers.add(account.provider);
+    }
+    const keyRows = await Promise.all([...providers].map(provider =>
+      this.readKeySettings(from, to, provider, pendingIDs, source.accounts, absent.get(provider)).catch(() => null)));
+    if (keyRows.includes(null)) warning += " Some API key settings could not be compared.";
+    for (const changes of keyRows) if (changes) rows.push(...changes);
+    return { rows, savedRoutes, missingCount: missing.filter(a => !pendingIDs.has(a.id)).length,
+      missing: missing.filter(a => !pendingIDs.has(a.id) && !rows.some(r => r.accountID === a.id)).map(a => a.id), warning };
+  }
+
+  runSettingsSync(cx, from, to, apply) {
+    if (this.syncBusy || this.busy || this.apiKeyBusy || from.machine === to.machine) return;
+    const chosen = apply ? this.syncPreview.rows.filter(row => row.checked) : [];
+    if (apply && !chosen.length) return;
+    this.syncFrom = from.machine;
+    this.syncTo = to.machine;
+    this.syncBusy = true;
+    this.syncMessage = apply ? "Checking selections…" : "Comparing settings…";
+    this.syncFailed = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let completed = 0;
+      const checkTarget = () => {
+        if (selectedMachine(spaces()) !== this.target.machine) throw new Error("Active machine changed.");
+      };
+      try {
+        checkTarget();
+        const preview = await this.readSyncPlan(from, to);
+        checkTarget();
+        this.syncPreview = preview;
+        if (!apply) {
+          this.syncMessage = preview.rows.length ? "Select settings to copy." : "No transferable differences.";
+          return;
+        }
+        if (chosen.some(row => !preview.rows.some(next =>
+          next.label === row.label && next.detail === row.detail &&
+          JSON.stringify(next.args) === JSON.stringify(row.args)))) {
+          throw new Error("Settings changed. Review the new comparison.");
+        }
+        const dependency = chosen.find(row => row.requires && !chosen.some(r => r.registers === row.requires));
+        if (dependency) throw new Error(`Also select provider registration for ${dependency.requires}.`);
+        for (const row of chosen) {
+          checkTarget();
+          this.syncMessage = `Applying ${completed + 1} of ${chosen.length} · ${row.label}`;
+          cx.notify();
+          const result = await to.pool(row.args);
+          if (row.accountID && (result?.created !== true || result.id !== row.accountID)) {
+            throw new Error("Destination did not confirm account creation. Check the Pool version.");
+          }
+          completed++;
+        }
+        let containerWarning = "";
+        if (chosen.some(row => row.needsContainers)) {
+          checkTarget();
+          this.syncMessage = `Updating containers on ${to.label}…`;
+          cx.notify();
+          try {
+            await to.pool(["reconcile"]);
+          } catch {
+            containerWarning = " Account settings saved. Check Repair containers in Accounts.";
+          }
+        }
+        this.syncPreview = await this.readSyncPlan(from, to);
+        const pending = chosen.filter(row => {
+          if (row.expectedRoutes) return !routesSaved(row.expectedRoutes, this.syncPreview.savedRoutes);
+          return this.syncPreview.rows.some(next => next.label === row.label && next.group === row.group) ||
+            (row.accountID && this.syncPreview.missing.includes(row.accountID));
+        });
+        this.syncFailed = pending.length > 0 || !!containerWarning;
+        this.syncMessage = `${to.label} · ${completed - pending.length} of ${chosen.length} changes verified.` +
+          (pending.length ? ` Still different · ${pending.map(row => row.label).join(", ")}` : "") + containerWarning;
+      } catch (error) {
+        this.syncFailed = true;
+        this.syncPreview = null;
+        if (apply && selectedMachine(spaces()) === this.target.machine) {
+          this.syncPreview = await this.readSyncPlan(from, to).catch(() => null);
+        }
+        this.syncMessage = (apply ? `${completed} of ${chosen.length} confirmed. ${chosen[completed]?.label || "Refresh"} · ` : "") +
+          String(error?.message || error).slice(0, 240);
+      } finally {
+        this.syncBusy = false;
+        if (apply && to === this.target) {
+          this.reloadSettings(cx);
+          this.refreshAPIKeyConfigs(cx);
+          this.refreshJevStatus(cx);
+          run("usage-bar.sync");
+        }
+        cx.notify();
+      }
+    });
+  }
+
+  renderSyncTab(t, button) {
+    const names = [...new Set([null, ...machines().map(m => m.name), ...spaces().map(s => s.machine ?? null)])];
+    const source = this.syncFrom === undefined ? this.target.machine : this.syncFrom;
+    const destination = this.syncTo === undefined ? names.find(name => name !== source) : this.syncTo;
+    const endpoint = name => name === this.target.machine ? this.target : poolMachine(name);
+    const from = endpoint(source);
+    const to = endpoint(destination);
+    const locked = Boolean(this.syncBusy || this.busy || this.apiKeyBusy);
+    const reset = cx => {
+      this.syncPreview = null;
+      this.syncMessage = "";
+      cx.notify();
+    };
+    const plan = this.syncPreview;
+    const count = plan?.rows.filter(row => row.checked).length || 0;
+    const required = plan?.rows.find(row => row.checked && row.requires &&
+      !plan.rows.some(r => r.registers === row.requires && r.checked));
+    const list = v_flex().id("sync-list").w_full().flex_1().min_h(0).gap(4).overflow_y_scroll();
+    if (plan?.missingCount) list.child(div().py(5).text_color(t.foreground)
+      .child(`${to.label} · ${plan.missingCount} missing accounts. Select Create to copy their settings.`));
+    const creates = plan?.rows.filter(row => row.accountID) || [];
+    if (creates.length) {
+      const all = creates.every(row => row.checked);
+      list.child(this.renderCheckbox(t, "sync-create-all", all, `Create all missing accounts (${creates.length})`,
+        "Copies settings only. Check any required provider registration separately.", locked, (_e, cx) => {
+          for (const row of creates) row.checked = !all;
+          cx.notify();
+        }));
+    }
+    if (plan?.warning) list.child(div().py(6).text_color(t.muted).child(plan.warning));
+    let group;
+    for (const [i, row] of (plan?.rows || []).entries()) {
+      if (group !== row.group) {
+        group = row.group;
+        list.child(div().py(4).font_semibold().child(group));
+      }
+      list.child(v_flex().flex_shrink_0().bg(t.surface).rounded(5).p(4)
+        .child(this.renderCheckbox(t, `sync-item-${i}`, !!row.checked, row.label.length > 95 ? row.label.slice(0, 94) + "…" : row.label, row.label, locked,
+          (_e, cx) => { row.checked = !row.checked; cx.notify(); }))
+        .child(div().px(6).text_size(10.5).text_color(t.dim).child(row.detail)));
+    }
+    if (plan?.missing.length) list.child(div().py(6).text_color(t.dim)
+      .child(`Check provider configuration on ${to.label} · ${plan.missing.join(", ")}`));
+    const picker = (id, label, selected) => h_flex().w_full().flex_wrap().gap(4).items_center()
+      .child(div().w(42).text_color(t.dim).child(label))
+      .children(names.map((name, i) => button(`sync-${id}-${i}`, name ?? "This computer",
+        name === selected, locked, (_e, cx) => {
+          if (selected === name) return;
+          this.syncFrom = id === "from" ? name : source;
+          this.syncTo = id === "to" ? name : destination;
+          reset(cx);
+        })));
+    const panel = v_flex().w_full().flex_1().min_h(0).gap(8).text_size(11)
+      .child("One-way copy · Credentials stay local. Check account IDs and labels on both machines.")
+      .child(picker("from", "From", source))
+      .child(picker("to", "To", destination));
+    if (names.length < 2) return panel.child("Connect another machine in Herdr to compare settings.");
+    if (!names.includes(source) || !names.includes(destination) || source === destination) {
+      return panel.child("Choose two different machines.");
+    }
+    return panel
+      .child(h_flex().w_full().gap(6).items_center()
+        .child(div().flex_1().min_w(0).font_semibold().child(`${from.label} → ${to.label}`))
+        .child(button("sync-reverse", "Reverse", false, locked, (_e, cx) => {
+          this.syncFrom = destination;
+          this.syncTo = source;
+          reset(cx);
+        }))
+        .child(button("sync-compare", "Compare", false, locked, (_e, cx) => this.runSettingsSync(cx, from, to, false)))
+        .when(!!plan?.rows.length, el => el.child(button("sync-apply", `Apply settings (${count})`, true,
+          locked || !count || !!required, (_e, cx) => this.runSettingsSync(cx, from, to, true)))))
+      .child(div().text_color(this.syncFailed || required ? t.blocked : t.dim)
+        .child(required ? `Select Register for ${required.requires} before creating its accounts.` : this.syncMessage || "Compare to preview changes."))
+      .child(list);
+  }
+
   renderSettingsDialog(cx) {
     const t = theme();
-    if (this.poolMissing && this.target.machine) return this.renderPoolSetup(t);
+    if (this.poolMissing && this.target.machine && this.settingsTab !== "sync") return this.renderPoolSetup(t);
     const oauthAccounts = this.accounts.filter((account) => !this.isAPIKeyWorkerProvider(account.provider));
     const cCount = this.containers.length;
     const cBadge = `${cCount} container${cCount === 1 ? "" : "s"}`;
@@ -9707,7 +9978,7 @@ export default class UsageBar extends View {
       return h_flex()
         .id(`settings-tab-${tabKey}`)
         .h(28)
-        .px(11)
+        .px(8)
         .gap(6)
         .items_center()
         .rounded(6)
@@ -9720,6 +9991,7 @@ export default class UsageBar extends View {
         .cursor_pointer()
         .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
+          if (this.syncBusy) return;
           this.hsPanel.cancelDrag(cx);
           this.settingsTab = tabKey;
           this.addHarnessMenu = null;
@@ -9728,7 +10000,7 @@ export default class UsageBar extends View {
           this.profileProxyPickerId = null;
           this.apiKeyProxyPickerId = null;
           this.apiKeyConfirmDeleteId = null;
-          this.refreshAPIKeyConfigs(cx);
+          if (tabKey !== "sync") this.refreshAPIKeyConfigs(cx);
           if (tabKey === "hindsight") this.refreshHindsightStatus(cx, true);
           if (tabKey === "jev") this.refreshJevStatus(cx);
           cx.notify();
@@ -9889,6 +10161,7 @@ export default class UsageBar extends View {
               .gap(6)
               .items_center()
               .child(tabBtn("accounts", "Accounts", oauthAccounts.length))
+              .child(tabBtn("sync", "Sync", "⇄"))
               .child(tabBtn("proxies", "Proxy Pools", this.proxies.length))
               .child(tabBtn("profiles", "Profiles", this.profiles.length))
               .child(tabBtn("jev", "JEV Router", this.defaults?.jev_auto_select !== false ? "ON" : "OFF"))
@@ -9909,6 +10182,7 @@ export default class UsageBar extends View {
             .child(this.settingsError)
         )
       )
+      .when(this.settingsTab === "sync", (el) => el.child(this.renderSyncTab(t, actionBtn)))
       .when(this.settingsTab === "accounts", (el) => el.child(renderAccountsTab()))
       .when(this.settingsTab === "proxies", (el) => el.child(renderProxiesTab()))
       .when(this.settingsTab === "profiles", (el) => el.child(this.renderProfilesTab(t, actionBtn)))
@@ -9926,7 +10200,9 @@ export default class UsageBar extends View {
               .text_size(10.5)
               .text_color(t.dim)
               .child(
-                this.settingsTab === "hindsight"
+                this.settingsTab === "sync"
+                  ? "Only checked changes are applied · Review prompts and notes before copying"
+                  : this.settingsTab === "hindsight"
                   ? "Router (:8787) · Hindsight (:8888 MCP / :9999 UI)"
                   : this.settingsTab === "jev"
                   ? "TypeSafe JEV System One auto-router · Typesafe API or OpenCode Zen/Go · per-Space override in Space Policy"
