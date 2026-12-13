@@ -99,3 +99,38 @@ func TestAgyUsageVerificationURL(t *testing.T) {
 		})
 	}
 }
+
+func TestAgyUnifiedTokenAuthAndModels(t *testing.T) {
+	home := t.TempDir()
+	agyHome := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyHome, "antigravity-oauth-token-unified"), []byte(`{"auth_method":"oauth","id_token_email":"unified@example.com","token":{"access_token":"tok"},"unified":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyHome, "antigravity-oauth-token-unified-session"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d := NewAgyDriver(SlotConfig{ID: "agy-1", Harness: "agy", Home: home}, 5*time.Second)
+	d.binPath = filepath.Join(home, "agy")
+	script := "#!/bin/sh\necho 'Fetching available models...'\nprintf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\nclaude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n'\n"
+	if err := os.WriteFile(d.binPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if !d.authFileExists() {
+		t.Fatal("expected authFileExists()=true for antigravity-oauth-token-unified")
+	}
+	if got := d.readEmail(); got != "unified@example.com" {
+		t.Fatalf("readEmail() = %q, want unified@example.com", got)
+	}
+	models, err := d.FetchModels(context.Background())
+	if err != nil {
+		t.Fatalf("FetchModels() failed: %v", err)
+	}
+	if len(models) != 2 || models[0].ID != "gemini-4-neon-high" || models[1].ID != "claude-opus-5-5-high" {
+		t.Fatalf("unexpected models: %+v", models)
+	}
+}

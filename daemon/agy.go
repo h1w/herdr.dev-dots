@@ -136,13 +136,24 @@ type agyBucket struct {
 	ResetTime         string  `json:"reset_time"`
 }
 
+var agyOAuthTokenNames = []string{
+	"antigravity-oauth-token-unified",
+	"antigravity-oauth-token",
+}
+
+const agyUnifiedSessionMarker = "antigravity-oauth-token-unified-session"
+
+type agyBackedUpFile struct {
+	path string
+	data []byte
+}
+
 type agyAuthSession struct {
-	cmd           *exec.Cmd
-	ptmx          *os.File
-	url           string
-	cancel        context.CancelFunc
-	prevOAuthPath string
-	prevOAuth     []byte
+	cmd       *exec.Cmd
+	ptmx      *os.File
+	url       string
+	cancel    context.CancelFunc
+	prevFiles []agyBackedUpFile
 
 	mu        sync.Mutex
 	buf       bytes.Buffer
@@ -180,8 +191,7 @@ func (s *agyAuthSession) close() {
 		return
 	}
 	s.closed = true
-	restoreBytes := s.prevOAuth
-	restorePath := s.prevOAuthPath
+	prevFiles := s.prevFiles
 	succeeded := s.succeeded
 	s.mu.Unlock()
 
@@ -205,11 +215,13 @@ func (s *agyAuthSession) close() {
 			<-done
 		}
 	}
-	// If re-login was cancelled or failed before writing a new token, restore the previous OAuth token safely.
-	if !succeeded && len(restoreBytes) > 0 && restorePath != "" {
-		if info, err := os.Stat(restorePath); err != nil || info.Size() <= 2 {
-			_ = os.MkdirAll(filepath.Dir(restorePath), 0o700)
-			_ = os.WriteFile(restorePath, restoreBytes, 0o600)
+	// If re-login was cancelled or failed before writing a new token, restore the previous OAuth files safely.
+	if !succeeded && len(prevFiles) > 0 {
+		for _, bf := range prevFiles {
+			if _, err := os.Stat(bf.path); err != nil {
+				_ = os.MkdirAll(filepath.Dir(bf.path), 0o700)
+				_ = os.WriteFile(bf.path, bf.data, 0o600)
+			}
 		}
 	}
 }
@@ -239,10 +251,23 @@ func (d *AgyDriver) env() []string {
 	return slotEnv(d.slot.Home, d.slot.ProxyURL)
 }
 
+func (d *AgyDriver) authDir() string {
+	return filepath.Join(d.slot.Home, ".gemini", "antigravity-cli")
+}
+
+func (d *AgyDriver) existingAuthPath() string {
+	dir := d.authDir()
+	for _, name := range agyOAuthTokenNames {
+		p := filepath.Join(dir, name)
+		if info, err := os.Stat(p); err == nil && info.Size() > 2 {
+			return p
+		}
+	}
+	return ""
+}
+
 func (d *AgyDriver) authFileExists() bool {
-	p := filepath.Join(d.slot.Home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
-	info, err := os.Stat(p)
-	return err == nil && info.Size() > 2
+	return d.existingAuthPath() != ""
 }
 
 func isRateLimitText(lower string) bool {
@@ -280,7 +305,10 @@ func isTransientNetworkText(lower string) bool {
 }
 
 func (d *AgyDriver) readEmail() string {
-	p := filepath.Join(d.slot.Home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	p := d.existingAuthPath()
+	if p == "" {
+		return ""
+	}
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		return ""
@@ -582,20 +610,28 @@ func (d *AgyDriver) StartAuth(reqCtx context.Context) (AuthStartResult, error) {
 	d.CancelAuth()
 	_ = os.MkdirAll(d.slot.Home, 0o700)
 
-	// For re-login on an already-authenticated account, temporarily move aside the existing OAuth token
-	// so `agy` enters the fresh Google OAuth URL flow; if cancelled, close() restores it untouched.
-	authPath := filepath.Join(d.slot.Home, ".gemini", "antigravity-cli", "antigravity-oauth-token")
-	var prevOAuth []byte
-	if raw, rerr := os.ReadFile(authPath); rerr == nil && len(raw) > 2 {
-		prevOAuth = raw
-		_ = os.Remove(authPath)
+	// For re-login on an already-authenticated account, temporarily move aside existing OAuth files
+	// (both unified and legacy formats) so `agy` enters the fresh Google OAuth URL flow;
+	// if cancelled, close() restores them untouched.
+	authDir := d.authDir()
+	var prevFiles []agyBackedUpFile
+	for _, name := range append(append([]string(nil), agyOAuthTokenNames...), agyUnifiedSessionMarker) {
+		p := filepath.Join(authDir, name)
+		if raw, rerr := os.ReadFile(p); rerr == nil {
+			prevFiles = append(prevFiles, agyBackedUpFile{path: p, data: raw})
+			_ = os.Remove(p)
+		}
+	}
+	restorePrev := func() {
+		for _, bf := range prevFiles {
+			_ = os.MkdirAll(filepath.Dir(bf.path), 0o700)
+			_ = os.WriteFile(bf.path, bf.data, 0o600)
+		}
 	}
 
 	ptmx, slave, err := openPTY(40, 1024)
 	if err != nil {
-		if len(prevOAuth) > 0 {
-			_ = os.WriteFile(authPath, prevOAuth, 0o600)
-		}
+		restorePrev()
 		return AuthStartResult{}, err
 	}
 
@@ -616,20 +652,17 @@ func (d *AgyDriver) StartAuth(reqCtx context.Context) (AuthStartResult, error) {
 		cancel()
 		_ = slave.Close()
 		_ = ptmx.Close()
-		if len(prevOAuth) > 0 {
-			_ = os.WriteFile(authPath, prevOAuth, 0o600)
-		}
+		restorePrev()
 		return AuthStartResult{}, fmt.Errorf("start agy: %w", err)
 	}
 	_ = slave.Close()
 
 	sess := &agyAuthSession{
-		cmd:           cmd,
-		ptmx:          ptmx,
-		cancel:        cancel,
-		prevOAuthPath: authPath,
-		prevOAuth:     prevOAuth,
-		notify:        make(chan struct{}),
+		cmd:       cmd,
+		ptmx:      ptmx,
+		cancel:    cancel,
+		prevFiles: prevFiles,
+		notify:    make(chan struct{}),
 	}
 
 	go func() {

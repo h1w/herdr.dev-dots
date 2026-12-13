@@ -644,7 +644,7 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		return nil, err
 	}
 	previousConfig := readOrchestratorConfig(ctx.OrchestratorStateRoot, "agy")
-	stateDir, err := ctx.runtimeStateDir("agy-cli", "antigravity-oauth-token")
+	stateDir, err := ctx.runtimeStateDir("agy-cli", "antigravity-oauth-token", "antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session")
 	if err != nil {
 		return nil, err
 	}
@@ -682,14 +682,45 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		}
 	}
 
-	// Copy single account OAuth token into writable stateDir & register vault sync-back
-	vaultAuth := filepath.Join(ctx.VaultPath, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	// Copy single account OAuth token(s) into writable stateDir & register vault sync-back.
+	// AGY 1.5.30+ stores OAuth in antigravity-oauth-token-unified (+ empty
+	// antigravity-oauth-token-unified-session marker); older versions use antigravity-oauth-token.
+	vaultAgyDir := filepath.Join(ctx.VaultPath, ".gemini", "antigravity-cli")
+	vaultUnified := filepath.Join(vaultAgyDir, "antigravity-oauth-token-unified")
+	runUnified := filepath.Join(stateDir, "antigravity-oauth-token-unified")
+	vaultUnifiedSess := filepath.Join(vaultAgyDir, "antigravity-oauth-token-unified-session")
+	runUnifiedSess := filepath.Join(stateDir, "antigravity-oauth-token-unified-session")
+	vaultAuth := filepath.Join(vaultAgyDir, "antigravity-oauth-token")
 	runAuth := filepath.Join(stateDir, "antigravity-oauth-token")
+
+	stagedAny := false
+	if _, err := os.Stat(vaultUnified); err == nil {
+		hash, modNano, err := copyFileWithMode(vaultUnified, runUnified, 0o600)
+		if err != nil {
+			return nil, fmt.Errorf("stage agy unified oauth: %w", err)
+		}
+		stagedAny = true
+		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+			SandboxPath: runUnified,
+			TargetPath:  vaultUnified,
+			Mode:        0o600,
+			IsOAuth:     true,
+			Harness:     "agy",
+			OrigHash:    hash,
+			OrigModNano: modNano,
+		})
+		if _, serr := os.Stat(vaultUnifiedSess); serr == nil {
+			_, _, _ = copyFileWithMode(vaultUnifiedSess, runUnifiedSess, 0o600)
+		} else {
+			_ = os.WriteFile(runUnifiedSess, nil, 0o600)
+		}
+	}
 	if _, err := os.Stat(vaultAuth); err == nil {
 		hash, modNano, err := copyFileWithMode(vaultAuth, runAuth, 0o600)
 		if err != nil {
 			return nil, fmt.Errorf("stage agy oauth: %w", err)
 		}
+		stagedAny = true
 		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
 			SandboxPath: runAuth,
 			TargetPath:  vaultAuth,
@@ -699,15 +730,25 @@ func buildAgySandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 			OrigHash:    hash,
 			OrigModNano: modNano,
 		})
-	} else {
+	}
+	if !stagedAny {
 		// Still watch for new auth if user logs in interactively inside --edit-profile
-		layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
-			SandboxPath: runAuth,
-			TargetPath:  vaultAuth,
-			Mode:        0o600,
-			IsOAuth:     true,
-			Harness:     "agy",
-		})
+		layout.SyncFiles = append(layout.SyncFiles,
+			SyncFileSpec{
+				SandboxPath: runUnified,
+				TargetPath:  vaultUnified,
+				Mode:        0o600,
+				IsOAuth:     true,
+				Harness:     "agy",
+			},
+			SyncFileSpec{
+				SandboxPath: runAuth,
+				TargetPath:  vaultAuth,
+				Mode:        0o600,
+				IsOAuth:     true,
+				Harness:     "agy",
+			},
+		)
 	}
 
 	// Mount isolated runtime state at $HOME/.gemini/antigravity-cli

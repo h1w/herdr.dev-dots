@@ -1220,6 +1220,20 @@ func writeVaultOAuth(vaultPath, harness string, data []byte) error {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("save oauth file: %w", err)
 	}
+	if harness == "agy" {
+		var obj map[string]any
+		if json.Unmarshal(data, &obj) == nil {
+			if unified, ok := obj["unified"].(bool); ok && unified {
+				unifiedDst := filepath.Join(filepath.Dir(dst), "antigravity-oauth-token-unified")
+				if uErr := os.WriteFile(unifiedDst+".tmp", data, 0o600); uErr == nil {
+					_ = os.Chmod(unifiedDst+".tmp", 0o600)
+					_ = os.Rename(unifiedDst+".tmp", unifiedDst)
+				}
+				sessDst := filepath.Join(filepath.Dir(dst), "antigravity-oauth-token-unified-session")
+				_ = os.WriteFile(sessDst, nil, 0o600)
+			}
+		}
+	}
 	return nil
 }
 
