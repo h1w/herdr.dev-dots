@@ -165,7 +165,7 @@ func slotEnv(home string, proxyURL string, extra ...string) []string {
 		"XDG_CACHE_HOME=" + home + "/.cache",
 		"SSH_CONNECTION=127.0.0.1 1 127.0.0.1 22",
 	}
-	if p := strings.TrimSpace(proxyURL); p != "" {
+	if p := ensureHTTPProxyBridge(proxyURL); p != "" {
 		base = append(base,
 			"ALL_PROXY="+p,
 			"all_proxy="+p,

@@ -1047,7 +1047,8 @@ func (d *CodexDriver) SubmitAuth(reqCtx context.Context, callbackRaw string) (Us
 	}
 
 	httpClient := &http.Client{
-		Timeout: 20 * time.Second,
+		Timeout:   20 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
