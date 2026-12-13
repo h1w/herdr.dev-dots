@@ -28,8 +28,29 @@ type podmanPSItem struct {
 	Labels map[string]string `json:"Labels"`
 }
 
+func envWithout(env []string, keys ...string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		drop := false
+		for _, key := range keys {
+			if strings.HasPrefix(entry, key+"=") {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 func podmanOutput(operation string, args ...string) ([]byte, error) {
-	out, err := exec.Command("podman", args...).Output()
+	cmd := exec.Command("podman", args...)
+	// Strip hc exec's HC_SCOPE marker so detached containers/conmon/pasta
+	// started during remote reconcile are not killed when hc exec exits.
+	cmd.Env = envWithout(os.Environ(), "HC_SCOPE")
+	out, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {

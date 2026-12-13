@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Strip hc exec's scope marker so detached Hindsight containers survive after
+# remote `hc exec --on <machine> -- herdr-hindsight up|restart|rebuild` exits.
+unset HC_SCOPE
+
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
 COMPOSE_FILE="${REPO_DIR}/compose/hindsight/podman-compose.yml"

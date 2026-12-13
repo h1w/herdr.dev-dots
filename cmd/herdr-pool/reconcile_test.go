@@ -198,6 +198,7 @@ func setupPoolReconcileTest(t *testing.T, states []string, surplus bool) (Paths,
 	t.Setenv("HERDR_POOL_TEST_PODMAN_DIR", root)
 	t.Setenv("HERDR_POOL_CONFIG_DIR", filepath.Join(root, "config"))
 	t.Setenv("HERDR_POOL_DATA_DIR", filepath.Join(root, "data"))
+	t.Setenv("HC_SCOPE", "test-hc-exec-scope")
 	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 	write := func(name, contents string, mode os.FileMode) {
 		t.Helper()
@@ -271,6 +272,10 @@ func setupPoolReconcileTest(t *testing.T, states []string, surplus bool) (Paths,
 	write(filepath.Join(root, "ps.json"), string(raw), 0o600)
 	write(filepath.Join(root, "podman"), `#!/bin/sh
 set -eu
+if [ -n "${HC_SCOPE:-}" ]; then
+  echo "HC_SCOPE leaked into podman: $HC_SCOPE" >&2
+  exit 125
+fi
 cd "$HERDR_POOL_TEST_PODMAN_DIR"
 case "$1" in
   image) printf 'test-image\n' ;;
