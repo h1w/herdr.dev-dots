@@ -468,7 +468,7 @@ func computePlans(p Paths, reg Registry, imageID string) ([]ContainerPlan, map[s
 		}
 
 		slotsBytes, _ := json.Marshal(slots)
-		hashInput := fmt.Sprintf("img=%s|id=%s|port=%d|poll=%s|agy=%s|loopback=%t|slots=%s|vaults=%v",
+		hashInput := fmt.Sprintf("img=%s|id=%s|port=%d|poll=%s|agy=%s|loopback=%t|label=disable|slots=%s|vaults=%v",
 			reg.Image, imageID, port, reg.PollInterval, reg.AgyBin, needsHostLoopback, string(slotsBytes), vaultMaps)
 		sum := sha256.Sum256([]byte(hashInput))
 

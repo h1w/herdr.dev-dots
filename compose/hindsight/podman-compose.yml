@@ -12,6 +12,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      - label=disable
     environment:
       LISTEN_ADDR: "127.0.0.1:8787"
       HERDR_POOL_CONFIG_DIR: /herdr-config

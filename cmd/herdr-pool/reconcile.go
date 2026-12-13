@@ -265,6 +265,10 @@ func recreateStreamer(client *http.Client, reg Registry, plan ContainerPlan) err
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges:true",
+		// Disable SELinux process labeling so bind-mounted host vaults and
+		// ~/.local/bin/agy stay readable/executable on SELinux-enforcing hosts
+		// (e.g. Fedora) without relabeling host files or breaking overlapping mounts.
+		"--security-opt", "label=disable",
 		"--memory", "512m",
 		"--pids-limit", "128",
 		"-p", fmt.Sprintf("127.0.0.1:%d:8080", plan.Port),

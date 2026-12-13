@@ -147,10 +147,18 @@ func TestPoolReconcileRepair(t *testing.T) {
 					}
 					plans, _ := computePlans(p, reg, "test-image")
 					var mounts []string
-					for _, arg := range strings.Split(string(args), "\n") {
+					hasLabelDisable := false
+					splitArgs := strings.Split(string(args), "\n")
+					for idx, arg := range splitArgs {
 						if strings.Contains(arg, ":/vaults/") {
 							mounts = append(mounts, arg)
 						}
+						if arg == "--security-opt" && idx+1 < len(splitArgs) && splitArgs[idx+1] == "label=disable" {
+							hasLabelDisable = true
+						}
+					}
+					if !hasLabelDisable {
+						t.Errorf("recreated %s missing --security-opt label=disable: %q", name, string(args))
 					}
 					var want []string
 					for _, plan := range plans {
