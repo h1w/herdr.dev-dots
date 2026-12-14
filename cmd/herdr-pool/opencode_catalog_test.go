@@ -21,8 +21,7 @@ import (
 const (
 	catalogTarget = "provider/family/model:free#high"
 
-	// Provider settings and HTTP headers must never leave the private server,
-	// so every fixture carries markers that must not appear in parent output.
+	// Provider settings and headers marked below must stay inside the sandbox.
 	catalogReady    = `{"data":[{"id":"family/model:free","providerID":"provider","enabled":true,"variants":[{"id":"high"}],"headers":"omit-this-setting"}]}`
 	catalogNoisy    = `{"data":[null,{},{"id":"family/model:free","providerID":"provider","enabled":true,"variants":[null,{},{"id":"high","settings":"omit-this-setting"}],"headers":"omit-this-setting"}]}`
 	catalogOther    = `{"data":[{"id":"family/model:free","providerID":"other","enabled":true,"variants":[{"id":"high"}]},{"id":"model:free","providerID":"provider/family","enabled":true,"variants":[{"id":"high"}]}]}`
@@ -33,10 +32,6 @@ const (
 	catalogEmpty      = `{"data":[]}`
 	catalogInvalid    = `{"data":"omit-this-setting"}`
 )
-
-// firstPrompt is a realistically long, multiline, non-ASCII task. The warm
-// launcher must forward it as one --prompt argument exactly once.
-var firstPrompt = strings.TrimSpace(strings.Repeat("quoted \"task\" with slash / and кириллица\n", 75))
 
 // fakeOpenCode stands in for the OpenCode binary. The serve branch publishes a
 // private endpoint, records its temporary password and lifecycle, and stops on
@@ -156,6 +151,7 @@ func fakeCommand(ctx context.Context, dir string, args []string, serverURL strin
 }
 
 func TestOpenCodeCatalogStartup(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name    string
 		replies []catalogReply
@@ -219,6 +215,8 @@ func TestOpenCodeCatalogStartup(t *testing.T) {
 // private server, then hand that same server and its temporary password to the
 // TUI with the task as a single argument.
 func TestOpenCodeWarmLaunchSendsPromptToPinnedServer(t *testing.T) {
+	t.Parallel()
+	firstPrompt := strings.TrimSpace(strings.Repeat("Проверь \"задачу\" в каталоге work/пример и запусти тесты.\n", 75))
 	for _, exitCode := range []int{0, 7} {
 		t.Run("tui exit "+strconv.Itoa(exitCode), func(t *testing.T) {
 			t.Parallel()
@@ -292,6 +290,7 @@ func TestOpenCodeWarmLaunchDoesNotStartTUIWithoutPinnedModel(t *testing.T) {
 }
 
 func TestOpenCodeCatalogPreflightReadiness(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name       string
 		replies    []catalogReply
@@ -378,8 +377,10 @@ func TestOpenCodeCatalogPreflightReadiness(t *testing.T) {
 func TestOpenCodeSessionCallsStayStandalone(t *testing.T) {
 	for _, args := range [][]string{{"session.create", "--data", "{}"}, {"session.get", "--param", "sessionID=ses_a"}} {
 		want := append([]string{"opencode", "api", "--standalone"}, args...)
-		if got := opencodePreflightArgs("opencode", "provider/family/model", false, args...); !slices.Equal(got, want) {
-			t.Fatalf("unexpected session command %q", got)
+		for _, custom := range []bool{false, true} {
+			if got := opencodePreflightArgs("opencode", "provider/family/model", custom, args...); !slices.Equal(got, want) {
+				t.Fatalf("unexpected session command %q", got)
+			}
 		}
 	}
 }
