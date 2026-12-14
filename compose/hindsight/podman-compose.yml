@@ -23,6 +23,7 @@ services:
     volumes:
       - ${HOME}/.config/herdr-pool:/herdr-config:ro
       - ${HOME}/.local/share/herdr-pool/vaults:/herdr-data/vaults:ro
+      - ${HOME}/.local/share/herdr-pool/quotas:/herdr-data/quotas:rw
 
   hindsight:
     image: ghcr.io/vectorize-io/hindsight:latest

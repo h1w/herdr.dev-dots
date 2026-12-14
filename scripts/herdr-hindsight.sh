@@ -29,6 +29,8 @@ check_llm_gate() {
   local json
   json="$("$POOL_BIN" router status --env-file "$ENV_FILE")"
   if echo "$json" | grep -q '"can_start"[[:space:]]*:[[:space:]]*true'; then
+    # Only the quota directory is writable by the router.
+    mkdir -p -m 700 "${HOME}/.local/share/herdr-pool/quotas"
     return 0
   fi
   echo "Blocked: enable a model with a connected provider in Herdr Pool → Hindsight, or configure a direct LLM in ${ENV_FILE}." >&2
