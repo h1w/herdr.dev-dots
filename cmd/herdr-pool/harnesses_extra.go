@@ -1035,14 +1035,15 @@ func stageOpencodeAPIConfig(path string, keyProvider apiKeyProvider, model Model
 	} else {
 		settings = object(provider, "settings")
 	}
-	settings["apiKey"] = "{env:" + keyProvider.Env + "}"
-	settings["baseURL"] = keyProvider.BaseURL
 	switch keyProvider.ID {
 	case googleStudioKeys.ID:
 		provider["package"] = "@opencode/ai/providers/google"
 	case openRouterKeys.ID:
 		provider["package"] = "@opencode/ai/providers/openrouter"
+		clearOpenRouterRouteOverrides(provider)
 	}
+	settings["apiKey"] = "{env:" + keyProvider.Env + "}"
+	settings["baseURL"] = keyProvider.BaseURL
 	models := object(provider, "models")
 	if registeredProvider || models[modelID] == nil {
 		modelCfg := map[string]any{"name": model.Name}
@@ -1054,7 +1055,41 @@ func stageOpencodeAPIConfig(path string, keyProvider apiKeyProvider, model Model
 		}
 		models[modelID] = modelCfg
 	}
+	if keyProvider.ID == openRouterKeys.ID {
+		selected := object(models, modelID)
+		// Profile aliases may otherwise cause the native adapter to send a
+		// different upstream model than the one the gateway has authorized.
+		selected["modelID"] = modelID
+		delete(selected, "package")
+		clearOpenRouterRouteOverrides(selected)
+		variants, _ := selected["variants"].([]any)
+		for _, raw := range variants {
+			variant, _ := raw.(map[string]any)
+			clearOpenRouterRouteOverrides(variant)
+		}
+	}
 	return writeJSONMapFileAtomic(path, cfg, 0o600)
+}
+
+// Keep profile tuning and reasoning variants while the session gateway
+// controls the endpoint, bearer token and model selection.
+func clearOpenRouterRouteOverrides(config map[string]any) {
+	settings, _ := config["settings"].(map[string]any)
+	delete(settings, "apiKey")
+	delete(settings, "baseURL")
+	headers, _ := config["headers"].(map[string]any)
+	for name := range headers {
+		if strings.EqualFold(name, "authorization") {
+			delete(headers, name)
+		}
+	}
+	body, _ := config["body"].(map[string]any)
+	for name := range body {
+		switch strings.ToLower(name) {
+		case "model", "models", "route", "preset":
+			delete(body, name)
+		}
+	}
 }
 
 func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {

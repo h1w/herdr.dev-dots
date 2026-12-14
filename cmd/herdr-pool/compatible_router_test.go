@@ -380,3 +380,34 @@ func TestOpenRouterFreeCapStopsRotation(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenRouterStagingPinsModelAndPreservesTuning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "opencode.json")
+	routerTestFile(t, path, `{"providers":{"openrouter":{
+    "headers":{"Authorization":"stale-bearer","X-Title":"Test"},
+    "settings":{"apiKey":"stale-secret","baseURL":"https://stale.example"},
+    "models":{"vendor/Model:free":{
+        "modelID":"stale-model","name":"My label","package":"stale-package",
+        "settings":{"apiKey":"stale-key","baseURL":"stale-url"},
+        "variants":[{"id":"high","body":{"models":["stale-fallback"],"temperature":0.8},"headers":{"authorization":"stale-variant"}}]
+    },"other":{"modelID":"unchanged"}}
+  }}}`)
+	provider := openRouterKeys
+	provider.BaseURL = "http://127.0.0.1:1234/v1"
+	if err := stageOpencodeAPIConfig(path, provider, ModelInfoSnap{ID: "openrouter/" + sampleAPIModel}); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := readJSONMapFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(doc)
+	if strings.Contains(string(encoded), "stale-") || strings.Contains(string(encoded), "stale.example") {
+		t.Fatal("old routing options survived staging")
+	}
+	for _, value := range []string{provider.BaseURL, "{env:OPENROUTER_API_KEY}", "@opencode/ai/providers/openrouter", `"modelID":"vendor/Model:free"`, "My label", "X-Title", "unchanged", `"temperature":0.8`, `"id":"high"`} {
+		if !strings.Contains(string(encoded), value) {
+			t.Errorf("missing %s", value)
+		}
+	}
+}
