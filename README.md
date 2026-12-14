@@ -109,36 +109,9 @@ the cached chat catalog after changing keys or proxies.
   model under **Hindsight → Model priority**. This does not change embedding
   routing or the existing model order.
 
-**+ Add to Pool** and Enter add a Google key to **Pool**. Use the arrow
-beside the button to add a key directly as **Separate** or with **Herdr
-off**. Hindsight starts enabled. Existing keys keep their permissions.
-Use **All**, **Pool**, **Separate** and **Off** above the list to filter by
-Herdr mode. The counts include configured keys even during a cooldown.
-
-| Herdr mode | Automatic selection and retries | Explicit account selection |
-|---|---|---|
-| Pool | Eligible for JEV and automatic routing | Allowed |
-| Separate | Excluded | Allowed |
-| Off | Excluded | Unavailable |
-
-Space, model and quota restrictions apply in every mode. A Space that
-requires JEV still requires automatic selection for its workers. Use
-**Separate** to reserve a key for a manual launch, such as selecting a
-specific account in the OpenCode orchestrator menu. **Hindsight** has its
-own checkbox. Clear it too if the key should stay unused by both services.
-Changing modes preserves project usage and cooldowns.
-
-For headless setup use `herdr-pool api-keys google-ai-studio add --stdin`
-and `herdr-pool api-keys google-ai-studio models`. Pass
-`--pool-mode=pool|separate|off` to `add` or `set`, for example
-`herdr-pool api-keys google-ai-studio set gai-2 --pool-mode=separate`.
-Filling a pending key keeps the mode chosen during setup or sync.
-The older `set <id> --allow-herdr=true|false` command only changes access.
-Re-enabling a separate key this way keeps it separate. On machines running
-an older Pool, Accounts keeps the Herdr checkbox and Sync warns before
-skipping unsupported mode changes.
-Rebuild an existing Hindsight sidecar with `herdr-hindsight rebuild` to share
-quota state.
+Choose [Pool, Separate or Off](#herdr-key-modes) for each key. For headless
+setup use `herdr-pool api-keys google-ai-studio add --stdin` and
+`herdr-pool api-keys google-ai-studio models`.
 
 #### Request routing and quotas
 
@@ -284,12 +257,61 @@ Policy → Allowed Accounts → API key model selection**, choose **Inherit**,
 lists and overrides from the other mode. Key permissions, proxy settings,
 and Hindsight model priority are independent of this setting.
 
-For shared OpenRouter keys, **Herdr** opts the key into agent launches through
-OpenCode. The separate **Hindsight** switch only controls memory routing.
-Open **Models** to opt models in per key and add global routing notes. **Space
-Policy → Allowed Accounts** can restrict those keys and models further and
-override notes. The model catalog comes from OpenRouter. Use **↻ Catalog** to
-refresh it. TypeSafe remains a JEV credential only.
+### Herdr key modes
+
+Each Google AI Studio, OpenRouter and custom OpenAI-compatible provider card
+has its own pool. **+ Add to Pool** and Enter add a key to that pool. The
+arrow beside the button lets you choose **Separate** or **Off** first.
+Existing keys keep their permissions. Use the counts above the list to
+filter keys by mode. A key in cooldown still counts toward its chosen mode.
+
+| Herdr mode | JEV, automatic launch and retries | Explicit account selection |
+|---|---|---|
+| Pool | Eligible | Allowed |
+| Separate | Excluded | Allowed |
+| Off | Excluded | Unavailable |
+
+Choose **Separate** to reserve a key for yourself. In **Launch Team Lead
+Orchestrator → OpenCode**, select its account instead of **Launch Auto**.
+An explicit launch pins one key, even if it belongs to Pool. JEV never
+includes Separate keys when calculating available models or retry times.
+A Space that requires JEV still requires automatic selection for its workers.
+Enable the desired models under **Models**. Space permissions, model choices,
+reasoning effort and cooldowns apply to every launch.
+
+**Hindsight** starts enabled and has its own checkbox. Clear it to reserve a
+key exclusively for Herdr. The Herdr switch leaves the Hindsight setting
+and observed cooldowns intact. TypeSafe is a JEV credential only.
+Service-only overrides have no Herdr mode.
+
+Use `--pool-mode=pool|separate|off` on `api-keys <provider> add` and
+`set`, or when adding the first key with `add-provider --stdin`.
+For example, `herdr-pool api-keys openrouter set or-2 --pool-mode=separate`
+reserves that key. Filling a pending key keeps the mode chosen during setup
+or sync. The older `set <id> --allow-herdr=true|false` changes only access.
+Re-enabling a separate key this way keeps it separate. On machines running
+an older Pool, Accounts keeps the Herdr checkbox and Sync warns before
+skipping unsupported mode changes.
+
+### OpenRouter and custom API routing
+
+The local gateway gives OpenCode a temporary token and keeps provider keys
+outside the sandbox. During automatic launches it distributes requests
+over eligible keys for the same provider and model, using each key's proxy.
+On a per-key HTTP 429 before generation, it can retry once per remaining
+eligible key. A temporary 503 pauses the model across this provider.
+The gateway never replays started streams or network failures.
+Revoking access applies to the next request, including failover attempts.
+
+[OpenRouter limits](https://openrouter.ai/docs/api/reference/limits) can
+apply globally. A free-tier 429 with exhausted rate-limit headers pauses
+all OpenRouter `:free` models and `openrouter/free` together. For
+[OpenAI-style headers](https://developers.openai.com/api/docs/guides/rate-limits),
+Pool reads the retry time and exhausted request or token windows. Without a
+usable reset hint the default is 60 seconds for 429 or 30 seconds for 503.
+The displayed time is a local retry estimate. External usage can affect it.
+Pool and Hindsight share cooldowns for shared keys on this machine.
+Run `herdr-hindsight rebuild` once after upgrading the sidecar.
 
 JEV uses enabled TypeSafe keys and can try the same JEV model with another key.
 Hindsight rotates enabled OpenRouter keys and tries another key for the same
