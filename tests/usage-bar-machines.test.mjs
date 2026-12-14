@@ -1162,6 +1162,38 @@ test("API key note controls save and clear only the selected account's display n
   assert.equal(findNode(f.view.renderAPIKeyRow({}, "other-provider", "shared", { id: "other-1" }), "api-key-note-other-1"), undefined);
 });
 
+test("Google project editor saves and clears only the quota project, and shows active model cooldowns", async () => {
+  const f = await fixture({ view: "settings" });
+  const now = Date.now();
+  const key = { id: "gai-1", enabled: true, quota_project: "old-project" };
+  f.view.accounts = [{ id: key.id, model_cooldowns: {
+    "google/gemini-2.5-pro": { reset_time: new Date(now + 60000).toISOString(), reason: "rate limit" },
+    "google/gemini-expired": { reset_time: new Date(now - 60000).toISOString(), reason: "old" },
+  } }];
+  let command;
+  f.view.updateAPIKeys = (_cx, provider, update) => {
+    assert.equal(provider, "google-ai-studio");
+    command = update();
+  };
+  f.view.target.pool = async (args) => { f.calls.push({ args }); return {}; };
+  f.view.editQuotaProject(f.cx, key);
+  f.view.quotaProjectInput.set_value(" new-project ");
+  f.view.saveQuotaProject(f.cx, key);
+  await command;
+  assert.deepEqual(Array.from(f.calls.at(-1).args), ["api-keys", "google-ai-studio", "set", "gai-1", "--quota-project=new-project"]);
+  f.view.saveQuotaProject(f.cx, key, true);
+  await command;
+  assert.deepEqual(Array.from(f.calls.at(-1).args), ["api-keys", "google-ai-studio", "set", "gai-1", "--quota-project="]);
+
+  const row = f.view.renderAPIKeyRow({}, "google-ai-studio", "shared", key);
+  assert.ok(findNode(row, "api-key-project-gai-1"));
+  const cooldown = findNode(row, "api-key-cooldowns-gai-1");
+  assert.ok(cooldown);
+  assert.ok(cooldown.items.some((text) => text.includes("gemini-2.5-pro")));
+  assert.ok(!cooldown.items.some((text) => text.includes("gemini-expired")));
+  assert.equal(findNode(f.view.renderAPIKeyRow({}, "openrouter", "shared", { id: "or-1" }), "api-key-project-or-1"), undefined);
+});
+
 test("shared OpenRouter and Google key rows separate notes and delete from routing controls", async () => {
   const { view } = await fixture({ view: "settings" });
   for (const [provider, id] of [["openrouter", "or-1"], ["google-ai-studio", "gai-1"]]) {

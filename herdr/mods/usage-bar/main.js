@@ -1182,6 +1182,8 @@ export default class UsageBar extends View {
         this.apiKeyNoteFocused = false;
         cx.notify();
       });
+      this.editingQuotaProjectId = null;
+      this.quotaProjectInput = InputState.new({ placeholder: "Google project alias" });
       this.copyingAPIKeyId = null;
       this.copiedAPIKeyId = null;
       for (const [provider, label] of [["openrouter", "OpenRouter"], ["typesafe", "TypeSafe"]]) {
@@ -3246,6 +3248,20 @@ export default class UsageBar extends View {
     const args = ["api-keys", provider, "set", id, `--note=${note}`];
     if (scope === "override") args.push("--override");
     this.updateAPIKeys(cx, provider, () => this.target.pool(args), { noteOnly: true });
+  }
+
+  editQuotaProject(cx, key) {
+    this.editingQuotaProjectId = key.id;
+    this.quotaProjectInput.set_value(key.quota_project || "");
+    cx.notify();
+  }
+
+  saveQuotaProject(cx, key, clear = false) {
+    const value = clear ? "" : this.quotaProjectInput.value().trim();
+    this.updateAPIKeys(cx, GOOGLE_STUDIO, () => this.target.pool([
+      "api-keys", GOOGLE_STUDIO, "set", key.id, `--quota-project=${value}`,
+    ]));
+    this.editingQuotaProjectId = null;
   }
 
   jevModelCatalogKey() {
@@ -7113,6 +7129,13 @@ export default class UsageBar extends View {
     const canNote = this.isAPIKeyWorkerProvider(provider) || provider === "typesafe";
     const editingNote = this.editingAPIKeyNote?.id === k.id &&
       this.editingAPIKeyNote.provider === provider && this.editingAPIKeyNote.scope === scope;
+    const googleKey = provider === GOOGLE_STUDIO && scope === "shared";
+    const editingQuotaProject = this.editingQuotaProjectId === k.id;
+    const cooldowns = googleKey
+      ? Object.entries(this.accounts.find((account) => account.id === k.id)?.model_cooldowns ?? {})
+          .filter(([name, value]) => name.startsWith("google/") && value &&
+            typeof value.reset_time === "string" && Date.parse(value.reset_time) > Date.now())
+      : [];
 
     const pxPopover = Popover.new(`api-key-px-pop-${k.id}`)
       .open(isPxOpen)
@@ -7215,6 +7238,17 @@ export default class UsageBar extends View {
               : this.startAPIKeyNote(cx, provider, scope, k)))
           .child(k.note ? "✎ Note" : "+ Note")
       ))
+      .when(googleKey, (el) => el.child(
+        h_flex().id(`api-key-project-${k.id}`).h(18).px(5).flex_none().items_center()
+          .rounded(3).border_1().border_color(editingQuotaProject || k.quota_project ? t.accent : t.border)
+          .bg(editingQuotaProject ? t.selected : t.background).text_size(9)
+          .text_color(editingQuotaProject || k.quota_project ? t.accent : t.dim)
+          .tooltip("Set the same ID for keys sharing one Google project")
+          .when(!this.apiKeyBusy && !editingQuotaProject, (btn) => btn.cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.editQuotaProject(cx, k)))
+          .child(k.quota_project || "+ Project")
+      ))
       .child(div().flex_1().min_w(0))
       .when(Boolean(live), (e2) =>
         e2.child(
@@ -7269,7 +7303,28 @@ export default class UsageBar extends View {
           .text_size(10).text_color(t.muted).tooltip(k.note).child(`Note: ${k.note}`)
       ))
       .when(editingNote, (el) => el.child(this.renderAPIKeyNoteEditor(t, k)))
+      .when(editingQuotaProject, (el) => el.child(
+        h_flex().w_full().px(8).gap(4).items_center()
+          .child(Input.new(this.quotaProjectInput).flex_1().min_w(0).h(23).px(7).rounded(4).border_1()
+            .border_color(t.input).bg(t.background).text_color(t.foreground).text_size(10))
+          .child(this.renderQuotaProjectButton(t, k, "Save", false, (_e, cx) => this.saveQuotaProject(cx, k)))
+          .when(Boolean(k.quota_project), el => el.child(this.renderQuotaProjectButton(t, k, "Clear", false, (_e, cx) => this.saveQuotaProject(cx, k, true))))
+          .child(this.renderQuotaProjectButton(t, k, "Cancel", false, (_e, cx) => { this.editingQuotaProjectId = null; cx.notify(); }))
+      ))
+      .when(cooldowns.length > 0, (el) => el.child(
+        div().id(`api-key-cooldowns-${k.id}`).w_full().px(10).truncate().text_size(9.5).text_color(t.muted)
+          .tooltip(cooldowns.map(([name, value]) => `${name.slice("google/".length)}: ${value.reason || "limited"} · resets ${new Date(value.reset_time).toLocaleString()}`).join("\n"))
+          .child(`Limited · ${cooldowns.map(([name, value]) => `${name.slice("google/".length)} ${new Date(value.reset_time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`).join(" · ")}`)
+      ))
       .when(Boolean(modelsOpen), (el) => el.child(this.renderGlobalModelEditor(t, acc, modelInfo.models, modelInfo)));
+  }
+
+  renderQuotaProjectButton(t, key, label, primary, onClick) {
+    return h_flex().id(`api-key-project-${label.toLowerCase()}-${key.id}`).h(20).px(6).items_center().rounded(4)
+      .border_1().border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.background)
+      .text_size(9.5).text_color(primary ? t.solid_foreground : t.muted)
+      .when(this.apiKeyBusy, el => el.opacity(0.5))
+      .when(!this.apiKeyBusy, el => el.cursor_pointer().on_click(onClick)).child(label);
   }
 
   renderAPIKeyNoteEditor(t, key) {

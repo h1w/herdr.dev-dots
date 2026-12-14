@@ -36,6 +36,7 @@ type APIKeyEntry struct {
 	ID              string              `json:"id"`
 	Label           string              `json:"label,omitempty"`
 	Note            string              `json:"note,omitempty"` // Accounts display only.
+	QuotaProject    string              `json:"quota_project,omitempty"`
 	APIKey          string              `json:"api_key"`
 	ProxyID         string              `json:"proxy_id,omitempty"`
 	Enabled         bool                `json:"enabled"`
@@ -79,7 +80,8 @@ type APIKeyConfigView struct {
 // Keep personal notes out of the key views used by routing status and JEV.
 type APIKeyAccountsView struct {
 	APIKeyView
-	Note string `json:"note,omitempty"`
+	Note         string `json:"note,omitempty"`
+	QuotaProject string `json:"quota_project,omitempty"`
 }
 
 func maskSecretKey(raw string) string {
@@ -185,7 +187,7 @@ func apiKeyView(k APIKeyEntry, proxies []ProxyEntry) APIKeyView {
 func apiKeyAccountViews(keys []APIKeyEntry, proxies []ProxyEntry) []APIKeyAccountsView {
 	out := make([]APIKeyAccountsView, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, APIKeyAccountsView{APIKeyView: apiKeyView(k, proxies), Note: k.Note})
+		out = append(out, APIKeyAccountsView{APIKeyView: apiKeyView(k, proxies), Note: k.Note, QuotaProject: k.QuotaProject})
 	}
 	return out
 }
@@ -327,7 +329,7 @@ func cmdAPIKeys(p Paths, args []string) {
 	fs := flag.NewFlagSet("api-keys "+provider.ID+" "+action, flag.ExitOnError)
 	var id, raw, label, proxy, enabled, filename, pendingID string
 	var override, stdin bool
-	var note *string
+	var note, quotaProject *string
 	switch action {
 	case "set", "remove", "reveal":
 		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
@@ -360,7 +362,25 @@ func cmdAPIKeys(p Paths, args []string) {
 			return nil
 		})
 	}
+	quotaProjectValue := ""
+	quotaProjectSet := false
+	if action == "set" || action == "add" {
+		fs.Func("quota-project", "Google AI Studio project alias (empty to clear)", func(value string) error {
+			quotaProjectValue, quotaProjectSet = value, true
+			return nil
+		})
+	}
 	_ = fs.Parse(rest)
+	if quotaProjectSet {
+		if provider.ID != googleStudioKeys.ID {
+			fatal("--quota-project is only valid for Google AI Studio keys")
+		}
+		quotaProjectValue = strings.TrimSpace(quotaProjectValue)
+		if quotaProjectValue != "" && (len(quotaProjectValue) > 63 || !validQuotaProject(quotaProjectValue)) {
+			fatal("invalid --quota-project; use a lowercase project alias")
+		}
+		quotaProject = &quotaProjectValue
+	}
 	if fs.NArg() != 0 {
 		fatal("unexpected API key arguments")
 	}
@@ -428,7 +448,10 @@ func cmdAPIKeys(p Paths, args []string) {
 					return fmt.Errorf("%s API key %q is already occupied", provider.Label, pendingID)
 				}
 				(*keys)[i].APIKey = raw
-				view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView((*keys)[i], reg.Proxies)}
+				if quotaProject != nil {
+					(*keys)[i].QuotaProject = *quotaProject
+				}
+				view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView((*keys)[i], reg.Proxies), QuotaProject: (*keys)[i].QuotaProject}
 				break
 			}
 			proxyID, err := applyAPIKeyProxy(reg, proxy)
@@ -436,10 +459,14 @@ func cmdAPIKeys(p Paths, args []string) {
 				return err
 			}
 			newKey := cfg.add(provider, override, raw, strings.TrimSpace(label), proxyID)
+			if quotaProject != nil {
+				newKey.QuotaProject = *quotaProject
+				cfg.Keys[len(cfg.Keys)-1] = newKey
+			}
 			if override {
 				cfg.OverrideEnabled = true
 			}
-			view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView(newKey, reg.Proxies)}
+			view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView(newKey, reg.Proxies), QuotaProject: newKey.QuotaProject}
 		case "set", "remove":
 			i := slices.IndexFunc(*keys, func(k APIKeyEntry) bool { return k.ID == id })
 			if i < 0 {
@@ -454,6 +481,9 @@ func cmdAPIKeys(p Paths, args []string) {
 				break
 			}
 			k := &(*keys)[i]
+			if quotaProject != nil {
+				k.QuotaProject = *quotaProject
+			}
 			if note != nil {
 				k.Note = *note
 			}
@@ -505,6 +535,18 @@ func cmdAPIKeys(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	printJSON(view)
+}
+
+func validQuotaProject(value string) bool {
+	if len(value) == 0 || !((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= '0' && value[0] <= '9')) {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func registeredAPIKeyProvider(p Paths, id string) (apiKeyProvider, error) {

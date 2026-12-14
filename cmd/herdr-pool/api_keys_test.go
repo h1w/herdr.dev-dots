@@ -58,6 +58,7 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 	const overrideOR = "sk-or-v1-override-secret123456"
 	const overrideTS = "ts-override-secret123456"
 	const googleSecret = "gemini-secret-fixture123456"
+	const googlePendingSecret = "gemini-pending-fixture654321"
 	reg := defaultRegistry()
 	reg.Defaults.JevConfig.TypesafeKey = legacyTS
 	if err := saveRegistry(p, reg); err != nil {
@@ -76,7 +77,7 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 	run := func(stdin string, args ...string) (APIKeyConfigView, error) {
 		t.Helper()
 		raw, err := call(stdin, args...)
-		for _, secret := range []string{legacyTS, sharedOR, newOR, overrideOR, overrideTS, googleSecret} {
+		for _, secret := range []string{legacyTS, sharedOR, newOR, overrideOR, overrideTS, googleSecret, googlePendingSecret} {
 			if bytes.Contains(raw, []byte(secret)) {
 				t.Fatal("CLI disclosed a raw credential")
 			}
@@ -152,19 +153,48 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		t.Fatal("clearing a note modified another key")
 	}
 	g := must(googleSecret, "google-ai-studio", "add", "--stdin")
-	must("", "google-ai-studio", "set", g.Added.ID, "--note="+personalNote)
+	googleID := g.Added.ID
+	g = must("", "google-ai-studio", "set", googleID, "--quota-project= team.project-1 ")
+	must("", "google-ai-studio", "set", googleID, "--note="+personalNote)
 	g = must("", "google-ai-studio", "list")
 	if len(g.Keys) != 1 || g.Keys[0].Note != personalNote || !g.Keys[0].Enabled ||
-		g.Keys[0].KeyMasked != maskSecretKey(googleSecret) {
+		g.Keys[0].KeyMasked != maskSecretKey(googleSecret) || g.Keys[0].QuotaProject != "team.project-1" {
 		t.Fatalf("Google AI Studio note was not persisted correctly: %+v", g)
 	}
+	if raw, err := call("", "google-ai-studio", "set", g.Keys[0].ID, "--quota-project=UpperSecret"); err == nil || bytes.Contains(raw, []byte("UpperSecret")) {
+		t.Fatal("invalid project alias was accepted or echoed")
+	}
+	if _, err := run("", "openrouter", "set", sharedID, "--quota-project=project"); err == nil {
+		t.Fatal("accepted quota project on non-Google provider")
+	}
+	g = must("", "google-ai-studio", "set", g.Keys[0].ID, "--enabled=false")
+	if g.Keys[0].QuotaProject != "team.project-1" || g.Keys[0].Enabled {
+		t.Fatal("unrelated update changed quota project")
+	}
+	g = must("", "google-ai-studio", "set", g.Keys[0].ID, "--quota-project=")
+	if g.Keys[0].QuotaProject != "" {
+		t.Fatal("empty quota project did not clear setting")
+	}
+	g = must("", "google-ai-studio", "set", g.Keys[0].ID, "--quota-project=team.project-1")
 	stored, err := loadAPIKeyConfig(p, googleStudioKeys, "")
 	if err != nil {
 		t.Fatal(err)
 	}
+	stored.Keys = append(stored.Keys, APIKeyEntry{ID: "gai-99", Label: "Google pending", Enabled: true})
+	if err := saveAPIKeyConfig(p, googleStudioKeys, stored); err != nil {
+		t.Fatal(err)
+	}
+	g = must(googlePendingSecret, "google-ai-studio", "add", "--stdin", "--pending-id=gai-99", "--quota-project=pending-project")
+	if g.Added == nil || g.Added.QuotaProject != "pending-project" {
+		t.Fatalf("pending Google key did not accept quota project: %+v", g.Added)
+	}
+	stored, err = loadAPIKeyConfig(p, googleStudioKeys, "")
+	if err != nil || stored.Keys[len(stored.Keys)-1].QuotaProject != "pending-project" {
+		t.Fatal("pending Google quota project was not persisted")
+	}
 	routingView, err := json.Marshal(apiKeyViews(stored.Keys, nil))
-	if err != nil || bytes.Contains(routingView, []byte(personalNote)) {
-		t.Fatal("personal note leaked to the routing status view")
+	if err != nil || bytes.Contains(routingView, []byte(personalNote)) || bytes.Contains(routingView, []byte("quota_project")) {
+		t.Fatal("Accounts-only fields leaked to the routing status view")
 	}
 	reveal(sharedOR, "openrouter", "reveal", or.Keys[0].ID)
 	reveal(overrideOR, "openrouter", "reveal", overrideID, "--override")
