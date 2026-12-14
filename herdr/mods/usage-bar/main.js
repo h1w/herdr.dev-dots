@@ -1184,6 +1184,10 @@ export default class UsageBar extends View {
       });
       this.editingQuotaProjectId = null;
       this.quotaProjectInput = InputState.new({ placeholder: "Google project alias" });
+      this.quotaProjectInput.on("submit", (_e, cx) => {
+        const key = this.apiKeyConfigs[GOOGLE_STUDIO]?.keys?.find((item) => item.id === this.editingQuotaProjectId);
+        if (key) this.saveQuotaProject(cx, key);
+      });
       this.copyingAPIKeyId = null;
       this.copiedAPIKeyId = null;
       for (const [provider, label] of [["openrouter", "OpenRouter"], ["typesafe", "TypeSafe"]]) {
@@ -3130,7 +3134,7 @@ export default class UsageBar extends View {
     });
   }
 
-  updateAPIKeys(cx, provider, update, { noteOnly = false, reloadRouter = true } = {}) {
+  updateAPIKeys(cx, provider, update, { noteOnly = false, reloadRouter = true, onSuccess = null } = {}) {
     if (this.apiKeyBusy || this.hsPriority.saving) return;
     this.apiKeyBusy = true;
     ++this.apiKeyRefresh;
@@ -3144,6 +3148,7 @@ export default class UsageBar extends View {
       try {
         const config = await update();
         this.apiKeyConfigs[provider] = config;
+        onSuccess?.();
         if (noteOnly) {
           this.cancelAPIKeyNote(cx);
           return;
@@ -3254,14 +3259,20 @@ export default class UsageBar extends View {
     this.editingQuotaProjectId = key.id;
     this.quotaProjectInput.set_value(key.quota_project || "");
     cx.notify();
+    cx.timer.after(30, () => this.quotaProjectInput.focus());
   }
 
   saveQuotaProject(cx, key, clear = false) {
+    if (this.apiKeyBusy || this.hsPriority.saving) return;
     const value = clear ? "" : this.quotaProjectInput.value().trim();
+    if (value !== "" && !/^[a-z0-9][a-z0-9.-]{0,62}$/.test(value)) {
+      this.apiKeyErrors[GOOGLE_STUDIO] = "Use a lowercase Google project alias (up to 63 characters).";
+      cx.notify();
+      return;
+    }
     this.updateAPIKeys(cx, GOOGLE_STUDIO, () => this.target.pool([
       "api-keys", GOOGLE_STUDIO, "set", key.id, `--quota-project=${value}`,
-    ]));
-    this.editingQuotaProjectId = null;
+    ]), { onSuccess: () => { this.editingQuotaProjectId = null; } });
   }
 
   jevModelCatalogKey() {
@@ -7130,7 +7141,7 @@ export default class UsageBar extends View {
     const editingNote = this.editingAPIKeyNote?.id === k.id &&
       this.editingAPIKeyNote.provider === provider && this.editingAPIKeyNote.scope === scope;
     const googleKey = provider === GOOGLE_STUDIO && scope === "shared";
-    const editingQuotaProject = this.editingQuotaProjectId === k.id;
+    const editingQuotaProject = googleKey && this.editingQuotaProjectId === k.id;
     const cooldowns = googleKey
       ? Object.entries(this.accounts.find((account) => account.id === k.id)?.model_cooldowns ?? {})
           .filter(([name, value]) => name.startsWith("google/") && value &&
@@ -7243,7 +7254,9 @@ export default class UsageBar extends View {
           .rounded(3).border_1().border_color(editingQuotaProject || k.quota_project ? t.accent : t.border)
           .bg(editingQuotaProject ? t.selected : t.background).text_size(9)
           .text_color(editingQuotaProject || k.quota_project ? t.accent : t.dim)
-          .tooltip("Set the same ID for keys sharing one Google project")
+          .max_w(100).truncate().tooltip(k.quota_project
+            ? `${k.quota_project} · Set the same ID for keys sharing one Google project`
+            : "Set the same ID for keys sharing one Google project")
           .when(!this.apiKeyBusy && !editingQuotaProject, (btn) => btn.cursor_pointer()
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => this.editQuotaProject(cx, k)))
@@ -7307,7 +7320,7 @@ export default class UsageBar extends View {
         h_flex().w_full().px(8).gap(4).items_center()
           .child(Input.new(this.quotaProjectInput).flex_1().min_w(0).h(23).px(7).rounded(4).border_1()
             .border_color(t.input).bg(t.background).text_color(t.foreground).text_size(10))
-          .child(this.renderQuotaProjectButton(t, k, "Save", false, (_e, cx) => this.saveQuotaProject(cx, k)))
+          .child(this.renderQuotaProjectButton(t, k, "Save", true, (_e, cx) => this.saveQuotaProject(cx, k)))
           .when(Boolean(k.quota_project), el => el.child(this.renderQuotaProjectButton(t, k, "Clear", false, (_e, cx) => this.saveQuotaProject(cx, k, true))))
           .child(this.renderQuotaProjectButton(t, k, "Cancel", false, (_e, cx) => { this.editingQuotaProjectId = null; cx.notify(); }))
       ))

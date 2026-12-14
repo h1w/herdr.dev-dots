@@ -74,7 +74,8 @@ async function fixture(props = {}) {
     return node;
   };
   const input = (state) => Object.assign(build(), { inputState: state });
-  const inputState = () => ({ text: "", on() {}, set_value(value) { this.text = value; }, value() { return this.text; }, set_masked() {} });
+  const inputState = () => ({ text: "", handlers: {}, on(name, callback) { this.handlers[name] = callback; },
+    set_value(value) { this.text = value; }, value() { return this.text; }, set_masked() {}, focus() { this.focused = true; } });
   const stubs = {
     status: (on) => ok(topology(on ? "VPS" : "Laptop")),
     remoteRequest: (url) => ({ code: 0, stderr: "", stdout: `${JSON.stringify(quota("VPS"))}\n200` }),
@@ -1192,6 +1193,41 @@ test("Google project editor saves and clears only the quota project, and shows a
   assert.ok(cooldown.items.some((text) => text.includes("gemini-2.5-pro")));
   assert.ok(!cooldown.items.some((text) => text.includes("gemini-expired")));
   assert.equal(findNode(f.view.renderAPIKeyRow({}, "openrouter", "shared", { id: "or-1" }), "api-key-project-or-1"), undefined);
+});
+
+test("Google project editor rejects invalid input before the CLI and keeps failed saves editable", async () => {
+  const f = await fixture({ view: "settings" });
+  const key = { id: "gai-1", enabled: true, quota_project: "old-project" };
+  f.view.apiKeyConfigs["google-ai-studio"] = { keys: [key] };
+  const focusCx = { ...f.cx, timer: { after: (_delay, callback) => callback() } };
+  f.view.editQuotaProject(focusCx, key);
+  assert.equal(f.view.quotaProjectInput.focused, true);
+
+  f.view.quotaProjectInput.set_value("AIzaSyFakeSecretValue1234567890");
+  const callsBefore = f.calls.length;
+  f.view.saveQuotaProject(f.cx, key);
+  assert.equal(f.calls.length, callsBefore);
+  assert.equal(f.view.editingQuotaProjectId, key.id);
+  assert.equal(f.view.quotaProjectInput.value(), "AIzaSyFakeSecretValue1234567890");
+  assert.equal(f.view.apiKeyErrors["google-ai-studio"].includes("AIza"), false);
+
+  f.view.apiKeyBusy = true;
+  f.view.quotaProjectInput.set_value("valid-project");
+  f.view.saveQuotaProject(f.cx, key);
+  assert.equal(f.view.editingQuotaProjectId, key.id);
+  assert.equal(f.calls.length, callsBefore);
+  f.view.apiKeyBusy = false;
+
+  f.view.target.pool = async (args) => {
+    f.calls.push({ args });
+    throw new Error("fixture CLI failure");
+  };
+  f.view.quotaProjectInput.handlers.submit(null, f.cx);
+  await f.tasks.at(-1);
+  assert.deepEqual(Array.from(f.calls.at(-1).args), ["api-keys", "google-ai-studio", "set", "gai-1", "--quota-project=valid-project"]);
+  assert.equal(f.view.editingQuotaProjectId, key.id);
+  assert.equal(f.view.quotaProjectInput.value(), "valid-project");
+  assert.match(f.view.apiKeyErrors["google-ai-studio"], /fixture CLI failure/);
 });
 
 test("shared OpenRouter and Google key rows separate notes and delete from routing controls", async () => {
