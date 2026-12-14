@@ -22,7 +22,7 @@ import {
   window,
   writeTextFile,
 } from "herdr";
-import { apiKeySyncRows, createAccountRow, googlePoolMode, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool, transferAPIKey } from "./machine.js";
+import { apiKeyPoolMode, apiKeySyncRows, createAccountRow, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool, transferAPIKey } from "./machine.js";
 import { ModelPriority, prioritySyncRow, routesSaved } from "./model-priority.js";
 import { PriorityPanel } from "./priority-panel.js";
 
@@ -180,15 +180,16 @@ function formatClock(iso) {
   return `${hh}:${mm}:${ss}`;
 }
 
+function formatRelativeReset(iso) {
+  const seconds = Math.max(1, Math.ceil((Date.parse(iso) - Date.now()) / 1000));
+  return `${seconds < 60 ? `${seconds}s` : formatReset(iso)} (${formatClock(iso)})`;
+}
+
 function googleQuotaLines(account) {
   const active = [];
   const known = [];
   const usage = [];
   const seen = new Set();
-  const reset = (iso) => {
-    const seconds = Math.max(1, Math.ceil((Date.parse(iso) - Date.now()) / 1000));
-    return `${seconds < 60 ? seconds + "s" : formatReset(iso)} (${formatClock(iso)})`;
-  };
   const metrics = (values) => ["rpd", "rpm", "tpm", "tpd"]
     .filter((name) => Number.isFinite(values?.[name]) && values[name] > 0)
     .map((name) => `${values[name]} ${name.toUpperCase()}`).join(", ");
@@ -199,7 +200,7 @@ function googleQuotaLines(account) {
     const limited = row.reset_time && Date.parse(row.reset_time) > Date.now();
     if (limited) {
       const reason = (row.reason || "Limited").replace(/^Google AI Studio (project )?/, "");
-      active.push(`${name} · ${reason} · resets in ${reset(row.reset_time)}`);
+      active.push(`${name} · ${reason} · resets in ${formatRelativeReset(row.reset_time)}`);
       seen.add(row.model || "*");
     }
     if ((limits && !limited) || local) {
@@ -212,10 +213,31 @@ function googleQuotaLines(account) {
     if (!cd.reset_time && cd.reason) return [cd.reason];
     const name = id.slice("google/".length);
     if (!seen.has(name) && Date.parse(cd.reset_time) > Date.now()) {
-      active.push(`${name} · ${cd.reason || "Limited"} · resets in ${reset(cd.reset_time)}`);
+      active.push(`${name} · ${cd.reason || "Limited"} · resets in ${formatRelativeReset(cd.reset_time)}`);
     }
   }
   return [...active, ...known, ...usage];
+}
+
+function modelCooldownLines(account) {
+  const rows = Object.entries(account?.model_cooldowns ?? {})
+    .filter(([, cooldown]) => {
+      if (!cooldown) return false;
+      const reset = Date.parse(cooldown.reset_time);
+      return Number.isFinite(reset) ? reset > Date.now() : Boolean(cooldown.reason);
+    });
+  const unscheduledReasons = new Set(rows
+    .filter(([, cooldown]) => !Number.isFinite(Date.parse(cooldown.reset_time)))
+    .map(([, cooldown]) => cooldown.reason || "Limited"));
+  return [
+    ...rows.filter(([, cooldown]) => Number.isFinite(Date.parse(cooldown.reset_time)))
+      .map(([model, cooldown]) => {
+        const name = account.provider && model.startsWith(`${account.provider}/`)
+          ? model.slice(account.provider.length + 1) : model;
+        return `${name} · ${cooldown.reason || "Limited"} · resets in ${formatRelativeReset(cooldown.reset_time)}`;
+      }),
+    ...[...unscheduledReasons].map((reason) => `Cooldown · ${reason}`),
+  ];
 }
 
 function formatContextTokens(n) {
@@ -428,7 +450,7 @@ function catalogModelsForAccount(acc, snap) {
 
 const GOOGLE_STUDIO = "google-ai-studio";
 const WORKER_KEY_LABELS = new Map([["openrouter", "OpenRouter"], [GOOGLE_STUDIO, "Google AI Studio"]]);
-const GOOGLE_POOL_MODES = [
+const API_KEY_POOL_MODES = [
   {
     mode: "pool",
     label: "Pool",
@@ -441,7 +463,7 @@ const GOOGLE_POOL_MODES = [
     label: "Separate",
     color: (t) => t.accent,
     activeBg: (t) => t.selected,
-    tooltip: "Manual selection only, where the Space allows it. JEV and automatic retries skip this key.",
+    tooltip: "Manual only · skipped by JEV and Auto. Pick this key in OpenCode Orchestrator.",
   },
   {
     mode: "off",
@@ -1231,8 +1253,8 @@ export default class UsageBar extends View {
       this.ensureAPIModelInput("openrouter");
       this.apiKeyProxyPickerId = null;
       this.apiKeyConfirmDeleteId = null;
-      this.googlePoolFilter = "all";
-      this.googleAddMenu = false;
+      this.apiKeyPoolFilters = Object.create(null);
+      this.apiKeyAddMenus = Object.create(null);
       this.editingAPIKeyNote = null;
       this.apiKeyNoteFocused = false;
       this.apiKeyNoteInput = InputState.new({ placeholder: "Email, phone number, or any note…" });
@@ -1325,7 +1347,7 @@ export default class UsageBar extends View {
             this.profileAccPickerId ||
             this.profileProxyPickerId ||
             this.apiKeyProxyPickerId ||
-            this.googleAddMenu ||
+            Object.values(this.apiKeyAddMenus).some(Boolean) ||
             this.addingProfileHarness ||
             this.editingProfile
           ) {
@@ -3253,10 +3275,9 @@ export default class UsageBar extends View {
   addAPIKey(cx, provider, scope, mode = "pool") {
     if (this.showRemoteSetupHint("Add API key")) return;
     if (this.apiKeyBusy) return;
-    const isGoogle = provider === GOOGLE_STUDIO && scope === "shared";
-    if (isGoogle) this.googleAddMenu = false;
-    const supportsMode = isGoogle && this.apiKeyConfigs[provider]?.supports_pool_modes;
-    if (isGoogle && !supportsMode && mode !== "pool") {
+    const supportsMode = scope === "shared" && this.apiKeyConfigs[provider]?.supports_pool_modes === true;
+    if (supportsMode) this.apiKeyAddMenus[provider] = false;
+    if (scope === "shared" && !supportsMode && mode !== "pool") {
       this.apiKeyErrors[provider] = "Update Herdr Pool on this machine to choose a mode before adding a key.";
       cx.notify();
       return;
@@ -3294,29 +3315,30 @@ export default class UsageBar extends View {
       }
     }, {
       onSuccess: () => {
-        if (isGoogle && this.googlePoolFilter !== mode) {
-          this.googlePoolFilter = "all";
+        if (supportsMode && (this.apiKeyPoolFilters[provider] ?? "all") !== "all") {
+          this.apiKeyPoolFilters[provider] = "all";
         }
       },
     });
   }
 
-  setGooglePoolMode(cx, key, mode) {
+  setAPIKeyPoolMode(cx, provider, key, mode) {
     if (this.apiKeyBusy || this.busy || this.hsPriority?.saving) return;
-    if (!GOOGLE_POOL_MODES.some((opt) => opt.mode === mode)) return;
-    if (googlePoolMode(key) === mode) return;
+    if (!API_KEY_POOL_MODES.some((opt) => opt.mode === mode)) return;
+    if (this.apiKeyConfigs[provider]?.supports_pool_modes !== true || apiKeyPoolMode(key) === mode) return;
     this.updateAPIKeys(
       cx,
-      GOOGLE_STUDIO,
-      () => this.target.pool(["api-keys", GOOGLE_STUDIO, "set", key.id, `--pool-mode=${mode}`]),
+      provider,
+      () => this.target.pool(["api-keys", provider, "set", key.id, `--pool-mode=${mode}`]),
       { reloadRouter: false }
     );
   }
 
   editAPIKey(cx, provider, scope, key, action, ...flags) {
     if (this.apiKeyBusy) return;
-    if (action === "remove" && this.apiKeyConfirmDeleteId !== key.id) {
-      this.apiKeyConfirmDeleteId = key.id;
+    const rowID = `${provider}-${scope}-${key.id}`;
+    if (action === "remove" && this.apiKeyConfirmDeleteId !== rowID) {
+      this.apiKeyConfirmDeleteId = rowID;
       cx.notify();
       return;
     }
@@ -3448,9 +3470,9 @@ export default class UsageBar extends View {
     });
   }
 
-  copyAPIKey(cx, provider, scope, key) {
+  copyAPIKey(cx, provider, scope, key, rowID = `${provider}-${scope}-${key.id}`) {
     if (this.copyingAPIKeyId) return;
-    this.copyingAPIKeyId = key.id;
+    this.copyingAPIKeyId = rowID;
     this.copiedAPIKeyId = null;
     this.apiKeyErrors[provider] = "";
     cx.notify();
@@ -3462,9 +3484,9 @@ export default class UsageBar extends View {
         const { api_key: secret } = await this.target.pool(args);
         if (typeof secret !== "string" || !secret) throw new Error("Missing API key");
         cx.write_to_clipboard(secret);
-        this.copiedAPIKeyId = key.id;
+        this.copiedAPIKeyId = rowID;
         cx.timer.after(2000, (cx) => {
-          if (this.copiedAPIKeyId === key.id) {
+          if (this.copiedAPIKeyId === rowID) {
             this.copiedAPIKeyId = null;
             cx.notify();
           }
@@ -7223,11 +7245,11 @@ export default class UsageBar extends View {
       );
   }
 
-  renderGooglePoolControl(t, k) {
-    const mode = googlePoolMode(k);
+  renderPoolModeControl(t, provider, k) {
+    const mode = apiKeyPoolMode(k);
     const disabled = Boolean(this.apiKeyBusy || this.busy || this.hsPriority?.saving);
     return h_flex()
-      .id(`api-key-herdr-${k.id}`)
+      .id(`api-key-herdr-${provider}-${k.id}`)
       .gap(6)
       .items_center()
       .flex_none()
@@ -7235,7 +7257,7 @@ export default class UsageBar extends View {
       .child(div().text_size(11).font_medium().text_color(mode === "off" ? t.muted : t.foreground).child("Herdr"))
       .child(
         h_flex()
-          .id(`api-key-pool-seg-${k.id}`)
+          .id(`api-key-pool-seg-${provider}-${k.id}`)
           .h(24)
           .p(1)
           .gap(2)
@@ -7245,11 +7267,11 @@ export default class UsageBar extends View {
           .border_color(t.border)
           .bg(t.surface)
           .children(
-            GOOGLE_POOL_MODES.map((opt) => {
+            API_KEY_POOL_MODES.map((opt) => {
               const active = mode === opt.mode;
               const modeColor = opt.color(t);
               return h_flex()
-                .id(`api-key-pool-${k.id}-${opt.mode}`)
+                .id(`api-key-pool-${provider}-${k.id}-${opt.mode}`)
                 .h(20)
                 .px(6)
                 .gap(3)
@@ -7266,7 +7288,7 @@ export default class UsageBar extends View {
                 .when(!disabled, (el) =>
                   el
                     .when(!active, (s) => s.cursor_pointer().hover((h) => h.bg(t.hover).text_color(t.foreground)))
-                    .on_click((_e, cx) => this.setGooglePoolMode(cx, k, opt.mode))
+                    .on_click((_e, cx) => this.setAPIKeyPoolMode(cx, provider, k, opt.mode))
                 )
                 .child(
                   h_flex()
@@ -7286,9 +7308,10 @@ export default class UsageBar extends View {
   }
 
   renderAPIKeyRow(t, provider, scope, k, liveById) {
+    const rowID = `${provider}-${scope}-${k.id}`;
     const live = liveById?.get(k.id);
-    const isConfirming = this.apiKeyConfirmDeleteId === k.id;
-    const isPxOpen = this.apiKeyProxyPickerId === k.id;
+    const isConfirming = this.apiKeyConfirmDeleteId === rowID;
+    const isPxOpen = this.apiKeyProxyPickerId === rowID;
     const workerKey = this.isAPIKeyWorkerProvider(provider) && scope === "shared";
     const prepared = workerKey ? this.settingsAccountModels?.get(k.id) : null;
     const modelInfo = prepared?.account.provider === provider ? prepared : EMPTY_MODEL_SELECTION;
@@ -7297,23 +7320,27 @@ export default class UsageBar extends View {
           share_models: this.apiKeyConfigs[provider]?.share_models }
       : null;
     const modelsOpen = acc && this.expandedAccountModelsId === acc.id;
-    const copying = this.copyingAPIKeyId === k.id;
-    const copied = this.copiedAPIKeyId === k.id;
+    const copying = this.copyingAPIKeyId === rowID;
+    const copied = this.copiedAPIKeyId === rowID;
     const canNote = this.isAPIKeyWorkerProvider(provider) || provider === "typesafe";
     const editingNote = this.editingAPIKeyNote?.id === k.id &&
       this.editingAPIKeyNote.provider === provider && this.editingAPIKeyNote.scope === scope;
     const googleKey = provider === GOOGLE_STUDIO && scope === "shared";
+    const poolModeKey = scope === "shared" && this.apiKeyConfigs[provider]?.supports_pool_modes === true;
     const editingQuotaProject = googleKey && this.editingQuotaProjectId === k.id;
-    const quotaLines = googleKey ? googleQuotaLines(this.accounts.find((account) => account.id === k.id)) : [];
+    const quotaLines = googleKey ? googleQuotaLines(this.accounts.find((account) => account.id === k.id &&
+      (account.provider === provider || account.provider == null))) : [];
+    const cooldownLines = !googleKey && workerKey
+      ? modelCooldownLines(this.accounts.find((account) => account.id === k.id && account.provider === provider)) : [];
 
-    const pxPopover = Popover.new(`api-key-px-pop-${k.id}`)
+    const pxPopover = Popover.new(`api-key-px-pop-${rowID}`)
       .open(isPxOpen)
       .on_open_change((open, cx) => {
-        this.apiKeyProxyPickerId = open ? k.id : null;
+        this.apiKeyProxyPickerId = open ? rowID : null;
         cx.notify();
       })
       .anchor("bottom_right")
-      .trigger(this.renderProxyAddressBadge(t, k, true, isPxOpen).id(`api-key-px-btn-${k.id}`))
+      .trigger(this.renderProxyAddressBadge(t, k, true, isPxOpen).id(`api-key-px-btn-${rowID}`))
       .content(isPxOpen ?
         v_flex()
           .w(250)
@@ -7325,7 +7352,7 @@ export default class UsageBar extends View {
           .border_color(t.border)
           .child(
             h_flex()
-              .id(`api-key-px-direct-${k.id}`)
+              .id(`api-key-px-direct-${rowID}`)
               .px(8)
               .py(5)
               .rounded(5)
@@ -7341,7 +7368,7 @@ export default class UsageBar extends View {
             (this.proxies ?? []).map((px) => {
               const ind = proxyIndicator(px, this.checkingProxyIds.has(px.id));
               return h_flex()
-                .id(`api-key-px-opt-${k.id}-${px.id}`)
+                .id(`api-key-px-opt-${rowID}-${px.id}`)
                 .px(8)
                 .py(5)
                 .gap(6)
@@ -7360,10 +7387,10 @@ export default class UsageBar extends View {
           )
         : div());
 
-    const showPoolModes = googleKey && this.apiKeyConfigs[provider]?.supports_pool_modes;
+    const showPoolModes = poolModeKey;
     const usageToggle = showPoolModes ? null : this.renderCheckbox(
       t,
-      `api-key-chk-${k.id}`,
+      `api-key-chk-${rowID}`,
       acc ? Boolean(acc.allow_herdr) : Boolean(k.enabled),
       acc ? "Herdr" : "",
       googleKey && k.pending ? "Update Herdr Pool to change access before filling a pending key"
@@ -7373,14 +7400,14 @@ export default class UsageBar extends View {
         : this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
     );
     const identity = h_flex()
-      .id(`api-key-identity-${k.id}`)
+      .id(`api-key-identity-${rowID}`)
       .w_full().min_w(0).gap(8).items_center()
       .when(!acc, (el) => el.child(usageToggle))
       .child(div().min_w(0).truncate().tooltip(k.label || k.id)
         .text_size(11.5).font_semibold().text_color(t.foreground).child(k.label || k.id))
       .child(
         div()
-          .id(`api-key-copy-${k.id}`)
+          .id(`api-key-copy-${rowID}`)
           .flex_none()
           .px(5)
           .py(1)
@@ -7393,11 +7420,11 @@ export default class UsageBar extends View {
           .when(!k.pending, el => el.cursor_pointer()
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
             .tooltip("Copy full API key")
-            .on_click((_e, cx) => this.copyAPIKey(cx, provider, scope, k)))
+            .on_click((_e, cx) => this.copyAPIKey(cx, provider, scope, k, rowID)))
           .child(k.pending ? "Needs local key" : copying ? "Copying…" : copied ? "Copied" : k.key_masked || "••••")
       )
       .when(canNote, (el) => el.child(
-        h_flex().id(`api-key-note-${k.id}`).h(18).px(5).flex_none().items_center()
+          h_flex().id(`api-key-note-${rowID}`).h(18).px(5).flex_none().items_center()
           .rounded(3).border_1().border_color(editingNote || k.note ? t.accent : t.border)
           .bg(editingNote ? t.selected : t.background).text_size(9)
           .text_color(editingNote || k.note ? t.accent : t.dim)
@@ -7410,7 +7437,7 @@ export default class UsageBar extends View {
           .child(k.note ? "✎ Note" : "+ Note")
       ))
       .when(googleKey, (el) => el.child(
-        h_flex().id(`api-key-project-${k.id}`).h(18).px(5).flex_none().items_center()
+        h_flex().id(`api-key-project-${rowID}`).h(18).px(5).flex_none().items_center()
           .rounded(3).border_1().border_color(editingQuotaProject || k.quota_project ? t.accent : t.border)
           .bg(editingQuotaProject ? t.selected : t.background).text_size(9)
           .text_color(editingQuotaProject || k.quota_project ? t.accent : t.dim)
@@ -7435,7 +7462,7 @@ export default class UsageBar extends View {
       .when(!acc, (el) => el.child(pxPopover))
       .child(
         h_flex()
-          .id(`api-key-del-${k.id}`)
+          .id(`api-key-del-${rowID}`)
           .h(22)
           .px(7)
           .items_center()
@@ -7455,15 +7482,15 @@ export default class UsageBar extends View {
           .child(isConfirming ? "Confirm?" : "×")
       );
     const row = v_flex()
-      .id(`api-key-${k.id}`).w_full().min_w(0).flex_shrink_0().px(8).py(6).gap(4)
+      .id(`api-key-${rowID}`).w_full().min_w(0).flex_shrink_0().px(8).py(6).gap(4)
       .rounded(5).bg(t.background)
       .child(identity)
       .when(Boolean(acc), (el) => el.child(
-        h_flex().id(`api-key-routing-${k.id}`).w_full().min_w(0).flex_wrap().gap(8).items_center()
-          .child(showPoolModes ? this.renderGooglePoolControl(t, k) : usageToggle)
+        h_flex().id(`api-key-routing-${rowID}`).w_full().min_w(0).flex_wrap().gap(8).items_center()
+          .child(showPoolModes ? this.renderPoolModeControl(t, provider, k) : usageToggle)
           .child(this.renderModelsToggle(t, acc, modelInfo))
           .child(this.renderCheckbox(
-            t, `api-key-hindsight-${k.id}`, Boolean(k.enabled), "Hindsight",
+            t, `api-key-hindsight-${rowID}`, Boolean(k.enabled), "Hindsight",
             googleKey
               ? "Allow Hindsight to use this shared key independently of Herdr pool mode. Hindsight requests count toward the same Google project quota."
               : "Allow Hindsight to use this shared key independently of Herdr",
@@ -7475,37 +7502,42 @@ export default class UsageBar extends View {
       ));
     return v_flex().w_full().gap(4).child(row)
       .when(canNote && Boolean(k.note) && !editingNote, (el) => el.child(
-        div().id(`api-key-note-text-${k.id}`).w_full().px(10).truncate()
+        div().id(`api-key-note-text-${rowID}`).w_full().px(10).truncate()
           .text_size(10).text_color(t.muted).tooltip(k.note).child(`Note: ${k.note}`)
       ))
-      .when(editingNote, (el) => el.child(this.renderAPIKeyNoteEditor(t, k)))
+      .when(editingNote, (el) => el.child(this.renderAPIKeyNoteEditor(t, k, rowID)))
       .when(editingQuotaProject, (el) => el.child(
         h_flex().w_full().px(8).gap(4).items_center()
           .child(Input.new(this.quotaProjectInput).flex_1().min_w(0).h(23).px(7).rounded(4).border_1()
             .border_color(t.input).bg(t.background).text_color(t.foreground).text_size(10))
-          .child(this.renderQuotaProjectButton(t, k, "Save", true, (_e, cx) => this.saveQuotaProject(cx, k)))
-          .when(Boolean(k.quota_project), el => el.child(this.renderQuotaProjectButton(t, k, "Clear", false, (_e, cx) => this.saveQuotaProject(cx, k, true))))
-          .child(this.renderQuotaProjectButton(t, k, "Cancel", false, (_e, cx) => { this.editingQuotaProjectId = null; cx.notify(); }))
+          .child(this.renderQuotaProjectButton(t, k, rowID, "Save", true, (_e, cx) => this.saveQuotaProject(cx, k)))
+          .when(Boolean(k.quota_project), el => el.child(this.renderQuotaProjectButton(t, k, rowID, "Clear", false, (_e, cx) => this.saveQuotaProject(cx, k, true))))
+          .child(this.renderQuotaProjectButton(t, k, rowID, "Cancel", false, (_e, cx) => { this.editingQuotaProjectId = null; cx.notify(); }))
       ))
       .when(quotaLines.length > 0, (el) => el.child(
-        div().id(`api-key-cooldowns-${k.id}`).w_full().px(10).truncate().text_size(9.5).text_color(t.muted)
+        div().id(`api-key-cooldowns-${rowID}`).w_full().px(10).truncate().text_size(9.5).text_color(t.muted)
           .tooltip([...quotaLines, "Herdr Pool counts local requests and reported input tokens, including Hindsight. Usage by other clients on the same project may not be reflected, and quotas do not change pool membership."].join("\n"))
           .child(quotaLines[0] + (quotaLines.length > 1 ? ` · +${quotaLines.length - 1} more` : ""))
+      ))
+      .when(cooldownLines.length > 0, (el) => el.child(
+        div().id(`api-key-cooldowns-${rowID}`).w_full().px(10).truncate().text_size(9.5).text_color(t.muted)
+          .tooltip(cooldownLines.join("\n"))
+          .child(cooldownLines[0] + (cooldownLines.length > 1 ? ` · +${cooldownLines.length - 1} more` : ""))
       ))
       .when(Boolean(modelsOpen), (el) => el.child(this.renderGlobalModelEditor(t, acc, modelInfo.models, modelInfo)));
   }
 
-  renderQuotaProjectButton(t, key, label, primary, onClick) {
-    return h_flex().id(`api-key-project-${label.toLowerCase()}-${key.id}`).h(20).px(6).items_center().rounded(4)
+  renderQuotaProjectButton(t, key, rowID, label, primary, onClick) {
+    return h_flex().id(`api-key-project-${label.toLowerCase()}-${rowID}`).h(20).px(6).items_center().rounded(4)
       .border_1().border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.background)
       .text_size(9.5).text_color(primary ? t.solid_foreground : t.muted)
       .when(this.apiKeyBusy, el => el.opacity(0.5))
       .when(!this.apiKeyBusy, el => el.cursor_pointer().on_click(onClick)).child(label);
   }
 
-  renderAPIKeyNoteEditor(t, key) {
+  renderAPIKeyNoteEditor(t, key, rowID) {
     const button = (op, label, primary, onClick) => h_flex()
-      .id(`api-key-note-${op}-${key.id}`).h(20).px(7).items_center().rounded(4)
+      .id(`api-key-note-${op}-${rowID}`).h(20).px(7).items_center().rounded(4)
       .border_1().border_color(primary ? t.solid : t.border).bg(primary ? t.solid : t.background)
       .text_size(9.5).text_color(primary ? t.solid_foreground : t.muted)
       .when(this.apiKeyBusy, (el) => el.opacity(0.5))
@@ -7522,13 +7554,13 @@ export default class UsageBar extends View {
         .child(button("cancel", "Cancel", false, (_e, cx) => this.cancelAPIKeyNote(cx))));
   }
 
-  renderGoogleAddKey(t, id) {
-    const disabled = this.apiKeyBusy || this.busy || this.hsPriority.saving || !this.apiKeyConfigs[GOOGLE_STUDIO];
-    const open = this.googleAddMenu && !disabled;
-    const add = (mode) => (_e, cx) => this.addAPIKey(cx, GOOGLE_STUDIO, "shared", mode);
+  renderPoolModeAddKey(t, id, provider) {
+    const disabled = this.apiKeyBusy || this.busy || this.hsPriority.saving || !this.apiKeyConfigs[provider];
+    const open = this.apiKeyAddMenus[provider] && !disabled;
+    const add = (mode) => (_e, cx) => this.addAPIKey(cx, provider, "shared", mode);
     const menu = Popover.new(`${id}-menu`)
       .open(open).on_open_change((show, cx) => {
-        this.googleAddMenu = show && !disabled;
+        this.apiKeyAddMenus[provider] = show && !disabled;
         cx.notify();
       })
       .anchor("bottom_right")
@@ -7537,7 +7569,7 @@ export default class UsageBar extends View {
         .tooltip("Choose another Herdr mode before saving the key")
         .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88))).child("▾"))
       .content(open ? v_flex().w(214).p(5).gap(2).rounded(7).border_1().border_color(t.border).bg(t.popover)
-        .children(GOOGLE_POOL_MODES.slice(1).map((opt) =>
+        .children(API_KEY_POOL_MODES.slice(1).map((opt) =>
           h_flex().id(`${id}-add-${opt.mode}`).w_full().h(28).items_center().px(7).gap(7).rounded(4)
             .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
             .tooltip(opt.tooltip).on_click(add(opt.mode))
@@ -7552,32 +7584,33 @@ export default class UsageBar extends View {
       .child(menu);
   }
 
-  renderGooglePoolList(t, keys, error, hasConfig) {
+  renderPoolModeList(t, provider, keys, error, hasConfig) {
     const counts = { all: keys.length, pool: 0, separate: 0, off: 0 };
-    for (const key of keys) counts[googlePoolMode(key)]++;
-    const activeFilter = ["all", "pool", "separate", "off"].includes(this.googlePoolFilter)
-      ? this.googlePoolFilter
+    for (const key of keys) counts[apiKeyPoolMode(key)]++;
+    const filter = this.apiKeyPoolFilters[provider] ?? "all";
+    const activeFilter = ["all", "pool", "separate", "off"].includes(filter)
+      ? filter
       : "all";
     const visibleKeys = activeFilter === "all"
       ? keys
-      : keys.filter((key) => googlePoolMode(key) === activeFilter);
+      : keys.filter((key) => apiKeyPoolMode(key) === activeFilter);
     const filterItems = [
-      { key: "all", label: "All", count: counts.all, color: null, tooltip: "Show all Google AI Studio keys regardless of Herdr pool mode." },
-      ...GOOGLE_POOL_MODES.map((opt) => ({
+      { key: "all", label: "All", count: counts.all, color: null, tooltip: "Show all keys regardless of Herdr pool mode." },
+      ...API_KEY_POOL_MODES.map((opt) => ({
         key: opt.mode, label: opt.label, count: counts[opt.mode], color: opt.color(t), tooltip: opt.tooltip,
       })),
     ];
     const hint = div()
-      .id("google-ai-studio-pool-hint")
+      .id(`${provider}-pool-hint`)
       .text_size(10)
       .text_color(t.muted)
       .flex_none()
-      .tooltip("New Google AI Studio keys join Pool by default. Pool membership is separate from Hindsight access and Google project quotas.")
-      .child(this.apiKeyBusy ? "Updating…" : "New keys join Pool");
+      .tooltip("New keys join Pool by default. Hindsight has its own switch.")
+      .child(this.apiKeyBusy ? "Updating…" : "New keys join Pool · Separate is manual only");
 
     const bar = keys.length > 0
       ? h_flex()
-          .id("google-ai-studio-pool-filters")
+          .id(`${provider}-pool-filters`)
           .w_full()
           .py(1)
           .gap(6)
@@ -7587,7 +7620,7 @@ export default class UsageBar extends View {
             filterItems.map((item) => {
               const active = activeFilter === item.key;
               return h_flex()
-                .id(`google-ai-studio-filter-${item.key}`)
+                .id(`${provider}-filter-${item.key}`)
                 .h(22)
                 .px(8)
                 .gap(5)
@@ -7604,7 +7637,7 @@ export default class UsageBar extends View {
                 .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
                 .tooltip(item.tooltip)
                 .on_click((_e, cx) => {
-                  this.googlePoolFilter = item.key;
+                  this.apiKeyPoolFilters[provider] = item.key;
                   cx.notify();
                 })
                 .when(item.key !== "all", (s) =>
@@ -7620,7 +7653,7 @@ export default class UsageBar extends View {
     let empty = null;
     if (keys.length === 0) {
       empty = h_flex()
-        .id("google-ai-studio-empty")
+        .id(`${provider}-empty`)
         .w_full()
         .px(8)
         .py(6)
@@ -7630,12 +7663,12 @@ export default class UsageBar extends View {
         .flex_wrap()
         .rounded(5)
         .bg(t.background)
-        .child(div().text_size(10.5).text_color(t.muted).child(!hasConfig && !error ? "Loading Google AI Studio keys…" : "No Google AI Studio keys yet."))
+        .child(div().text_size(10.5).text_color(t.muted).child(!hasConfig && !error ? `Loading ${provider} keys…` : `No ${provider} keys yet.`))
         .child(hint);
     } else if (visibleKeys.length === 0) {
       const activeMeta = filterItems.find((item) => item.key === activeFilter) ?? filterItems[0];
       empty = h_flex()
-        .id("google-ai-studio-filter-empty")
+        .id(`${provider}-filter-empty`)
         .w_full()
         .px(8)
         .py(6)
@@ -7647,7 +7680,7 @@ export default class UsageBar extends View {
         .child(div().text_size(10.5).text_color(t.muted).child(`No keys in ${activeMeta.label}.`))
         .child(
           h_flex()
-            .id("google-ai-studio-filter-reset")
+            .id(`${provider}-filter-reset`)
             .h(22)
             .px(8)
             .items_center()
@@ -7661,7 +7694,7 @@ export default class UsageBar extends View {
             .cursor_pointer()
             .hover((s) => s.bg(t.hover).text_color(t.foreground))
             .on_click((_e, cx) => {
-              this.googlePoolFilter = "all";
+              this.apiKeyPoolFilters[provider] = "all";
               cx.notify();
             })
             .child(`Show all (${keys.length})`)
@@ -7677,10 +7710,10 @@ export default class UsageBar extends View {
     const view = this.apiKeyConfigs[provider] ?? {};
     const keys = (shared ? view.keys : view.override_keys) ?? [];
     const legacyGoogle = shared && provider === GOOGLE_STUDIO && hasConfig && !view.supports_pool_modes;
-    const googleList = shared && provider === GOOGLE_STUDIO && !legacyGoogle
-      ? this.renderGooglePoolList(t, keys, this.apiKeyErrors[provider], hasConfig)
+    const poolList = shared && ((provider === GOOGLE_STUDIO && !legacyGoogle) || view.supports_pool_modes === true)
+      ? this.renderPoolModeList(t, provider, keys, this.apiKeyErrors[provider], hasConfig)
       : null;
-    const visibleKeys = googleList ? googleList.visibleKeys : keys;
+    const visibleKeys = poolList ? poolList.visibleKeys : keys;
     const override = Boolean(view.override_enabled);
     const error = this.apiKeyErrors[provider];
     const form = this.apiKeyForms[`${provider}-${scope}`];
@@ -7744,15 +7777,15 @@ export default class UsageBar extends View {
         h_flex().w_full().gap(6).items_center()
           .child(Input.new(form.input).flex_1().min_w(0).h(26).px(8).rounded(6).border_1()
             .border_color(form.focused ? t.accent : t.input).bg(t.background).text_color(t.foreground).text_size(11))
-          .child(googleList ? this.renderGoogleAddKey(t, id)
+          .child(poolList ? this.renderPoolModeAddKey(t, id, provider)
             : actionBtn(`${id}-add`, !shared && !override ? "Add & use override" : "+ Add key", true, this.apiKeyBusy,
               (_e, cx) => this.addAPIKey(cx, provider, scope)))
       )
       .when(Boolean(error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(error)))
       .when(legacyGoogle, (el) => el.child(div().text_size(10.5).text_color(t.muted)
         .child("Update Herdr Pool on this machine to use Pool, Separate and Off.")))
-      .when(Boolean(googleList?.bar), (el) => el.child(googleList.bar))
-      .when(Boolean(googleList?.empty), (el) => el.child(googleList.empty))
+      .when(Boolean(poolList?.bar), (el) => el.child(poolList.bar))
+      .when(Boolean(poolList?.empty), (el) => el.child(poolList.empty))
       .children(visibleKeys.map((key) => this.renderAPIKeyRow(t, provider, scope, key, liveById)));
   }
 
@@ -9770,7 +9803,9 @@ export default class UsageBar extends View {
   }
 
   async readKeySettings(from, to, provider, pendingIDs = new Set(), accounts = [], registration = null, warnings = new Set()) {
-    const [source, destination] = await Promise.all([from, to].map(m => m === to && registration ? {} : m.pool(["api-keys", provider, "list"])));
+    const [source, destination] = await Promise.all([from, to].map(m => m === to && registration
+      ? { supports_pool_modes: registration.supports_pool_modes === true }
+      : m.pool(["api-keys", provider, "list"])));
     const rows = [];
     const group = "API key settings";
     if (typeof source.share_models === "boolean" && destination.share_models === !source.share_models) {
@@ -9783,15 +9818,22 @@ export default class UsageBar extends View {
       for (const key of source[scope] || []) {
         const current = destination[scope]?.find(item => item.id === key.id);
         if (!/^[a-z0-9-]+$/.test(key.id)) continue;
-        const mode = provider === GOOGLE_STUDIO && !override ? googlePoolMode(key) : null;
+        const supportsModes = !override && provider !== "typesafe" &&
+          (provider === GOOGLE_STUDIO || source.supports_pool_modes === true || destination.supports_pool_modes === true);
+        const sourceModeAware = provider === GOOGLE_STUDIO || source.supports_pool_modes === true;
+        const mode = supportsModes
+          ? sourceModeAware ? apiKeyPoolMode(key) : key.allow_herdr === true ? "pool" : "off"
+          : null;
         const unsupported = mode === "separate" && !destination.supports_pool_modes;
         if (unsupported) {
-          warnings.add("Update Herdr Pool on the destination to sync Separate Google keys.");
+          warnings.add(provider === GOOGLE_STUDIO
+            ? "Update Herdr Pool on the destination to sync Separate Google keys."
+            : `Update Herdr Pool on the destination to sync Separate ${provider} keys.`);
           if (!current) continue; // Never create a pooled slot in place of a separate key.
         }
         if (!current) {
           const account = accounts.find(a => a.provider === provider && a.id === key.id);
-          const row = createAccountRow(account, provider, key, override, source.share_models);
+          const row = createAccountRow(account, provider, key, override, source.share_models, sourceModeAware);
           if (registration) row.requires = provider;
           rows.push(row);
           continue;
@@ -9803,12 +9845,16 @@ export default class UsageBar extends View {
           group, label: `${title} · ${setting}`, detail: `Labels ${labels} · ${detail}`,
           args: ["api-keys", provider, "set", key.id, flag, ...(override ? ["--override"] : [])],
         });
-        if (mode && !unsupported && mode !== googlePoolMode(current)) {
-          const change = `${googlePoolMode(current)} → ${mode}`;
+        if (mode && supportsModes && !sourceModeAware && current.manual_only === true && key.allow_herdr === true) {
+          warnings.add(`Source ${provider} keys cannot represent Separate mode; no change was applied.`);
+        } else if (mode && !unsupported && mode !== apiKeyPoolMode(current)) {
+          const change = `${apiKeyPoolMode(current)} → ${mode}`;
           if (destination.supports_pool_modes) {
             add("Herdr mode", change, `--pool-mode=${mode}`);
           } else if (current.pending) {
-            warnings.add("Update Herdr Pool on the destination to change access on pending Google keys.");
+            warnings.add(provider === GOOGLE_STUDIO
+              ? "Update Herdr Pool on the destination to change access on pending Google keys."
+              : `Update Herdr Pool on the destination to change access on pending ${provider} keys.`);
           } else {
             rows.push({ group, label: `${title} · Herdr`, detail: `Labels ${labels} · ${change}`,
               args: ["set", key.id, `--allow-herdr=${mode === "pool"}`] });
@@ -9860,6 +9906,7 @@ export default class UsageBar extends View {
         group: "API providers", label: `Register ${p.label}`, detail: p.base_url,
         args: ["api-keys", "add-provider", `--sync-id=${p.id}`, `--label=${p.label}`, `--base-url=${p.base_url}`],
         registers: p.id,
+        supports_pool_modes: dst.supports_pool_modes === true,
       };
       rows.push(registration);
       absent.set(p.id, registration);
@@ -10476,7 +10523,7 @@ export default class UsageBar extends View {
           this.profileAccPickerId = null;
           this.profileProxyPickerId = null;
           this.apiKeyProxyPickerId = null;
-          this.googleAddMenu = false;
+          this.apiKeyAddMenus = Object.create(null);
           this.apiKeyConfirmDeleteId = null;
           if (tabKey !== "sync") this.refreshAPIKeyConfigs(cx);
           if (tabKey === "hindsight") this.refreshHindsightStatus(cx, true);
@@ -10572,8 +10619,8 @@ export default class UsageBar extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.apiKeyProxyPickerId || this.googleAddMenu) {
-            this.googleAddMenu = false;
+          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.apiKeyProxyPickerId || Object.values(this.apiKeyAddMenus).some(Boolean)) {
+            this.apiKeyAddMenus = Object.create(null);
             this.proxyPickerAccountId = null;
             this.profileAccPickerId = null;
             this.profileProxyPickerId = null;

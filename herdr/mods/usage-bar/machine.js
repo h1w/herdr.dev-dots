@@ -93,10 +93,12 @@ export function createPoolMachine(machine, { exec, fetch, home }) {
   };
 }
 
-export function googlePoolMode(key) {
+export function apiKeyPoolMode(key) {
   if (key?.allow_herdr !== true) return "off";
   return key.manual_only === true ? "separate" : "pool";
 }
+
+export const googlePoolMode = apiKeyPoolMode;
 
 // Build selectable, destination-side Pool CLI invocations from public status
 // snapshots. This deliberately handles only settings represented by explicit,
@@ -224,8 +226,10 @@ export function settingsSyncPlan(source, destination) {
       add("Accounts", `${title} label`, `${oldLabel} → ${newLabel}`,
         ["set", account.id, `--label=${account.label}`]);
     }
-    // Google modes are compared in readKeySettings, which also sees pending keys.
-    if (account.provider !== "google-ai-studio" &&
+    // Mode-aware provider keys are compared in readKeySettings, which also sees pending keys.
+    const hasPoolModeSupport = account.provider &&
+      (account.supports_pool_modes === true || current.supports_pool_modes === true);
+    if (account.provider !== "google-ai-studio" && !hasPoolModeSupport &&
         boolean(account.allow_herdr) != null && boolean(account.allow_herdr) !== boolean(current.allow_herdr)) {
       add("Accounts", `${title} worker access`, `${current.allow_herdr} → ${account.allow_herdr}`,
         ["set", account.id, `--allow-herdr=${account.allow_herdr}`]);
@@ -273,7 +277,7 @@ export function settingsSyncPlan(source, destination) {
 
 // Keep the account payload explicit. Status contains local paths and runtime
 // details, and the provider list may include a masked key.
-export function createAccountRow(account, provider, key, override, sharing) {
+export function createAccountRow(account, provider, key, override, sharing, poolModes = false) {
   const id = key?.id ?? account.id;
   const payload = {
     id, harness: provider ? "opencode" : account.harness,
@@ -287,7 +291,9 @@ export function createAccountRow(account, provider, key, override, sharing) {
   if (provider) Object.assign(payload, {
     provider, enabled: !!key.enabled, note: key.note || "", override, share_models: sharing,
   });
-  if (provider === "google-ai-studio") {
+  const modeAwareKey = Boolean(provider) && !override &&
+    (provider === "google-ai-studio" || poolModes);
+  if (modeAwareKey) {
     // Both flags must come from the same API key read. Status can predate an edit.
     payload.allow_herdr = key.allow_herdr === true;
     if (key.manual_only === true) payload.manual_only = true;
@@ -297,7 +303,8 @@ export function createAccountRow(account, provider, key, override, sharing) {
     group: "Create missing accounts",
     label: `Create ${id} · ${payload.label}`,
     detail: [provider || payload.harness, "Local sign-in required",
-      `Herdr ${provider === "google-ai-studio" ? googlePoolMode(payload) : payload.allow_herdr ? "on" : "off"}`,
+      `Herdr ${modeAwareKey
+        ? apiKeyPoolMode(payload) : payload.allow_herdr ? "on" : "off"}`,
       provider ? `Service ${payload.enabled ? "on" : "off"}` : `Usage ${payload.show_usage ? "on" : "off"}`,
       "Models · " + (payload.enabled_models.join(", ") || "none"),
       blocked.length ? "Disabled reasoning · " + blocked.join(", ") : "", payload.note,

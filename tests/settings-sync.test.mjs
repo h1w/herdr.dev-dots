@@ -128,6 +128,15 @@ test("matches accounts by ID, harness, and provider and uses one checkbox per mo
   assert.ok(!commands.some((item) => item.args.includes("--enabled-models=")));
 });
 
+test("mode-aware provider accounts skip duplicate boolean worker-access sync rows", () => {
+  const plan = settingsSyncPlan(status({ accounts: [
+    { id: "or-1", harness: "opencode", provider: "openrouter", allow_herdr: false, supports_pool_modes: true },
+  ] }), status({ accounts: [
+    { id: "or-1", harness: "opencode", provider: "openrouter", allow_herdr: true, supports_pool_modes: true },
+  ] }));
+  assert.ok(!plan.some((row) => row.label.includes("worker access")));
+});
+
 test("returns only safe args and ignores missing or unmatched destination records", () => {
   const plan = settingsSyncPlan(status({ accounts: [
     { id: "a", harness: "codex", label: "source", allow_herdr: true, enabled_models: ["https://host/model"] },
