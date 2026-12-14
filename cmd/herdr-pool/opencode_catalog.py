@@ -14,15 +14,17 @@ import time
 import urllib.parse
 
 DEFAULT_CATALOG_TIMEOUT = 5
+CUSTOM_CATALOG_TIMEOUT = 12
+
+# Constant parent-visible diagnostics. Readiness must stay distinguishable
+# from a server that never became reachable.
+UNAVAILABLE_ERROR = "OpenCode's private model API is unavailable"
+INVALID_CATALOG_ERROR = "Invalid response from OpenCode's private model API"
+READINESS_ERROR = "OpenCode did not publish the pinned model within its catalog readiness deadline"
 
 
-class WarmFailure(Exception):
+class ReadinessTimeout(Exception):
     pass
-
-
-def valid_text(value):
-    clean = "".join(ch if 32 <= ord(ch) < 127 else "?" for ch in str(value))
-    return clean[:128]
 
 
 def valid_id(value):
@@ -92,6 +94,18 @@ def catalog(port, password, requested, timeout=DEFAULT_CATALOG_TIMEOUT):
     return models
 
 
+def wait_for_model(port, password, requested):
+    # The custom path owns its bounded readiness failure. A server that never
+    # answers is a readiness timeout here, not an unavailable private API.
+    try:
+        models = catalog(port, password, requested, CUSTOM_CATALOG_TIMEOUT)
+    except TimeoutError:
+        raise ReadinessTimeout()
+    if models is None:
+        raise ReadinessTimeout()
+    return models
+
+
 def startup_timeout(*_):
     raise TimeoutError("OpenCode did not publish its local endpoint")
 
@@ -143,10 +157,16 @@ def private_server(binary, password):
             child.wait()
 
 
-def preflight(binary, requested):
+def preflight(binary, requested, readiness):
     password = secrets.token_urlsafe(32)
     with private_server(binary, password) as port:
-        models = catalog(port, password, requested)
+        # A custom launch waits its bounded deadline, but still returns any
+        # partial catalog so the parent can report the exact missing model,
+        # disabled entry, or unsupported variant.
+        if readiness:
+            models = wait_for_model(port, password, requested)
+        else:
+            models = catalog(port, password, requested)
         print(json.dumps({"data": models}))
     return 0
 
@@ -154,9 +174,12 @@ def preflight(binary, requested):
 def warm(binary, requested, tui_args):
     password = secrets.token_urlsafe(32)
     with private_server(binary, password) as port:
-        models = catalog(port, password, requested)
+        # Registered providers publish late; hold their bounded readiness
+        # deadline before the TUI can bind its startup prompt. A partial
+        # catalog is not enough here: the TUI would latch its draft.
+        models = wait_for_model(port, password, requested)
         if not model_ready(models, requested):
-            raise WarmFailure("OpenCode did not publish %s in its TUI server catalog" % valid_text(requested))
+            raise ReadinessTimeout()
         url = "http://127.0.0.1:%d" % port
         env = dict(os.environ, OPENCODE_PASSWORD=password)
         tui = None
@@ -177,32 +200,22 @@ def warm(binary, requested, tui_args):
                     tui.wait()
 
 
-def warm_mode_requested():
-    return len(sys.argv) >= 5 and sys.argv[3] == "--warm" and sys.argv[4] == "--"
-
-
 def main():
-    if warm_mode_requested():
-        return warm(sys.argv[1], sys.argv[2], sys.argv[5:])
-    return preflight(sys.argv[1], sys.argv[2])
+    binary, requested, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
+    if rest[:1] == ["--warm"]:
+        if rest[1:2] != ["--"]:
+            raise ValueError("invalid warm launch")
+        return warm(binary, requested, rest[2:])
+    return preflight(binary, requested, rest[:1] == ["--readiness"])
 
 
 if __name__ == "__main__":
     try:
         code = main()
-    except WarmFailure as failure:
-        sys.stderr.write("OpenCode warm start: %s\n" % valid_text(failure))
-        code = 1
+    except ReadinessTimeout:
+        sys.exit(READINESS_ERROR)
     except (OSError, http.client.HTTPException, RuntimeError):
-        if warm_mode_requested():
-            sys.stderr.write("OpenCode warm start: private server unavailable\n")
-            code = 1
-        else:
-            sys.exit("OpenCode's private model API is unavailable")
+        sys.exit(UNAVAILABLE_ERROR)
     except (KeyError, TypeError, ValueError):
-        if warm_mode_requested():
-            sys.stderr.write("OpenCode warm start: invalid response from the private server\n")
-            code = 1
-        else:
-            sys.exit("Invalid response from OpenCode's private model API")
+        sys.exit(INVALID_CATALOG_ERROR)
     sys.exit(code)

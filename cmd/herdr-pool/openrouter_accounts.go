@@ -86,7 +86,7 @@ func workerAPIModelID(provider apiKeyProvider, id string) string {
 			return raw
 		}
 	}
-	if provider.OpenCode && provider.ID != googleStudioKeys.ID && provider.ID != openRouterKeys.ID {
+	if registeredOpencodeProvider(provider) {
 		raw, ok := strings.CutPrefix(id, provider.ID+"/")
 		if !ok || !hindroute.ValidModelID(raw) {
 			return ""

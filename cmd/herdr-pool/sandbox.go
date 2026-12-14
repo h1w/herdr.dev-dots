@@ -1870,7 +1870,7 @@ func cmdRun(p Paths, args []string) {
 		preflightCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		requested := formatOpencodeModelWithEffort(effectiveModel, effortQuery)
 		nativeSession, err := prepareOpencodeSession(preflightCtx, func(ctx context.Context, args ...string) ([]byte, error) {
-			return runPreflight(ctx, opencodePreflightArgs(layout.LaunchBin, requested, args...)...)
+			return runPreflight(ctx, opencodePreflightArgs(layout.LaunchBin, requested, opencodeWarm, args...)...)
 		}, ws.Cwd, effectiveModel, effortQuery, meta.NativeSessionID)
 		cancel()
 		if err != nil {

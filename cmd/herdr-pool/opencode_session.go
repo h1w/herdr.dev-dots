@@ -17,11 +17,21 @@ var opencodeCatalogProbe string
 
 const opencodePython = "/usr/bin/python3"
 
+// Mirrors opencode_catalog.py's READINESS_ERROR so the parent can report a
+// bounded readiness timeout separately from an unreachable private server.
+const opencodeCatalogReadinessError = "OpenCode did not publish the pinned model within its catalog readiness deadline"
+
 // Keep the readiness check in the same network namespace as its server.
 // In particular, an isolated or offline worker cannot reach a host listener.
-func opencodePreflightArgs(binary, model string, args ...string) []string {
+// readiness waits the full catalog deadline for the exact pinned model
+// instead of accepting a partial catalog.
+func opencodePreflightArgs(binary, model string, readiness bool, args ...string) []string {
 	if slices.Equal(args, []string{"GET", "/api/model"}) {
-		return []string{opencodePython, "-I", "-c", opencodeCatalogProbe, binary, model}
+		probe := []string{opencodePython, "-I", "-c", opencodeCatalogProbe, binary, model}
+		if readiness {
+			probe = append(probe, "--readiness")
+		}
+		return probe
 	}
 	return append([]string{binary, "api", "--standalone"}, args...)
 }
@@ -211,7 +221,7 @@ func prepareOpencodeSession(ctx context.Context, call func(context.Context, ...s
 			err = ctx.Err()
 		} else if errors.As(err, &exit) {
 			switch msg := strings.TrimSpace(string(exit.Stderr)); msg {
-			case "OpenCode's private model API is unavailable", "Invalid response from OpenCode's private model API":
+			case "OpenCode's private model API is unavailable", "Invalid response from OpenCode's private model API", opencodeCatalogReadinessError:
 				err = errors.New(msg)
 			}
 		}
