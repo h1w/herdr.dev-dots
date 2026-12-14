@@ -434,24 +434,23 @@ const GOOGLE_POOL_MODES = [
     label: "Pool",
     color: () => PROXY_COLORS.green,
     activeBg: () => "#16a34a22",
-    tooltip: "Used by JEV and automatic routing. Hindsight access is independent, though Hindsight requests count toward the same Google project quota.",
+    tooltip: "JEV and automatic routing can use this key. Project limits still apply.",
   },
   {
     mode: "separate",
     label: "Separate",
     color: (t) => t.accent,
     activeBg: (t) => t.selected,
-    tooltip: "Explicit manual selection only in a Space allowing it. Excluded from JEV and automatic routing. Hindsight access is independent, though Hindsight requests count toward the same Google project quota.",
+    tooltip: "Manual selection only, where the Space allows it. JEV and automatic retries skip this key.",
   },
   {
     mode: "off",
     label: "Off",
     color: (t) => t.muted,
     activeBg: (t) => t.raised,
-    tooltip: "Unavailable to Herdr agents and JEV. Hindsight access is independent, and its requests still count toward the same Google project quota.",
+    tooltip: "Unavailable to Herdr. The Hindsight checkbox still applies.",
   },
 ];
-
 
 function isWorkerKeyProvider(provider) {
   return WORKER_KEY_LABELS.has(provider);
@@ -1233,6 +1232,7 @@ export default class UsageBar extends View {
       this.apiKeyProxyPickerId = null;
       this.apiKeyConfirmDeleteId = null;
       this.googlePoolFilter = "all";
+      this.googleAddMenu = false;
       this.editingAPIKeyNote = null;
       this.apiKeyNoteFocused = false;
       this.apiKeyNoteInput = InputState.new({ placeholder: "Email, phone number, or any note…" });
@@ -1325,6 +1325,7 @@ export default class UsageBar extends View {
             this.profileAccPickerId ||
             this.profileProxyPickerId ||
             this.apiKeyProxyPickerId ||
+            this.googleAddMenu ||
             this.addingProfileHarness ||
             this.editingProfile
           ) {
@@ -3249,9 +3250,11 @@ export default class UsageBar extends View {
     });
   }
 
-  addAPIKey(cx, provider, scope) {
+  addAPIKey(cx, provider, scope, mode = "pool") {
     if (this.showRemoteSetupHint("Add API key")) return;
     if (this.apiKeyBusy) return;
+    const isGoogle = provider === GOOGLE_STUDIO && scope === "shared";
+    if (isGoogle) this.googleAddMenu = false;
     const form = this.apiKeyForms[`${provider}-${scope}`];
     const raw = form.input.value().trim();
     if (!raw) {
@@ -3270,6 +3273,7 @@ export default class UsageBar extends View {
         // made by mktemp so it never appears in process arguments.
         await writeTextFile(path, raw, null);
         const args = ["api-keys", provider, "add", "--file", path];
+        if (isGoogle) args.push(`--pool-mode=${mode}`);
         if (scope === "override") args.push("--override");
         if (this.isAPIKeyWorkerProvider(provider)) {
           const proxy = (this.proxies ?? []).find((p) => p.status === "ok") ?? this.proxies?.[0];
@@ -3284,8 +3288,7 @@ export default class UsageBar extends View {
       }
     }, {
       onSuccess: () => {
-        if (provider === GOOGLE_STUDIO && scope === "shared" &&
-            this.googlePoolFilter && this.googlePoolFilter !== "all" && this.googlePoolFilter !== "pool") {
+        if (isGoogle && this.googlePoolFilter !== mode) {
           this.googlePoolFilter = "all";
         }
       },
@@ -3294,7 +3297,7 @@ export default class UsageBar extends View {
 
   setGooglePoolMode(cx, key, mode) {
     if (this.apiKeyBusy || this.busy || this.hsPriority?.saving) return;
-    if (!["pool", "separate", "off"].includes(mode)) return;
+    if (!GOOGLE_POOL_MODES.some((opt) => opt.mode === mode)) return;
     if (googlePoolMode(key) === mode) return;
     this.updateAPIKeys(
       cx,
@@ -5876,8 +5879,9 @@ export default class UsageBar extends View {
       const isConfirming = !isOrch && this.confirmDeleteProfileId === pr.id;
       const isEditing = this.editingProfile?.id === pr.id;
       const isAccOpen = this.profileAccPickerId === pr.id;
-      const matchingAccs = isAccOpen ? this.accounts.filter((a) => a.harness === pr.harness &&
+      const matchingAccs = isAccOpen || isOrch ? this.accounts.filter((a) => a.harness === pr.harness &&
         (!isAPIKeyAccount(a) || (isOrch && a.allow_herdr && a.enabled_models?.length))) : [];
+      const manualOnly = isOrch && matchingAccs.length > 0 && matchingAccs.every((a) => a.manual_only);
       const preview = promptPreview(pr.system_prompt);
       const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
         (cx, value) => this.assignProfileProxy(cx, pr, value));
@@ -5925,7 +5929,7 @@ export default class UsageBar extends View {
                 .text_color(t.dim)
                 .child(isOrch ? "Launch orchestrator as…" : "Open setup tab as…")
             )
-            .child(
+            .when(!manualOnly, (el) => el.child(
               h_flex()
                 .id(`prof-acc-auto-${pr.id}`)
                 .px(8)
@@ -5942,7 +5946,7 @@ export default class UsageBar extends View {
                   this.openProfileInTab(pr, "auto");
                 })
                 .child(isOrch ? "Auto (best quota)" : "Auto (by strategy)")
-            )
+            ))
             .when(matchingAccs.length === 0, (el) =>
               el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No accounts yet"))
             )
@@ -5963,7 +5967,9 @@ export default class UsageBar extends View {
                     cx.notify();
                     this.openProfileInTab(pr, a.id);
                   })
-                  .child(a.label)
+                  .child(div().min_w(0).flex_1().truncate().child(a.label))
+                  .when(a.manual_only, (el) => el.gap(5).child(
+                    div().flex_none().text_size(10).text_color(t.accent).child("Separate")))
               )
             )
           : div());
@@ -5986,12 +5992,16 @@ export default class UsageBar extends View {
             .cursor_pointer()
             .hover((s) => s.opacity(0.88))
             .tooltip(
-              isOrch
+              manualOnly ? "Choose a separate key for this launch" : isOrch
                 ? `Launch sandboxed ${harnessBadgeLabel(pr.harness)} Team Lead Orchestrator in active Space using Auto account`
                 : "Open this profile in a new Herdr sandbox tab using Auto strategy (--edit-profile)"
             )
-            .on_click(() => this.openProfileInTab(pr, "auto"))
-            .child("Open tab")
+            .on_click((_e, cx) => {
+              if (!manualOnly) return this.openProfileInTab(pr, "auto");
+              this.profileAccPickerId = pr.id;
+              cx.notify();
+            })
+            .child(manualOnly ? "Choose key" : "Open tab")
         )
         .child(openAsPopover);
 
@@ -7504,6 +7514,36 @@ export default class UsageBar extends View {
         .child(button("cancel", "Cancel", false, (_e, cx) => this.cancelAPIKeyNote(cx))));
   }
 
+  renderGoogleAddKey(t, id) {
+    const disabled = this.apiKeyBusy || this.busy || this.hsPriority.saving;
+    const open = this.googleAddMenu && !disabled;
+    const add = (mode) => (_e, cx) => this.addAPIKey(cx, GOOGLE_STUDIO, "shared", mode);
+    const menu = Popover.new(`${id}-menu`)
+      .open(open).on_open_change((show, cx) => {
+        this.googleAddMenu = show && !disabled;
+        cx.notify();
+      })
+      .anchor("bottom_right")
+      .trigger(h_flex().id(`${id}-choices`).h(28).px(8).items_center().rounded_r(6)
+        .bg(t.solid).text_color(t.solid_foreground).text_size(10).border_l(1).border_color(t.surface)
+        .tooltip("Choose another Herdr mode before saving the key")
+        .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88))).child("▾"))
+      .content(open ? v_flex().w(214).p(5).gap(2).rounded(7).border_1().border_color(t.border).bg(t.popover)
+        .children(GOOGLE_POOL_MODES.slice(1).map((opt) =>
+          h_flex().id(`${id}-add-${opt.mode}`).w_full().h(28).items_center().px(7).gap(7).rounded(4)
+            .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+            .tooltip(opt.tooltip).on_click(add(opt.mode))
+            .child(div().size(6).flex_none().rounded_full().bg(opt.color(t)))
+            .child(opt.mode === "separate" ? "Add as Separate" : "Add with Herdr off")))
+        .child(div().px(7).py(4).text_size(10).text_color(t.muted).child("Hindsight starts enabled.")) : div());
+    return h_flex().items_center().flex_none().when(disabled, (el) => el.opacity(0.5))
+      .child(h_flex().id(`${id}-add`).h(28).px(10).items_center().rounded_l(6).bg(t.solid)
+        .text_color(t.solid_foreground).text_size(11.5).font_medium().tooltip("Add to Herdr Pool with Hindsight enabled")
+        .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(add("pool")))
+        .child("+ Add to Pool"))
+      .child(menu);
+  }
+
   renderGooglePoolList(t, keys, error, hasConfig) {
     const counts = { all: keys.length, pool: 0, separate: 0, off: 0 };
     for (const key of keys) counts[googlePoolMode(key)]++;
@@ -7695,8 +7735,9 @@ export default class UsageBar extends View {
         h_flex().w_full().gap(6).items_center()
           .child(Input.new(form.input).flex_1().min_w(0).h(26).px(8).rounded(6).border_1()
             .border_color(form.focused ? t.accent : t.input).bg(t.background).text_color(t.foreground).text_size(11))
-          .child(actionBtn(`${id}-add`, !shared && !override ? "Add & use override" : "+ Add key", true, this.apiKeyBusy,
-            (_e, cx) => this.addAPIKey(cx, provider, scope)))
+          .child(googleList ? this.renderGoogleAddKey(t, id)
+            : actionBtn(`${id}-add`, !shared && !override ? "Add & use override" : "+ Add key", true, this.apiKeyBusy,
+              (_e, cx) => this.addAPIKey(cx, provider, scope)))
       )
       .when(Boolean(error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(error)))
       .when(Boolean(googleList?.bar), (el) => el.child(googleList.bar))
@@ -8951,6 +8992,7 @@ export default class UsageBar extends View {
                           if (snap?.plan_type) qParts.push(snap.plan_type);
                           const globallyOff = this.isAPIKeyWorkerProvider(acc.provider) && !acc.allow_herdr;
                           if (globallyOff) qParts.push("Herdr off globally");
+                          else if (acc.manual_only) qParts.push("Separate · manual selection only");
                           const detail = qParts.join(" · ") || snap?.status || "";
 
                           return v_flex()
@@ -10407,6 +10449,7 @@ export default class UsageBar extends View {
           this.profileAccPickerId = null;
           this.profileProxyPickerId = null;
           this.apiKeyProxyPickerId = null;
+          this.googleAddMenu = false;
           this.apiKeyConfirmDeleteId = null;
           if (tabKey !== "sync") this.refreshAPIKeyConfigs(cx);
           if (tabKey === "hindsight") this.refreshHindsightStatus(cx, true);
@@ -10502,7 +10545,8 @@ export default class UsageBar extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.apiKeyProxyPickerId) {
+          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.apiKeyProxyPickerId || this.googleAddMenu) {
+            this.googleAddMenu = false;
             this.proxyPickerAccountId = null;
             this.profileAccPickerId = null;
             this.profileProxyPickerId = null;
@@ -12517,7 +12561,7 @@ export default class UsageBar extends View {
               : t.blocked;
       const quotaText =
         status === "ok"
-          ? parts.join(" · ") || (isAPIKeyAccount(acc) ? "API key" : "ok")
+          ? parts.join(" · ") || (acc.manual_only ? "Separate" : isAPIKeyAccount(acc) ? "API key" : "ok")
           : status === "unauthenticated"
             ? "sign in"
             : status === "loading"
@@ -12646,6 +12690,7 @@ export default class UsageBar extends View {
                 (!isAPIKeyAccount(a) || (a.allow_herdr && a.enabled_models?.length))
               );
               const hasAccs = matchingAccs.length > 0;
+              const canAuto = matchingAccs.some((a) => !a.manual_only);
               const proxyLabel = sandboxProxyLabel(orch.sandbox_proxy || "same_as_account", this.proxies);
               return v_flex()
                 .id(`orch-card-${orch.harness}`)
@@ -12732,12 +12777,13 @@ export default class UsageBar extends View {
                             .px(10)
                             .items_center()
                             .rounded(5)
-                            .bg(hasAccs ? t.solid : t.raised)
-                            .text_color(hasAccs ? t.solid_foreground : t.dim)
+                            .bg(canAuto ? t.solid : t.raised)
+                            .text_color(canAuto ? t.solid_foreground : t.dim)
                             .text_size(11)
                             .font_medium()
-                            .when(!hasAccs, (el) => el.opacity(0.5))
-                            .when(hasAccs, (el) =>
+                            .when(!canAuto, (el) => el.opacity(0.5))
+                            .when(hasAccs && !canAuto, (el) => el.tooltip("Only Separate keys are enabled. Choose one below."))
+                            .when(canAuto, (el) =>
                               el
                                 .cursor_pointer()
                                 .hover((s) => s.opacity(0.88))

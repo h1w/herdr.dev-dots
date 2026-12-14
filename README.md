@@ -101,17 +101,40 @@ Add a Gemini API key in **Accounts → API Keys → Google AI Studio**. Model
 discovery uses the selected key and proxy. Use **Refresh models** to update
 the cached chat catalog after changing keys or proxies.
 
-- **OpenCode** uses the native Google provider. Turn on **Herdr**, enable
-  the desired models under **Models**, and make sure the key is allowed by
-  your Space. Model IDs have the form `google/<model>`.
+- **OpenCode** uses the native Google provider. Select a Herdr mode, enable
+  the desired models under **Models**, and make sure your Space allows
+  the key. Model IDs have the form `google/<model>`.
 - **Hindsight** uses Google's OpenAI-compatible chat endpoint. Leave
   **Hindsight** checked for at least one key, then add a Google AI Studio
   model under **Hindsight → Model priority**. This does not change embedding
   routing or the existing model order.
 
-Headless setup uses `herdr-pool api-keys google-ai-studio add --stdin`
-and `herdr-pool api-keys google-ai-studio models`. Rebuild an existing
-Hindsight sidecar with `herdr-hindsight rebuild` to share quota state.
+**+ Add to Pool** and Enter add a Google key to **Pool**. Use the arrow
+beside the button to add a key directly as **Separate** or with **Herdr
+off**. Hindsight starts enabled. Existing keys keep their permissions.
+Use **All**, **Pool**, **Separate** and **Off** above the list to filter by
+Herdr mode. The counts include configured keys even during a cooldown.
+
+| Herdr mode | Automatic selection and retries | Explicit account selection |
+|---|---|---|
+| Pool | Eligible for JEV and automatic routing | Allowed |
+| Separate | Excluded | Allowed |
+| Off | Excluded | Unavailable |
+
+Space, model and quota restrictions apply in every mode. A Space that
+requires JEV still requires automatic selection for its workers. Use
+**Separate** to reserve a key for a manual launch, such as selecting a
+specific account in the OpenCode orchestrator menu. **Hindsight** has its
+own checkbox. Clear it too if the key should stay unused by both services.
+Changing modes preserves project usage and cooldowns.
+
+For headless setup use `herdr-pool api-keys google-ai-studio add --stdin`
+and `herdr-pool api-keys google-ai-studio models`. Pass
+`--pool-mode=pool|separate|off` to `add` or `set`, for example
+`herdr-pool api-keys google-ai-studio set gai-2 --pool-mode=separate`.
+Filling a pending key keeps the mode chosen during setup or sync.
+Rebuild an existing Hindsight sidecar with `herdr-hindsight rebuild` to share
+quota state.
 
 #### Request routing and quotas
 

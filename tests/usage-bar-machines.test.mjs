@@ -221,6 +221,34 @@ test("closed Settings proxy pickers do not construct account-by-proxy option row
   assert.equal(rowsBuilt(), 0);
 });
 
+test("Separate Google keys allow a pinned orchestrator and do not enable Auto", async () => {
+  const key = { id: "gai-2", label: "Reserved", provider: "google-ai-studio", harness: "opencode",
+    allow_herdr: true, manual_only: true, enabled_models: ["google/example"], catalog_models: [{ id: "google/example" }] };
+  const off = { ...key, id: "gai-3", allow_herdr: false, manual_only: false };
+  const profile = { id: "orchestrator/opencode", harness: "opencode", name: "orchestrator", orchestrator: true };
+  const accounts = [key, off];
+  const f = await fixture({ view: "orchestrator-launcher" });
+  f.stubs.status = () => ok({ accounts, containers: [] });
+  f.view.reloadOrchestratorLauncher(f.cx);
+  await f.tasks.at(-1);
+  let tree = f.view.renderOrchestratorLauncher(f.cx);
+  assert.equal(findNode(tree, "orch-launch-auto-opencode").events.on_click, undefined);
+  assert.equal(findNode(tree, "orch-launch-acc-gai-3"), undefined);
+  assert.ok(hasText(findNode(tree, "orch-launch-acc-gai-2"), "Separate"));
+  eventFor(tree, "orch-launch-acc-gai-2", "on_click")(null, f.cx);
+  const args = f.commands.at(-1).args.argv;
+  assert.equal(args[args.indexOf("--account") + 1], key.id);
+  f.view.accounts = [...accounts, { ...key, id: "gai-1", manual_only: false }];
+  eventFor(f.view.renderOrchestratorLauncher(f.cx), "orch-launch-auto-opencode", "on_click");
+
+  const settings = await fixture({ view: "settings", tab: "profiles", accounts, orchestrators: [profile] });
+  eventFor(settings.view.render(settings.cx), "prof-open-" + profile.id, "on_click")(null, settings.cx);
+  tree = settings.view.render(settings.cx);
+  assert.equal(findNode(tree, "prof-acc-auto-" + profile.id), undefined);
+  assert.ok(hasText(findNode(tree, "prof-acc-opt-" + profile.id + "-gai-2"), "Separate"));
+  assert.equal(findNode(tree, "prof-acc-opt-" + profile.id + "-gai-3"), undefined);
+});
+
 test("controlled menus rebuild options on open and keep their original selection actions", async () => {
   const account = { id: "codex-1", label: "Codex", harness: "codex", active: true };
   const profile = { id: "codex/dev", name: "dev", harness: "codex" };
@@ -1301,15 +1329,12 @@ test("Google AI Studio segmented Herdr control reflects apiKeyConfigs truth, sta
       assert.ok(seg, `${key.id} missing segment ${mode}`);
       assert.equal(seg.items.length, 2, "fixed check slot keeps segment width stable");
       assert.equal(hasText(seg, "✓"), mode === activeMode, `${key.id} indicator on ${mode}`);
-      assert.equal(seg.tooltipText.includes(":"), false, `${mode} tooltip avoids colons`);
-      assert.match(seg.tooltipText, /Hindsight.*same Google project quota/i);
     }
     assert.match(findNode(row, `api-key-pool-${key.id}-pool`).tooltipText, /JEV and automatic routing/i);
     assert.match(findNode(row, `api-key-pool-${key.id}-separate`).tooltipText, /manual selection only/i);
     assert.match(findNode(row, `api-key-pool-${key.id}-off`).tooltipText, /unavailable to Herdr/i);
     const hindsightTip = findNode(row, `api-key-hindsight-${key.id}`).tooltipText;
     assert.match(hindsightTip, /independently of Herdr.*same Google project quota/i);
-    assert.equal(hindsightTip.includes(":"), false);
   }
   const cooldownTip = findNode(f.view.renderAPIKeyRow({}, "google-ai-studio", "shared", keys[1]), "api-key-cooldowns-gai-sep").tooltipText;
   assert.match(cooldownTip, /other clients.*may not be reflected/i);
@@ -1357,7 +1382,6 @@ test("Google AI Studio card places compact dot filters under input with concise 
     const pill = findNode(filterBar, `google-ai-studio-filter-${mode}`);
     assert.ok(hasText(pill, `${mode[0].toUpperCase()}${mode.slice(1)} (${count})`));
     assert.ok(pill.items[0].styles.has("rounded_full"), `${mode} filter includes mode dot`);
-    assert.equal(pill.tooltipText.includes(":"), false);
   }
   assert.ok(findNode(card, "api-key-gai-1"));
   assert.ok(findNode(card, "api-key-gai-2"));
@@ -1513,6 +1537,40 @@ test("Google pool mode clicks update atomically without router reload, respect b
   assert.equal(f.view.googlePoolFilter, "all");
   assert.ok(findNode(card, "api-key-gai-3"));
   assert.ok(hasText(findNode(card, "api-key-pool-gai-3-pool"), "✓"));
+});
+
+test("Google add menu saves the chosen mode with the key, Enter defaults to pool", async () => {
+  const { view, cx, stubs, tasks, calls } = await fixture({ view: "settings" });
+  const provider = "google-ai-studio";
+  view.ensureAPIKeyForm(provider, "shared", "Google AI Studio");
+  view.hsPriority.readRuntime = async () => {};
+  view.refreshHindsightStatus = () => {};
+  const form = view.apiKeyForms[provider + "-shared"];
+  const id = "google-ai-studio-shared-api-key";
+  const render = () => view.renderAPIKeyCard({}, (id) => element(id), provider, "shared");
+  const writes = [];
+  stubs.status = (_, args) => {
+    if (args[0] === "status") return ok({ accounts: [] });
+    writes.push(args);
+    return ok({ keys: [] });
+  };
+  for (const mode of ["separate", "off", "pool", "enter"]) {
+    form.input.set_value("fixture-only-google-key");
+    const card = render();
+    if (mode === "enter") form.input.handlers.submit(null, cx);
+    else if (mode === "pool") eventFor(card, id + "-add", "on_click")(null, cx);
+    else {
+      eventFor(card, id + "-menu", "on_open_change")(true, cx);
+      eventFor(render(), id + "-add-" + mode, "on_click")(null, cx);
+    }
+    await tasks.at(-1);
+    assert.equal(view.googleAddMenu, false);
+    assert.equal(form.input.value(), "");
+    assert.equal(writes.length, 1);
+    assert.deepEqual([...writes.pop()], ["api-keys", provider, "add", "--file", "/tmp/private-key-dir/key",
+      "--pool-mode=" + (mode === "enter" ? "pool" : mode)]);
+  }
+  assert.ok(!JSON.stringify(calls).includes("fixture-only-google-key"));
 });
 
 test("API model sharing offers a global checkbox and an independent three-way Space choice", async () => {
