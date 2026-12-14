@@ -92,6 +92,10 @@ type LaunchOpts struct {
 	SystemPrompt   string
 	Task           string
 	ExtraArgs      []string
+	// OpencodeWarm starts a private OpenCode server, waits for the pinned
+	// model, then points the interactive TUI at it. Scoped to registered
+	// OpenAI-compatible providers whose catalog loads after the TUI starts.
+	OpencodeWarm bool
 }
 
 type HarnessSpec struct {

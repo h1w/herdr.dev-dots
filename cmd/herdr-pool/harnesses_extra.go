@@ -1226,7 +1226,7 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 }
 
 func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
-	// Always use --standalone so sandboxed OpenCode uses a private ephemeral server
+	// Use --standalone so sandboxed OpenCode starts a private ephemeral server
 	// instead of colliding with host/sibling managed service port 49374 in host net mode.
 	//
 	// OpenCode v2.x CLI split:
@@ -1236,6 +1236,8 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 	//   watchable, steerable via `hc send`, and available for follow-up turns.
 	//   Root `opencode` does not accept `--model`. For routed workers Pool
 	//   creates a session pinned to that model and attaches it via --session.
+	//   Registered OpenAI-compatible providers use the warm launcher below so the
+	//   TUI's own server already lists the pinned model before its startup prompt.
 	// - Non-TTY piped runs with `--task`: fall back to headless `opencode run --model ...`
 	//   so non-interactive scripts without a PTY also work cleanly.
 	task := strings.TrimSpace(opts.Task)
@@ -1257,7 +1259,15 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 		return args
 	}
 
-	args := []string{opts.BinPath, "--standalone"}
+	// A pinned interactive launch can start its private server and wait for
+	// the exact model before the TUI binds its startup prompt. The warm
+	// launcher replaces --standalone with --server pointing at that ready server.
+	warm := opts.OpencodeWarm && opts.InteractiveTTY && !opts.EditProfile &&
+		task != "" && opts.NativeSession != "" && formatOpencodeModelWithEffort(opts.Model, opts.Effort) != ""
+	args := []string{opts.BinPath}
+	if !warm {
+		args = append(args, "--standalone")
+	}
 	if opts.Autonomous {
 		args = append(args, "--auto")
 	}
@@ -1270,6 +1280,10 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 		args = append(args, "--prompt", task)
 	}
 	args = append(args, opts.ExtraArgs...)
+	if warm {
+		tuiArgs := append([]string(nil), args[1:]...)
+		return opencodeWarmArgs(opts.BinPath, formatOpencodeModelWithEffort(opts.Model, opts.Effort), tuiArgs)
+	}
 	return args
 }
 

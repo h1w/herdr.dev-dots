@@ -26,6 +26,24 @@ func opencodePreflightArgs(binary, model string, args ...string) []string {
 	return append([]string{binary, "api", "--standalone"}, args...)
 }
 
+// opencodeWarmArgs starts one private server, waits until it publishes the
+// pinned model, then launches the TUI against that same server. A cold
+// standalone TUI can mark its startup prompt as sent as soon as a partial
+// catalog exists; registered providers finish loading later, so their first
+// prompt is left in the editor.
+func opencodeWarmArgs(binary, model string, tuiArgs []string) []string {
+	args := []string{opencodePython, "-I", "-c", opencodeCatalogProbe, binary, model, "--warm", "--"}
+	return append(args, tuiArgs...)
+}
+
+func registeredOpencodeProvider(provider apiKeyProvider) bool {
+	return provider.OpenCode && provider.ID != googleStudioKeys.ID && provider.ID != openRouterKeys.ID
+}
+
+func opencodeWarmLaunch(pinOpenCode, interactiveTTY, isAPIKey bool, provider apiKeyProvider, task string) bool {
+	return pinOpenCode && interactiveTTY && isAPIKey && strings.TrimSpace(task) != "" && registeredOpencodeProvider(provider)
+}
+
 type opencodeModelRef struct {
 	ProviderID string `json:"providerID"`
 	ID         string `json:"id"`

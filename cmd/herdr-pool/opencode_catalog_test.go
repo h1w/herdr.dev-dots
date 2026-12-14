@@ -118,6 +118,131 @@ echo stop >> lifecycle
 	}
 }
 
+func TestOpenCodeWarmLaunchStartsTUIOnReadyServer(t *testing.T) {
+	const target = "provider/family/model:free#high"
+	const ready = `{"data":[{"id":"family/model:free","providerID":"provider","enabled":true,"variants":[{"id":"high"}],"headers":"omit-this-setting"}]}`
+	const other = `{"data":[{"id":"family/model:free","providerID":"other","enabled":true}]}`
+	const disabled = `{"data":[{"id":"family/model:free","providerID":"provider","enabled":false,"variants":[{"id":"high"}]}]}`
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, password, ok := r.BasicAuth()
+		if r.Method != "GET" || r.URL.Path != "/api/model" || !ok || user != "opencode" || password == "" {
+			t.Error("expected authenticated model read")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch int(calls.Add(1)) - 1 {
+		case 0:
+			fmt.Fprint(w, other)
+		case 1:
+			fmt.Fprint(w, disabled)
+		default:
+			fmt.Fprint(w, ready)
+		}
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "opencode")
+	const stub = `#!/bin/sh
+set -eu
+if [ "$1" = "serve" ]; then
+  test "$*" = "serve --stdio --hostname 127.0.0.1 --port 0"
+  test -n "$OPENCODE_PASSWORD"
+  echo start >> lifecycle
+  printf '{"url":"%s"}\n' "$SERVER_URL"
+  cat >/dev/null
+  echo stop >> lifecycle
+  exit 0
+fi
+test "$1" = "--server"
+case "$2" in
+  http://127.0.0.1:*) ;;
+  *) exit 3 ;;
+esac
+shift 2
+test -n "$OPENCODE_PASSWORD"
+for arg in "$@"; do
+  test "$arg" != "--standalone"
+done
+echo "$*" > tui
+exit 7
+`
+	if err := os.WriteFile(binary, []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	args := opencodeWarmArgs(binary, target, []string{"--auto", "--session", "ses_ready1", "--prompt", "actual task"})
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "SERVER_URL=" + server.URL}
+	out, err := cmd.Output()
+	if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 7 {
+		t.Fatalf("warm supervisor exit = %v, error %v, output %q", cmd.ProcessState, err, out)
+	}
+	if calls.Load() < 3 {
+		t.Fatalf("warm supervisor accepted the catalog after %d request(s)", calls.Load())
+	}
+	if tui, err := os.ReadFile(filepath.Join(dir, "tui")); err != nil || string(tui) != "--auto --session ses_ready1 --prompt actual task\n" {
+		t.Fatalf("unexpected TUI args %q, %v", tui, err)
+	}
+	if events, err := os.ReadFile(filepath.Join(dir, "lifecycle")); err != nil || string(events) != "start\nstop\n" {
+		t.Fatalf("unexpected server lifecycle %q, %v", events, err)
+	}
+}
+
+func TestOpenCodeWarmLaunchDoesNotStartTUIWithoutPinnedModel(t *testing.T) {
+	const missing = `{"data":[{"id":"family/model:free","providerID":"other","enabled":true}]}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, _, ok := r.BasicAuth(); !ok {
+			t.Error("expected authenticated model read")
+		}
+		fmt.Fprint(w, missing)
+	}))
+	defer server.Close()
+
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "opencode")
+	const stub = `#!/bin/sh
+set -eu
+if [ "$1" = "serve" ]; then
+  echo start >> lifecycle
+  printf '{"url":"%s"}\n' "$SERVER_URL"
+  cat >/dev/null
+  echo stop >> lifecycle
+  exit 0
+fi
+echo "$*" > tui
+exit 7
+`
+	if err := os.WriteFile(binary, []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	args := opencodeWarmArgs(binary, "provider/family/model:free#high", []string{"--prompt", "must not run"})
+	// The production timeout is long enough for a cold provider; shorten only
+	// this regression copy so a missing model fails the launch promptly.
+	args[3] = strings.Replace(opencodeCatalogProbe, "DEFAULT_CATALOG_TIMEOUT = 5", "DEFAULT_CATALOG_TIMEOUT = 0.25", 1)
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "SERVER_URL=" + server.URL}
+	out, err := cmd.CombinedOutput()
+	if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
+		t.Fatalf("warm supervisor exit = %v, error %v, output %q", cmd.ProcessState, err, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tui")); err == nil {
+		t.Fatal("TUI must not start before the pinned model is available")
+	}
+	if events, err := os.ReadFile(filepath.Join(dir, "lifecycle")); err != nil || string(events) != "start\nstop\n" {
+		t.Fatalf("unexpected server lifecycle %q, %v", events, err)
+	}
+	if msg := string(out); !strings.Contains(msg, "OpenCode warm start:") || !strings.Contains(msg, "did not publish provider/family/model:free#high") {
+		t.Fatalf("unexpected rejection output %q", msg)
+	}
+}
+
 func TestOpenCodeSessionCallsStayStandalone(t *testing.T) {
 	for _, args := range [][]string{{"session.create", "--data", "{}"}, {"session.get", "--param", "sessionID=ses_a"}} {
 		want := append([]string{"opencode", "api", "--standalone"}, args...)

@@ -75,6 +75,86 @@ func TestOpenCodePinsTUISessionBeforeSendingTask(t *testing.T) {
 	}
 }
 
+func TestOpencodeWarmLaunchWaitsForPinnedModel(t *testing.T) {
+	const prompt = "  inspect the worktree and fix the failing test  "
+	got := buildOpencodeLaunchArgs(LaunchOpts{
+		BinPath:        "/usr/sbin/opencode",
+		InteractiveTTY: true,
+		Autonomous:     true,
+		NativeSession:  "ses_ready1",
+		Model:          "deepseek/deepseek-v4.1-flash",
+		Effort:         "high",
+		Task:           prompt,
+		OpencodeWarm:   true,
+	})
+	want := []string{
+		opencodePython, "-I", "-c", opencodeCatalogProbe,
+		"/usr/sbin/opencode", "deepseek/deepseek-v4.1-flash#high", "--warm", "--",
+		"--auto", "--session", "ses_ready1", "--prompt", strings.TrimSpace(prompt),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("warm interactive launch = %q, want %q", got, want)
+	}
+	if slices.Contains(got, "--standalone") {
+		t.Fatalf("warm launch must not start a second cold server: %q", got)
+	}
+
+	// Only a pinned interactive task may replace the standalone server.
+	for _, tt := range []struct {
+		name string
+		opts LaunchOpts
+		want []string
+	}{
+		{
+			name: "unpinned task keeps standalone",
+			opts: LaunchOpts{BinPath: "opencode", InteractiveTTY: true, Task: "task", OpencodeWarm: true},
+			want: []string{"opencode", "--standalone", "--prompt", "task"},
+		},
+		{
+			name: "no task keeps standalone",
+			opts: LaunchOpts{BinPath: "opencode", InteractiveTTY: true, NativeSession: "ses_1", OpencodeWarm: true},
+			want: []string{"opencode", "--standalone", "--session", "ses_1"},
+		},
+		{
+			name: "headless task keeps standalone run",
+			opts: LaunchOpts{BinPath: "opencode", NativeSession: "ses_1", Model: "deepseek/deepseek-v4.1-flash", Task: "task", OpencodeWarm: true},
+			want: []string{"opencode", "run", "--standalone", "--model", "deepseek/deepseek-v4.1-flash", "--session", "ses_1", "--", "task"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if args := buildOpencodeLaunchArgs(tt.opts); !slices.Equal(args, tt.want) {
+				t.Fatalf("launch = %q, want %q", args, tt.want)
+			}
+		})
+	}
+}
+
+func TestOpencodeWarmLaunchIsScopedToRegisteredProviders(t *testing.T) {
+	registered := apiKeyProvider{ID: "deepseek", Label: "DeepSeek", Env: "HERDR_API_KEY_DEEPSEEK", OpenCode: true}
+	for _, tt := range []struct {
+		name                string
+		pinned, tty, apiKey bool
+		provider            apiKeyProvider
+		task                string
+		want                bool
+	}{
+		{"registered custom", true, true, true, registered, "long task", true},
+		{"not pinned", false, true, true, registered, "long task", false},
+		{"not interactive", true, false, true, registered, "long task", false},
+		{"not an API key", true, true, false, registered, "long task", false},
+		{"empty task", true, true, true, registered, "  ", false},
+		{"google studio", true, true, true, googleStudioKeys, "long task", false},
+		{"openrouter", true, true, true, openRouterKeys, "long task", false},
+		{"not opencode capable", true, true, true, apiKeyProvider{ID: "fixture"}, "long task", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := opencodeWarmLaunch(tt.pinned, tt.tty, tt.apiKey, tt.provider, tt.task); got != tt.want {
+				t.Fatalf("opencodeWarmLaunch() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 const testOpencodeCatalog = `{"data":[
 	{"id":"iceman-contributor-free","providerID":"opencode-go","enabled":true},
 	{"id":"subq-savant-1.4-free","providerID":"opencode-go","enabled":true,"variants":[{"id":"low"},{"id":"high"}]},

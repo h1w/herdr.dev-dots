@@ -1557,6 +1557,10 @@ func cmdRun(p Paths, args []string) {
 	// Prepare session directory & metadata
 	interactiveTTY := isInteractiveTTY()
 	pinOpenCode := harness == "opencode" && !isOrchestrator && !*editProfileFlag && effectiveModel != ""
+	// Registered OpenAI-compatible providers publish their catalog after the
+	// TUI's first render. Warm the private server only for those pinned
+	// interactive launches so their startup prompt is submitted exactly once.
+	opencodeWarm := opencodeWarmLaunch(pinOpenCode, interactiveTTY, isAPIKey, apiProvider, workerTask)
 	parentRunID, nativeSessionID := workerContinuationIDs(source, resumeSessionValid)
 	meta := SessionMeta{
 		ParentRunID:     parentRunID,
@@ -1765,6 +1769,7 @@ func cmdRun(p Paths, args []string) {
 		SystemPrompt:   effectiveSystemPrompt,
 		Task:           workerTask,
 		ExtraArgs:      extraArgs,
+		OpencodeWarm:   opencodeWarm,
 	}
 
 	// Expose only the active Wayland/X11 display socket (never whole XDG_RUNTIME_DIR)
