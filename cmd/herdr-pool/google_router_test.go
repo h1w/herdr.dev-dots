@@ -29,7 +29,7 @@ type googleTestTransport func(*http.Request) (*http.Response, error)
 
 func (f googleTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-func newGoogleRouteFixture(t *testing.T) (googleRoute, Registry, APIKeyConfig) {
+func newGoogleRouteFixture(t *testing.T) (apiRoute, Registry, APIKeyConfig) {
 	t.Helper()
 	p := routerTestPaths(t)
 	p.DataDir = t.TempDir()
@@ -61,14 +61,14 @@ func newGoogleRouteFixture(t *testing.T) (googleRoute, Registry, APIKeyConfig) {
 	if err := saveWorkerAPICatalog(p, googleStudioKeys, []ModelInfoSnap{model, {ID: "google/gemini-other"}}); err != nil {
 		t.Fatal(err)
 	}
-	route := newGoogleRoute(p, ws, reg, resolveWorkspacePolicy(reg, nil, ws), "gai-1", false, map[string]bool{"gai-6": true}, model, "")
+	route := newAPIRoute(p, ws, reg, resolveWorkspacePolicy(reg, nil, ws), googleStudioKeys, "gai-1", false, map[string]bool{"gai-6": true}, model, "")
 	if !slices.Equal(route.allowed, []string{"gai-1", "gai-2", "gai-3"}) {
 		t.Fatalf("incorrect launch grant: %v", route.allowed)
 	}
 	return route, reg, cfg
 }
 
-func callGoogleGateway(g *googleGateway, path, token string) *httptest.ResponseRecorder {
+func callGoogleGateway(g *apiGateway, path, token string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"contents":[]}`))
 	r.Header.Set("x-goog-api-key", token)
 	r.Header.Set("x-goog-user-project", "ignore-me")
@@ -82,7 +82,7 @@ func TestGoogleQuotaSameSessionFallbackAndJEV(t *testing.T) {
 	route, reg, _ := newGoogleRouteFixture(t)
 	const body = "data: {\"usageMetadata\":{\"promptTokenCount\":17}}\n\n"
 	var sent []string
-	g := googleGateway{route: route, token: "fixture-nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+	g := apiGateway{route: route, token: "fixture-nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
 		raw, _ := io.ReadAll(req.Body)
 		if string(raw) != `{"contents":[]}` || req.URL.String() != hindroute.GoogleGeminiBaseURL+"/models/gemini-4-hydrogen:streamGenerateContent?alt=sse" ||
 			req.Header.Get("Authorization") != "" || req.Header.Get("x-goog-user-project") != "" {
@@ -93,7 +93,7 @@ func TestGoogleQuotaSameSessionFallbackAndJEV(t *testing.T) {
 		if secret == "private-1" {
 			return &http.Response{StatusCode: 429, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(googleQuotaReply))}, nil
 		}
-		proxy, _ := req.Context().Value(googleProxyContextKey{}).(*url.URL)
+		proxy, _ := req.Context().Value(apiProxyContextKey{}).(*url.URL)
 		if secret != "private-3" || proxy == nil || proxy.Host != "127.0.0.1:1234" {
 			t.Fatal("wrong fallback or proxy")
 		}
@@ -151,15 +151,15 @@ func TestGoogleQuotaSameSessionFallbackAndJEV(t *testing.T) {
 func TestGoogleGatewayAuthorizationAndLivePolicy(t *testing.T) {
 	route, reg, cfg := newGoogleRouteFixture(t)
 	policy := resolveWorkspacePolicy(reg, nil, route.ws)
-	pinned := newGoogleRoute(route.paths, route.ws, reg, policy, "gai-2", true, nil, route.model, "")
+	pinned := newAPIRoute(route.paths, route.ws, reg, policy, googleStudioKeys, "gai-2", true, nil, route.model, "")
 	if !slices.Equal(pinned.allowed, []string{"gai-2"}) {
 		t.Fatal("explicit account got a pool")
 	}
 	policy.EffectiveDisabledEfforts = map[string]map[string][]string{"gai-1": {googleTestModel: {"high"}}}
-	if allowsGoogleModel(policy, "gai-1", ModelInfoSnap{ID: googleTestModel, ReasoningLevels: []string{"high", "low"}}, "high") {
+	if allowsAPIModel(policy, "gai-1", ModelInfoSnap{ID: googleTestModel, ReasoningLevels: []string{"high", "low"}}, "high") {
 		t.Fatal("disabled effort was allowed")
 	}
-	g := googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+	g := apiGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
 		t.Fatal("disallowed traffic reached upstream")
 		return nil, nil
 	})}}
@@ -203,18 +203,14 @@ func TestGooglePoolMembershipAndPinnedRoutes(t *testing.T) {
 		t.Fatal("Space allowlist overrode the key's Herdr Off mode")
 	}
 	exclude := map[string]bool{"gai-6": true}
-	pooled := newGoogleRoute(running.paths, running.ws, reg, policy, "gai-1", false, exclude, running.model, "")
-	pinned := newGoogleRoute(running.paths, running.ws, reg, policy, "gai-2", true, nil, running.model, "")
+	pooled := newAPIRoute(running.paths, running.ws, reg, policy, googleStudioKeys, "gai-1", false, exclude, running.model, "")
+	pinned := newAPIRoute(running.paths, running.ws, reg, policy, googleStudioKeys, "gai-2", true, nil, running.model, "")
 	if !slices.Equal(pooled.allowed, []string{"gai-1", "gai-3"}) || !slices.Equal(pinned.allowed, []string{"gai-2"}) {
 		t.Fatalf("launch grants: pool %v, explicit %v", pooled.allowed, pinned.allowed)
 	}
-	check := func(route googleRoute, want ...string) {
+	check := func(route apiRoute, want ...string) {
 		t.Helper()
-		keys, _, err := route.credentials()
-		var got []string
-		for _, k := range keys {
-			got = append(got, k.ID)
-		}
+		got, _, err := route.credentials()
 		if err != nil || !slices.Equal(got, want) {
 			t.Fatalf("credentials: %v, want %v, err %v", got, want, err)
 		}
@@ -246,7 +242,7 @@ func TestGoogleDefaultIndependentProjectsAndRevocationDuringFailover(t *testing.
 		t.Fatal(err)
 	}
 	var sent []string
-	g := &googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+	g := &apiGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
 		secret := req.Header.Get("x-goog-api-key")
 		sent = append(sent, secret)
 		if len(sent) == 4 {
@@ -275,7 +271,7 @@ func TestGoogleGatewayExhaustionAndNoReplay(t *testing.T) {
 	for _, code := range []int{429, 401, 403, 502, 0} {
 		route, _, _ := newGoogleRouteFixture(t)
 		calls := 0
-		g := googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		g := apiGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
 			calls++
 			if code == 0 {
 				return nil, errors.New("private-network-message")
@@ -303,7 +299,7 @@ func TestGoogleGatewayExhaustionAndNoReplay(t *testing.T) {
 func TestGoogle503BackoffIsSharedWithoutReplayingRequests(t *testing.T) {
 	route, reg, _ := newGoogleRouteFixture(t)
 	var sent []string
-	g := &googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+	g := &apiGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
 		sent = append(sent, req.Header.Get("x-goog-api-key"))
 		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("private-1"))}, nil
 	})}}
@@ -331,7 +327,7 @@ func TestGoogle503BackoffIsSharedWithoutReplayingRequests(t *testing.T) {
 func TestGoogleGatewayNetworkModesAndStaging(t *testing.T) {
 	route, _, _ := newGoogleRouteFixture(t)
 	for mode, prefix := range map[string]string{NetModeHost: "http://127.0.0.1:", NetModeIsolated: "http://169.254.1.2:", NetModeOffline: "http://127.0.0.1:0/"} {
-		base, token, closeGateway, err := startGoogleGateway(route, mode)
+		base, token, closeGateway, err := startAPIGateway(route, mode)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -366,7 +362,7 @@ func TestGoogleGatewayNetworkModesAndStaging(t *testing.T) {
 func TestGoogleGatewayStreamErrorNeverReplays(t *testing.T) {
 	route, _, _ := newGoogleRouteFixture(t)
 	calls := 0
-	g := &googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+	g := &apiGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
 		calls++
 		body := io.MultiReader(strings.NewReader("data: {}\n\n"), iotest.ErrReader(io.ErrUnexpectedEOF))
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(body)}, nil

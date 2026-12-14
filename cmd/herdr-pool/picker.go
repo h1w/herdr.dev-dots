@@ -354,7 +354,7 @@ func evalQuotaGroup(qg *QuotaGroupSnap, minQuotaPct int) (p5, pw, pm, minP int, 
 }
 
 func modelCooldownForSnap(snap AccountQuotaSnap, canonicalID string) (ModelCooldown, bool) {
-	if snap.PlanType != googleStudioKeys.ID {
+	if !snap.APIKeyAccount {
 		return ModelCooldown{}, false
 	}
 	cd, ok := snap.ModelCooldowns[canonicalID]

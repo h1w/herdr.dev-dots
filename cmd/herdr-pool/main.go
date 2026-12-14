@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
@@ -528,10 +529,18 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 	sorted := reg.routingAccounts()
 	sortAccounts(sorted)
 	var keys []geminiquota.Key
+	var hasCompatibleKeys bool
 	for _, a := range sorted {
 		if a.Provider == googleStudioKeys.ID {
 			keys = append(keys, geminiquota.Key{ID: a.ID, Project: a.QuotaProject})
+		} else if _, ok := reg.apiKeyProvider(a.Provider); ok {
+			hasCompatibleKeys = true
 		}
+	}
+	var compatible apipool.Snapshot
+	var compatibleErr error
+	if hasCompatibleKeys {
+		compatible, compatibleErr = (apipool.Store{DataDir: p.DataDir}).Load()
 	}
 	var quotas geminiquota.Snapshot
 	var quotaErr error
@@ -571,6 +580,8 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 			if provider.ID == googleStudioKeys.ID {
 				as.ModelCooldowns = googleModelCooldowns(quotas, quotaErr, a, as.CatalogModels, now)
 				as.QuotaUsage = usage[a.ID]
+			} else {
+				as.ModelCooldowns = compatibleModelCooldowns(compatible, compatibleErr, provider, a.ID, as.CatalogModels, now)
 			}
 		}
 		if a.ProxyID != "" {

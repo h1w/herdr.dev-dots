@@ -1,0 +1,216 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"time"
+)
+
+// A running worker is authorized for exactly its selected provider and model. The
+// intersection with current policy lets an operator revoke keys mid-turn,
+// without letting later changes expand the original worker's capabilities.
+type apiRoute struct {
+	provider apiKeyProvider
+	paths    Paths
+	ws       WorkspaceResolution
+	model    ModelInfoSnap
+	effort   string
+	pinned   bool
+	allowed  []string
+}
+
+func allowsAPIModel(policy ResolvedSpacePolicy, account string, model ModelInfoSnap, effort string) bool {
+	if !slices.Contains(policy.AllowedAccounts, account) ||
+		isModelIDDisabledOnAccount(policy, account, "opencode", model.ID, model.ID) {
+		return false
+	}
+	levels, disabled := allowedReasoningLevelsForAccount(policy, account, "opencode", model.ID, model)
+	return !disabled && (effort == "" || slices.Contains(levels, effort))
+}
+
+func newAPIRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedSpacePolicy, provider apiKeyProvider, selected string, pinned bool, exclude map[string]bool, model ModelInfoSnap, effort string) apiRoute {
+	route := apiRoute{provider: provider, paths: p, ws: ws, model: model, effort: effort, pinned: pinned}
+	for _, a := range reg.OpenCodeAPIAccounts {
+		if a.Provider != provider.ID || !a.AllowHerdr || exclude[a.ID] ||
+			(pinned && a.ID != selected) || (!pinned && a.ManualOnly) ||
+			!allowsAPIModel(policy, a.ID, model, effort) {
+			continue
+		}
+		if a.ID == selected {
+			route.allowed = append([]string{a.ID}, route.allowed...)
+		} else {
+			route.allowed = append(route.allowed, a.ID)
+		}
+	}
+	return route
+}
+
+type apiCredential struct {
+	secret, project string
+	proxy           *url.URL
+}
+
+func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) {
+	reg, err := loadRegistry(route.paths)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Do not send a new credential to an old endpoint if a registered
+	// provider is removed or reconfigured during an OpenCode session.
+	provider, ok := reg.apiKeyProvider(route.provider.ID)
+	if !ok || provider.BaseURL != route.provider.BaseURL || provider.Env != route.provider.Env {
+		return nil, nil, errors.New("API provider changed")
+	}
+	cfg, err := loadAPIKeyConfig(route.paths, provider, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	// Recompute with the same snapshot used for credentials, even when keys
+	// are being edited while OpenCode is running.
+	reg.setOpenCodeAPIAccounts(provider, cfg)
+	policy := resolveWorkspacePolicy(reg, nil, route.ws)
+	if policy.NetworkMode == NetModeOffline {
+		return nil, nil, errors.New("offline Space")
+	}
+	creds := map[string]apiCredential{}
+	keys := make([]string, 0, len(route.allowed))
+	for _, id := range route.allowed {
+		if !allowsAPIModel(policy, id, route.model, route.effort) {
+			continue
+		}
+		i := slices.IndexFunc(cfg.Keys, func(k APIKeyEntry) bool { return k.ID == id })
+		if i < 0 {
+			continue
+		}
+		k := cfg.Keys[i]
+		if !k.AllowHerdr || (!route.pinned && k.ManualOnly) || !validAPIKey(k.APIKey) {
+			continue
+		}
+		var proxy *url.URL
+		if k.ProxyID != "" {
+			pr, _, ok := findProxyByID(reg.Proxies, k.ProxyID)
+			if !ok {
+				continue
+			}
+			proxy, err = url.Parse(pr.URL)
+			if err != nil || proxy.Hostname() == "" || (proxy.Scheme != "socks5" && proxy.Scheme != "socks5h") {
+				continue // A missing or malformed proxy must never silently become direct.
+			}
+		}
+		keys = append(keys, id)
+		creds[id] = apiCredential{secret: k.APIKey, project: k.QuotaProject, proxy: proxy}
+	}
+	return keys, creds, nil
+}
+
+type apiProxyContextKey struct{}
+
+type apiGateway struct {
+	route  apiRoute
+	token  string
+	client *http.Client
+}
+
+// No system-wide listener and no provider credentials inside the sandbox.
+// pasta maps the host's loopback into isolated workers at 169.254.1.2.
+func startAPIGateway(route apiRoute, network string) (baseURL, token string, closeGateway func(), err error) {
+	suffix := "/v1"
+	if route.provider.ID == googleStudioKeys.ID {
+		suffix = "/v1beta"
+	}
+	if network == NetModeOffline {
+		return "http://127.0.0.1:0" + suffix, "offline", func() {}, nil
+	}
+	if len(route.allowed) == 0 || route.provider.BaseURL == "" || workerAPIModelID(route.provider, route.model.ID) == "" {
+		return "", "", nil, errors.New("no authorized API route")
+	}
+	var nonce [32]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", "", nil, err
+	}
+	token = hex.EncodeToString(nonce[:])
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return "", "", nil, err
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = func(req *http.Request) (*url.URL, error) {
+		proxy, _ := req.Context().Value(apiProxyContextKey{}).(*url.URL)
+		return proxy, nil
+	}
+	transport.ResponseHeaderTimeout = 2 * time.Minute
+	gateway := &apiGateway{route: route, token: token, client: &http.Client{
+		Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+	srv := &http.Server{Handler: gateway, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	host := "127.0.0.1"
+	if network == NetModeIsolated {
+		host = "169.254.1.2"
+	}
+	baseURL = fmt.Sprintf("http://%s:%d%s", host, ln.Addr().(*net.TCPAddr).Port, suffix)
+	return baseURL, token, func() { _ = srv.Close(); transport.CloseIdleConnections() }, nil
+}
+
+func (g *apiGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.route.provider.ID == googleStudioKeys.ID {
+		g.serveGoogle(w, r)
+		return
+	}
+	g.serveOpenAI(w, r)
+}
+
+func (g *apiGateway) request(r *http.Request, target string, body []byte, cred apiCredential) (*http.Response, error) {
+	ctx := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if g.route.provider.ID == googleStudioKeys.ID {
+		req.Header.Set("x-goog-api-key", cred.secret)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+cred.secret)
+		if g.route.provider.ID == openRouterKeys.ID {
+			req.Header.Set("HTTP-Referer", "https://herdr.dev")
+			req.Header.Set("X-Title", "Herdr Pool")
+		}
+	}
+	if accept := r.Header.Get("Accept"); accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	return g.client.Do(req)
+}
+
+func streamAPIResponse(w http.ResponseWriter, resp *http.Response) {
+	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
+	w.WriteHeader(resp.StatusCode)
+	buffer := make([]byte, 32<<10)
+	controller := http.NewResponseController(w)
+	for {
+		n, err := resp.Body.Read(buffer)
+		if n > 0 {
+			if _, err := w.Write(buffer[:n]); err != nil {
+				return
+			}
+			_ = controller.Flush()
+		}
+		if err != nil {
+			if err != io.EOF {
+				// A normal handler return would add a successful chunk
+				// terminator to a truncated generation.
+				panic(http.ErrAbortHandler)
+			}
+			return
+		}
+	}
+}

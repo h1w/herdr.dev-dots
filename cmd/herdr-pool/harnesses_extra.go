@@ -1036,11 +1036,12 @@ func stageOpencodeAPIConfig(path string, keyProvider apiKeyProvider, model Model
 		settings = object(provider, "settings")
 	}
 	settings["apiKey"] = "{env:" + keyProvider.Env + "}"
-	if keyProvider.ID == googleStudioKeys.ID {
+	settings["baseURL"] = keyProvider.BaseURL
+	switch keyProvider.ID {
+	case googleStudioKeys.ID:
 		provider["package"] = "@opencode/ai/providers/google"
-		settings["baseURL"] = keyProvider.BaseURL
-	} else if keyProvider.ID != openRouterKeys.ID {
-		settings["baseURL"] = keyProvider.BaseURL
+	case openRouterKeys.ID:
+		provider["package"] = "@opencode/ai/providers/openrouter"
 	}
 	models := object(provider, "models")
 	if registeredProvider || models[modelID] == nil {
