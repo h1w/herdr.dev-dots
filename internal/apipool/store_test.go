@@ -244,6 +244,36 @@ func TestPersistencePermissionsCorruptionAndSanitizedReason(t *testing.T) {
 	}
 }
 
+func TestExistingStateMissingRequiredFieldsIsRejectedWithoutOverwrite(t *testing.T) {
+	for _, contents := range []string{"{}", "null", `{"version":1}`} {
+		t.Run(contents, func(t *testing.T) {
+			s := testStore(t)
+			if err := os.MkdirAll(s.dir(), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(s.path(), []byte(contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Load(); err == nil {
+				t.Fatal("Load accepted existing state with missing required fields")
+			}
+			if _, _, err := s.Reserve("compat", []string{"account"}, "model", time.Unix(1, 0)); err == nil {
+				t.Fatal("Reserve accepted existing state with missing required fields")
+			}
+			if _, err := s.Observe("compat", "account", "model", time.Unix(1, 0), 429, nil); err == nil {
+				t.Fatal("Observe accepted existing state with missing required fields")
+			}
+			got, err := os.ReadFile(s.path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != contents {
+				t.Fatalf("existing corrupt file was overwritten: %q", got)
+			}
+		})
+	}
+}
+
 func TestConcurrentReservationsObservationsAndSnapshots(t *testing.T) {
 	s := testStore(t)
 	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)

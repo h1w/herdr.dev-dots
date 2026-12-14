@@ -284,14 +284,14 @@ func (s Store) update(at time.Time, change func(*diskState) bool) error {
 }
 
 func readState(path string) (diskState, error) {
-	state := diskState{Version: 1, Providers: make(map[string]*providerState)}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return state, nil
+		return diskState{Version: 1, Providers: make(map[string]*providerState)}, nil
 	}
 	if err != nil {
 		return diskState{}, err
 	}
+	var state diskState
 	if err := json.Unmarshal(data, &state); err != nil || state.Version != 1 || state.Providers == nil {
 		return diskState{}, errors.New("invalid provider cooldown state")
 	}
