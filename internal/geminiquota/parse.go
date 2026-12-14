@@ -11,8 +11,7 @@ import (
 	_ "time/tzdata"
 )
 
-// Violation is the sanitized quota information needed by a caller to defer a
-// retry. It deliberately contains no provider supplied message or identifier.
+// Violation contains sanitized quota information for a caller to defer retry.
 type Violation struct {
 	Window      string
 	Limit       int64
@@ -27,136 +26,33 @@ const (
 )
 
 var (
-	textMessage = regexp.MustCompile(`^Quota exceeded for metric:\s*([A-Za-z0-9._/-]+),\s*limit:\s*([0-9]+)(?:,\s*model:\s*([A-Za-z0-9._-]+))?(?:,\s*description:\s*(.*?))?\.?\s*$`)
-	textRetry   = regexp.MustCompile(`(?i)please retry in\s+([0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h)(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))*)\s*\.?\s*$`)
+	quotaText = regexp.MustCompile(`^Quota exceeded for metric:\s*([A-Za-z0-9._/-]+),\s*limit:\s*([0-9]+)(.*)$`)
+	textModel = regexp.MustCompile(`(?:^|,)\s*model:\s*([A-Za-z0-9._-]+)`)
+	textDesc  = regexp.MustCompile(`(?:^|,)\s*description:\s*(.*)`)
+	retryText = regexp.MustCompile(`(?i)please retry in\s+([0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h)(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))*)`)
 )
 
-// Parse429 extracts only recognized quota fields from a Google AI Studio 429.
-// Callers should invoke it only for HTTP 429 responses.
-func Parse429(now time.Time, header http.Header, body []byte) []Violation {
-	var violations []parsedViolation
-	var delays []time.Duration
-	var message string
+type quotaViolation struct {
+	QuotaID         string          `json:"quotaId"`
+	QuotaMetric     string          `json:"quotaMetric"`
+	QuotaDimensions map[string]any  `json:"quotaDimensions"`
+	QuotaValue      json.RawMessage `json:"quotaValue"`
+	Description     string          `json:"description"`
+}
 
-	var envelope struct {
-		Error struct {
-			Message string            `json:"message"`
-			Details []json.RawMessage `json:"details"`
-		} `json:"error"`
-		Details []json.RawMessage `json:"details"`
-	}
-	if json.Unmarshal(body, &envelope) == nil {
-		message = envelope.Error.Message
-		if r := textRetry.FindStringSubmatch(message); r != nil {
-			if d, ok := parseProviderDuration(r[1]); ok {
-				delays = append(delays, d)
-			}
-		}
-		details := envelope.Error.Details
-		if len(details) == 0 {
-			details = envelope.Details
-		}
-		for _, raw := range details {
-			if len(violations) >= 32 {
-				break
-			}
-			var detail map[string]json.RawMessage
-			if json.Unmarshal(raw, &detail) != nil {
-				continue
-			}
-			var typ string
-			_ = json.Unmarshal(detail["@type"], &typ)
-			switch {
-			case strings.HasSuffix(typ, "google.rpc.QuotaFailure"):
-				var failure struct {
-					Violations []struct {
-						QuotaID         string          `json:"quotaId"`
-						QuotaMetric     string          `json:"quotaMetric"`
-						QuotaDimensions map[string]any  `json:"quotaDimensions"`
-						QuotaValue      json.RawMessage `json:"quotaValue"`
-					} `json:"violations"`
-				}
-				if json.Unmarshal(raw, &failure) != nil {
-					continue
-				}
-				for _, item := range failure.Violations {
-					if len(violations) >= 32 {
-						break
-					}
-					violations = append(violations, parsedViolation{
-						window:      classify(item.QuotaID, item.QuotaMetric),
-						limit:       parseLimit(item.QuotaValue),
-						projectWide: scope(item.QuotaID, item.QuotaMetric, item.QuotaDimensions),
-						freeTier:    isFree(item.QuotaID, item.QuotaMetric),
-					})
-				}
-			case strings.HasSuffix(typ, "google.rpc.RetryInfo"):
-				var retry struct {
-					Delay string `json:"retryDelay"`
-				}
-				if json.Unmarshal(raw, &retry) == nil {
-					if d, ok := parseProviderDuration(retry.Delay); ok {
-						delays = append(delays, d)
-					}
-				}
-			}
-		}
-	} else {
-		message = string(body)
-	}
+type googleDetail struct {
+	Type       string           `json:"@type"`
+	Violations []quotaViolation `json:"violations"`
+	RetryDelay string           `json:"retryDelay"`
+}
 
-	if len(violations) == 0 {
-		if m := textMessage.FindStringSubmatch(strings.TrimSpace(message)); m != nil {
-			metric, limit, model, description := m[1], m[2], m[3], m[4]
-			v := parsedViolation{
-				window:      classify("", metric),
-				limit:       parseLimit(json.RawMessage(limit)),
-				projectWide: model == "" && isProjectMetric(metric),
-				freeTier:    isFree("", metric) || strings.Contains(strings.ToLower(description), "free tier"),
-			}
-			violations = append(violations, v)
-			if r := textRetry.FindStringSubmatch(description); r != nil {
-				if d, ok := parseProviderDuration(r[1]); ok {
-					delays = append(delays, d)
-				}
-			}
-		}
-	}
-
-	if d, ok := parseRetryAfter(now, header); ok {
-		delays = append(delays, d)
-	}
-	var providerDelay time.Duration
-	for _, d := range delays {
-		if d > providerDelay {
-			providerDelay = d
-		}
-	}
-
-	if len(violations) == 0 {
-		return []Violation{{Window: "unknown", Limit: -1, Until: now.Add(shortRetry)}}
-	}
-
-	result := make([]Violation, 0, len(violations))
-	for _, v := range violations {
-		until := defaultUntil(now, v.window)
-		if providerDelay > 0 {
-			// A brief shared retry hint can describe a transient window while a
-			// daily quota remains exhausted until its reset.
-			if v.window == "rpd" || v.window == "tpd" {
-				if providerDelay > shortRetry {
-					until = now.Add(providerDelay)
-				}
-			} else if now.Add(providerDelay).After(until) {
-				until = now.Add(providerDelay)
-			}
-		}
-		result = append(result, Violation{
-			Window: v.window, Limit: v.limit, Until: until,
-			ProjectWide: v.projectWide, FreeTier: v.freeTier,
-		})
-	}
-	return result
+type errorEnvelope struct {
+	Error struct {
+		Message string         `json:"message"`
+		Details []googleDetail `json:"details"`
+	} `json:"error"`
+	Message string         `json:"message"`
+	Details []googleDetail `json:"details"`
 }
 
 type parsedViolation struct {
@@ -166,81 +62,249 @@ type parsedViolation struct {
 	freeTier    bool
 }
 
+var losAngeles = loadLosAngeles()
+
+func loadLosAngeles() *time.Location {
+	location, _ := time.LoadLocation("America/Los_Angeles")
+	return location
+}
+
+// Parse429 extracts recognized quota fields from a Google AI Studio 429.
+func Parse429(now time.Time, header http.Header, body []byte) []Violation {
+	var violations []parsedViolation
+	var messages []string
+	var providerDelay time.Duration
+	addDelay := func(delay time.Duration) {
+		if delay > providerDelay {
+			providerDelay = delay
+		}
+	}
+
+	var envelopes []errorEnvelope
+	if json.Unmarshal(body, &envelopes) != nil {
+		var envelope errorEnvelope
+		if json.Unmarshal(body, &envelope) == nil {
+			envelopes = []errorEnvelope{envelope}
+		} else if len(body) > 0 {
+			messages = append(messages, string(body))
+		}
+	}
+	for _, envelope := range envelopes {
+		message := envelope.Error.Message
+		if message == "" {
+			message = envelope.Message
+		}
+		if message != "" {
+			messages = append(messages, message)
+		}
+		details := envelope.Error.Details
+		if len(details) == 0 {
+			details = envelope.Details
+		}
+		for _, detail := range details {
+			switch {
+			case strings.HasSuffix(detail.Type, "google.rpc.QuotaFailure"):
+				for _, item := range detail.Violations {
+					if len(violations) == 32 {
+						break
+					}
+					violations = append(violations, parsedViolation{
+						window:      classify(item.QuotaID, item.QuotaMetric, item.Description),
+						limit:       parseLimit(item.QuotaValue),
+						projectWide: scope(item.QuotaID, item.QuotaMetric, item.QuotaDimensions),
+						freeTier:    isFree(item.QuotaID, item.QuotaMetric, item.Description),
+					})
+				}
+			case strings.HasSuffix(detail.Type, "google.rpc.RetryInfo"):
+				if d, ok := parseProviderDuration(detail.RetryDelay); ok {
+					addDelay(d)
+				}
+			}
+		}
+	}
+	for _, message := range messages {
+		if d, ok := messageRetry(message); ok {
+			addDelay(d)
+		}
+	}
+
+	if d, ok := parseRetryAfter(now, header); ok {
+		addDelay(d)
+	}
+	if len(violations) == 0 {
+		for _, message := range messages {
+			violations = append(violations, parseTextViolations(message)...)
+			if len(violations) >= 32 {
+				violations = violations[:32]
+				break
+			}
+		}
+	}
+	if len(violations) == 0 {
+		until := now.Add(shortRetry)
+		if providerDelay > 0 {
+			until = now.Add(providerDelay)
+		}
+		return []Violation{{Window: "unknown", Limit: -1, Until: until}}
+	}
+
+	hasDaily := false
+	for _, violation := range violations {
+		if isDaily(violation.window) {
+			hasDaily = true
+			break
+		}
+	}
+	result := make([]Violation, 0, len(violations))
+	for _, violation := range violations {
+		until := defaultUntil(now, violation.window)
+		if providerDelay > 0 {
+			if isDaily(violation.window) {
+				if providerDelay > shortRetry {
+					until = now.Add(providerDelay)
+				}
+			} else if !hasDaily || providerDelay <= shortRetry {
+				until = now.Add(providerDelay)
+			}
+		}
+		result = append(result, Violation{
+			Window: violation.window, Limit: violation.limit, Until: until,
+			ProjectWide: violation.projectWide, FreeTier: violation.freeTier,
+		})
+	}
+	return result
+}
+
+func parseTextViolations(message string) []parsedViolation {
+	lines := strings.Split(message, "\n")
+	var result []parsedViolation
+	var block []string
+	flush := func() {
+		if len(block) == 0 {
+			return
+		}
+		line := strings.TrimSpace(strings.Join(block, " "))
+		line = strings.TrimLeft(line, "*- \t")
+		if match := quotaText.FindStringSubmatch(line); match != nil {
+			rest := match[3]
+			fields := rest
+			if descriptionStart := strings.Index(fields, ", description:"); descriptionStart >= 0 {
+				fields = fields[:descriptionStart]
+			}
+			model := ""
+			if found := textModel.FindStringSubmatch(fields); found != nil {
+				model = found[1]
+			}
+			description := ""
+			if found := textDesc.FindStringSubmatch(rest); found != nil {
+				description = found[1]
+			}
+			result = append(result, parsedViolation{
+				window:      classify("", match[1], description),
+				limit:       parseLimit(json.RawMessage(match[2])),
+				projectWide: model == "" && isProjectMetric(match[1]),
+				freeTier:    isFree("", match[1], description),
+			})
+		}
+		block = nil
+	}
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, "Quota exceeded for metric:") {
+			flush()
+			block = []string{trimmed}
+		} else if len(block) > 0 && !strings.Contains(strings.ToLower(trimmed), "please retry in") {
+			block = append(block, trimmed)
+		}
+	}
+	flush()
+	return result
+}
+
+func messageRetry(message string) (time.Duration, bool) {
+	match := retryText.FindStringSubmatch(message)
+	if match == nil {
+		return 0, false
+	}
+	return parseProviderDuration(match[1])
+}
+
+func isDaily(window string) bool { return window == "rpd" || window == "tpd" }
+
 func parseLimit(raw json.RawMessage) int64 {
 	if len(raw) == 0 || string(raw) == "null" {
 		return -1
 	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && n >= 0 {
-			return n
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		var number json.Number
+		if json.Unmarshal(raw, &number) != nil {
+			return -1
 		}
+		value = string(number)
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	if err != nil || n < 0 {
 		return -1
 	}
-	var n json.Number
-	if json.Unmarshal(raw, &n) == nil {
-		if value, err := strconv.ParseInt(string(n), 10, 64); err == nil && value >= 0 {
-			return value
-		}
-	}
-	return -1
+	return n
 }
 
-func classify(id, metric string) string {
-	s := strings.ToLower(id + " " + metric)
+func classify(id, metric, description string) string {
+	s := normalize(id + " " + metric + " " + description)
 	switch {
 	case strings.Contains(s, "spend"), strings.Contains(s, "billing"), strings.Contains(s, "cost"):
 		return "spend"
-	case strings.Contains(s, "request") && (strings.Contains(s, "day") || strings.Contains(s, "daily") || strings.Contains(s, "per_day")):
+	case containsAny(s, "perday", "daily", "requestday") && strings.Contains(s, "request"):
 		return "rpd"
-	case strings.Contains(s, "token") && (strings.Contains(s, "day") || strings.Contains(s, "daily") || strings.Contains(s, "per_day")):
+	case containsAny(s, "perday", "daily", "tokenday") && strings.Contains(s, "token"):
 		return "tpd"
-	case strings.Contains(s, "request") && (strings.Contains(s, "minute") || strings.Contains(s, "per_minute")):
+	case containsAny(s, "perminute", "minute") && strings.Contains(s, "request"):
 		return "rpm"
-	case strings.Contains(s, "token") && (strings.Contains(s, "minute") || strings.Contains(s, "per_minute")):
+	case containsAny(s, "perminute", "minute") && strings.Contains(s, "token"):
 		return "tpm"
-	case strings.Contains(s, "generate_content_free_tier_requests"):
-		return "rpd"
-	case strings.Contains(s, "generate_content_free_tier_input_token_count"):
-		return "tpd"
+	case strings.Contains(s, "generatecontentfreetierinputtokencount"):
+		return "tpm"
 	default:
 		return "unknown"
 	}
 }
 
-func isFree(id, metric string) bool {
-	s := strings.ToLower(id + " " + metric)
-	return strings.Contains(s, "free_tier") || strings.Contains(s, "free-tier")
+func normalize(value string) string {
+	value = strings.ToLower(value)
+	return strings.NewReplacer("_", "", "-", "", " ", "", ".", "", "/", "", ":", "").Replace(value)
+}
+
+func containsAny(s string, values ...string) bool {
+	for _, value := range values {
+		if strings.Contains(s, value) {
+			return true
+		}
+	}
+	return false
+}
+
+func isFree(id, metric, description string) bool {
+	return strings.Contains(normalize(id+metric+description), "freetier")
 }
 
 func scope(id, metric string, dimensions map[string]any) bool {
-	allModels := false
-	modelScoped := false
 	for key, value := range dimensions {
-		if !strings.EqualFold(key, "model") {
-			continue
-		}
 		model, ok := value.(string)
-		if !ok || model == "" {
+		if !strings.EqualFold(key, "model") || !ok || model == "" {
 			continue
 		}
-		if strings.EqualFold(model, "all") || strings.EqualFold(model, "*") || strings.Contains(strings.ToLower(model), "aggregate") {
-			allModels = true
-		} else {
-			modelScoped = true
+		modelScope := normalize(model)
+		if modelScope == "all" || model == "*" || strings.Contains(modelScope, "allmodels") || strings.Contains(modelScope, "aggregate") {
+			return true
 		}
-	}
-	if allModels {
-		return true
-	}
-	if modelScoped {
 		return false
 	}
-	s := strings.ToLower(id)
-	if strings.Contains(s, "permodel") || strings.Contains(s, "per_model") {
+	id = normalize(id)
+	if strings.Contains(id, "permodel") {
 		return false
 	}
-	if strings.Contains(s, "allmodels") || strings.Contains(s, "all_models") || strings.Contains(s, "aggregate") {
+	if strings.Contains(id, "allmodels") || strings.Contains(id, "aggregate") {
 		return true
 	}
 	return isProjectMetric(metric)
@@ -248,15 +312,15 @@ func scope(id, metric string, dimensions map[string]any) bool {
 
 func isProjectMetric(metric string) bool {
 	s := strings.ToLower(metric)
-	return strings.HasPrefix(s, "generativelanguage.googleapis.com/") || strings.Contains(s, "per_project") || strings.Contains(s, "perproject")
+	return strings.HasPrefix(s, "generativelanguage.googleapis.com/") || strings.Contains(s, "perproject") || strings.Contains(s, "per_project")
 }
 
-func parseProviderDuration(s string) (time.Duration, bool) {
-	d, err := time.ParseDuration(strings.TrimSpace(s))
-	if err != nil || d <= 0 || d > maxRetry {
+func parseProviderDuration(value string) (time.Duration, bool) {
+	duration, err := time.ParseDuration(strings.TrimSpace(value))
+	if err != nil || duration <= 0 || duration > maxRetry {
 		return 0, false
 	}
-	return d, true
+	return duration, true
 }
 
 func parseRetryAfter(now time.Time, header http.Header) (time.Duration, bool) {
@@ -274,21 +338,19 @@ func parseRetryAfter(now time.Time, header http.Header) (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
-	d := date.Sub(now)
-	if d <= 0 || d > maxRetry {
+	duration := date.Sub(now)
+	if duration <= 0 || duration > maxRetry {
 		return 0, false
 	}
-	return d, true
+	return duration, true
 }
 
+// defaultUntil returns the next Los Angeles midnight for daily quotas and a
+// short retry for all other windows.
 func defaultUntil(now time.Time, window string) time.Time {
-	if window == "rpd" || window == "tpd" {
-		location, err := time.LoadLocation("America/Los_Angeles")
-		if err == nil {
-			local := now.In(location)
-			nextDay := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, location)
-			return nextDay
-		}
+	if isDaily(window) && losAngeles != nil {
+		local := now.In(losAngeles)
+		return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, losAngeles)
 	}
 	return now.Add(shortRetry)
 }
