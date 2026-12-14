@@ -93,6 +93,10 @@ func TestObserveHintsFallbackAndNoShortening(t *testing.T) {
 	if !date.Until.Equal(dateAt) {
 		t.Fatalf("Retry-After date = %v, want %v", date.Until, dateAt)
 	}
+	caseInsensitive := mustObserve(t, s, "compat", "lowercase-header", "m", at, 429, http.Header{"retry-after": {"2"}})
+	if caseInsensitive.Until != at.Add(2*time.Second) {
+		t.Fatalf("case-insensitive Retry-After = %+v", caseInsensitive)
+	}
 	sec := mustObserve(t, s, "compat", "seconds", "m", at, 429, http.Header{"X-RateLimit-Reset": {fmt.Sprint(at.Unix() + 180)}})
 	if sec.Until != at.Add(3*time.Minute) {
 		t.Fatalf("epoch seconds = %v", sec.Until)
@@ -118,6 +122,26 @@ func TestObserveHintsFallbackAndNoShortening(t *testing.T) {
 	}
 	if b, err := s.Observe("compat", "x", "m", at, 500, nil); err != nil || b != (Block{}) {
 		t.Fatalf("ignored status = %+v, %v", b, err)
+	}
+}
+
+func TestMillisecondResetPreservesSameSecondDeadline(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 100_000_000, time.UTC)
+	want := at.Truncate(time.Second).Add(950 * time.Millisecond)
+	header := fmt.Sprint(want.UnixMilli())
+	b := mustObserve(t, s, "openrouter", "account", "vendor/model:free", at, 429, http.Header{
+		"X-RateLimit-Limit": {"10"}, "X-RateLimit-Remaining": {"0"}, "X-RateLimit-Reset": {header},
+	})
+	if !b.Shared || !b.Until.Equal(want) {
+		t.Fatalf("millisecond reset = %+v, want %v", b, want)
+	}
+	snap := mustLoad(t, s)
+	if got := snap.Blocked("openrouter", "another-account", "vendor/other:free", want.Add(-time.Millisecond)); got.Until != want {
+		t.Fatalf("block before precise deadline = %+v", got)
+	}
+	if got := snap.Blocked("openrouter", "another-account", "vendor/other:free", want); got != (Block{}) {
+		t.Fatalf("block persisted at precise deadline: %+v", got)
 	}
 }
 
@@ -331,6 +355,28 @@ func TestReserveDoesNotChmodExistingQuotaDirectory(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0750 {
 		t.Fatalf("existing quota directory mode changed to %o", info.Mode().Perm())
+	}
+}
+
+func TestPruneStaleRecencyWithinActiveAccount(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, _, err := s.Reserve("compat", []string{"account"}, "stale-model", at); err != nil {
+		t.Fatal(err)
+	}
+	activeAt := at.Add(25 * 24 * time.Hour)
+	mustObserve(t, s, "compat", "account", "active-model", activeAt, 429, http.Header{"Retry-After": {"2591999"}})
+	reserveAt := at.Add(31 * 24 * time.Hour)
+	if _, _, err := s.Reserve("compat", []string{"account"}, "new-model", reserveAt); err != nil {
+		t.Fatal(err)
+	}
+	snap := mustLoad(t, s)
+	a := snap.providers["compat"].Accounts["account"]
+	if _, ok := a.LastUsed["stale-model"]; ok {
+		t.Fatalf("stale model recency retained in active account: %v", a.LastUsed)
+	}
+	if b := snap.Blocked("compat", "account", "active-model", reserveAt); b.Until.IsZero() {
+		t.Fatal("active model cooldown was lost while pruning recency")
 	}
 }
 

@@ -6,6 +6,7 @@ package apipool
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -91,19 +92,9 @@ func (s Store) Load() (Snapshot, error) {
 	if s.DataDir == "" {
 		return Snapshot{providers: make(map[string]*providerState)}, nil
 	}
-	data, err := os.ReadFile(s.path())
-	if errors.Is(err, os.ErrNotExist) {
-		return Snapshot{providers: make(map[string]*providerState)}, nil
-	}
+	state, err := readState(s.path())
 	if err != nil {
 		return Snapshot{}, err
-	}
-	var state diskState
-	if err := json.Unmarshal(data, &state); err != nil || state.Version != 1 || state.Providers == nil {
-		return Snapshot{}, errors.New("invalid provider cooldown state")
-	}
-	if err := validateState(&state); err != nil {
-		return Snapshot{}, errors.New("invalid provider cooldown state")
 	}
 	return Snapshot{providers: state.Providers}, nil
 }
@@ -267,18 +258,9 @@ func (s Store) update(at time.Time, change func(*diskState) bool) error {
 		return err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	state := diskState{Version: 1, Providers: make(map[string]*providerState)}
-	data, err := os.ReadFile(s.path())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	state, err := readState(s.path())
+	if err != nil {
 		return err
-	}
-	if err == nil {
-		if err := json.Unmarshal(data, &state); err != nil || state.Version != 1 || state.Providers == nil {
-			return errors.New("invalid provider cooldown state")
-		}
-		if err := validateState(&state); err != nil {
-			return errors.New("invalid provider cooldown state")
-		}
 	}
 	prune(&state, at)
 	if !change(&state) {
@@ -299,6 +281,24 @@ func (s Store) update(at time.Time, change func(*diskState) bool) error {
 		return err
 	}
 	return os.Rename(name, s.path())
+}
+
+func readState(path string) (diskState, error) {
+	state := diskState{Version: 1, Providers: make(map[string]*providerState)}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return state, nil
+	}
+	if err != nil {
+		return diskState{}, err
+	}
+	if err := json.Unmarshal(data, &state); err != nil || state.Version != 1 || state.Providers == nil {
+		return diskState{}, errors.New("invalid provider cooldown state")
+	}
+	if err := validateState(&state); err != nil {
+		return diskState{}, errors.New("invalid provider cooldown state")
+	}
+	return state, nil
 }
 
 func validateState(s *diskState) error {
@@ -390,33 +390,29 @@ func prune(s *diskState, now time.Time) {
 	cutoff := now.Add(-maxLifetime)
 	for _, p := range s.Providers {
 		for model, c := range p.Models {
-			if c.Until.Before(cutoff) || !c.Until.After(now) {
+			if !c.Until.After(now) {
 				delete(p.Models, model)
 			}
 		}
-		if p.Free != nil && (p.Free.Until.Before(cutoff) || !p.Free.Until.After(now)) {
+		if p.Free != nil && !p.Free.Until.After(now) {
 			p.Free = nil
 		}
 		for id, a := range p.Accounts {
+			for model, used := range a.LastUsed {
+				if used < cutoff.UnixNano() {
+					delete(a.LastUsed, model)
+				}
+			}
 			for model, c := range a.Models {
-				if c.Until.Before(cutoff) || !c.Until.After(now) {
+				if !c.Until.After(now) {
 					delete(a.Models, model)
 				}
 			}
-			if len(a.Models) == 0 && oldUse(a.LastUsed, cutoff.UnixNano()) {
+			if len(a.Models) == 0 && len(a.LastUsed) == 0 {
 				delete(p.Accounts, id)
 			}
 		}
 	}
-}
-
-func oldUse(last map[string]int64, cutoff int64) bool {
-	for _, used := range last {
-		if used >= cutoff {
-			return false
-		}
-	}
-	return true
 }
 
 func isFreeModel(model string) bool {
@@ -424,7 +420,7 @@ func isFreeModel(model string) bool {
 }
 
 func retryAfter(at time.Time, h http.Header) time.Time {
-	v := strings.TrimSpace(h.Get("Retry-After"))
+	v := strings.TrimSpace(headerValue(h, "Retry-After"))
 	if seconds, err := strconv.ParseFloat(v, 64); err == nil && seconds > 0 && seconds < float64(maxLifetime/time.Second) {
 		return at.Add(time.Duration(seconds * float64(time.Second)))
 	}
@@ -435,16 +431,31 @@ func retryAfter(at time.Time, h http.Header) time.Time {
 }
 
 func resetEpoch(at time.Time, v string) time.Time {
-	n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-	if err != nil || n <= 0 {
+	v = strings.TrimSpace(v)
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		var reset time.Time
+		if n > 1e11 || n < -1e11 {
+			reset = time.Unix(n/1000, (n%1000)*int64(time.Millisecond)).UTC()
+		} else {
+			reset = time.Unix(n, 0).UTC()
+		}
+		if reset.After(at) && reset.Before(at.Add(maxLifetime)) {
+			return reset
+		}
+		return time.Time{}
+	}
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 		return time.Time{}
 	}
 	// Current epoch seconds are 10 digits and milliseconds are 13 digits.
 	if n > 1e11 {
 		n /= 1000
 	}
-	if n > float64(at.Unix()) && n < float64(at.Add(maxLifetime).Unix()) {
-		return time.Unix(int64(n), 0).UTC()
+	seconds, fraction := math.Modf(n)
+	reset := time.Unix(int64(seconds), int64(math.Round(fraction*float64(time.Second)))).UTC()
+	if reset.After(at) && reset.Before(at.Add(maxLifetime)) {
+		return reset
 	}
 	return time.Time{}
 }
