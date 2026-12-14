@@ -154,6 +154,9 @@ func TestCompatibleRotationAndCatalog(t *testing.T) {
 					t.Fatalf("bad cooldown: %+v", cd)
 				}
 				for _, a := range st.Accounts {
+					if !a.SupportsPoolModes {
+						t.Error("API account missing pool mode support")
+					}
 					if a.Provider != provider && len(a.ModelCooldowns) != 0 || len(a.QuotaUsage) != 0 {
 						t.Fatal("wrong scope or fabricated Google quota")
 					}

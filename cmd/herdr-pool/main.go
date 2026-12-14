@@ -119,6 +119,10 @@ type ContainerStatus struct {
 }
 
 type AccountStatus struct {
+	// Mode support must also be identifiable when manual_only is omitted
+	// for a pooled or disabled key during a cross-machine comparison.
+	SupportsPoolModes bool `json:"supports_pool_modes,omitempty"`
+
 	Pending         bool                     `json:"pending,omitempty"`
 	Provider        string                   `json:"provider,omitempty"`
 	ShareModels     *bool                    `json:"share_models,omitempty"`
@@ -569,6 +573,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 		}
 		if provider, ok := reg.apiKeyProvider(a.Provider); ok {
 			as.VaultPath = "" // Raw key stays in the API-key store, not an OAuth vault.
+			as.SupportsPoolModes = true
 			as.ShareModels = boolPtr(reg.sharesAPIModels(provider.ID))
 			if *as.ShareModels {
 				as.EnabledModels = reg.sharedAPIModels(provider.ID)
