@@ -85,7 +85,7 @@ func sameGoogleScope(a, b geminiquota.Key) bool {
 	return a.ID == b.ID
 }
 
-func (r *Router) builtinProviders(src sourceSnapshot) map[string]routeProvider {
+func (r *Router) builtinProviders(src sourceSnapshot, chat bool) map[string]routeProvider {
 	opencodeCredentials := func(endpoint string) []providerCredential {
 		creds := make([]providerCredential, 0, len(src.accounts))
 		for _, a := range src.accounts {
@@ -98,7 +98,7 @@ func (r *Router) builtinProviders(src sourceSnapshot) map[string]routeProvider {
 	return map[string]routeProvider{
 		"go":         {baseURL: r.goBaseURL, reasoningFormat: "openai", credentials: opencodeCredentials("go")},
 		"zen":        {baseURL: r.zenBaseURL, reasoningFormat: "openai", credentials: opencodeCredentials("zen")},
-		"openrouter": {baseURL: r.openRouterBaseURL, reasoningFormat: "openrouter", credentials: apiCredentials(src.orAccounts), sharedAPIKeys: src.openRouterSource == "shared"},
+		"openrouter": {baseURL: r.openRouterBaseURL, reasoningFormat: "openrouter", credentials: apiCredentials(src.orAccounts), sharedAPIKeys: chat && src.openRouterSource == "shared"},
 	}
 }
 
@@ -108,13 +108,8 @@ func (r *Router) chatRoutes(src sourceSnapshot, rotate bool) (routePlan, error) 
 		// A broken policy must not reactivate the legacy free pool or ack a revision.
 		return routePlan{}, errors.New("could not read Hindsight model priority")
 	}
-	providers := r.builtinProviders(src)
+	providers := r.builtinProviders(src, true)
 	if !present {
-		// Shared provider cooldowns belong to explicit Hindsight chat routes.
-		for id, provider := range providers {
-			provider.sharedAPIKeys = false
-			providers[id] = provider
-		}
 		specs := src.legacy.ChatModels
 		if !hasModelSpecs(specs) {
 			specs = []string{os.Getenv("OPENCODE_ROUTER_MODELS")}
@@ -166,11 +161,7 @@ func (r *Router) embeddingRoutes(src sourceSnapshot, rotate bool) routePlan {
 			targets[i].Enabled = enabled(src.legacy.EnableOpencodeGo)
 		}
 	}
-	providers := r.builtinProviders(src)
-	for id, provider := range providers {
-		provider.sharedAPIKeys = false
-		providers[id] = provider
-	}
+	providers := r.builtinProviders(src, false)
 	return routePlan{routes: r.planRoutes(targets, providers, rotate), retryCooling: true}
 }
 

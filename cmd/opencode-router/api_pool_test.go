@@ -173,6 +173,21 @@ func TestRegisteredProvider429IsAccountScopedAndShared(t *testing.T) {
 	if block := snap.Blocked("sample-api", "api-b", "vendor/model", time.Now()); !block.Until.IsZero() {
 		t.Fatalf("account-scoped 429 blocked api-b: %+v", block)
 	}
+	var status struct {
+		ChatPool []map[string]any `json:"chat_pool"`
+	}
+	statusResponse := httptest.NewRecorder()
+	h.ServeHTTP(statusResponse, httptest.NewRequest(http.MethodGet, "/status", nil))
+	if err := json.Unmarshal(statusResponse.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	row := status.ChatPool[0]
+	if row["status"] != "degraded" || row["shared_cooldown"] != true || row["shared_cooldown_provider_wide"] != false || row["shared_cooldown_reason"] != "provider rate limit (429)" {
+		t.Fatalf("scoped 429 status row = %#v", row)
+	}
+	if strings.Contains(statusResponse.Body.String(), "api-secret") {
+		t.Fatalf("status leaked API credentials: %s", statusResponse.Body.String())
+	}
 }
 
 func TestInvalidSharedAPIStateFailsClosedAndStatusReportsIt(t *testing.T) {
@@ -316,14 +331,35 @@ func TestSharedCooldownSourceScopeIsHindsightChatSharedKeysOnly(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy model environment", func(t *testing.T) {
+	t.Run("legacy model environment with shared credential", func(t *testing.T) {
 		r := setupTestRouter(t, "", "", 0)
 		replaceConfig(t, r.configDir, "openrouter.json", `{"keys":[{"id":"or-shared","api_key":"shared-secret","enabled":true}]}`)
 		replaceConfig(t, r.configDir, "opencode-router.json", `{}`)
 		t.Setenv("OPENCODE_ROUTER_MODELS", "openrouter:vendor/model:free")
 		plan, err := r.chatRoutes(r.loadSources(), false)
-		if err != nil || len(plan.routes) != 1 || plan.routes[0].provider.sharedAPIKeys {
+		if err != nil || len(plan.routes) != 1 || !plan.routes[0].provider.sharedAPIKeys || !plan.retryCooling {
 			t.Fatalf("legacy route = %+v, error %v", plan, err)
+		}
+	})
+
+	t.Run("legacy cooldown retry does not bypass shared block", func(t *testing.T) {
+		var hits int
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits++
+			_, _ = io.WriteString(w, `{"choices":[]}`)
+		}))
+		defer api.Close()
+		r := setupTestRouter(t, "", "", 0)
+		r.openRouterBaseURL = api.URL
+		replaceConfig(t, r.configDir, "openrouter.json", `{"keys":[{"id":"or-shared","api_key":"shared-secret","enabled":true}]}`)
+		replaceConfig(t, r.configDir, "opencode-router.json", `{}`)
+		t.Setenv("OPENCODE_ROUTER_MODELS", "openrouter:vendor/model:free")
+		if _, err := (apipool.Store{DataDir: r.dataDir}).Observe("openrouter", "or-shared", "vendor/model:free", time.Now(), http.StatusServiceUnavailable, nil); err != nil {
+			t.Fatal(err)
+		}
+		w := routeRequest(r.Handler(), "/v1/chat/completions", `{}`)
+		if w.Code != http.StatusServiceUnavailable || hits != 0 {
+			t.Fatalf("legacy retry bypassed shared block: HTTP %d upstream hits=%d body=%s", w.Code, hits, w.Body.String())
 		}
 	})
 }
