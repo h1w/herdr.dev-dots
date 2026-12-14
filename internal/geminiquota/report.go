@@ -6,15 +6,34 @@ import (
 	"time"
 )
 
+// ResetTime rounds up so clients never retry before a fractional delay ends.
+func ResetTime(until time.Time) string {
+	return until.UTC().Add(time.Second - time.Nanosecond).Truncate(time.Second).Format(time.RFC3339)
+}
+
 // Report separates locally observed activity from limits actually returned
 // by Google. Another application can consume a project's quota independently.
 type Report struct {
-	Accounts []string         `json:"account_ids"`
+	Accounts []string         `json:"account_ids,omitempty"`
 	Model    string           `json:"model,omitempty"` // empty for the whole project's aggregate
 	Local    map[string]int64 `json:"local_usage"`
 	Limits   map[string]int64 `json:"observed_limits,omitempty"`
 	Reset    string           `json:"reset_time,omitempty"`
 	Reason   string           `json:"reason,omitempty"`
+}
+
+// ByAccount returns the same project statistics without revealing which
+// other accounts are in a group. It is intended for per-key status views.
+func (s Snapshot) ByAccount(keys []Key, now time.Time) map[string][]Report {
+	out := make(map[string][]Report)
+	for _, report := range s.Reports(keys, now) {
+		ids := report.Accounts
+		report.Accounts = nil
+		for _, id := range ids {
+			out[id] = append(out[id], report)
+		}
+	}
+	return out
 }
 
 func (s Snapshot) Reports(keys []Key, now time.Time) []Report {
@@ -45,7 +64,7 @@ func (s Snapshot) Reports(keys []Key, now time.Time) []Report {
 			}
 			if end := b.retryTime(window, l, now); end.After(now) && end.After(latest) {
 				latest = end
-				r.Reset = end.UTC().Add(time.Second - time.Nanosecond).Truncate(time.Second).Format(time.RFC3339)
+				r.Reset = ResetTime(end)
 				r.Reason = Violation{Window: window, Limit: l.Value, FreeTier: l.Free, ProjectWide: model == ""}.Reason()
 			}
 		}

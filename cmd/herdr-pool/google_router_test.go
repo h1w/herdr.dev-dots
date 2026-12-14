@@ -113,11 +113,16 @@ func TestGoogleQuotaSameSessionFallbackAndJEV(t *testing.T) {
 	st := assemblePoolStatus(p, reg, nil, nil, nil)
 	for _, acc := range st.Accounts {
 		if acc.ID == "gai-1" || acc.ID == "gai-2" {
+			if len(acc.QuotaUsage) != 2 || acc.QuotaUsage[1].Limits["rpd"] != 20 || len(acc.QuotaUsage[1].Accounts) != 0 {
+				t.Fatalf("grouped usage missing or exposes group members: %+v", acc.QuotaUsage)
+			}
 			cd := acc.ModelCooldowns[googleTestModel]
 			reset, err := time.Parse(time.RFC3339, cd.ResetTime)
 			if err != nil || reset.Sub(started) < 17*time.Hour || !strings.Contains(cd.Reason, "RPD limit 20") || len(acc.ModelCooldowns) != 1 {
 				t.Errorf("cooldown: %+v", acc.ModelCooldowns)
 			}
+		} else if acc.ID == "gai-3" && (len(acc.QuotaUsage) != 2 || acc.QuotaUsage[1].Local["rpd"] != 2 || acc.QuotaUsage[1].Local["tpd"] != 34) {
+			t.Fatalf("local usage missing: %+v", acc.QuotaUsage)
 		} else if len(acc.ModelCooldowns) > 0 {
 			t.Fatal("other project was blocked")
 		}

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -644,7 +645,10 @@ func (r *Router) executeFailover(
 			// project, cooling keys are pruned); other providers pop the
 			// next credential in order and keep legacy behavior.
 			isGoogleChat := target.Endpoint == hindroute.GoogleAIStudioID && apiPath == "/chat/completions"
-			pending := append([]providerCredential(nil), route.provider.credentials...)
+			pending := route.provider.credentials
+			if isGoogleChat {
+				pending = slices.Clone(pending)
+			}
 			var quotaKey geminiquota.Key
 			for len(pending) > 0 {
 				// Never blame remaining models if the caller already disconnected/canceled
@@ -675,7 +679,7 @@ func (r *Router) executeFailover(
 					if !ok {
 						reason := "google shared quota unavailable"
 						if !blocked.Until.IsZero() {
-							reason = fmt.Sprintf("google shared quota cooldown (%s, resets %s)", blocked.Reason(), blocked.Until.Format(time.RFC3339))
+							reason = fmt.Sprintf("google shared quota cooldown (%s, resets %s)", blocked.Reason(), geminiquota.ResetTime(blocked.Until))
 						}
 						attempts = append(attempts, attemptTrace{
 							AccountID: pending[0].AccountID, Endpoint: target.Endpoint, Model: target.Model,
@@ -1090,19 +1094,19 @@ func (r *Router) buildStatus() map[string]any {
 				item["status"] = "cooldown"
 				item["cooldown_sec"] = minRemaining
 				item["cooldown_reason"] = lastCoolReason
-				item["cooldown_reset_at"] = resetAt.Format(time.RFC3339)
+				item["cooldown_reset_at"] = geminiquota.ResetTime(resetAt)
 			case coolingCount > 0:
 				item["status"] = "degraded"
 				item["cooldown_sec"] = minRemaining
 				item["cooldown_reason"] = lastCoolReason
-				item["cooldown_reset_at"] = resetAt.Format(time.RFC3339)
+				item["cooldown_reset_at"] = geminiquota.ResetTime(resetAt)
 			default:
 				item["status"] = "ready"
 			}
 			if !sharedUntil.IsZero() {
 				item["shared_cooldown"] = true
 				item["shared_cooldown_reason"] = sharedReason
-				item["shared_cooldown_reset_at"] = sharedUntil.Format(time.RFC3339)
+				item["shared_cooldown_reset_at"] = geminiquota.ResetTime(sharedUntil)
 				item["shared_cooldown_project_wide"] = sharedWide
 			}
 			if quotaUnavailable && m.Enabled && m.Endpoint == hindroute.GoogleAIStudioID && len(creds) > 0 && route.provider.baseURL != "" {

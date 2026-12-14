@@ -180,6 +180,40 @@ function formatClock(iso) {
   return `${hh}:${mm}:${ss}`;
 }
 
+function googleQuotaLines(account) {
+  const active = [];
+  const known = [];
+  const usage = [];
+  const seen = new Set();
+  const metrics = (values) => ["rpd", "rpm", "tpm", "tpd"]
+    .filter((name) => Number.isFinite(values?.[name]) && values[name] > 0)
+    .map((name) => `${values[name]} ${name.toUpperCase()}`).join(", ");
+  for (const row of account?.quota_usage ?? []) {
+    const name = row.model || "Project";
+    const limits = metrics(row.observed_limits);
+    const local = metrics(row.local_usage);
+    const limited = row.reset_time && Date.parse(row.reset_time) > Date.now();
+    if (limited) {
+      const reason = (row.reason || "Limited").replace(/^Google AI Studio (project )?/, "");
+      active.push(`${name} · ${reason} · resets in ${formatReset(row.reset_time)} (${formatClock(row.reset_time)})`);
+      seen.add(row.model || "*");
+    }
+    if ((limits && !limited) || local) {
+      const parts = [name, limits && `Google limit ${limits}`, local && `Pool ${local}`];
+      (limits ? known : usage).push(parts.filter(Boolean).join(" · "));
+    }
+  }
+  for (const [id, cd] of Object.entries(account?.model_cooldowns ?? {})) {
+    if (!id.startsWith("google/") || !cd || seen.has("*")) continue;
+    if (!cd.reset_time && cd.reason) return [cd.reason];
+    const name = id.slice("google/".length);
+    if (!seen.has(name) && Date.parse(cd.reset_time) > Date.now()) {
+      active.push(`${name} · ${cd.reason || "Limited"} · resets in ${formatReset(cd.reset_time)} (${formatClock(cd.reset_time)})`);
+    }
+  }
+  return [...active, ...known, ...usage];
+}
+
 function formatContextTokens(n) {
   const v = Number(n);
   if (!Number.isFinite(v) || v <= 0) return "";
@@ -1248,6 +1282,7 @@ export default class UsageBar extends View {
             this.jevTesting ||
             this.apiKeyBusy ||
             this.apiKeyNoteFocused ||
+            this.editingQuotaProjectId ||
             this.modelNoteFocused ||
             this.profileNameFocused ||
             this.profilePromptFocused ||
@@ -1508,6 +1543,7 @@ export default class UsageBar extends View {
     }
     for (const st of [
       this.apiKeyNoteInput,
+      this.quotaProjectInput,
       this.customAPIProviderName,
       this.customAPIProviderBaseURL,
       ...(this.customAPIModelInputs?.values() ?? []),
@@ -7142,11 +7178,7 @@ export default class UsageBar extends View {
       this.editingAPIKeyNote.provider === provider && this.editingAPIKeyNote.scope === scope;
     const googleKey = provider === GOOGLE_STUDIO && scope === "shared";
     const editingQuotaProject = googleKey && this.editingQuotaProjectId === k.id;
-    const cooldowns = googleKey
-      ? Object.entries(this.accounts.find((account) => account.id === k.id)?.model_cooldowns ?? {})
-          .filter(([name, value]) => name.startsWith("google/") && value &&
-            typeof value.reset_time === "string" && Date.parse(value.reset_time) > Date.now())
-      : [];
+    const quotaLines = googleKey ? googleQuotaLines(this.accounts.find((account) => account.id === k.id)) : [];
 
     const pxPopover = Popover.new(`api-key-px-pop-${k.id}`)
       .open(isPxOpen)
@@ -7324,10 +7356,10 @@ export default class UsageBar extends View {
           .when(Boolean(k.quota_project), el => el.child(this.renderQuotaProjectButton(t, k, "Clear", false, (_e, cx) => this.saveQuotaProject(cx, k, true))))
           .child(this.renderQuotaProjectButton(t, k, "Cancel", false, (_e, cx) => { this.editingQuotaProjectId = null; cx.notify(); }))
       ))
-      .when(cooldowns.length > 0, (el) => el.child(
+      .when(quotaLines.length > 0, (el) => el.child(
         div().id(`api-key-cooldowns-${k.id}`).w_full().px(10).truncate().text_size(9.5).text_color(t.muted)
-          .tooltip(cooldowns.map(([name, value]) => `${name.slice("google/".length)}: ${value.reason || "limited"} · resets ${new Date(value.reset_time).toLocaleString()}`).join("\n"))
-          .child(`Limited · ${cooldowns.map(([name, value]) => `${name.slice("google/".length)} ${new Date(value.reset_time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`).join(" · ")}`)
+          .tooltip([...quotaLines, "Pool counts local requests and reported input tokens. Other clients can use the same project."].join("\n"))
+          .child(quotaLines[0] + (quotaLines.length > 1 ? ` · +${quotaLines.length - 1} more` : ""))
       ))
       .when(Boolean(modelsOpen), (el) => el.child(this.renderGlobalModelEditor(t, acc, modelInfo.models, modelInfo)));
   }
@@ -10237,6 +10269,11 @@ export default class UsageBar extends View {
             cx.notify();
           } else if (this.editingProxyId) {
             this.cancelEditProxy(cx);
+          } else if (this.editingQuotaProjectId) {
+            if (!this.apiKeyBusy) {
+              this.editingQuotaProjectId = null;
+              cx.notify();
+            }
           } else if (this.editingAPIKeyNote) {
             if (!this.apiKeyBusy) this.cancelAPIKeyNote(cx);
           } else if (this.addingProfileHarness) {

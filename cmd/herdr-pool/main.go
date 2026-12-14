@@ -144,6 +144,7 @@ type AccountStatus struct {
 	DisabledModels  []string                 `json:"disabled_models,omitempty"`
 	DisabledEfforts map[string][]string      `json:"disabled_efforts,omitempty"`
 	ModelCooldowns  map[string]ModelCooldown `json:"model_cooldowns,omitempty"`
+	QuotaUsage      []geminiquota.Report     `json:"quota_usage,omitempty"`
 }
 
 type PoolStatus struct {
@@ -524,8 +525,19 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 
 	sorted := reg.routingAccounts()
 	sortAccounts(sorted)
-	quotas, quotaErr := (geminiquota.Store{DataDir: p.DataDir}).Load()
+	var keys []geminiquota.Key
+	for _, a := range sorted {
+		if a.Provider == googleStudioKeys.ID {
+			keys = append(keys, geminiquota.Key{ID: a.ID, Project: a.QuotaProject})
+		}
+	}
+	var quotas geminiquota.Snapshot
+	var quotaErr error
+	if len(keys) > 0 {
+		quotas, quotaErr = (geminiquota.Store{DataDir: p.DataDir}).Load()
+	}
 	now := time.Now()
+	usage := quotas.ByAccount(keys, now)
 	apiCatalogs := map[string][]ModelInfoSnap{}
 	accounts := make([]AccountStatus, 0, len(sorted))
 	for _, a := range sorted {
@@ -555,6 +567,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 			as.CatalogModels = apiCatalogs[provider.ID]
 			if provider.ID == googleStudioKeys.ID {
 				as.ModelCooldowns = googleModelCooldowns(quotas, quotaErr, a, as.CatalogModels, now)
+				as.QuotaUsage = usage[a.ID]
 			}
 		}
 		if a.ProxyID != "" {

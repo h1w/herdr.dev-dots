@@ -67,7 +67,7 @@ c.close()
 		reports := state.Reports(keys, at)
 		until := now.Add(-time.Second + 17*time.Hour + 30*time.Minute + 16*time.Second + 387216036*time.Nanosecond)
 		if len(reports) != 1 || !slices.Equal(reports[0].Accounts, []string{"gai-1", "gai-2"}) ||
-			reports[0].Model != "gemini-4-hydrogen" || reports[0].Limits["rpd"] != 20 || reports[0].Reset != quotaReset(until) ||
+			reports[0].Model != "gemini-4-hydrogen" || reports[0].Limits["rpd"] != 20 || reports[0].Reset != geminiquota.ResetTime(until) ||
 			len(reports[0].Local) != 0 || !strings.Contains(reports[0].Reason, "Free Tier") {
 			t.Fatalf("unexpected report: %+v", reports)
 		}

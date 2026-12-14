@@ -30,7 +30,7 @@ func googleModelCooldowns(state geminiquota.Snapshot, readErr error, account Acc
 		if readErr != nil {
 			cd.Reason = "Google AI Studio quota state unavailable"
 		} else if v := state.Blocked(key, model.ID, now); !v.Until.IsZero() {
-			cd = ModelCooldown{ResetTime: quotaReset(v.Until), Reason: v.Reason()}
+			cd = ModelCooldown{ResetTime: geminiquota.ResetTime(v.Until), Reason: v.Reason()}
 		} else {
 			continue
 		}
@@ -40,11 +40,6 @@ func googleModelCooldowns(state geminiquota.Snapshot, readErr error, account Acc
 		out[model.ID] = cd
 	}
 	return out
-}
-
-func quotaReset(until time.Time) string {
-	// Never announce a retry before a fractional delay has elapsed.
-	return until.UTC().Add(time.Second - time.Nanosecond).Truncate(time.Second).Format(time.RFC3339)
 }
 
 // A running worker is authorized for exactly its pinned Google model. The
@@ -298,5 +293,5 @@ func (g *googleGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	delay := max(1, int((time.Until(earliest.Until)+time.Second-1)/time.Second))
 	w.Header().Set("Retry-After", strconv.Itoa(delay))
-	googleError(w, 429, earliest.Reason()+" for "+model+"; earliest reset "+quotaReset(earliest.Until))
+	googleError(w, 429, earliest.Reason()+" for "+model+"; earliest reset "+geminiquota.ResetTime(earliest.Until))
 }

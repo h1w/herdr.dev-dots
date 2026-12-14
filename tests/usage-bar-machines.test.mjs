@@ -1195,6 +1195,22 @@ test("Google project editor saves and clears only the quota project, and shows a
   assert.equal(findNode(f.view.renderAPIKeyRow({}, "openrouter", "shared", { id: "or-1" }), "api-key-project-or-1"), undefined);
 });
 
+test("Google API keys distinguish observed project limits from local activity", async () => {
+  const f = await fixture({ view: "settings" });
+  const key = { id: "gai-1", enabled: true };
+  const model = { model: "gemini-text", observed_limits: { rpd: 20 }, local_usage: { rpd: 4, tpd: 150 } };
+  f.view.accounts = [{ id: key.id, quota_usage: [{ local_usage: { rpd: 7 } }, model] }];
+  const quota = () => findNode(f.view.renderAPIKeyRow({}, "google-ai-studio", "shared", key), "api-key-cooldowns-gai-1");
+  assert.ok(quota().items.some((line) => line.includes("gemini-text · Google limit 20 RPD · Pool 4 RPD, 150 TPD")));
+  model.reset_time = new Date(Date.now() + 7200000).toISOString();
+  model.reason = "Google AI Studio Free Tier RPD limit 20";
+  assert.ok(quota().items.some((line) => line.includes("gemini-text · Free Tier RPD limit 20 · resets in")));
+  model.reset_time = new Date(Date.now() - 60000).toISOString();
+  assert.ok(!quota().items.some((line) => line.includes("resets in")));
+  f.view.accounts = [{ id: key.id, model_cooldowns: { "google/gemini-text": { reset_time: "", reason: "quota state unavailable" } } }];
+  assert.ok(quota().items.includes("quota state unavailable"));
+});
+
 test("Google project editor rejects invalid input before the CLI and keeps failed saves editable", async () => {
   const f = await fixture({ view: "settings" });
   const key = { id: "gai-1", enabled: true, quota_project: "old-project" };
