@@ -1,0 +1,341 @@
+package apipool
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func testStore(t *testing.T) Store {
+	t.Helper()
+	return Store{DataDir: t.TempDir()}
+}
+
+func mustObserve(t *testing.T, s Store, provider, account, model string, at time.Time, status int, h http.Header) Block {
+	t.Helper()
+	b, err := s.Observe(provider, account, model, at, status, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func mustLoad(t *testing.T, s Store) Snapshot {
+	t.Helper()
+	snapshot, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
+func TestReserveLeastRecentlyUsedPerModelAndInputOrder(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	for i, want := range []string{"a", "b", "a", "b"} {
+		got, block, err := s.Reserve("compat", []string{"a", "b"}, "vendor/model", at.Add(time.Duration(i)*time.Second))
+		if err != nil || got != want || block != (Block{}) {
+			t.Fatalf("Reserve = (%q, %+v, %v), want %q", got, block, err, want)
+		}
+	}
+	// Activity on one model must not change recency for another model.
+	if got, _, err := s.Reserve("compat", []string{"a", "b"}, "other/model", at.Add(10*time.Second)); err != nil || got != "a" {
+		t.Fatalf("other model first reservation = %q, %v", got, err)
+	}
+	if got, _, err := s.Reserve("compat", []string{"a", "b"}, "vendor/model", at.Add(11*time.Second)); err != nil || got != "a" {
+		t.Fatalf("per-model LRU = %q, %v", got, err)
+	}
+	// An equal timestamp is an intentional tie; input order remains stable.
+	if got, _, err := s.Reserve("compat", []string{"b", "a"}, "tied/model", at); err != nil || got != "b" {
+		t.Fatalf("tie reservation = %q, %v", got, err)
+	}
+}
+
+func TestReserveReturnsEarliestBlockOnlyWhenAllBlocked(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	short := mustObserve(t, s, "compat", "a", "m", at, 429, http.Header{"Retry-After": {"10"}})
+	long := mustObserve(t, s, "compat", "b", "m", at, 429, http.Header{"Retry-After": {"20"}})
+	if short.Until != at.Add(10*time.Second) || long.Until != at.Add(20*time.Second) {
+		t.Fatalf("explicit short hints not honored: short=%v long=%v", short.Until, long.Until)
+	}
+	got, block, err := s.Reserve("compat", []string{"a", "b"}, "m", at.Add(time.Second))
+	if err != nil || got != "" || block.Until != short.Until {
+		t.Fatalf("all-blocked Reserve = (%q, %+v, %v)", got, block, err)
+	}
+	got, block, err = s.Reserve("compat", []string{"a", "b", "c"}, "m", at.Add(time.Second))
+	if err != nil || got != "c" || block != (Block{}) {
+		t.Fatalf("available Reserve = (%q, %+v, %v)", got, block, err)
+	}
+	if b := mustLoad(t, s).Blocked("compat", "a", "m", short.Until); b != (Block{}) {
+		t.Fatalf("deadline is not exclusive: %+v", b)
+	}
+}
+
+func TestObserveHintsFallbackAndNoShortening(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	minute := mustObserve(t, s, "compat", "key", "m", at, 429, nil)
+	if minute.Until != at.Add(time.Minute) || minute.Shared {
+		t.Fatalf("safe 429 default = %+v", minute)
+	}
+	short := mustObserve(t, s, "compat", "key", "m", at.Add(time.Second), 429, http.Header{"Retry-After": {"2"}})
+	if short.Until != minute.Until {
+		t.Fatalf("short update shortened existing block: %+v", short)
+	}
+	dateAt := at.Add(2 * time.Minute)
+	date := mustObserve(t, s, "compat", "date-key", "m", at, 429, http.Header{"Retry-After": {dateAt.Format(http.TimeFormat)}})
+	if !date.Until.Equal(dateAt) {
+		t.Fatalf("Retry-After date = %v, want %v", date.Until, dateAt)
+	}
+	sec := mustObserve(t, s, "compat", "seconds", "m", at, 429, http.Header{"X-RateLimit-Reset": {fmt.Sprint(at.Unix() + 180)}})
+	if sec.Until != at.Add(3*time.Minute) {
+		t.Fatalf("epoch seconds = %v", sec.Until)
+	}
+	ms := mustObserve(t, s, "compat", "millis", "m", at, 429, http.Header{"X-RateLimit-Reset": {fmt.Sprint(at.UnixMilli() + 240000)}})
+	if ms.Until != at.Add(4*time.Minute) {
+		t.Fatalf("epoch milliseconds = %v", ms.Until)
+	}
+	for i, scope := range []string{"requests", "tokens", "project-tokens"} {
+		duration := mustObserve(t, s, "compat", fmt.Sprintf("duration-%d", i), "m", at, 429, http.Header{
+			"X-RateLimit-Remaining-" + scope: {"0"},
+			"X-RateLimit-Reset-" + scope:     {"7s"},
+		})
+		if duration.Until != at.Add(7*time.Second) {
+			t.Errorf("exhausted %s reset duration = %v", scope, duration.Until)
+		}
+	}
+	ignored := mustObserve(t, s, "compat", "not-exhausted", "m", at, 429, http.Header{
+		"X-RateLimit-Remaining-Requests": {"2"}, "X-RateLimit-Reset-Requests": {"9m"},
+	})
+	if ignored.Until != at.Add(time.Minute) {
+		t.Fatalf("non-exhausted reset changed fallback: %+v", ignored)
+	}
+	if b, err := s.Observe("compat", "x", "m", at, 500, nil); err != nil || b != (Block{}) {
+		t.Fatalf("ignored status = %+v, %v", b, err)
+	}
+}
+
+func TestObserveScopesAndOpenRouterFreeProviderPause(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	plain := mustObserve(t, s, "openrouter", "one", "vendor/model:free", at, 429, nil)
+	if plain.Shared {
+		t.Fatal("free model without exhausted global evidence was shared")
+	}
+	if b := mustLoad(t, s).Blocked("openrouter", "two", "vendor/model:free", at); b != (Block{}) {
+		t.Fatalf("account refusal leaked: %+v", b)
+	}
+
+	h := http.Header{
+		"X-RateLimit-Limit":     {"20"},
+		"X-RateLimit-Remaining": {"0"},
+		"X-RateLimit-Reset":     {fmt.Sprint(at.UnixMilli() + 120000)},
+	}
+	shared := mustObserve(t, s, "openrouter", "one", "vendor/first:free", at, 429, h)
+	if !shared.Shared || shared.Until != at.Add(2*time.Minute) {
+		t.Fatalf("free shared result = %+v", shared)
+	}
+	snap := mustLoad(t, s)
+	for _, account := range []string{"one", "two", "openrouter-free-1"} {
+		if b := snap.Blocked("openrouter", account, "vendor/other:free", at); !b.Shared || b.Until != shared.Until {
+			t.Errorf("cross-model free block for %q = %+v", account, b)
+		}
+	}
+	if b := snap.Blocked("openrouter", "two", "vendor/paid", at); b != (Block{}) {
+		t.Errorf("free block affected paid model: %+v", b)
+	}
+	if b := snap.Blocked("other-provider", "two", "vendor/other:free", at); b != (Block{}) {
+		t.Errorf("free block crossed provider: %+v", b)
+	}
+	short := mustObserve(t, s, "openrouter", "two", "openrouter/free", at.Add(time.Second), 429, http.Header{
+		"X-RateLimit-Limit": {"10"}, "X-RateLimit-Remaining": {"0"}, "X-RateLimit-Reset": {fmt.Sprint(at.Unix() + 30)},
+	})
+	if short.Until != shared.Until {
+		t.Fatalf("short free update shortened provider-wide cooldown: %+v", short)
+	}
+}
+
+func TestUnavailableIsProviderModelSharedAndShortHintWins(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	b := mustObserve(t, s, "compat", "a", "m", at, 503, http.Header{"Retry-After": {"5"}})
+	if !b.Shared || b.Until != at.Add(5*time.Second) {
+		t.Fatalf("503 short explicit hint = %+v", b)
+	}
+	snap := mustLoad(t, s)
+	if got := snap.Blocked("compat", "b", "m", at); got != b {
+		t.Fatalf("503 not shared across model accounts: %+v", got)
+	}
+	if got := snap.Blocked("compat", "a", "another", at); got != (Block{}) {
+		t.Fatalf("503 crossed model: %+v", got)
+	}
+	if got := snap.Blocked("another-provider", "a", "m", at); got != (Block{}) {
+		t.Fatalf("503 crossed provider: %+v", got)
+	}
+	defaulted := mustObserve(t, s, "openrouter", "free-account", "vendor/free:free", at, 503, nil)
+	if !defaulted.Shared || defaulted.Until != at.Add(default503) {
+		t.Fatalf("503 fallback = %+v", defaulted)
+	}
+	if got := mustLoad(t, s).Blocked("openrouter", "other-account", "vendor/other:free", at); got != (Block{}) {
+		t.Fatalf("503 on free model became provider free pause: %+v", got)
+	}
+}
+
+func TestPersistencePermissionsCorruptionAndSanitizedReason(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	b := mustObserve(t, s, "provider-secretless", "account-id", "vendor/model:free", at, 429, nil)
+	if strings.Contains(b.Reason(), "vendor") || strings.Contains(b.Reason(), "account") || strings.Contains(b.Reason(), "provider-secretless") {
+		t.Fatalf("unsanitized reason %q", b.Reason())
+	}
+	if got := mustLoad(t, s).Blocked("provider-secretless", "account-id", "vendor/model:free", at); got != b {
+		t.Fatalf("persisted block = %+v, want %+v", got, b)
+	}
+	for path, mode := range map[string]os.FileMode{
+		filepath.Join(s.dir(), ".openai-compatible.lock"): 0600,
+		s.path(): 0600,
+	} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != mode {
+			t.Errorf("mode %s = %v, %v; want %o", path, info.Mode().Perm(), err, mode)
+		}
+	}
+	if info, err := os.Stat(s.dir()); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("quota dir mode = %v, %v", info.Mode().Perm(), err)
+	}
+	if err := os.WriteFile(s.path(), []byte("not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Load(); err == nil {
+		t.Fatal("corrupt state loaded without error")
+	}
+	if _, _, err := s.Reserve("provider", []string{"a"}, "m", at); err == nil {
+		t.Fatal("corrupt state overwritten")
+	}
+}
+
+func TestConcurrentReservationsObservationsAndSnapshots(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	const workers = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*3)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			id := fmt.Sprintf("account-%02d", i)
+			if _, err := s.Observe("compat", id, "vendor/model", at, 429, http.Header{"Retry-After": {"90"}}); err != nil {
+				errCh <- err
+				return
+			}
+			if _, _, err := s.Reserve("compat", []string{id}, "other/model", at); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := s.Load(); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	// Identical caller timestamps remain deterministic under serialization: a
+	// tie always goes to the first ID in the caller's order.
+	const ties = 8
+	tieResults := make(chan string, ties)
+	for i := 0; i < ties; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, _, err := s.Reserve("compat", []string{"tie-a", "tie-b"}, "tie-model", at)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			tieResults <- id
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+	close(tieResults)
+	counts := map[string]int{}
+	for id := range tieResults {
+		counts[id]++
+	}
+	if counts["tie-a"] != ties/2 || counts["tie-b"] != ties/2 {
+		t.Errorf("identical timestamp reservations did not rotate fairly: %v", counts)
+	}
+	snap := mustLoad(t, s)
+	for i := 0; i < workers; i++ {
+		id := fmt.Sprintf("account-%02d", i)
+		if b := snap.Blocked("compat", id, "vendor/model", at); b.Until != at.Add(90*time.Second) {
+			t.Errorf("lost concurrent observation for %s: %+v", id, b)
+		}
+	}
+}
+
+func TestReserveObserveInitializesElidedAccountMaps(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	if id, _, err := s.Reserve("compat", []string{"account"}, "reserved-model", at); err != nil || id != "account" {
+		t.Fatalf("initial reservation = %q, %v", id, err)
+	}
+	if _, err := s.Observe("compat", "account", "observed-model", at, 429, nil); err != nil {
+		t.Fatalf("Observe after reservation: %v", err)
+	}
+	if got := mustLoad(t, s).Blocked("compat", "account", "observed-model", at); got.Until != at.Add(time.Minute) {
+		t.Fatalf("observed block = %+v", got)
+	}
+}
+
+func TestEqualTimestampReservationRotatesThreeAccounts(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	counts := map[string]int{}
+	for i := 0; i < 9; i++ {
+		id, _, err := s.Reserve("compat", []string{"a", "b", "c"}, "model", at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		counts[id]++
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		if counts[id] != 3 {
+			t.Errorf("equal-time allocations = %v, want three for %s", counts, id)
+		}
+	}
+}
+
+func TestReserveDoesNotChmodExistingQuotaDirectory(t *testing.T) {
+	s := testStore(t)
+	if err := os.MkdirAll(s.dir(), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(s.dir(), 0750); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Reserve("compat", []string{"a"}, "m", time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(s.dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0750 {
+		t.Fatalf("existing quota directory mode changed to %o", info.Mode().Perm())
+	}
+}
+
+func TestReasonZeroBlock(t *testing.T) {
+	if got := (Block{}).Reason(); got != "" {
+		t.Fatalf("zero block reason = %q", got)
+	}
+}
