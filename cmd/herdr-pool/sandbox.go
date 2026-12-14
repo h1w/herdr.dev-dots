@@ -28,6 +28,7 @@ type SessionMeta struct {
 	Orchestrator    bool   `json:"orchestrator,omitempty"`
 	AccountID       string `json:"account_id"`
 	GoogleRouter    bool   `json:"google_router,omitempty"`
+	APIPoolProvider string `json:"api_pool_provider,omitempty"` // Display only. AccountID retains the launch account.
 	Model           string `json:"model,omitempty"`
 	Effort          string `json:"effort,omitempty"`
 	JevSelected     bool   `json:"jev_selected,omitempty"`
@@ -93,6 +94,20 @@ func loadSessionMeta(dir string) (SessionMeta, error) {
 		return SessionMeta{}, err
 	}
 	return meta, nil
+}
+
+// apiPoolProviderForLaunch records only the gateway provider for an actual
+// unpinned online OpenCode API-key launch. Pinned, OAuth, offline and other
+// launches keep their actual account identity.
+func apiPoolProviderForLaunch(harness string, isAPIKey bool, provider apiKeyProvider, pinned bool, netMode string) string {
+	if !isAPIKey || pinned || !provider.OpenCode || !isOpencodeAPIAccount(harness, provider.ID) {
+		return ""
+	}
+	switch strings.TrimSpace(netMode) {
+	case NetModeHost, NetModeIsolated:
+		return provider.ID
+	}
+	return ""
 }
 
 func resolveHarnessBinary(reg Registry, spec HarnessSpec) (string, error) {
@@ -1582,6 +1597,7 @@ func cmdRun(p Paths, args []string) {
 		Cwd:             ws.Cwd,
 		Task:            originalTask,
 		GoogleRouter:    isAPIKey && apiProvider.ID == googleStudioKeys.ID && netMode != NetModeOffline,
+		APIPoolProvider: apiPoolProviderForLaunch(harness, isAPIKey, apiProvider, pinned, netMode),
 		NetworkMode:     netMode,
 		SandboxProxy:    sandboxProxy,
 		EditProfile:     *editProfileFlag,

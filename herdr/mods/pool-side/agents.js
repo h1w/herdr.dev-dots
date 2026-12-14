@@ -26,7 +26,7 @@ function terminalRef(terminal, knownAgent) {
 
 function sessionLabel(session) {
   const { harness, profile, account, model, effort } = session;
-  return [harness?.toUpperCase(), account ? `${profile} (${account})` : profile, model, effort]
+  return [harness?.toUpperCase(), account ? `${profile} (${account})` : profile, session.model_label || model, effort]
     .filter(Boolean).join(" · ");
 }
 

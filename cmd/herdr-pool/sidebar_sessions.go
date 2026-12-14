@@ -18,11 +18,12 @@ type sidebarTerminal struct {
 // Keep this projection separate from session listings, which also contain task
 // prompts, paths and other data the sidebar does not need.
 type sidebarSession struct {
-	Harness string `json:"harness"`
-	Profile string `json:"profile"`
-	Account string `json:"account,omitempty"`
-	Model   string `json:"model,omitempty"`
-	Effort  string `json:"effort,omitempty"`
+	Harness    string `json:"harness"`
+	Profile    string `json:"profile"`
+	Account    string `json:"account,omitempty"`
+	Model      string `json:"model,omitempty"`
+	ModelLabel string `json:"model_label,omitempty"`
+	Effort     string `json:"effort,omitempty"`
 }
 
 func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sidebarSession {
@@ -104,12 +105,59 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 				effort = firstSidebarValue(effort, savedEffort)
 			}
 		}
-		result[id] = sidebarSession{
+		row := sidebarSession{
 			Harness: meta.Harness, Profile: profile, Account: firstSidebarValue(labels[meta.AccountID], meta.AccountID),
 			Model: model, Effort: effort,
 		}
+		switch providerID := sidebarPoolProvider(meta, reg); providerID {
+		case "":
+			// A pinned key or an ordinary account keeps its launch label.
+		case googleStudioKeys.ID:
+			row.Account = "gai-pool"
+		case openRouterKeys.ID:
+			row.Account = "or-pool"
+		default:
+			// A provider may have been removed since launch. Never display
+			// an unrecognized marker or a generated registration ID as its name.
+			row.Account = "API pool"
+			if provider, ok := reg.apiKeyProvider(providerID); ok {
+				row.Account = provider.Label + " pool"
+				row.ModelLabel = workerAPIModelID(provider, model)
+			}
+		}
+		result[id] = row
 	}
 	return result
+}
+
+// The launch marker records routing independently of subsequent account edits.
+// Before this marker existed, only JEV workers unambiguously used Auto.
+func sidebarPoolProvider(meta SessionMeta, reg Registry) string {
+	if meta.EditProfile || meta.Harness != "opencode" || (meta.NetworkMode != NetModeHost && meta.NetworkMode != NetModeIsolated) {
+		return ""
+	}
+	if meta.APIPoolProvider != "" {
+		return meta.APIPoolProvider
+	}
+	if meta.Orchestrator || !meta.JevSelected {
+		return ""
+	}
+	if meta.GoogleRouter {
+		return googleStudioKeys.ID
+	}
+	// Older compatible gateways have no dedicated flag. Require an exact
+	// registered account and a model in the same provider's namespace.
+	for _, account := range reg.OpenCodeAPIAccounts {
+		if account.ID != meta.AccountID {
+			continue
+		}
+		provider, ok := reg.apiKeyProvider(account.Provider)
+		if ok && provider.ID != googleStudioKeys.ID && workerAPIModelID(provider, meta.Model) != "" {
+			return provider.ID
+		}
+		break
+	}
+	return ""
 }
 
 func sidebarLaunchDelay(meta SessionMeta, terminal sidebarTerminal) time.Duration {

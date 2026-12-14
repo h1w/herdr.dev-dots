@@ -289,6 +289,13 @@ A Space that requires JEV still requires automatic selection for its workers.
 Enable the desired models under **Models**. Space permissions, model choices,
 reasoning effort and cooldowns apply to every launch.
 
+In **Agents**, `developer (gai-pool) · google/gemini-3.6-flash` means the
+gateway can choose an eligible Google AI Studio key for each request. The
+model stays fixed for that session. OpenRouter uses `or-pool`, and custom
+providers show their name followed by `pool`. Explicit launches show the selected
+account. In `herdr-pool sessions`, `account_id` identifies the account
+chosen at launch, which can differ from the key serving a given request.
+
 **Hindsight** starts enabled and has its own checkbox. Clear it to reserve a
 key exclusively for Herdr. The Herdr switch leaves the Hindsight setting
 and observed cooldowns intact. TypeSafe is a JEV credential only.

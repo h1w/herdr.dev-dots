@@ -987,6 +987,7 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
   const parent = data("t1", { space_name: "Remote project", space: "vps/space", tab: "tab", status: "working",
     argv: ["/bin/sh", "-c", "exec …", "herdr-pool", "run", "--orchestrator", "codex", "--cwd", "/project", "--space-id", "vps/space"] });
   const worker = data("t2", { name: "worker", parent: parent.address, argv: ["herdr-pool", "run", "--auto"], status: "working" });
+  let workerSession = { harness: "opencode", profile: "reviewer", model: "provider/model" };
   const plain = data("t3", { name: "plain shell", parent: parent.address, argv: ["bash"], status: "idle" });
   const tab = { id: parent.tab, named: true, name: "CODEX · Orchestrator (stale tab label)" };
   const agentSpace = { tabs: [tab] };
@@ -1000,7 +1001,7 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
       calls.push({ cmd, on, refs: JSON.parse(args.at(-1)) });
       return ok(on ? {
         t1: { harness: "codex", profile: "Orchestrator", account: "CODEX 1", model: "gpt-6.2-sol", effort: "high" },
-        t2: { harness: "opencode", profile: "reviewer", model: "provider/model" },
+        t2: workerSession,
       } : {});
     },
   };
@@ -1030,6 +1031,20 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
   assert.match(rowText(rows[2]), /worker OPENCODE · reviewer · provider\/model/);
   assert.match(rowText(rows[3]), /plain shell/);
   assert.doesNotMatch(rowText(rows[3]), /OPENCODE|CODEX/);
+
+  // An existing worker picks up the pool label on the next sidebar refresh.
+  workerSession = { harness: "opencode", profile: "developer", account: "gai-pool", model: "google/gemini-3.6-flash" };
+  list.refreshPoolDetails(cx);
+  await jobs.at(-1);
+  const updated = list.rows({}, false, "vps", [parent], [parent], [agentSpace], false);
+  assert.match(rowText(updated[2]), /worker OPENCODE · developer \(gai-pool\) · google\/gemini-3\.6-flash/);
+
+  workerSession = { ...workerSession, account: "Example pool", model: "custom-example-1234abcd/acme/flash", model_label: "acme/flash" };
+  list.refreshPoolDetails(cx);
+  await jobs.at(-1);
+  const custom = list.rows({}, false, "vps", [parent], [parent], [agentSpace], false);
+  assert.match(rowText(custom[2]), /developer \(Example pool\) · acme\/flash/);
+  assert.doesNotMatch(rowText(custom[2]), /custom-example-1234abcd/);
 
   // The same terminal ID on a different machine cannot inherit these labels.
   machine = null;
