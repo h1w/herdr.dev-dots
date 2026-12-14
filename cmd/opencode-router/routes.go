@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"time"
 
+	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
@@ -15,6 +17,7 @@ type routeProvider struct {
 	baseURL         string
 	reasoningFormat string
 	credentials     []providerCredential
+	sharedAPIKeys   bool
 }
 
 type configuredRoute struct {
@@ -93,9 +96,9 @@ func (r *Router) builtinProviders(src sourceSnapshot) map[string]routeProvider {
 		return creds
 	}
 	return map[string]routeProvider{
-		"go":         {r.goBaseURL, "openai", opencodeCredentials("go")},
-		"zen":        {r.zenBaseURL, "openai", opencodeCredentials("zen")},
-		"openrouter": {r.openRouterBaseURL, "openrouter", apiCredentials(src.orAccounts)},
+		"go":         {baseURL: r.goBaseURL, reasoningFormat: "openai", credentials: opencodeCredentials("go")},
+		"zen":        {baseURL: r.zenBaseURL, reasoningFormat: "openai", credentials: opencodeCredentials("zen")},
+		"openrouter": {baseURL: r.openRouterBaseURL, reasoningFormat: "openrouter", credentials: apiCredentials(src.orAccounts), sharedAPIKeys: src.openRouterSource == "shared"},
 	}
 }
 
@@ -107,6 +110,11 @@ func (r *Router) chatRoutes(src sourceSnapshot, rotate bool) (routePlan, error) 
 	}
 	providers := r.builtinProviders(src)
 	if !present {
+		// Shared provider cooldowns belong to explicit Hindsight chat routes.
+		for id, provider := range providers {
+			provider.sharedAPIKeys = false
+			providers[id] = provider
+		}
 		specs := src.legacy.ChatModels
 		if !hasModelSpecs(specs) {
 			specs = []string{os.Getenv("OPENCODE_ROUTER_MODELS")}
@@ -130,10 +138,21 @@ func (r *Router) chatRoutes(src sourceSnapshot, rotate bool) (routePlan, error) 
 	for _, p := range apiProviders {
 		if referenced[p.ID] {
 			keys, _ := r.loadAPIKeys(p.ID, src.proxies)
-			providers[p.ID] = routeProvider{p.BaseURL, p.ReasoningFormat, apiCredentials(keys)}
+			providers[p.ID] = routeProvider{baseURL: p.BaseURL, reasoningFormat: p.ReasoningFormat, credentials: apiCredentials(keys), sharedAPIKeys: p.ID != hindroute.GoogleAIStudioID}
 		}
 	}
 	return routePlan{revision: policy.Revision, routes: r.planRoutes(modelTargets(policy.Entries), providers, rotate)}, nil
+}
+
+func (r *Router) sharedAPIBlock(route configuredRoute, cred providerCredential) (apipool.Block, bool) {
+	if r.dataDir == "" || !route.provider.sharedAPIKeys {
+		return apipool.Block{}, false
+	}
+	snapshot, err := (apipool.Store{DataDir: r.dataDir}).Load()
+	if err != nil {
+		return apipool.Block{}, true
+	}
+	return snapshot.Blocked(route.target.Endpoint, cred.AccountID, route.target.Model, time.Now()), false
 }
 
 func (r *Router) embeddingRoutes(src sourceSnapshot, rotate bool) routePlan {
@@ -147,7 +166,12 @@ func (r *Router) embeddingRoutes(src sourceSnapshot, rotate bool) routePlan {
 			targets[i].Enabled = enabled(src.legacy.EnableOpencodeGo)
 		}
 	}
-	return routePlan{routes: r.planRoutes(targets, r.builtinProviders(src), rotate), retryCooling: true}
+	providers := r.builtinProviders(src)
+	for id, provider := range providers {
+		provider.sharedAPIKeys = false
+		providers[id] = provider
+	}
+	return routePlan{routes: r.planRoutes(targets, providers, rotate), retryCooling: true}
 }
 
 // All routes and provider credentials (including their proxy and order) are

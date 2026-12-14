@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
@@ -377,7 +378,8 @@ func (r *Router) loadAPIKeys(provider string, proxies map[string]proxyConfig) ([
 		px := proxies[key.ProxyID]
 		// An empty ProxyID is a normal direct key. Only a configured proxy
 		// that does not resolve must not silently fall back to direct traffic.
-		if provider == hindroute.GoogleAIStudioID && strings.TrimSpace(key.ProxyID) != "" && strings.TrimSpace(px.url) == "" {
+		if (source == "shared" || provider == hindroute.GoogleAIStudioID) &&
+			strings.TrimSpace(key.ProxyID) != "" && strings.TrimSpace(px.url) == "" {
 			continue
 		}
 		label := strings.TrimSpace(key.Label)
@@ -691,6 +693,26 @@ func (r *Router) executeFailover(
 					pending = append(pending[:idx], pending[idx+1:]...)
 				} else {
 					cred, pending = pending[0], pending[1:]
+					var block apipool.Block
+					stateUnavailable := false
+					if apiPath == "/chat/completions" {
+						block, stateUnavailable = r.sharedAPIBlock(route, cred)
+					}
+					if stateUnavailable {
+						attempts = append(attempts, attemptTrace{
+							AccountID: cred.AccountID, Endpoint: target.Endpoint, Model: target.Model,
+							Error: "shared provider cooldown state unavailable", Skipped: true,
+						})
+						continue
+					}
+					if !block.Until.IsZero() {
+						attempts = append(attempts, attemptTrace{
+							AccountID: cred.AccountID, Endpoint: target.Endpoint, Model: target.Model,
+							Error:   fmt.Sprintf("cooldown (%ds left: %s)", int(time.Until(block.Until).Seconds())+1, block.Reason()),
+							Skipped: true,
+						})
+						continue
+					}
 					if ce, cooling := r.getCooldown(cred.AccountID, target); cooling {
 						if pass == 0 {
 							attempts = append(attempts, attemptTrace{
@@ -805,6 +827,15 @@ func (r *Router) executeFailover(
 
 				shouldFallback, cdDur, errType, shortReason := classifyUpstreamFailure(upResp.StatusCode, errBody)
 				sharedCooldown := false
+				if route.provider.sharedAPIKeys && apiPath == "/chat/completions" &&
+					(upResp.StatusCode == http.StatusTooManyRequests || upResp.StatusCode == http.StatusServiceUnavailable) {
+					if block, observeErr := (apipool.Store{DataDir: r.dataDir}).Observe(
+						target.Endpoint, cred.AccountID, target.Model, time.Now(), upResp.StatusCode, upResp.Header,
+					); observeErr == nil {
+						sharedCooldown = true
+						shortReason = block.Reason()
+					}
+				}
 				if isGoogleChat && upResp.StatusCode == http.StatusTooManyRequests {
 					// Single source of truth when Observe succeeds: no
 					// duplicate local cooldown (see observeGoogle429).
@@ -971,6 +1002,20 @@ func (r *Router) buildStatus() map[string]any {
 			break
 		}
 	}
+	var apiPoolSnap apipool.Snapshot
+	apiPoolSnapOK, apiPoolUnavailable := false, false
+	if r.dataDir != "" {
+		for _, route := range chat.routes {
+			if route.target.Enabled && route.provider.sharedAPIKeys {
+				if snap, err := (apipool.Store{DataDir: r.dataDir}).Load(); err == nil {
+					apiPoolSnap, apiPoolSnapOK = snap, true
+				} else {
+					apiPoolUnavailable = true
+				}
+				break
+			}
+		}
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -1054,6 +1099,10 @@ func (r *Router) buildStatus() map[string]any {
 			var sharedReason string
 			var sharedUntil time.Time
 			var sharedWide bool
+			var apiSharedReason string
+			var apiSharedUntil time.Time
+			var apiSharedWide bool
+			apiStateUnavailable := apiPoolUnavailable && route.provider.sharedAPIKeys && m.Enabled && len(creds) > 0
 			for _, cred := range creds {
 				ce, hasLocal := r.cooldowns[cooldownKey(cred.AccountID, m)]
 				if !hasLocal || !now.Before(ce.Until) {
@@ -1065,13 +1114,22 @@ func (r *Router) buildStatus() map[string]any {
 					sv = quotaSnap.Blocked(googleQuotaKey(cred), m.Model, now)
 					hasShared = sv.Until.After(now)
 				}
-				if !hasLocal && !hasShared {
+				var apiBlock apipool.Block
+				hasAPIShared := false
+				if apiPoolSnapOK && route.provider.sharedAPIKeys {
+					apiBlock = apiPoolSnap.Blocked(m.Endpoint, cred.AccountID, m.Model, now)
+					hasAPIShared = apiBlock.Until.After(now)
+				}
+				if !hasLocal && !hasShared && !hasAPIShared {
 					continue
 				}
 				coolingCount++
 				effUntil, effReason := ce.Until, ce.Reason
 				if hasShared && (!hasLocal || sv.Until.After(ce.Until)) {
 					effUntil, effReason = sv.Until, sv.Reason()
+				}
+				if hasAPIShared && (effUntil.IsZero() || apiBlock.Until.After(effUntil)) {
+					effUntil, effReason = apiBlock.Until, apiBlock.Reason()
 				}
 				rem := int64(effUntil.Sub(now).Seconds()) + 1
 				if minRemaining == 0 || rem < minRemaining {
@@ -1083,6 +1141,9 @@ func (r *Router) buildStatus() map[string]any {
 				// carry the project alias or any secret.
 				if hasShared && (sharedUntil.IsZero() || sv.Until.Before(sharedUntil)) {
 					sharedUntil, sharedReason, sharedWide = sv.Until, sv.Reason(), sv.ProjectWide
+				}
+				if hasAPIShared && (apiSharedUntil.IsZero() || apiBlock.Until.Before(apiSharedUntil)) {
+					apiSharedUntil, apiSharedReason, apiSharedWide = apiBlock.Until, apiBlock.Reason(), apiBlock.Shared
 				}
 			}
 			switch {
@@ -1114,6 +1175,19 @@ func (r *Router) buildStatus() map[string]any {
 				item["shared_cooldown_reason"] = sharedReason
 				item["shared_cooldown_reset_at"] = geminiquota.ResetTime(sharedUntil)
 				item["shared_cooldown_project_wide"] = sharedWide
+			}
+			if !apiSharedUntil.IsZero() {
+				item["shared_cooldown"] = true
+				item["shared_cooldown_reason"] = apiSharedReason
+				item["shared_cooldown_reset_at"] = geminiquota.ResetTime(apiSharedUntil)
+				item["shared_cooldown_provider_wide"] = apiSharedWide
+			}
+			if apiStateUnavailable {
+				item["shared_cooldown_unavailable"] = true
+				if item["status"] == "ready" {
+					item["status"] = "cooldown_unavailable"
+					item["cooldown_reason"] = "shared provider cooldown state unavailable"
+				}
 			}
 			if quotaUnavailable && m.Enabled && m.Endpoint == hindroute.GoogleAIStudioID && len(creds) > 0 && route.provider.baseURL != "" {
 				item["shared_quota_unavailable"] = true
