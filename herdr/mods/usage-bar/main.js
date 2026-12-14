@@ -22,7 +22,7 @@ import {
   window,
   writeTextFile,
 } from "herdr";
-import { apiKeySyncRows, createAccountRow, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool, transferAPIKey } from "./machine.js";
+import { apiKeySyncRows, createAccountRow, googlePoolMode, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool, transferAPIKey } from "./machine.js";
 import { ModelPriority, prioritySyncRow, routesSaved } from "./model-priority.js";
 import { PriorityPanel } from "./priority-panel.js";
 
@@ -9509,6 +9509,9 @@ export default class UsageBar extends View {
           group, label: `${title} · ${setting}`, detail: `Labels ${labels} · ${detail}`,
           args: ["api-keys", provider, "set", key.id, flag, ...(override ? ["--override"] : [])],
         });
+        if (provider === GOOGLE_STUDIO && !override && googlePoolMode(key) !== googlePoolMode(current)) {
+          add("Herdr mode", `${googlePoolMode(current)} → ${googlePoolMode(key)}`, `--pool-mode=${googlePoolMode(key)}`);
+        }
         if (typeof key.enabled === "boolean" && current.enabled === !key.enabled) {
           add(provider === "typesafe" ? "JEV" : "Hindsight", `${current.enabled} → ${key.enabled}`, `--enabled=${key.enabled}`);
         }

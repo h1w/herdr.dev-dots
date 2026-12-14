@@ -21,6 +21,7 @@ type syncedAccount struct {
 	Label           string              `json:"label"`
 	ShowUsage       bool                `json:"show_usage"`
 	AllowHerdr      bool                `json:"allow_herdr"`
+	ManualOnly      bool                `json:"manual_only,omitempty"`
 	EnabledModels   []string            `json:"enabled_models"`
 	DisabledEfforts map[string][]string `json:"disabled_efforts"`
 	Provider        string              `json:"provider,omitempty"`
@@ -67,6 +68,9 @@ func decodeSyncedAccount(configDir, raw string) (syncedAccount, error) {
 	}
 	a.EnabledModels = cleanModelIDList(a.EnabledModels)
 	a.DisabledEfforts = cleanEffortMap(a.DisabledEfforts)
+	if _, set := fields["manual_only"]; set && a.Provider != googleStudioKeys.ID {
+		return a, errors.New("manual_only is only valid for Google AI Studio keys")
+	}
 	if a.Provider == "" {
 		for _, key := range []string{"enabled", "note", "override", "share_models"} {
 			if _, ok := fields[key]; ok {
@@ -203,7 +207,11 @@ func cmdSyncAccount(p Paths, args []string) {
 		if *a.Override {
 			keys = &cfg.OverrideKeys
 		}
-		entry := APIKeyEntry{ID: a.ID, Label: a.Label, APIKey: "", Enabled: *a.Enabled, CreatedAt: time.Now().UTC().Format(time.RFC3339), AllowHerdr: a.AllowHerdr, EnabledModels: a.EnabledModels, DisabledEfforts: a.DisabledEfforts, Note: a.Note}
+		entry := APIKeyEntry{
+			ID: a.ID, Label: a.Label, Enabled: *a.Enabled, CreatedAt: time.Now().UTC().Format(time.RFC3339),
+			AllowHerdr: a.AllowHerdr, ManualOnly: a.ManualOnly, EnabledModels: a.EnabledModels,
+			DisabledEfforts: a.DisabledEfforts, Note: a.Note,
+		}
 		*keys = append(*keys, entry)
 		return saveAPIKeyConfig(p, provider, cfg)
 	})

@@ -54,6 +54,9 @@ func TestSyncAccountCreatesPendingAccountsWithoutCredentials(t *testing.T) {
 	if _, err := cmd("--json=" + bad); err == nil {
 		t.Fatal("unknown JSON field accepted")
 	}
+	if _, err := decodeSyncedAccount(config, strings.Replace(ordinary, `"zcode-7"`, `"zcode-7","manual_only":true`, 1)); err == nil {
+		t.Fatal("manual_only accepted on an ordinary account")
+	}
 }
 
 func TestSyncAccountAPIKeyPendingAndBinding(t *testing.T) {
@@ -94,5 +97,20 @@ func TestSyncAccountAPIKeyPendingAndBinding(t *testing.T) {
 	cfg, err = loadAPIKeyConfig(p, openRouterKeys, "")
 	if err != nil || cfg.Keys[0].APIKey != secret || cfg.Keys[0].Note != "later" {
 		t.Fatalf("key not bound preserving settings: %+v, %v", cfg, err)
+	}
+
+	google := `{"id":"gai-4","harness":"opencode","number":4,"label":"Reserved","show_usage":false,"allow_herdr":true,"manual_only":true,"enabled_models":["google/gemini-text"],"disabled_efforts":{},"provider":"google-ai-studio","enabled":false,"override":false}`
+	if out, err := cmd("", "sync-account", "--json="+google); err != nil {
+		t.Fatalf("create separate key: %v: %s", err, out)
+	}
+	if _, err := cmd(secret, "google-ai-studio", "add", "--stdin", "--pending-id=gai-4", "--pool-mode=pool"); err == nil {
+		t.Fatal("pending key's mode could be changed while binding the credential")
+	}
+	if _, err := cmd(secret, "google-ai-studio", "add", "--stdin", "--pending-id=gai-4"); err != nil {
+		t.Fatalf("bind Google key: %v", err)
+	}
+	cfg, err = loadAPIKeyConfig(p, googleStudioKeys, "")
+	if err != nil || len(cfg.Keys) != 1 || !cfg.Keys[0].ManualOnly || !cfg.Keys[0].AllowHerdr || cfg.Keys[0].Enabled {
+		t.Fatal("binding the Google key changed its Herdr or Hindsight permissions")
 	}
 }

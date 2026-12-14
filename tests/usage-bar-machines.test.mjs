@@ -1444,6 +1444,30 @@ test("Sync copies individual API settings without forwarding key material", asyn
   assert.ok(!JSON.stringify(rows).includes("private"));
 });
 
+test("Google Sync copies Herdr mode separately from Hindsight, including pending slots", async () => {
+  const { view } = await syncFixture();
+  const machine = keys => ({ pool: async () => ({ keys }) });
+  const pooled = { id: "gai-1", allow_herdr: true, enabled: true, key_masked: "private" };
+  const separate = { ...pooled, manual_only: true, enabled: false };
+  const off = { ...pooled, allow_herdr: false, pending: true };
+  const compare = (source, target) => view.readKeySettings(machine([source]), machine(target ? [target] : []), "google-ai-studio");
+  const rows = await compare(separate, off);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].args.join(" "), "api-keys google-ai-studio set gai-1 --pool-mode=separate");
+  assert.match(rows[0].detail, /off → separate/);
+  assert.equal(rows[1].args.at(-1), "--enabled=false");
+  assert.equal((await compare(pooled, separate))[0].args.at(-1), "--pool-mode=pool");
+  assert.equal((await compare(off, pooled))[0].args.at(-1), "--pool-mode=off");
+  assert.equal((await compare(separate, separate)).length, 0);
+  const [create] = await compare(separate);
+  assert.equal(create.args[0], "sync-account");
+  const payload = JSON.parse(create.args[1].slice("--json=".length));
+  assert.equal(payload.allow_herdr, true);
+  assert.equal(payload.manual_only, true);
+  assert.equal(payload.enabled, false);
+  assert.ok(!JSON.stringify([...rows, create]).includes("private"));
+});
+
 test("Sync can copy remote to remote, clears previous selections and never writes to the source", async () => {
   const { view, cx, click, writes, stubs } = await syncFixture();
   await click("sync-compare");
