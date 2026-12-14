@@ -68,11 +68,8 @@ func decodeSyncedAccount(configDir, raw string) (syncedAccount, error) {
 	}
 	a.EnabledModels = cleanModelIDList(a.EnabledModels)
 	a.DisabledEfforts = cleanEffortMap(a.DisabledEfforts)
-	if _, set := fields["manual_only"]; set && a.Provider != googleStudioKeys.ID {
-		return a, errors.New("manual_only is only valid for Google AI Studio keys")
-	}
 	if a.Provider == "" {
-		for _, key := range []string{"enabled", "note", "override", "share_models"} {
+		for _, key := range []string{"enabled", "note", "override", "share_models", "manual_only"} {
 			if _, ok := fields[key]; ok {
 				return a, fmt.Errorf("%q is only valid for a registered API provider", key)
 			}
@@ -94,6 +91,9 @@ func decodeSyncedAccount(configDir, raw string) (syncedAccount, error) {
 	}
 	if a.Enabled == nil || a.Override == nil {
 		return a, errors.New("provider accounts require enabled and override")
+	}
+	if _, set := fields["manual_only"]; set && (!provider.OpenCode || *a.Override) {
+		return a, errors.New("manual_only requires a shared OpenCode key")
 	}
 	return a, nil
 }

@@ -105,7 +105,7 @@ func opencodeAPIAccount(provider apiKeyProvider, key APIKeyEntry) Account {
 	return Account{
 		ID: key.ID, Harness: "opencode", Provider: provider.ID, Number: number, Label: label,
 		QuotaProject: key.QuotaProject,
-		ManualOnly:   provider.ID == googleStudioKeys.ID && key.ManualOnly,
+		ManualOnly:   key.ManualOnly,
 		AllowHerdr:   key.AllowHerdr, ProxyID: key.ProxyID, EnabledModels: cleanModelIDList(key.EnabledModels),
 		DisabledEfforts: cleanEffortMap(key.DisabledEfforts), CreatedAt: key.CreatedAt,
 	}
@@ -252,7 +252,7 @@ func fetchOpenRouterCatalog(ctx context.Context, client *http.Client, url string
 }
 
 func cmdRefreshOpenRouterCatalog(p Paths) {
-	const url = "https://openrouter.ai/api/v1/models"
+	url := openRouterKeys.BaseURL + "/models"
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	models, err := fetchOpenRouterCatalog(ctx, http.DefaultClient, url)
@@ -269,7 +269,7 @@ func workerAPISnapshot(acc AccountStatus, provider apiKeyProvider) AccountQuotaS
 	snap := AccountQuotaSnap{
 		AccountID: acc.ID, Harness: acc.Harness, APIKeyAccount: true, Status: "ok", PlanType: provider.ID, Models: acc.CatalogModels,
 	}
-	if provider.ID == googleStudioKeys.ID {
+	if acc.Provider == provider.ID {
 		snap.ModelCooldowns = acc.ModelCooldowns
 	}
 	if len(snap.Models) == 0 {

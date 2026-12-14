@@ -73,6 +73,9 @@ func TestAPIKeysCustomProviderCommands(t *testing.T) {
 	if !strings.HasPrefix(result.Provider.ID, "custom-") || result.Provider.Label != "My Example" || result.Provider.BaseURL != "https://api.example.test/v1" || result.Config.Added == nil || result.Config.Added.KeyMasked == secret {
 		t.Fatalf("unexpected provider result: %+v", result)
 	}
+	if !result.Config.SupportsPoolModes || !result.Config.Added.AllowHerdr || result.Config.Added.ManualOnly || !result.Config.Added.Enabled {
+		t.Fatal("first registered key did not default to Pool")
+	}
 	if result.Config.ShareModels == nil || !*result.Config.ShareModels {
 		t.Fatal("new provider config did not return the default shared-model state")
 	}
@@ -106,13 +109,30 @@ func TestAPIKeysCustomProviderCommands(t *testing.T) {
 			t.Fatalf("accepted unrouteable model id %q", id)
 		}
 	}
+	raw, err = cmd("", result.Provider.ID, "set", result.Config.Added.ID, "--pool-mode=separate", "--enabled=false")
+	var view APIKeyConfigView
+	if err != nil || json.Unmarshal(raw, &view) != nil || !view.SupportsPoolModes || len(view.Keys) != 1 ||
+		!view.Keys[0].AllowHerdr || !view.Keys[0].ManualOnly || view.Keys[0].Enabled {
+		t.Fatal("registered key mode or Hindsight flag not saved")
+	}
+	raw, err = cmd("second-fixture", result.Provider.ID, "add", "--stdin", "--pool-mode=off")
+	if err != nil || json.Unmarshal(raw, &view) != nil || view.Added == nil || view.Added.AllowHerdr || !view.Added.Enabled || !view.Keys[0].ManualOnly {
+		t.Fatal("adding an off key changed existing registered provider permissions")
+	}
+	if _, err := cmd("", "add-provider", "--label=No Key", "--base-url=https://missing.test/v1", "--pool-mode=off"); err == nil {
+		t.Fatal("accepted a routing mode for an absent first key")
+	}
+	raw, err = cmd("first-fixture", "add-provider", "--label=Reserved", "--base-url=https://reserved.test/v1", "--stdin", "--pool-mode=separate")
+	if err != nil || json.Unmarshal(raw, &result) != nil || result.Config.Added == nil || !result.Config.Added.ManualOnly || !result.Config.Keys[0].ManualOnly {
+		t.Fatal("explicit first key mode missing")
+	}
 	raw, err = cmd("", "add-provider", "--label=Empty Provider", "--base-url=https://empty.example.test/v1")
 	var empty struct {
 		Provider hindroute.APIProvider `json:"provider"`
 		Config   APIKeyConfigView      `json:"config"`
 	}
 	if err != nil || json.Unmarshal(raw, &empty) != nil || empty.Provider.ID == "" ||
-		empty.Config.Keys == nil || len(empty.Config.Keys) != 0 || empty.Config.Added != nil {
+		!empty.Config.SupportsPoolModes || empty.Config.Keys == nil || len(empty.Config.Keys) != 0 || empty.Config.Added != nil {
 		t.Fatalf("keyless registration must return an empty card: %v: %s", err, raw)
 	}
 	if _, err := os.Stat(filepath.Join(p.ConfigDir, empty.Provider.ID+".json")); !os.IsNotExist(err) {

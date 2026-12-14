@@ -30,6 +30,8 @@ func cmdAddAPIProvider(p Paths, args []string) {
 	baseURL := fs.String("base-url", "", "OpenAI-compatible API base URL")
 	filename := fs.String("file", "", "optionally add the first API key from a file")
 	stdin := fs.Bool("stdin", false, "optionally add the first API key from stdin")
+	var poolMode string
+	registerPoolMode(fs, &poolMode)
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 || strings.TrimSpace(*label) == "" {
 		fatal("usage: herdr-pool api-keys add-provider --label=<name> --base-url=<url> [--file=<private-key-file>|--stdin]")
@@ -40,6 +42,9 @@ func cmdAddAPIProvider(p Paths, args []string) {
 	}
 	if *stdin && *filename != "" {
 		fatal("use only one API key source, --file or --stdin")
+	}
+	if poolMode != "" && !*stdin && *filename == "" {
+		fatal("--pool-mode requires a first key via --stdin or --file")
 	}
 	if *syncID != "" && (*stdin || *filename != "") {
 		fatal("provider sync only accepts configuration")
@@ -82,11 +87,12 @@ func cmdAddAPIProvider(p Paths, args []string) {
 		keyPath := filepath.Join(p.ConfigDir, provider.ID+".json")
 		var added *APIKeyAccountsView
 		if key != "" {
-			entry := cfg.add(keyProvider, false, key, "", "")
+			cfg.add(keyProvider, false, key, "", "")
+			cfg.Keys[0].applyKeySettings(nil, poolMode)
 			if err := saveAPIKeyConfig(p, keyProvider, cfg); err != nil {
 				return err
 			}
-			added = &APIKeyAccountsView{APIKeyView: apiKeyView(entry, nil)}
+			added = &APIKeyAccountsView{APIKeyView: apiKeyView(cfg.Keys[0], nil)}
 		}
 		providers = append(providers, provider)
 		if err := saveAPIProviders(p.ConfigDir, providers); err != nil {
@@ -102,7 +108,7 @@ func cmdAddAPIProvider(p Paths, args []string) {
 		result.Provider = provider
 		result.Config = APIKeyConfigView{
 			Keys: apiKeyAccountViews(cfg.Keys, nil), OverrideKeys: []APIKeyAccountsView{},
-			ShareModels: boolPtr(true), Added: added, Path: keyPath,
+			SupportsPoolModes: true, ShareModels: boolPtr(true), Added: added, Path: keyPath,
 		}
 		return nil
 	})

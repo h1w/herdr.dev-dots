@@ -67,7 +67,10 @@ func TestSyncAccountAPIKeyPendingAndBinding(t *testing.T) {
 		c.Env = append(os.Environ(), "HERDR_POOL_CONFIG_DIR="+config, "HERDR_POOL_DATA_DIR="+data, "HERDR_POOL_TEST_API_KEYS_HELPER=1")
 		return c.CombinedOutput()
 	}
-	obj := `{"id":"or-3","harness":"opencode","number":3,"label":"Pending","show_usage":false,"allow_herdr":true,"enabled_models":["openrouter/vendor/model"],"disabled_efforts":{},"provider":"openrouter","enabled":true,"note":"later","override":false,"share_models":false}`
+	obj := `{"id":"or-3","harness":"opencode","number":3,"label":"Pending","show_usage":false,"allow_herdr":true,"manual_only":true,"enabled_models":["openrouter/vendor/model"],"disabled_efforts":{},"provider":"openrouter","enabled":true,"note":"later","override":false,"share_models":false}`
+	if _, err := decodeSyncedAccount(config, strings.Replace(obj, `"override":false`, `"override":true`, 1)); err == nil {
+		t.Fatal("manual_only accepted on service override")
+	}
 	raw, err := cmd("", "sync-account", "--json="+obj)
 	if err != nil {
 		t.Fatalf("sync API account: %v: %s", err, raw)
@@ -86,7 +89,7 @@ func TestSyncAccountAPIKeyPendingAndBinding(t *testing.T) {
 		t.Fatalf("pending key routed: %+v, %v", reg.routingAccounts(), err)
 	}
 	views := apiKeyAccountViews(cfg.Keys, nil)
-	if len(views) != 1 || !views[0].Pending {
+	if len(views) != 1 || !views[0].Pending || !views[0].ManualOnly {
 		t.Fatalf("pending view: %+v", views)
 	}
 	secret := "local-only-secret-abcdefgh"
@@ -95,7 +98,7 @@ func TestSyncAccountAPIKeyPendingAndBinding(t *testing.T) {
 		t.Fatalf("bind key disclosed or failed: %v: %s", err, raw)
 	}
 	cfg, err = loadAPIKeyConfig(p, openRouterKeys, "")
-	if err != nil || cfg.Keys[0].APIKey != secret || cfg.Keys[0].Note != "later" {
+	if err != nil || cfg.Keys[0].APIKey != secret || cfg.Keys[0].Note != "later" || !cfg.Keys[0].ManualOnly || !cfg.Keys[0].AllowHerdr {
 		t.Fatalf("key not bound preserving settings: %+v, %v", cfg, err)
 	}
 

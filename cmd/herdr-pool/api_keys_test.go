@@ -153,8 +153,8 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		t.Fatal("clearing a note modified another key")
 	}
 	g := must(googleSecret, "google-ai-studio", "add", "--stdin")
-	if !g.SupportsPoolModes || or.SupportsPoolModes || g.Added == nil || !g.Added.AllowHerdr || g.Added.ManualOnly || !g.Added.Enabled || or.Keys[1].AllowHerdr {
-		t.Fatal("only new Google accounts should join the Herdr pool by default")
+	if !g.SupportsPoolModes || !or.SupportsPoolModes || ts.SupportsPoolModes || g.Added == nil || !g.Added.AllowHerdr || g.Added.ManualOnly || !g.Added.Enabled || !or.Keys[1].AllowHerdr || or.Keys[0].AllowHerdr || or.OverrideKeys[0].AllowHerdr {
+		t.Fatal("only new shared OpenCode keys should join the pool by default")
 	}
 	googleID := g.Added.ID
 	g = must("", "google-ai-studio", "set", googleID, "--quota-project= team.project-1 ")
@@ -175,7 +175,10 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		t.Fatal("unrelated update changed quota project")
 	}
 	for _, args := range [][]string{
-		{"openrouter", "set", sharedID, "--pool-mode=pool"},
+		{"openrouter", "set", overrideID, "--override", "--pool-mode=pool"},
+		{"openrouter", "add", "--override", "--file", overrideFile, "--pool-mode=off"},
+		{"typesafe", "set", ts.Keys[0].ID, "--pool-mode=pool"},
+		{"openrouter", "set", sharedID, "--pool-mode=typo"},
 		{"google-ai-studio", "set", googleID, "--pool-mode="},
 		{"google-ai-studio", "set", googleID, "--pool-mode=typo", "--enabled=true"},
 	} {
@@ -184,6 +187,10 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		}
 	}
 	for _, mode := range []string{"separate", "off", "pool"} {
+		updated := must("", "openrouter", "set", or.Keys[1].ID, "--pool-mode="+mode)
+		if k := updated.Keys[1]; !updated.SupportsPoolModes || k.AllowHerdr != (mode != "off") || k.ManualOnly != (mode == "separate") || !k.Enabled {
+			t.Fatalf("OpenRouter mode %s changed unrelated permissions", mode)
+		}
 		must("", "google-ai-studio", "set", googleID, "--pool-mode="+mode)
 		key := must("", "google-ai-studio", "list").Keys[0]
 		if key.AllowHerdr != (mode != "off") || key.ManualOnly != (mode == "separate") ||
