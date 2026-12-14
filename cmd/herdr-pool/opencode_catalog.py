@@ -31,15 +31,12 @@ def valid_id(value):
     return isinstance(value, str) and bool(value)
 
 
-def requested_model(requested):
-    target, _, variant = requested.strip().partition("#")
-    return target.strip(), variant.strip()
-
-
 def model_ready(models, requested):
-    target, variant = requested_model(requested)
+    target, _, variant = requested.strip().partition("#")
+    provider, _, model = target.partition("/")
+    variant = variant.strip()
     return any(
-        m["enabled"] and m["providerID"] + "/" + m["id"] == target
+        m["enabled"] and m["providerID"] == provider and m["id"] == model
         and (variant in ("", "default") or any(v["id"] == variant for v in m["variants"]))
         for m in models or []
     )
@@ -71,38 +68,28 @@ def read_models(port, headers, timeout):
     return models
 
 
-def catalog(port, password, requested, timeout=DEFAULT_CATALOG_TIMEOUT):
+def catalog(port, password, requested, custom):
     auth = base64.b64encode(("opencode:" + password).encode()).decode()
     headers = {"Authorization": "Basic " + auth}
     # Provider plugins populate a fresh server's catalog asynchronously.
     # Poll the same process, in the same workspace; another provider can
     # publish its models first.
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + (CUSTOM_CATALOG_TIMEOUT if custom else DEFAULT_CATALOG_TIMEOUT)
     delay = 0.05
     models = None
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             models = read_models(port, headers, remaining)
         except TimeoutError:
-            if models is None:
-                raise
-            break  # Keep the last catalog for the exact rejection reason.
+            if models is not None:
+                break  # Keep the last catalog for the exact rejection reason.
+            if custom:
+                raise ReadinessTimeout() from None
+            raise
         if model_ready(models, requested):
             break
         time.sleep(min(delay, max(0, deadline - time.monotonic())))
         delay = min(delay * 2, 0.4)
-    return models
-
-
-def wait_for_model(port, password, requested):
-    # The custom path owns its bounded readiness failure. A server that never
-    # answers is a readiness timeout here, not an unavailable private API.
-    try:
-        models = catalog(port, password, requested, CUSTOM_CATALOG_TIMEOUT)
-    except TimeoutError:
-        raise ReadinessTimeout()
-    if models is None:
-        raise ReadinessTimeout()
     return models
 
 
@@ -123,7 +110,7 @@ def discard_output(stream):
 
 
 @contextlib.contextmanager
-def private_server(binary, password):
+def private_server(binary, password, *, drain):
     # A unique, short-lived, loopback-only server. Never attach to a user's
     # running service. Closing stdin shuts down OpenCode's stdio server.
     child = subprocess.Popen(
@@ -143,7 +130,8 @@ def private_server(binary, password):
         url = urllib.parse.urlsplit(json.loads(line)["url"])
         if url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port:
             raise ValueError("invalid local endpoint")
-        threading.Thread(target=discard_output, args=(child.stdout,), daemon=True).start()
+        if drain:
+            threading.Thread(target=discard_output, args=(child.stdout,), daemon=True).start()
         yield url.port
     finally:
         try:
@@ -157,56 +145,26 @@ def private_server(binary, password):
             child.wait()
 
 
-def preflight(binary, requested, readiness):
+def main():
+    binary, requested, *args = sys.argv[1:]
+    launch = args[:2] == ["--warm", "--"]
+    if not launch and args not in ([], ["--readiness"]):
+        raise ValueError("invalid catalog mode")
     password = secrets.token_urlsafe(32)
-    with private_server(binary, password) as port:
-        # A custom launch waits its bounded deadline, but still returns any
-        # partial catalog so the parent can report the exact missing model,
-        # disabled entry, or unsupported variant.
-        if readiness:
-            models = wait_for_model(port, password, requested)
-        else:
-            models = catalog(port, password, requested)
-        print(json.dumps({"data": models}))
-    return 0
-
-
-def warm(binary, requested, tui_args):
-    password = secrets.token_urlsafe(32)
-    with private_server(binary, password) as port:
-        # Registered providers publish late; hold their bounded readiness
-        # deadline before the TUI can bind its startup prompt. A partial
-        # catalog is not enough here: the TUI would latch its draft.
-        models = wait_for_model(port, password, requested)
+    with private_server(binary, password, drain=launch) as port:
+        models = catalog(port, password, requested, custom=launch or args == ["--readiness"])
+        if not launch:
+            # Go uses partial catalogs for precise model and variant errors.
+            print(json.dumps({"data": models}))
+            return 0
+        # A partial catalog can leave --prompt in the editor permanently.
         if not model_ready(models, requested):
             raise ReadinessTimeout()
         url = "http://127.0.0.1:%d" % port
         env = dict(os.environ, OPENCODE_PASSWORD=password)
-        tui = None
-        try:
-            # The TUI inherits this process's PTY and talks only to the warm
-            # server. No signal forwarding: PTY Ctrl+C already reaches the TUI
-            # as input, and external termination ends the sandbox namespace.
-            tui = subprocess.Popen([binary, "--server", url] + list(tui_args), env=env)
-            code = tui.wait()
-            return code if code >= 0 else 128 - code
-        finally:
-            if tui is not None and tui.poll() is None:
-                tui.terminate()
-                try:
-                    tui.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    tui.kill()
-                    tui.wait()
-
-
-def main():
-    binary, requested, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
-    if rest[:1] == ["--warm"]:
-        if rest[1:2] != ["--"]:
-            raise ValueError("invalid warm launch")
-        return warm(binary, requested, rest[2:])
-    return preflight(binary, requested, rest[:1] == ["--readiness"])
+        # Inherit the worker PTY for OSC status, Ctrl+C and follow-ups.
+        code = subprocess.run([binary, "--server", url, *args[2:]], env=env).returncode
+        return code if code >= 0 else 128 - code
 
 
 if __name__ == "__main__":

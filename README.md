@@ -89,11 +89,21 @@ synchronized. Set up harnesses and credentials separately on each machine.
 
 Pool checks the selected model and reasoning variant inside the worker sandbox
 before sending the task. This check uses `/usr/bin/python3` (standard library
-only) and a private, short-lived OpenCode server on loopback. It waits up to
-five seconds for provider plugins to populate the catalog. An unavailable
-model or unsupported variant stops the launch. A handoff creates a new
-session with the saved task and transcript. Only native resume reuses the
-previous OpenCode session ID.
+only) and a private, short-lived OpenCode server on loopback. The usual
+catalog deadline is five seconds. An unavailable model or unsupported
+variant stops the launch. A handoff creates a new session with the saved
+task and transcript. Only native resume reuses the previous OpenCode
+session ID.
+
+OpenCode can publish a partial catalog while a custom OpenAI-compatible
+provider loads. Starting the TUI too early can leave the task in the editor.
+For interactive workers with a custom provider and an initial task, Pool
+allows up to 12 seconds for each catalog check, first during preflight and
+again on the private server that will handle the session. As soon as that
+server lists the selected model and variant, Pool connects the TUI with
+`--server` and passes the task once via `--prompt`. If the model never
+appears, the launch fails without submitting the task. The server closes
+when the TUI exits.
 
 ### Google AI Studio
 

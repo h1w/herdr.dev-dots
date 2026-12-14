@@ -23,8 +23,7 @@ const opencodeCatalogReadinessError = "OpenCode did not publish the pinned model
 
 // Keep the readiness check in the same network namespace as its server.
 // In particular, an isolated or offline worker cannot reach a host listener.
-// readiness waits the full catalog deadline for the exact pinned model
-// instead of accepting a partial catalog.
+// The custom provider path allows more time for the catalog to load.
 func opencodePreflightArgs(binary, model string, readiness bool, args ...string) []string {
 	if slices.Equal(args, []string{"GET", "/api/model"}) {
 		probe := []string{opencodePython, "-I", "-c", opencodeCatalogProbe, binary, model}
@@ -41,9 +40,8 @@ func opencodePreflightArgs(binary, model string, readiness bool, args ...string)
 // standalone TUI can mark its startup prompt as sent as soon as a partial
 // catalog exists; registered providers finish loading later, so their first
 // prompt is left in the editor.
-func opencodeWarmArgs(binary, model string, tuiArgs []string) []string {
-	args := []string{opencodePython, "-I", "-c", opencodeCatalogProbe, binary, model, "--warm", "--"}
-	return append(args, tuiArgs...)
+func opencodeWarmArgs(binary, model string) []string {
+	return []string{opencodePython, "-I", "-c", opencodeCatalogProbe, binary, model, "--warm", "--"}
 }
 
 func registeredOpencodeProvider(provider apiKeyProvider) bool {

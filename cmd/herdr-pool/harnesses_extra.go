@@ -1226,12 +1226,12 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 }
 
 func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
-	// Use --standalone so sandboxed OpenCode starts a private ephemeral server
-	// instead of colliding with host/sibling managed service port 49374 in host net mode.
+	// Each launch needs its own private server to avoid collisions on
+	// managed service port 49374 in host network mode.
 	//
 	// OpenCode v2.x CLI split:
 	// - Interactive TTY runs (Herdr tabs, `hc run --bg` PTY workers, `--edit-profile`, or
-	//   no `--task`): launch the full native interactive TUI (`opencode --standalone ...`),
+	//   no `--task`): launch the full native interactive TUI,
 	//   which natively emits Herdr OSC 7501 status reports (`working`/`idle`) and remains
 	//   watchable, steerable via `hc send`, and available for follow-up turns.
 	//   Root `opencode` does not accept `--model`. For routed workers Pool
@@ -1259,14 +1259,10 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 		return args
 	}
 
-	// A pinned interactive launch can start its private server and wait for
-	// the exact model before the TUI binds its startup prompt. The warm
-	// launcher replaces --standalone with --server pointing at that ready server.
-	warm := opts.OpencodeWarm && opts.InteractiveTTY && !opts.EditProfile &&
-		task != "" && opts.NativeSession != "" && formatOpencodeModelWithEffort(opts.Model, opts.Effort) != ""
-	args := []string{opts.BinPath}
-	if !warm {
-		args = append(args, "--standalone")
+	args := []string{opts.BinPath, "--standalone"}
+	if opts.OpencodeWarm && opts.InteractiveTTY && !opts.EditProfile &&
+		task != "" && opts.NativeSession != "" && strings.TrimSpace(opts.Model) != "" {
+		args = opencodeWarmArgs(opts.BinPath, formatOpencodeModelWithEffort(opts.Model, opts.Effort))
 	}
 	if opts.Autonomous {
 		args = append(args, "--auto")
@@ -1279,12 +1275,7 @@ func buildOpencodeLaunchArgs(opts LaunchOpts) []string {
 	if task != "" {
 		args = append(args, "--prompt", task)
 	}
-	args = append(args, opts.ExtraArgs...)
-	if warm {
-		tuiArgs := append([]string(nil), args[1:]...)
-		return opencodeWarmArgs(opts.BinPath, formatOpencodeModelWithEffort(opts.Model, opts.Effort), tuiArgs)
-	}
-	return args
+	return append(args, opts.ExtraArgs...)
 }
 
 func extractOpencodeHandoffSummary(sessionStateDir string, maxChars int) (string, error) {

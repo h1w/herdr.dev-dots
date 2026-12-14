@@ -122,7 +122,7 @@ echo stop >> lifecycle
 func TestOpenCodeWarmLaunchStartsTUIOnReadyServer(t *testing.T) {
 	const target = "provider/family/model:free#high"
 	const ready = `{"data":[{"id":"family/model:free","providerID":"provider","enabled":true,"variants":[{"id":"high"}],"headers":"omit-this-setting"}]}`
-	const other = `{"data":[{"id":"family/model:free","providerID":"other","enabled":true}]}`
+	const other = `{"data":[{"id":"family/model:free","providerID":"other","enabled":true,"variants":[{"id":"high"}]},{"id":"model:free","providerID":"provider/family","enabled":true,"variants":[{"id":"high"}]}]}`
 	const disabled = `{"data":[{"id":"family/model:free","providerID":"provider","enabled":false,"variants":[{"id":"high"}]}]}`
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -157,16 +157,13 @@ if [ "$1" = "serve" ]; then
   exit 0
 fi
 test "$1" = "--server"
-case "$2" in
-  http://127.0.0.1:*) ;;
-  *) exit 3 ;;
-esac
+test "$2" = "$SERVER_URL"
 shift 2
 test -n "$OPENCODE_PASSWORD"
 for arg in "$@"; do
   test "$arg" != "--standalone"
 done
-echo "$*" > tui
+echo "$*" >> tui
 exit 7
 `
 	if err := os.WriteFile(binary, []byte(stub), 0700); err != nil {
@@ -174,7 +171,7 @@ exit 7
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	args := opencodeWarmArgs(binary, target, []string{"--auto", "--session", "ses_ready1", "--prompt", "actual task"})
+	args := append(opencodeWarmArgs(binary, target), "--auto", "--session", "ses_ready1", "--prompt", "actual task")
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "SERVER_URL=" + server.URL}
@@ -222,7 +219,7 @@ exit 7
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	args := opencodeWarmArgs(binary, "provider/family/model:free#high", []string{"--prompt", "must not run"})
+	args := append(opencodeWarmArgs(binary, "provider/family/model:free#high"), "--prompt", "must not run")
 	// The production deadline is long enough for a cold provider; shorten only
 	// this regression copy so a missing model fails the launch promptly.
 	args[3] = strings.Replace(opencodeCatalogProbe, "CUSTOM_CATALOG_TIMEOUT = 12", "CUSTOM_CATALOG_TIMEOUT = 0.25", 1)
