@@ -46,13 +46,18 @@ func testOrchestratorPaths(t *testing.T) (Paths, string) {
 
 func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *testing.T) {
 	const profilePrompt = "Custom or previously seeded team lead prompt"
-	for _, profile := range []string{"", profilePrompt} {
+	for _, profile := range []string{"", defaultOrchestratorSystemPrompt, profilePrompt} {
 		prompt := orchestratorLaunchPrompt(profile)
 		policy, _, _ := strings.Cut(prompt, "\n\n")
 		for _, want := range []string{
 			"hc run --bg --no-notify --name <worker>",
 			"env -u HC_TERMINAL_ID hc send <worker>",
 			"Keep HC_TERMINAL_ID for all other commands",
+			"hc wait --children any",
+			"one wait per tool call",
+			"hc read to inspect every newly completed turn",
+			"before waiting again",
+			"Do not wait in launch order",
 			"one cohesive subtask per worker chat, not one message or phase",
 			"use hc send to steer that subtask",
 			"A finished turn or blocker report is not grounds to close or replace the worker",
@@ -66,8 +71,30 @@ func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *t
 				t.Errorf("launch policy for profile %q is missing %q", profile, want)
 			}
 		}
-		if profile != "" && !strings.HasSuffix(prompt, "\n\n"+profile) {
+		if profile == profilePrompt && !strings.HasSuffix(prompt, "\n\n"+profilePrompt) {
 			t.Errorf("launch prompt did not preserve the profile prompt: %q", prompt)
+		}
+	}
+}
+
+func TestOrchestratorSkillParallelWaitPolicy(t *testing.T) {
+	rawSkill, err := os.ReadFile(filepath.Join("..", "..", "skills", orchestratorSkillName, "SKILL.md"))
+	if err != nil {
+		t.Fatalf("read orchestrator skill: %v", err)
+	}
+	skill := string(rawSkill)
+	if strings.Contains(skill, "hc wait --children all") {
+		t.Error("orchestrator skill recommends waiting for all workers")
+	}
+	for _, want := range []string{
+		"hc wait --children any",
+		"one wait per tool call",
+		"every newly completed turn",
+		"before waiting again",
+		"terminal and turn",
+	} {
+		if !strings.Contains(skill, want) {
+			t.Errorf("orchestrator skill is missing %q", want)
 		}
 	}
 }

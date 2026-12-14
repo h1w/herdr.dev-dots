@@ -488,7 +488,7 @@ Upgrade `renderSettingsDialog()` to a **3-tab modal** with a segmented tab switc
 ## 9. Orchestrator Skill & `hc` Integration
 
 Ship a dedicated skill file in this repository (e.g., `skills/herdr-pool-orchestrator/SKILL.md`, installed by `scripts/install-herdr.sh` or referenced from `~/.config/herdr-pool/`):
-1. Instructs the orchestrating agent to keep using `hc` for lifecycle (`hc run --bg`, `hc wait --children all`, `hc read`, `hc send`, `hc ls`, `hc kill`), **never** spawning raw `agy` or `codex`.
+1. Use `hc` for the worker lifecycle. For parallel work, issue one `hc wait --children any` per tool call. Use `hc read` to inspect every newly ready turn, blocker, error or exit and act on it before waiting again. Keep other workers running. Only defer steps that require outstanding results. Never launch raw harnesses.
 2. Before spawning workers: run `herdr-pool available --cwd <space-or-wt>` to discover allowed profiles (and their descriptions) + ranked accounts.
 3. Spawn workers via:
    ```sh

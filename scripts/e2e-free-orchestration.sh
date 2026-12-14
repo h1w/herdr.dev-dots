@@ -18,6 +18,7 @@ RUN_TAG="e2e$$"
 TMP_ROOT="$(mktemp -d /tmp/herdr-e2e-XXXXXX)"
 SPACES_TO_RESET=()
 TERMS_TO_CLEAN=()
+PARALLEL_CHECK_PID=
 
 log() { printf '\033[1;36m[E2E]\033[0m %s\n' "$*"; }
 pass() { printf '\033[1;32m[PASS]\033[0m %s\n' "$*"; }
@@ -25,6 +26,13 @@ fail() { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
   set +e
+  # A failed first turn or resume may leave the other check in hc wait.
+  if [[ -n "$PARALLEL_CHECK_PID" ]]; then
+    if jobs -pr | grep -Fxq "$PARALLEL_CHECK_PID"; then
+      kill "$PARALLEL_CHECK_PID" 2>/dev/null
+    fi
+    wait "$PARALLEL_CHECK_PID" 2>/dev/null
+  fi
   for t in "${TERMS_TO_CLEAN[@]}"; do
     hc kill "$t" >/dev/null 2>&1 || true
     hc rm "$t" >/dev/null 2>&1 || true
@@ -227,7 +235,7 @@ run_s3() {
 }
 
 run_s4() {
-  log "=== Scenario 4: Parallel OpenCode workers (hc wait all) + multi-turn --session-id --resume ==="
+  log "=== Scenario 4: Parallel OpenCode workers + independent result checks + multi-turn --session-id --resume ==="
   local ws="$TMP_ROOT/s4"
   mkdir -p "$ws"
   local sid="e2e-resume-${RUN_TAG}"
@@ -246,14 +254,20 @@ run_s4() {
     --cwd "$ws" \
     --task "Write 'PART_B_OK' to $ws/part_b.txt. Reply ONLY: DONE_B" >/dev/null
 
+  # Standalone runs may have no hc parent for --children any. Check B
+  # independently so either result can be verified first and A can resume.
+  (
+    hc wait --timeout "$TIMEOUT" "$tb" >/dev/null
+    assert_tui_turn_done "$tb" 1
+    assert_file_contains "$ws/part_b.txt" "PART_B_OK" "Parallel worker B"
+    stop_term "$tb"
+  ) &
+  PARALLEL_CHECK_PID=$!
+
   hc wait --timeout "$TIMEOUT" "$ta" >/dev/null
-  hc wait --timeout "$TIMEOUT" "$tb" >/dev/null
   assert_tui_turn_done "$ta" 1
-  assert_tui_turn_done "$tb" 1
   assert_file_contains "$ws/part_a.txt" "PART_A_OK" "Parallel worker A"
-  assert_file_contains "$ws/part_b.txt" "PART_B_OK" "Parallel worker B"
   stop_term "$ta"
-  stop_term "$tb"
 
   # Turn 2: resume the same session ID in a new interactive TUI and verify memory persistence via --continue
   hc run --bg --no-notify --name "$tr" --cwd "$ws" -- \
@@ -266,6 +280,8 @@ run_s4() {
   assert_file_contains "$ws/resume_token.txt" "ORBIT-9421" "Resumed TUI session remembered secret code"
   stop_term "$tr"
 
+  wait "$PARALLEL_CHECK_PID"
+  PARALLEL_CHECK_PID=
   pass "Scenario 4 passed (parallel interactive TUI workers + --session-id --resume multi-turn memory)"
 }
 
