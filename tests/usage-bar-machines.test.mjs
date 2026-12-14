@@ -38,6 +38,8 @@ function element(id) {
       if (name === "trigger" || name === "content") return (child) => { target.items.push(child); return el; };
       if (name === "when") return (condition, fn) => condition ? fn(el) : el;
       if (name === "tooltip") return (value) => { target.tooltipText = value; target.styles.add(name); return el; };
+      if (name === "disabled") return (value) => { target.disabled = value; return el; };
+      if (name === "h") return (value) => { target.height = value; target.styles.add(name); return el; };
       if (name.startsWith("on_")) return (...args) => { target.events[name] = args.at(-1); return el; };
       return () => { target.styles.add(name); return el; };
     },
@@ -47,6 +49,10 @@ function element(id) {
 function findNode(tree, id) {
   return typeof tree === "object" && tree &&
     (tree.key === id ? tree : tree.items.map((child) => findNode(child, id)).find(Boolean));
+}
+
+function findTooltip(tree, value) {
+  return tree?.tooltipText === value ? tree : tree?.items?.map((child) => findTooltip(child, value)).find(Boolean);
 }
 
 function hasText(tree, value) {
@@ -171,6 +177,49 @@ async function fixture(props = {}) {
     },
   };
 }
+
+test("Hindsight priority rows keep a visible provider badge for disabled and colliding model IDs", async () => {
+  const { view } = await fixture({ view: "settings", ...topology("Laptop") });
+  const panel = view.hsPanel;
+  const entries = [
+    { id: "go", provider: "go", model: "openrouter/google/foo", enabled: false },
+    { id: "zen", provider: "zen", model: "google/foo", enabled: true },
+    { id: "google", provider: "google-ai-studio", model: "openrouter/foo", enabled: true },
+    { id: "openrouter", provider: "openrouter", model: "google/foo", enabled: true },
+    { id: "custom", provider: "custom-provider", model: "custom/model", enabled: true },
+    { id: "missing", provider: "catalog-missing-id", model: "vendor/model", enabled: true },
+  ];
+  const longProviderName = "A Very Long Custom Provider Name For Catalog";
+  panel.state.snapshot = {
+    providers: [
+      { id: "go", label: "OpenCode Go", available: true, models: [{ id: entries[0].model, name: "A model name long enough to truncate in the row" }] },
+      { id: "zen", label: "OpenCode Zen", available: true, models: [{ id: entries[1].model }] },
+      { id: "google-ai-studio", label: "Google AI Studio", available: true, models: [{ id: entries[2].model }] },
+      { id: "openrouter", label: "OpenRouter", available: true, models: [{ id: entries[3].model }] },
+      { id: "custom-provider", label: longProviderName, available: false, models: [{ id: entries[4].model }] },
+    ],
+    entries,
+  };
+  const theme = { background: "#ffffff" };
+  const rows = entries.map((entry, index) => panel.renderRow(theme, entry, index,
+    index === 0 ? "First priority" : "", { status: "cooldown", cooldown_sec: 12, last_error: "Temporary provider error" }));
+  const labels = ["GO", "ZEN", "GOOGLE", "OR", longProviderName.toUpperCase(), "CATALOG-MISSING-ID"];
+  const titles = ["OpenCode Go", "OpenCode Zen", "Google AI Studio", "OpenRouter", "A Very Long Custom Provider Name For Catalog (custom-provider)", "catalog-missing-id"];
+
+  rows.forEach((row, index) => {
+    assert.ok(hasText(row, labels[index]), `row ${entries[index].id} shows its provider badge`);
+    assert.ok(findTooltip(row, titles[index]), `row ${entries[index].id} exposes the full provider name`);
+    assert.equal(findTooltip(row, entries[index].model)?.tooltipText, entries[index].model,
+      `row ${entries[index].id} preserves the model ID tooltip`);
+    assert.equal(findNode(row, `hs-priority-row-${entries[index].id}`).height, 42);
+  });
+  assert.equal(findNode(rows[0], "hs-enable-go").disabled, true, "disabled rows still render badges");
+  assert.ok(hasText(rows[0], "First priority · Cooldown 12s"));
+  assert.ok(findTooltip(rows[0], "First priority · Cooldown 12s · Temporary provider error"));
+  assert.ok(hasText(rows[4], longProviderName.toUpperCase()), "long custom labels remain available to the bounded badge renderer");
+  assert.ok(!hasText(rows[1], "GOOGLE"), "Zen does not inherit Google from its model ID");
+  assert.ok(!hasText(rows[1], "OR"), "Zen does not inherit OpenRouter from its model ID");
+});
 
 test("Settings constructs only the selected tab and keeps the proxy input state", async () => {
   const { view, cx, built } = await fixture({ view: "settings", ...topology("Laptop") });

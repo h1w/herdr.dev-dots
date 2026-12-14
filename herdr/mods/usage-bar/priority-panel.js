@@ -42,9 +42,10 @@ function statusLabel(status) {
 }
 
 export class PriorityPanel {
-  constructor(state, allowChanges) {
+  constructor(state, allowChanges, renderProviderBadge = () => null) {
     this.state = state;
     this.allowChanges = allowChanges;
+    this.renderProviderBadge = renderProviderBadge;
     this.draft = null;
     this.drag = null;
     this.viewport = null;
@@ -372,17 +373,19 @@ export class PriorityPanel {
   renderRow(t, entry, index, first, stats) {
     const p = this.providers.find((item) => item.id === entry.provider);
     const name = p?.models.find((m) => m.id === entry.model)?.name || entry.model;
+    const providerBadge = this.renderProviderBadge(entry, p, t);
     const subtitle = [
-      p ? providerLabel(p) : entry.provider,
       p ? providerHint(p) : "Provider not in catalog",
       first || "",
       stats?.status === "cooldown" ? `Cooldown ${stats.cooldown_sec ?? 0}s` : "",
       stats?.requests ? `${stats.successes ?? 0}/${stats.requests} OK${stats.avg_latency_ms ? ` · ${stats.avg_latency_ms}ms` : ""}` : "",
     ].filter(Boolean).join(" · ");
+    const rowError = stats?.last_error || stats?.cooldown_reason || "";
     const disabled = !this.editable || Boolean(this.draft);
     const insertAbove = this.drag?.slot === index;
     const insertBelow = index === this.entries.length - 1 && this.drag?.slot === this.entries.length;
     return h_flex().id(`hs-priority-row-${entry.id}`).relative().w_full().h(ROW_HEIGHT).flex_none().px(8).gap(7).items_center()
+      .when(!subtitle && Boolean(rowError), (el) => el.tooltip(rowError))
       .border_t(1).border_color(t.border).bg(first || this.drag?.id === entry.id && this.drag.moved ? t.selected : t.background)
       .child(h_flex().w(33).gap(4).flex_none().items_center()
         .child(div().id(`hs-grip-${entry.id}`).w(15).h(26).text_size(14).text_color(t.muted)
@@ -392,8 +395,9 @@ export class PriorityPanel {
         .child(fieldLabel(t, String(index + 1))))
       .child(v_flex().flex_1().min_w(0).gap(1)
         .child(div().text_size(12).font_medium().text_color(t.foreground).truncate().tooltip(entry.model).child(name))
-        .child(div().text_size(10).text_color(first ? t.accent : t.muted).truncate()
-          .tooltip([subtitle, stats?.last_error || stats?.cooldown_reason].filter(Boolean).join(" · ")).child(subtitle)))
+        .when(Boolean(subtitle), (el) => el.child(div().text_size(10).text_color(first ? t.accent : t.muted).truncate()
+          .tooltip([subtitle, rowError].filter(Boolean).join(" · ")).child(subtitle))))
+      .child(div().flex_none().items_center().child(providerBadge))
       .child(div().w(65).flex_none().text_size(10.5).text_color(t.muted).truncate().child(effortLabel(entry.effort)))
       .child(h_flex().w(45).flex_none().justify_center()
         .child(Checkbox.new(`hs-enable-${entry.id}`).tab_index(0).checked(entry.enabled).disabled(disabled)
@@ -446,7 +450,9 @@ export class PriorityPanel {
       .when(Boolean(this.state.snapshot), (el) => el
         .child(h_flex().gap(7).px(8).h(24).items_center().border_t(1).border_color(t.border)
           .child(div().w(33).flex_none().child(fieldLabel(t, "   #")))
-          .child(div().flex_1().min_w(0).child(fieldLabel(t, "Model / provider")))
+          .child(h_flex().flex_1().min_w(0).justify_between()
+            .child(fieldLabel(t, "Model"))
+            .child(div().flex_none().text_right().child(fieldLabel(t, "Provider"))))
           .child(div().w(65).flex_none().child(fieldLabel(t, "Reasoning")))
           .child(h_flex().w(45).flex_none().justify_center().child(fieldLabel(t, "Enabled")))
           .child(div().w(97).flex_none()))

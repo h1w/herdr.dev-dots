@@ -381,8 +381,37 @@ function renderTierBadgeEl(badge) {
     .font_semibold()
     .text_color(badge.fg)
     .flex_none()
-    .when(badge.key === "api", (el) => el.max_w(120).truncate().tooltip(badge.label))
+    .when(Boolean(badge.title || badge.key === "api"), (el) => el.tooltip(badge.title || badge.label))
+    .when(badge.key === "api", (el) => el.max_w(120).truncate())
     .child(badge.label);
+}
+
+function renderPriorityProviderBadge(entry, provider, t) {
+  const id = String(entry?.provider || "");
+  const model = { id: String(entry?.model || "") };
+  let badge;
+  if (id === "go") {
+    badge = modelTierBadge({ harness: "opencode" }, { group: "OpenCode Go" });
+  } else if (id === "zen") {
+    badge = modelTierBadge({ harness: "opencode" }, { group: "OpenCode Zen" });
+  } else if (id === GOOGLE_STUDIO || id === "openrouter") {
+    badge = modelTierBadge({ harness: "opencode", provider: id }, model);
+  } else {
+    const fullName = String(provider?.label || id || "Unknown provider").trim();
+    badge = modelTierBadge({ harness: "opencode", provider: id || "unknown" }, model, fullName);
+    badge.title = id && id !== fullName ? `${fullName} (${id})` : fullName;
+  }
+  badge.title ||= ({ go: "OpenCode Go", zen: "OpenCode Zen",
+    [GOOGLE_STUDIO]: "Google AI Studio", openrouter: "OpenRouter" })[id] || provider?.label || id || "Unknown provider";
+  const background = String(t?.background || "");
+  const rgb = background.match(/^#([\da-f]{3}|[\da-f]{6})$/i)?.[1];
+  const channels = rgb ? (rgb.length === 3 ? [...rgb].map((c) => parseInt(c + c, 16)) :
+    [0, 2, 4].map((i) => parseInt(rgb.slice(i, i + 2), 16))) : null;
+  if (channels && (0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]) / 255 > 0.6) {
+    badge.fg = badge.key === "google" || badge.key === "go" ? "#1d4ed8" :
+      badge.key === "api" ? "#334155" : "#6b21a8";
+  }
+  return renderTierBadgeEl(badge);
 }
 
 function modelFilterOptions(account, models) {
@@ -1234,8 +1263,12 @@ export default class UsageBar extends View {
       this.hsContainerStatus = null; // { compose_file, env_file, router_container, hindsight_container }
       this.hsHealthOk = false;
       this.hsPriority = new ModelPriority(this.target, OPENCODE_ROUTER_URL);
-      this.hsPanel = new PriorityPanel(this.hsPriority, () => !this.hsBusy && !this.apiKeyBusy &&
-        this.settingsTab === "hindsight" && selectedMachine(spaces()) === this.target.machine);
+      this.hsPanel = new PriorityPanel(
+        this.hsPriority,
+        () => !this.hsBusy && !this.apiKeyBusy &&
+          this.settingsTab === "hindsight" && selectedMachine(spaces()) === this.target.machine,
+        renderPriorityProviderBadge,
+      );
       this.hsRefreshing = false;
       this.hsShowStats = false;
       this.hsTestResult = null;
