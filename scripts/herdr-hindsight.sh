@@ -41,7 +41,9 @@ case "$cmd" in
   start|up)
     check_llm_gate
     ensure_router_image
-    podman-compose -f "$COMPOSE_FILE" up -d
+    # Start both services in compose order. Without --no-deps, podman-compose
+    # pins the router's container ID in hindsight-memory via --requires.
+    podman-compose -f "$COMPOSE_FILE" up -d --no-deps
     ;;
   stop|down)
     podman-compose -f "$COMPOSE_FILE" down
@@ -52,13 +54,21 @@ case "$cmd" in
     ;;
   rebuild)
     check_llm_gate
+    if podman container exists hindsight-opencode-router && podman container exists hindsight-memory; then
+      router_id="$(podman inspect --format '{{.Id}}' hindsight-opencode-router)"
+      dependencies="$(podman inspect --format '{{.Dependencies}}' hindsight-memory)"
+      if [[ -n "$router_id" && "$dependencies" == *"$router_id"* ]]; then
+        echo "Hindsight still requires the old router ID. Recreate the memory container once with --no-deps during maintenance (see README, Running the memory service). Both containers are unchanged." >&2
+        exit 3
+      fi
+    fi
     podman build -t localhost/herdr-opencode-router:latest \
       -f "${REPO_DIR}/compose/hindsight/Containerfile.router" \
       "${REPO_DIR}"
     # Compose force-recreate also replaces running dependents. Remove only
     # the sidecar explicitly, then start missing containers without replacing others.
     podman rm --force --ignore --time 3 hindsight-opencode-router
-    podman-compose -f "$COMPOSE_FILE" up -d --no-recreate --no-build
+    podman-compose -f "$COMPOSE_FILE" up -d --no-deps --no-recreate --no-build
     ;;
   logs)
     shift || true

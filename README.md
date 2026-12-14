@@ -317,13 +317,19 @@ those records before copying any of them to a project bank.
 ### Running the memory service
 
 The memory container uses a 2 GiB shared-memory limit for PostgreSQL index
-builds. If an older container reports `could not resize shared memory segment`
-when creating a bank, recreate only the memory service during a quiet period.
-This keeps the existing data volume and leaves the router running.
+builds. Earlier versions of the startup script may also have pinned the router
+container ID in `hindsight-memory`. If a bank fails with `could not resize shared memory segment`
+or a router rebuild reports that dependency, back up the existing volume and
+recreate only the memory service once during a quiet period. This briefly
+interrupts MCP and keeps the existing named volume. The router stays up.
 
 ```bash
 podman-compose -f compose/hindsight/podman-compose.yml up -d --no-deps --no-build --force-recreate hindsight
 ```
+
+Then run `herdr-hindsight rebuild` to apply the updated router. Keep
+`--no-deps` on direct Compose launches so future router updates can keep
+the memory service running.
 
 For routine stack management, use `herdr-hindsight`.
 
@@ -333,7 +339,7 @@ herdr-hindsight status
 herdr-hindsight rebuild   # update the router image and recreate its sidecar
 herdr-hindsight stop
 # or directly:
-podman-compose -f compose/hindsight/podman-compose.yml up -d
+podman-compose -f compose/hindsight/podman-compose.yml up -d --no-deps
 ```
 
 - Configure the loopback MCP endpoint `http://127.0.0.1:8888/mcp/` under **Herdr Pool → Profiles → Edit → MCP Servers**. Pool supplies the project bank ID at launch.
