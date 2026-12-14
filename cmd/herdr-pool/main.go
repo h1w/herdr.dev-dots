@@ -49,6 +49,7 @@ func harnessRank(id string) int {
 
 type Account struct {
 	QuotaProject    string              `json:"-"` // From the Google API key store only.
+	ManualOnly      bool                `json:"-"`
 	Pending         bool                `json:"pending,omitempty"`
 	Provider        string              `json:"provider,omitempty"`
 	ID              string              `json:"id"`
@@ -127,6 +128,7 @@ type AccountStatus struct {
 	Label           string                   `json:"label"`
 	ShowUsage       bool                     `json:"show_usage"`
 	AllowHerdr      bool                     `json:"allow_herdr"`
+	ManualOnly      bool                     `json:"manual_only,omitempty"`
 	Active          bool                     `json:"active"`
 	VaultPath       string                   `json:"vault_path"`
 	Container       string                   `json:"container,omitempty"`
@@ -550,6 +552,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 			Label:           a.Label,
 			ShowUsage:       a.ShowUsage,
 			AllowHerdr:      a.AllowHerdr,
+			ManualOnly:      a.ManualOnly,
 			Active:          a.IsActive(),
 			VaultPath:       p.VaultPath(a.ID),
 			EnabledModels:   cleanModelIDList(a.EnabledModels),
@@ -1479,7 +1482,8 @@ Usage:
   herdr-pool proxy <list|add|edit|remove|check> ...
   herdr-pool api-keys providers
   herdr-pool api-keys google-ai-studio quotas [--import-sessions]
-  herdr-pool api-keys google-ai-studio set <key-id> --quota-project=<alias>
+  herdr-pool api-keys google-ai-studio add --stdin [--pool-mode=pool|separate|off] [--quota-project=<alias>]
+  herdr-pool api-keys google-ai-studio set <key-id> [--pool-mode=pool|separate|off] [--quota-project=<alias>]
   herdr-pool api-keys <provider> <list|add|set|remove|override|reveal|share-models> ...
   herdr-pool sync-api-keys <list|export|import> ...
   herdr-pool profile <list|add|set|remove|path> ...

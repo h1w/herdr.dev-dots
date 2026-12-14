@@ -185,6 +185,58 @@ func TestGoogleGatewayAuthorizationAndLivePolicy(t *testing.T) {
 	}
 }
 
+func TestGooglePoolMembershipAndPinnedRoutes(t *testing.T) {
+	running, reg, cfg := newGoogleRouteFixture(t)
+	cfg.Keys[1].ManualOnly = true
+	cfg.Keys[1].Enabled = true // The independent Hindsight permission is unchanged.
+	if err := saveAPIKeyConfig(running.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	reg.setOpenCodeAPIAccounts(googleStudioKeys, cfg)
+	policy := resolveWorkspacePolicy(reg, nil, running.ws)
+	st := assemblePoolStatus(running.paths, reg, nil, nil, nil)
+	i := slices.IndexFunc(st.Accounts, func(a AccountStatus) bool { return a.ID == "gai-2" })
+	if i < 0 || !st.Accounts[i].ManualOnly || !st.Accounts[i].AllowHerdr || !slices.Contains(policy.AllowedAccounts, "gai-2") {
+		t.Fatal("account status or Space policy lost the manual-only permission")
+	}
+	if slices.Contains(policy.AllowedAccounts, "gai-4") {
+		t.Fatal("Space allowlist overrode the key's Herdr Off mode")
+	}
+	exclude := map[string]bool{"gai-6": true}
+	pooled := newGoogleRoute(running.paths, running.ws, reg, policy, "gai-1", false, exclude, running.model, "")
+	pinned := newGoogleRoute(running.paths, running.ws, reg, policy, "gai-2", true, nil, running.model, "")
+	if !slices.Equal(pooled.allowed, []string{"gai-1", "gai-3"}) || !slices.Equal(pinned.allowed, []string{"gai-2"}) {
+		t.Fatalf("launch grants: pool %v, explicit %v", pooled.allowed, pinned.allowed)
+	}
+	check := func(route googleRoute, want ...string) {
+		t.Helper()
+		keys, _, err := route.credentials()
+		var got []string
+		for _, k := range keys {
+			got = append(got, k.ID)
+		}
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("credentials: %v, want %v, err %v", got, want, err)
+		}
+	}
+	check(running, "gai-1", "gai-3")
+	check(pinned, "gai-2")
+	if active, _ := cfg.effective(googleStudioKeys); !slices.ContainsFunc(active, func(k APIKeyEntry) bool { return k.ID == "gai-2" }) {
+		t.Fatal("manual Herdr mode disabled Hindsight")
+	}
+	cfg.Keys[1].AllowHerdr = false
+	if err := saveAPIKeyConfig(running.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(pinned)
+	cfg.Keys[1].AllowHerdr, cfg.Keys[1].ManualOnly = true, false
+	if err := saveAPIKeyConfig(running.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(pooled, "gai-1", "gai-3") // Rejoining the pool cannot expand an earlier grant.
+	check(pinned, "gai-2")
+}
+
 func TestGoogleDefaultIndependentProjectsAndRevocationDuringFailover(t *testing.T) {
 	route, _, cfg := newGoogleRouteFixture(t)
 	for i := range cfg.Keys {
@@ -198,9 +250,9 @@ func TestGoogleDefaultIndependentProjectsAndRevocationDuringFailover(t *testing.
 		secret := req.Header.Get("x-goog-api-key")
 		sent = append(sent, secret)
 		if len(sent) == 4 {
-			// Project 1 just ran out. Project 2 has been disabled since
-			// the flight began, so the very same request must go to 3.
-			cfg.Keys[1].AllowHerdr = false
+			// The user moved key 2 to Separate while project 1 was
+			// responding. The very same request must go to 3.
+			cfg.Keys[1].ManualOnly = true
 			if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
 				t.Fatal(err)
 			}

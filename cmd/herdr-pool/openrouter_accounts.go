@@ -105,6 +105,7 @@ func opencodeAPIAccount(provider apiKeyProvider, key APIKeyEntry) Account {
 	return Account{
 		ID: key.ID, Harness: "opencode", Provider: provider.ID, Number: number, Label: label,
 		QuotaProject: key.QuotaProject,
+		ManualOnly:   provider.ID == googleStudioKeys.ID && key.ManualOnly,
 		AllowHerdr:   key.AllowHerdr, ProxyID: key.ProxyID, EnabledModels: cleanModelIDList(key.EnabledModels),
 		DisabledEfforts: cleanEffortMap(key.DisabledEfforts), CreatedAt: key.CreatedAt,
 	}

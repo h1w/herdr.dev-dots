@@ -43,6 +43,7 @@ type APIKeyEntry struct {
 	Enabled         bool                `json:"enabled"`
 	CreatedAt       string              `json:"created_at,omitempty"`
 	AllowHerdr      bool                `json:"allow_herdr,omitempty"`
+	ManualOnly      bool                `json:"manual_only,omitempty"` // Google: explicit Herdr account selection only.
 	EnabledModels   []string            `json:"enabled_models,omitempty"`
 	DisabledEfforts map[string][]string `json:"disabled_efforts,omitempty"`
 }
@@ -66,6 +67,7 @@ type APIKeyView struct {
 	Enabled    bool   `json:"enabled"`
 	CreatedAt  string `json:"created_at,omitempty"`
 	AllowHerdr bool   `json:"allow_herdr,omitempty"`
+	ManualOnly bool   `json:"manual_only,omitempty"`
 	Pending    bool   `json:"pending,omitempty"`
 }
 
@@ -182,7 +184,11 @@ func apiKeyView(k APIKeyEntry, proxies []ProxyEntry) APIKeyView {
 	if proxy, _, ok := findProxyByID(proxies, k.ProxyID); ok {
 		host = fmt.Sprintf("%s:%d", proxy.Host, proxy.Port)
 	}
-	return APIKeyView{ID: k.ID, Label: label, KeyMasked: maskSecretKey(k.APIKey), ProxyID: k.ProxyID, ProxyHost: host, Enabled: k.Enabled, CreatedAt: k.CreatedAt, AllowHerdr: k.AllowHerdr, Pending: strings.TrimSpace(k.APIKey) == ""}
+	return APIKeyView{
+		ID: k.ID, Label: label, KeyMasked: maskSecretKey(k.APIKey), ProxyID: k.ProxyID, ProxyHost: host,
+		Enabled: k.Enabled, CreatedAt: k.CreatedAt, AllowHerdr: k.AllowHerdr, ManualOnly: k.ManualOnly,
+		Pending: strings.TrimSpace(k.APIKey) == "",
+	}
 }
 
 func apiKeyAccountViews(keys []APIKeyEntry, proxies []ProxyEntry) []APIKeyAccountsView {
@@ -211,6 +217,7 @@ func (cfg *APIKeyConfig) add(provider apiKeyProvider, override bool, raw, label,
 	key := APIKeyEntry{
 		ID: fmt.Sprintf("%s-%d", provider.Prefix, id), Label: label, APIKey: raw,
 		ProxyID: proxy, Enabled: true, CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		AllowHerdr: provider.ID == googleStudioKeys.ID,
 	}
 	if override {
 		cfg.OverrideKeys = append(cfg.OverrideKeys, key)
@@ -218,6 +225,18 @@ func (cfg *APIKeyConfig) add(provider apiKeyProvider, override bool, raw, label,
 		cfg.Keys = append(cfg.Keys, key)
 	}
 	return key
+}
+
+// Apply validated Google options in the same write as the other key settings.
+// Enabled belongs to Hindsight and is independent of the Herdr mode.
+func (k *APIKeyEntry) applyGoogleSettings(project, mode *string) {
+	if project != nil {
+		k.QuotaProject = *project
+	}
+	if mode != nil {
+		k.AllowHerdr = *mode != "off"
+		k.ManualOnly = *mode == "separate"
+	}
 }
 
 func validAPIKey(raw string) bool {
@@ -334,7 +353,7 @@ func cmdAPIKeys(p Paths, args []string) {
 	fs := flag.NewFlagSet("api-keys "+provider.ID+" "+action, flag.ExitOnError)
 	var id, raw, label, proxy, enabled, filename, pendingID string
 	var override, stdin bool
-	var note, quotaProject *string
+	var note, quotaProject, poolMode *string
 	switch action {
 	case "set", "remove", "reveal":
 		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
@@ -359,6 +378,15 @@ func cmdAPIKeys(p Paths, args []string) {
 	if action == "add" || action == "set" {
 		fs.StringVar(&label, "label", "", "display label")
 		fs.StringVar(&proxy, "proxy", "", "proxy ID or 'none'")
+		if provider.ID == googleStudioKeys.ID {
+			fs.Func("pool-mode", "Herdr access: pool, separate or off", func(value string) error {
+				if value != "pool" && value != "separate" && value != "off" {
+					return errors.New("expected pool, separate or off")
+				}
+				poolMode = &value
+				return nil
+			})
+		}
 	}
 	if action == "set" && (provider.OpenCode || provider.ID == typesafeKeys.ID) {
 		fs.Func("note", "personal Accounts note (empty to clear)", func(value string) error {
@@ -376,6 +404,9 @@ func cmdAPIKeys(p Paths, args []string) {
 		})
 	}
 	_ = fs.Parse(rest)
+	if pendingID != "" && poolMode != nil {
+		fatal("--pending-id keeps the existing routing mode; use set to change it")
+	}
 	if quotaProjectSet {
 		if provider.ID != googleStudioKeys.ID {
 			fatal("--quota-project is only valid for Google AI Studio keys")
@@ -463,15 +494,13 @@ func cmdAPIKeys(p Paths, args []string) {
 			if err != nil {
 				return err
 			}
-			newKey := cfg.add(provider, override, raw, strings.TrimSpace(label), proxyID)
-			if quotaProject != nil {
-				newKey.QuotaProject = *quotaProject
-				cfg.Keys[len(cfg.Keys)-1] = newKey
-			}
+			cfg.add(provider, override, raw, strings.TrimSpace(label), proxyID)
+			newKey := &(*keys)[len(*keys)-1]
+			newKey.applyGoogleSettings(quotaProject, poolMode)
 			if override {
 				cfg.OverrideEnabled = true
 			}
-			view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView(newKey, reg.Proxies), QuotaProject: newKey.QuotaProject}
+			view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView(*newKey, reg.Proxies), QuotaProject: newKey.QuotaProject}
 		case "set", "remove":
 			i := slices.IndexFunc(*keys, func(k APIKeyEntry) bool { return k.ID == id })
 			if i < 0 {
@@ -486,9 +515,7 @@ func cmdAPIKeys(p Paths, args []string) {
 				break
 			}
 			k := &(*keys)[i]
-			if quotaProject != nil {
-				k.QuotaProject = *quotaProject
-			}
+			k.applyGoogleSettings(quotaProject, poolMode)
 			if note != nil {
 				k.Note = *note
 			}

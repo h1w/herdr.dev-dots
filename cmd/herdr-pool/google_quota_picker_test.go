@@ -66,6 +66,31 @@ func googlePickerFixture() (Registry, PoolStatus, ResolvedSpacePolicy, map[strin
 	return reg, st, policy, snaps
 }
 
+func TestSeparateGoogleKeysDoNotAdvertiseAutoCapacity(t *testing.T) {
+	reg, st, policy, snaps := googlePickerFixture()
+	// One key has limited models, the other could serve all requests.
+	// Neither belongs in automatic results, even in a Space allowing both.
+	st.Accounts[0].ManualOnly = true
+	st.Accounts[1].ManualOnly = true
+	const harness = "opencode"
+	ranked, exhausted, reset := rankAccountsForHarness(reg, st, snaps, policy, harness, nil, nil)
+	if len(ranked) != 1 || ranked[0].AccountID != "or-1" || len(exhausted) != 0 || reset != "" {
+		t.Fatalf("harness rank %v, exhausted %v, reset %q", ranked, exhausted, reset)
+	}
+	ranked, exhausted, reset = rankCandidatesForModelWithEffort(reg, st, snaps, policy, harness, "developer", googlePro, "low", nil, nil)
+	if len(ranked) != 0 || len(exhausted) != 0 || reset != "" {
+		t.Fatalf("role rank %v, exhausted %v, reset %q", ranked, exhausted, reset)
+	}
+	summary := buildModelsByHarness(st, snaps, policy, harness, nil)[harness]
+	if len(summary.Paid) != 0 || !slices.Equal(summary.Free, []string{orFree}) {
+		t.Fatalf("models from a separate key leaked into availability: %+v", summary)
+	}
+	catalog := buildOrchestratorCatalog(reg, st, snaps, policy, harness, "", nil, nil)
+	if models := catalog.ModelsByHarness[harness]; len(models) != 1 || models[0].ID != orFree {
+		t.Fatalf("unexpected JEV catalog: %+v", models)
+	}
+}
+
 func TestGoogleCooldownSnapshotContract(t *testing.T) {
 	acc := AccountStatus{ID: "gai-1", Harness: "opencode", Provider: googleStudioKeys.ID,
 		CatalogModels:  []ModelInfoSnap{{ID: googlePro}},

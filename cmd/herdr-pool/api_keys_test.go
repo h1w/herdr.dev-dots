@@ -153,6 +153,9 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		t.Fatal("clearing a note modified another key")
 	}
 	g := must(googleSecret, "google-ai-studio", "add", "--stdin")
+	if g.Added == nil || !g.Added.AllowHerdr || g.Added.ManualOnly || !g.Added.Enabled || or.Keys[1].AllowHerdr {
+		t.Fatal("only new Google accounts should join the Herdr pool by default")
+	}
 	googleID := g.Added.ID
 	g = must("", "google-ai-studio", "set", googleID, "--quota-project= team.project-1 ")
 	must("", "google-ai-studio", "set", googleID, "--note="+personalNote)
@@ -171,6 +174,23 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 	if g.Keys[0].QuotaProject != "team.project-1" || g.Keys[0].Enabled {
 		t.Fatal("unrelated update changed quota project")
 	}
+	for _, args := range [][]string{
+		{"openrouter", "set", sharedID, "--pool-mode=pool"},
+		{"google-ai-studio", "set", googleID, "--pool-mode="},
+		{"google-ai-studio", "set", googleID, "--pool-mode=typo", "--enabled=true"},
+	} {
+		if _, err := run("", args...); err == nil {
+			t.Fatalf("invalid mode accepted: %v", args)
+		}
+	}
+	for _, mode := range []string{"separate", "off", "pool"} {
+		must("", "google-ai-studio", "set", googleID, "--pool-mode="+mode)
+		key := must("", "google-ai-studio", "list").Keys[0]
+		if key.AllowHerdr != (mode != "off") || key.ManualOnly != (mode == "separate") ||
+			key.Enabled || key.QuotaProject != "team.project-1" || key.Note != personalNote {
+			t.Fatalf("wrong Herdr mode or unrelated changes after %s", mode)
+		}
+	}
 	g = must("", "google-ai-studio", "set", g.Keys[0].ID, "--quota-project=")
 	if g.Keys[0].QuotaProject != "" {
 		t.Fatal("empty quota project did not clear setting")
@@ -185,12 +205,19 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	g = must(googlePendingSecret, "google-ai-studio", "add", "--stdin", "--pending-id=gai-99", "--quota-project=pending-project")
-	if g.Added == nil || g.Added.QuotaProject != "pending-project" {
-		t.Fatalf("pending Google key did not accept quota project: %+v", g.Added)
+	if g.Added == nil || g.Added.QuotaProject != "pending-project" || g.Added.AllowHerdr {
+		t.Fatal("filling a pending Google key must keep its Herdr access and accept the project")
 	}
 	stored, err = loadAPIKeyConfig(p, googleStudioKeys, "")
 	if err != nil || stored.Keys[len(stored.Keys)-1].QuotaProject != "pending-project" {
 		t.Fatal("pending Google quota project was not persisted")
+	}
+	for _, mode := range []string{"separate", "off"} {
+		cfg := must("google-add-fixture-"+mode, "google-ai-studio", "add", "--stdin", "--pool-mode="+mode, "--quota-project=new")
+		key := cfg.Added
+		if key == nil || !key.Enabled || key.QuotaProject != "new" || key.AllowHerdr != (mode == "separate") || key.ManualOnly != (mode == "separate") {
+			t.Fatalf("new key did not start in %q mode", mode)
+		}
 	}
 	routingView, err := json.Marshal(apiKeyViews(stored.Keys, nil))
 	if err != nil || bytes.Contains(routingView, []byte(personalNote)) || bytes.Contains(routingView, []byte("quota_project")) {

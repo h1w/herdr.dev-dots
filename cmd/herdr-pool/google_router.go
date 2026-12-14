@@ -50,6 +50,7 @@ type googleRoute struct {
 	ws      WorkspaceResolution
 	model   ModelInfoSnap
 	effort  string
+	pinned  bool
 	allowed []string
 }
 
@@ -63,9 +64,10 @@ func allowsGoogleModel(policy ResolvedSpacePolicy, account string, model ModelIn
 }
 
 func newGoogleRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedSpacePolicy, selected string, pinned bool, exclude map[string]bool, model ModelInfoSnap, effort string) googleRoute {
-	route := googleRoute{paths: p, ws: ws, model: model, effort: effort}
+	route := googleRoute{paths: p, ws: ws, model: model, effort: effort, pinned: pinned}
 	for _, a := range reg.OpenCodeAPIAccounts {
-		if a.Provider != googleStudioKeys.ID || !a.AllowHerdr || exclude[a.ID] || (pinned && a.ID != selected) ||
+		if a.Provider != googleStudioKeys.ID || !a.AllowHerdr || exclude[a.ID] ||
+			(pinned && a.ID != selected) || (!pinned && a.ManualOnly) ||
 			!allowsGoogleModel(policy, a.ID, model, effort) {
 			continue
 		}
@@ -110,7 +112,7 @@ func (route googleRoute) credentials() ([]geminiquota.Key, map[string]googleCred
 			continue
 		}
 		k := cfg.Keys[i]
-		if !k.AllowHerdr || !validAPIKey(k.APIKey) {
+		if !k.AllowHerdr || (!route.pinned && k.ManualOnly) || !validAPIKey(k.APIKey) {
 			continue
 		}
 		var proxy *url.URL
