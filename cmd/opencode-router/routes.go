@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
 
@@ -63,9 +64,22 @@ func modelTargets(entries []hindroute.Entry) []ModelTarget {
 func apiCredentials(accounts []apiKeyAccount) []providerCredential {
 	creds := make([]providerCredential, 0, len(accounts))
 	for _, a := range accounts {
-		creds = append(creds, providerCredential{AccountID: a.ID, APIKey: a.APIKey, ProxyURL: a.ProxyURL})
+		creds = append(creds, providerCredential{AccountID: a.ID, APIKey: a.APIKey, ProxyURL: a.ProxyURL, QuotaProject: a.QuotaProject})
 	}
 	return creds
+}
+
+func googleQuotaKey(cred providerCredential) geminiquota.Key {
+	return geminiquota.Key{ID: cred.AccountID, Project: cred.QuotaProject}
+}
+
+// sameGoogleScope reports whether two keys share a quota scope: the project
+// when both name one, otherwise the individual account.
+func sameGoogleScope(a, b geminiquota.Key) bool {
+	if a.Project != "" || b.Project != "" {
+		return a.Project != "" && a.Project == b.Project
+	}
+	return a.ID == b.ID
 }
 
 func (r *Router) builtinProviders(src sourceSnapshot) map[string]routeProvider {

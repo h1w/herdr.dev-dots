@@ -17,6 +17,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"herdr-pool/internal/geminiquota"
+	"herdr-pool/internal/hindroute"
 )
 
 const (
@@ -60,20 +63,22 @@ type OpencodeAccount struct {
 }
 
 type apiKeyAccount struct {
-	ID        string
-	Label     string
-	APIKey    string
-	KeyMasked string
-	ProxyID   string
-	ProxyHost string
-	ProxyURL  string
-	Enabled   bool
+	ID           string
+	Label        string
+	APIKey       string
+	KeyMasked    string
+	ProxyID      string
+	ProxyHost    string
+	ProxyURL     string
+	QuotaProject string
+	Enabled      bool
 }
 
 type providerCredential struct {
-	AccountID string
-	APIKey    string
-	ProxyURL  string
+	AccountID    string
+	APIKey       string
+	ProxyURL     string
+	QuotaProject string
 }
 
 func (a OpencodeAccount) KeyFor(endpoint string) string {
@@ -178,11 +183,12 @@ func envOr(k, def string) string {
 }
 
 type diskAPIKey struct {
-	ID      string `json:"id"`
-	Label   string `json:"label"`
-	APIKey  string `json:"api_key"`
-	ProxyID string `json:"proxy_id"`
-	Enabled bool   `json:"enabled"`
+	ID           string `json:"id"`
+	Label        string `json:"label"`
+	APIKey       string `json:"api_key"`
+	ProxyID      string `json:"proxy_id"`
+	QuotaProject string `json:"quota_project"`
+	Enabled      bool   `json:"enabled"`
 }
 
 type diskAPIKeyConfig struct {
@@ -368,13 +374,22 @@ func (r *Router) loadAPIKeys(provider string, proxies map[string]proxyConfig) ([
 			continue
 		}
 		px := proxies[key.ProxyID]
+		// An empty ProxyID is a normal direct key. Only a configured proxy
+		// that does not resolve must not silently fall back to direct traffic.
+		if provider == hindroute.GoogleAIStudioID && strings.TrimSpace(key.ProxyID) != "" && strings.TrimSpace(px.url) == "" {
+			continue
+		}
 		label := strings.TrimSpace(key.Label)
 		if label == "" {
 			label = strings.ToUpper(key.ID)
 		}
+		quotaProject := ""
+		if provider == hindroute.GoogleAIStudioID {
+			quotaProject = strings.TrimSpace(key.QuotaProject)
+		}
 		accounts = append(accounts, apiKeyAccount{
 			ID: key.ID, Label: label, APIKey: apiKey, KeyMasked: maskKey(apiKey),
-			ProxyID: key.ProxyID, ProxyHost: px.host, ProxyURL: px.url, Enabled: true,
+			ProxyID: key.ProxyID, ProxyHost: px.host, ProxyURL: px.url, QuotaProject: quotaProject, Enabled: true,
 		})
 	}
 	return accounts, source
@@ -527,6 +542,69 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// selectGoogleCredential makes one cross-process Reserve over the pending
+// keys for a target, so worker and Hindsight traffic rotate consistently by
+// least-recently-used project instead of by this router's local rotation.
+// Callers discard locally cooled keys first (except the legacy last-resort
+// pass); the returned index is the chosen credential within creds.
+func (r *Router) selectGoogleCredential(target ModelTarget, creds []providerCredential) (int, geminiquota.Key, geminiquota.Violation, bool) {
+	keys := make([]geminiquota.Key, 0, len(creds))
+	for _, cred := range creds {
+		keys = append(keys, googleQuotaKey(cred))
+	}
+	chosen, blocked, err := (geminiquota.Store{DataDir: r.dataDir}).Reserve(keys, target.Model, time.Now())
+	if err != nil || chosen.ID == "" {
+		return -1, geminiquota.Key{}, blocked, false
+	}
+	for i, cred := range creds {
+		if googleQuotaKey(cred) == chosen {
+			return i, chosen, geminiquota.Violation{}, true
+		}
+	}
+	return -1, geminiquota.Key{}, blocked, false
+}
+
+// observeGoogle429 records a confirmed Google 429 in the shared store and
+// returns its sanitized reason. When the shared write fails, it keeps the
+// refusal in this process for the same quota scope (project-wide, or
+// model-scoped) so no other key of that project is tried meanwhile.
+func (r *Router) observeGoogle429(plan routePlan, target ModelTarget, quotaKey geminiquota.Key, header http.Header, body []byte) string {
+	now := time.Now()
+	violations := geminiquota.Parse429(now, header, body)
+	longest := violations[0]
+	for _, v := range violations[1:] {
+		if v.Until.After(longest.Until) {
+			longest = v
+		}
+	}
+	reason := "429 " + longest.Reason()
+	if err := (geminiquota.Store{DataDir: r.dataDir}).Observe(quotaKey, target.Model, now, violations); err == nil {
+		return reason
+	}
+	dur := time.Until(longest.Until)
+	if dur <= 0 {
+		dur = time.Minute
+	}
+	for _, rt := range plan.routes {
+		if rt.target.Endpoint != hindroute.GoogleAIStudioID {
+			continue
+		}
+		if !longest.ProjectWide && rt.target.Model != target.Model {
+			continue
+		}
+		for _, c := range rt.provider.credentials {
+			if !sameGoogleScope(googleQuotaKey(c), quotaKey) {
+				continue
+			}
+			if ce, cooling := r.getCooldown(c.AccountID, rt.target); cooling && time.Until(ce.Until) >= dur {
+				continue
+			}
+			r.setCooldown(c.AccountID, rt.target, dur, http.StatusTooManyRequests, "rate_limit", reason)
+		}
+	}
+	return reason
+}
+
 func (r *Router) executeFailover(
 	ctx context.Context,
 	apiPath string,
@@ -560,25 +638,70 @@ func (r *Router) executeFailover(
 			if !target.Enabled || route.provider.baseURL == "" {
 				continue
 			}
-			for _, cred := range route.provider.credentials {
+			// Pending-list loop per target: each iteration sends at most one
+			// credential. Google chat re-selects from the remaining pending
+			// keys per attempt (live shared blocks discard the refused
+			// project, cooling keys are pruned); other providers pop the
+			// next credential in order and keep legacy behavior.
+			isGoogleChat := target.Endpoint == hindroute.GoogleAIStudioID && apiPath == "/chat/completions"
+			pending := append([]providerCredential(nil), route.provider.credentials...)
+			var quotaKey geminiquota.Key
+			for len(pending) > 0 {
 				// Never blame remaining models if the caller already disconnected/canceled
 				if ctx.Err() != nil {
 					return nil, "", ModelTarget{}, attempts, ctx.Err()
 				}
-				if ce, cooling := r.getCooldown(cred.AccountID, target); cooling {
+				var cred providerCredential
+				if isGoogleChat {
 					if pass == 0 {
+						kept := pending[:0]
+						for _, c := range pending {
+							if ce, cooling := r.getCooldown(c.AccountID, target); cooling {
+								attempts = append(attempts, attemptTrace{
+									AccountID: c.AccountID, Endpoint: target.Endpoint, Model: target.Model,
+									Error:   fmt.Sprintf("cooldown (%ds left: %s)", int(time.Until(ce.Until).Seconds())+1, ce.Reason),
+									Skipped: true,
+								})
+								continue
+							}
+							kept = append(kept, c)
+						}
+						pending = kept
+						if len(pending) == 0 {
+							break
+						}
+					}
+					idx, selKey, blocked, ok := r.selectGoogleCredential(target, pending)
+					if !ok {
+						reason := "google shared quota unavailable"
+						if !blocked.Until.IsZero() {
+							reason = fmt.Sprintf("google shared quota cooldown (%s, resets %s)", blocked.Reason(), blocked.Until.Format(time.RFC3339))
+						}
 						attempts = append(attempts, attemptTrace{
-							AccountID: cred.AccountID,
-							Endpoint:  target.Endpoint,
-							Model:     target.Model,
-							Error:     fmt.Sprintf("cooldown (%ds left: %s)", int(time.Until(ce.Until).Seconds())+1, ce.Reason),
-							Skipped:   true,
+							AccountID: pending[0].AccountID, Endpoint: target.Endpoint, Model: target.Model,
+							Error: reason, Skipped: true,
 						})
+						break
+					}
+					cred, quotaKey = pending[idx], selKey
+					pending = append(pending[:idx], pending[idx+1:]...)
+				} else {
+					cred, pending = pending[0], pending[1:]
+					if ce, cooling := r.getCooldown(cred.AccountID, target); cooling {
+						if pass == 0 {
+							attempts = append(attempts, attemptTrace{
+								AccountID: cred.AccountID,
+								Endpoint:  target.Endpoint,
+								Model:     target.Model,
+								Error:     fmt.Sprintf("cooldown (%ds left: %s)", int(time.Until(ce.Until).Seconds())+1, ce.Reason),
+								Skipped:   true,
+							})
+							continue
+						}
+					} else if pass == 1 {
+						// Already tried in pass 0
 						continue
 					}
-				} else if pass == 1 {
-					// Already tried in pass 0
-					continue
 				}
 
 				triedAnyInPass = true
@@ -660,6 +783,11 @@ func (r *Router) executeFailover(
 						StatusCode: upResp.StatusCode,
 						LatencyMs:  latMs,
 					})
+					if isGoogleChat {
+						// Observe usage without buffering: TrackResponse wraps
+						// the body and records on EOF, including for streams.
+						(geminiquota.Store{DataDir: r.dataDir}).TrackResponse(upResp, quotaKey, target.Model)
+					}
 					// Wrap body so attemptCancel runs when caller finishes reading response
 					origBody := upResp.Body
 					upResp.Body = &cancelReadCloser{ReadCloser: origBody, cancel: attemptCancel}
@@ -672,7 +800,13 @@ func (r *Router) executeFailover(
 				attemptCancel()
 
 				shouldFallback, cdDur, errType, shortReason := classifyUpstreamFailure(upResp.StatusCode, errBody)
-				if shouldFallback {
+				google429 := isGoogleChat && upResp.StatusCode == http.StatusTooManyRequests
+				if google429 {
+					// Single source of truth when Observe succeeds: no
+					// duplicate local cooldown (see observeGoogle429).
+					shortReason = r.observeGoogle429(plan, target, quotaKey, upResp.Header, errBody)
+				}
+				if shouldFallback && !google429 {
 					r.setCooldown(cred.AccountID, target, cdDur, upResp.StatusCode, errType, shortReason)
 				}
 				r.recordAttempt(cred.AccountID, target, false, upResp.StatusCode == http.StatusTooManyRequests, latMs, shortReason)
@@ -810,6 +944,23 @@ func (r *Router) buildStatus() map[string]any {
 	sources := r.loadSources()
 	chat, priorityErr := r.chatRoutes(sources, false)
 	embeddings := r.embeddingRoutes(sources, false)
+	// Load shared Google quota state only when a Google chat route exists, so
+	// other-provider status pays no store overhead. An unreadable store is
+	// reported as unavailable below (never "ready"); its error stays private.
+	var quotaSnap geminiquota.Snapshot
+	quotaSnapOK, quotaUnavailable := false, false
+	for _, route := range chat.routes {
+		if route.target.Enabled && route.target.Endpoint == hindroute.GoogleAIStudioID {
+			if r.dataDir == "" {
+				quotaUnavailable = true
+			} else if snap, err := (geminiquota.Store{DataDir: r.dataDir}).Load(); err == nil {
+				quotaSnap, quotaSnapOK = snap, true
+			} else {
+				quotaUnavailable = true
+			}
+			break
+		}
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -889,14 +1040,39 @@ func (r *Router) buildStatus() map[string]any {
 			coolingCount := 0
 			var minRemaining int64
 			var lastCoolReason string
+			var resetAt time.Time
+			var sharedReason string
+			var sharedUntil time.Time
+			var sharedWide bool
 			for _, cred := range creds {
-				if ce, ok := r.cooldowns[cooldownKey(cred.AccountID, m)]; ok && now.Before(ce.Until) {
-					coolingCount++
-					rem := int64(ce.Until.Sub(now).Seconds()) + 1
-					if minRemaining == 0 || rem < minRemaining {
-						minRemaining = rem
-						lastCoolReason = ce.Reason
-					}
+				ce, hasLocal := r.cooldowns[cooldownKey(cred.AccountID, m)]
+				if !hasLocal || !now.Before(ce.Until) {
+					hasLocal = false
+				}
+				var sv geminiquota.Violation
+				hasShared := false
+				if quotaSnapOK && m.Endpoint == hindroute.GoogleAIStudioID {
+					sv = quotaSnap.Blocked(googleQuotaKey(cred), m.Model, now)
+					hasShared = sv.Until.After(now)
+				}
+				if !hasLocal && !hasShared {
+					continue
+				}
+				coolingCount++
+				effUntil, effReason := ce.Until, ce.Reason
+				if hasShared && (!hasLocal || sv.Until.After(ce.Until)) {
+					effUntil, effReason = sv.Until, sv.Reason()
+				}
+				rem := int64(effUntil.Sub(now).Seconds()) + 1
+				if minRemaining == 0 || rem < minRemaining {
+					minRemaining = rem
+					lastCoolReason = effReason
+					resetAt = effUntil
+				}
+				// Shared fields describe the earliest shared reset and never
+				// carry the project alias or any secret.
+				if hasShared && (sharedUntil.IsZero() || sv.Until.Before(sharedUntil)) {
+					sharedUntil, sharedReason, sharedWide = sv.Until, sv.Reason(), sv.ProjectWide
 				}
 			}
 			switch {
@@ -914,12 +1090,27 @@ func (r *Router) buildStatus() map[string]any {
 				item["status"] = "cooldown"
 				item["cooldown_sec"] = minRemaining
 				item["cooldown_reason"] = lastCoolReason
+				item["cooldown_reset_at"] = resetAt.Format(time.RFC3339)
 			case coolingCount > 0:
 				item["status"] = "degraded"
 				item["cooldown_sec"] = minRemaining
 				item["cooldown_reason"] = lastCoolReason
+				item["cooldown_reset_at"] = resetAt.Format(time.RFC3339)
 			default:
 				item["status"] = "ready"
+			}
+			if !sharedUntil.IsZero() {
+				item["shared_cooldown"] = true
+				item["shared_cooldown_reason"] = sharedReason
+				item["shared_cooldown_reset_at"] = sharedUntil.Format(time.RFC3339)
+				item["shared_cooldown_project_wide"] = sharedWide
+			}
+			if quotaUnavailable && m.Enabled && m.Endpoint == hindroute.GoogleAIStudioID && len(creds) > 0 && route.provider.baseURL != "" {
+				item["shared_quota_unavailable"] = true
+				if item["status"] == "ready" {
+					item["status"] = "quota_unavailable"
+					item["cooldown_reason"] = "google shared quota unavailable"
+				}
 			}
 			if st != nil {
 				item["requests"] = st.Requests
