@@ -9,6 +9,19 @@ import (
 	"time"
 )
 
+func TestResetTimeCeiling(t *testing.T) {
+	instant := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	for _, step := range []time.Duration{-time.Nanosecond, 0, time.Nanosecond, time.Second} {
+		want := "2026-12-15T08:00:00Z"
+		if step > 0 {
+			want = "2026-12-15T08:00:01Z"
+		}
+		if got := ResetTime(instant.Add(step)); got != want {
+			t.Errorf("midnight PT + %v: got %s, want %s", step, got, want)
+		}
+	}
+}
+
 func TestSharedQuotaRotationAndScope(t *testing.T) {
 	store := Store{DataDir: t.TempDir()}
 	keys := []Key{{"gai-1", "first"}, {"gai-2", "first"}, {"gai-3", "second"}}

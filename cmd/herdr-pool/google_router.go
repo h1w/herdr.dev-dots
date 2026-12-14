@@ -202,14 +202,23 @@ func (g *googleGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		googleError(w, 413, "Could not read Gemini request (maximum 32 MiB)")
 		return
 	}
-	keys, creds, err := g.route.credentials()
-	if err != nil || len(keys) == 0 {
-		googleError(w, 403, "No authorized Google AI Studio key for this model")
-		return
-	}
 	store := geminiquota.Store{DataDir: g.route.paths.DataDir}
 	var earliest geminiquota.Violation
-	for len(keys) > 0 && r.Context().Err() == nil {
+	var triedIDs, triedProjects = map[string]bool{}, map[string]bool{}
+	for r.Context().Err() == nil {
+		// Check current key access and proxy settings again on failover. A
+		// refusal must never cause us to use a key revoked during the request.
+		keys, creds, err := g.route.credentials()
+		if err != nil || len(keys) == 0 {
+			googleError(w, 403, "No authorized Google AI Studio key for this model")
+			return
+		}
+		keys = slices.DeleteFunc(keys, func(k geminiquota.Key) bool {
+			return triedIDs[k.ID] || triedProjects[k.Project]
+		})
+		if len(keys) == 0 {
+			break
+		}
 		key, block, err := store.Reserve(keys, model, time.Now())
 		if err != nil {
 			googleError(w, 503, "Google AI Studio quota state unavailable")
@@ -255,9 +264,10 @@ func (g *googleGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			// A refused request can be retried once per distinct budget. No
 			// automatic replays on authentication, network or stream errors.
-			keys = slices.DeleteFunc(keys, func(k geminiquota.Key) bool {
-				return k.ID == key.ID || (key.Project != "" && k.Project == key.Project)
-			})
+			triedIDs[key.ID] = true
+			if key.Project != "" {
+				triedProjects[key.Project] = true
+			}
 			continue
 		}
 		defer resp.Body.Close()

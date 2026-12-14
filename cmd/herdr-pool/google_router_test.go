@@ -185,6 +185,40 @@ func TestGoogleGatewayAuthorizationAndLivePolicy(t *testing.T) {
 	}
 }
 
+func TestGoogleDefaultIndependentProjectsAndRevocationDuringFailover(t *testing.T) {
+	route, _, cfg := newGoogleRouteFixture(t)
+	for i := range cfg.Keys {
+		cfg.Keys[i].QuotaProject = ""
+	}
+	if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var sent []string
+	g := &googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+		secret := req.Header.Get("x-goog-api-key")
+		sent = append(sent, secret)
+		if len(sent) == 4 {
+			// Project 1 just ran out. Project 2 has been disabled since
+			// the flight began, so the very same request must go to 3.
+			cfg.Keys[1].AllowHerdr = false
+			if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
+				t.Fatal(err)
+			}
+			return &http.Response{StatusCode: 429, Body: io.NopCloser(strings.NewReader(googleQuotaReply))}, nil
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}}
+	for i := 0; i < 5; i++ {
+		w := callGoogleGateway(g, "/v1beta/models/gemini-4-hydrogen:generateContent", g.token)
+		if w.Code != 200 {
+			t.Fatalf("request %d failed with %d", i+1, w.Code)
+		}
+	}
+	if !slices.Equal(sent, []string{"private-1", "private-2", "private-3", "private-1", "private-3", "private-3"}) {
+		t.Fatalf("unexpected rotation across independent projects %v", sent)
+	}
+}
+
 func TestGoogleGatewayExhaustionAndNoReplay(t *testing.T) {
 	for _, code := range []int{429, 401, 403, 502, 0} {
 		route, _, _ := newGoogleRouteFixture(t)
