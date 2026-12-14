@@ -92,8 +92,9 @@ func TestAPIKeysCustomProviderCommands(t *testing.T) {
 		t.Fatalf("key was not stored in the separate provider key file: %+v, %v", keyConfig, err)
 	}
 	raw, err = cmd("", "providers")
-	if err != nil || !strings.Contains(string(raw), `"base_url": "https://api.example.test/v1"`) {
-		t.Fatalf("providers listing omitted base_url: %v: %s", err, raw)
+	if err != nil || !strings.Contains(string(raw), `"base_url": "https://api.example.test/v1"`) ||
+		!strings.Contains(string(raw), `"supports_pool_modes": true`) {
+		t.Fatalf("providers listing omitted base_url or pool capability: %v: %s", err, raw)
 	}
 
 	raw, err = cmd("", result.Provider.ID, "add-model", "--id=vendor/model:latest")

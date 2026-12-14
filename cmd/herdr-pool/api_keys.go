@@ -300,7 +300,9 @@ func cmdAPIKeys(p Paths, args []string) {
 		for _, pr := range providers {
 			views = append(views, map[string]string{"id": pr.ID, "label": pr.Label, "base_url": pr.BaseURL})
 		}
-		result := map[string]any{"providers": views, "custom_model_discovery": true}
+		// Sync needs to know whether a new provider on this machine can
+		// preserve Separate keys before its own key list exists.
+		result := map[string]any{"providers": views, "custom_model_discovery": true, "supports_pool_modes": true}
 		if err != nil {
 			result["warning"] = fmt.Sprintf("Could not load custom API providers: %v", err)
 		}
