@@ -28,6 +28,7 @@ type SessionMeta struct {
 	Profile         string `json:"profile"`
 	Orchestrator    bool   `json:"orchestrator,omitempty"`
 	AccountID       string `json:"account_id"`
+	GoogleRouter    bool   `json:"google_router,omitempty"`
 	Model           string `json:"model,omitempty"`
 	Effort          string `json:"effort,omitempty"`
 	JevSelected     bool   `json:"jev_selected,omitempty"`
@@ -1510,13 +1511,24 @@ func cmdRun(p Paths, args []string) {
 		if launchAPIModel.ID == "" {
 			fatal("choose an enabled %s model from the local catalog", apiProvider.Label)
 		}
-		var err error
-		launchAPIKey, err = readSavedAPIKey(p, apiProvider, chosenAcc.ID, false)
-		if err != nil {
-			fatal("load selected %s credential: %v", apiProvider.Label, err)
-		}
-		if !validAPIKey(launchAPIKey) {
-			fatal("invalid saved %s credential", apiProvider.Label)
+		if apiProvider.ID == googleStudioKeys.ID {
+			requested := strings.TrimSpace(*accountFlag)
+			pinned := requested != "" && !strings.EqualFold(requested, "auto")
+			route := newGoogleRoute(p, ws, reg, policy, chosenAcc.ID, pinned, exclude, launchAPIModel, effortQuery)
+			base, token, closeGateway, err := startGoogleGateway(route, netMode)
+			if err != nil {
+				fatal("start Google AI Studio router: %v", err)
+			}
+			defer closeGateway()
+			apiProvider.BaseURL, launchAPIKey = base, token
+		} else {
+			launchAPIKey, err = readSavedAPIKey(p, apiProvider, chosenAcc.ID, false)
+			if err != nil {
+				fatal("load selected %s credential: %v", apiProvider.Label, err)
+			}
+			if !validAPIKey(launchAPIKey) {
+				fatal("invalid saved %s credential", apiProvider.Label)
+			}
 		}
 	}
 
@@ -1577,6 +1589,7 @@ func cmdRun(p Paths, args []string) {
 		SpaceID:         strings.TrimSpace(*spaceIDFlag),
 		Cwd:             ws.Cwd,
 		Task:            originalTask,
+		GoogleRouter:    isAPIKey && apiProvider.ID == googleStudioKeys.ID && netMode != NetModeOffline,
 		NetworkMode:     netMode,
 		SandboxProxy:    sandboxProxy,
 		EditProfile:     *editProfileFlag,
@@ -1652,7 +1665,7 @@ func cmdRun(p Paths, args []string) {
 
 		if needSplitRouter {
 			apiDomains := slices.Clone(spec.APIDomains)
-			if isAPIKey && apiProvider.BaseURL != "" {
+			if isAPIKey && apiProvider.ID != googleStudioKeys.ID && apiProvider.BaseURL != "" {
 				if parsed, parseErr := url.Parse(apiProvider.BaseURL); parseErr == nil && parsed.Hostname() != "" {
 					apiDomains = append(apiDomains, parsed.Hostname())
 				}

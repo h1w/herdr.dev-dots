@@ -104,7 +104,8 @@ func opencodeAPIAccount(provider apiKeyProvider, key APIKeyEntry) Account {
 	number, _ := strconv.Atoi(strings.TrimPrefix(key.ID, provider.Prefix+"-"))
 	return Account{
 		ID: key.ID, Harness: "opencode", Provider: provider.ID, Number: number, Label: label,
-		AllowHerdr: key.AllowHerdr, ProxyID: key.ProxyID, EnabledModels: cleanModelIDList(key.EnabledModels),
+		QuotaProject: key.QuotaProject,
+		AllowHerdr:   key.AllowHerdr, ProxyID: key.ProxyID, EnabledModels: cleanModelIDList(key.EnabledModels),
 		DisabledEfforts: cleanEffortMap(key.DisabledEfforts), CreatedAt: key.CreatedAt,
 	}
 }
@@ -266,6 +267,9 @@ func cmdRefreshOpenRouterCatalog(p Paths) {
 func workerAPISnapshot(acc AccountStatus, provider apiKeyProvider) AccountQuotaSnap {
 	snap := AccountQuotaSnap{
 		AccountID: acc.ID, Harness: acc.Harness, APIKeyAccount: true, Status: "ok", PlanType: provider.ID, Models: acc.CatalogModels,
+	}
+	if provider.ID == googleStudioKeys.ID {
+		snap.ModelCooldowns = acc.ModelCooldowns
 	}
 	if len(snap.Models) == 0 {
 		snap.Status = "unavailable"

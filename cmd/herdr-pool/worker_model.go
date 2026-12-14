@@ -38,6 +38,12 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 			model = chooseFallbackFreeModel(available)
 		}
 		if model == "" {
+			if reason, reset, hasCooldown := summarizeAccountModelCooldown(harness, account, snap, policy, ranked != nil && ranked.FreeModelsOnly); hasCooldown {
+				if reset != "" {
+					return "", "", fmt.Errorf("no eligible model is available on account %q: %s (earliest reset: %s)", account, reason, reset)
+				}
+				return "", "", fmt.Errorf("no eligible model is available on account %q: %s", account, reason)
+			}
 			return "", "", fmt.Errorf("no eligible model is enabled on account %q", account)
 		}
 	}
@@ -46,6 +52,12 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 	if !matched || skipModelInCatalog(harness, snap, info) || isModelIDDisabledOnAccount(policy, account, harness, canonical, info.ID) ||
 		(ranked != nil && ranked.FreeModelsOnly && !isModelFree(info)) {
 		return "", "", fmt.Errorf("model %q is disabled or unavailable on account %q", model, account)
+	}
+	if cd, inCooldown := modelCooldownForSnap(snap, canonical); inCooldown {
+		if reset := strings.TrimSpace(cd.ResetTime); reset != "" {
+			return "", "", fmt.Errorf("%s on account %q (reset: %s)", formatModelCooldownReason(canonical, cd), account, reset)
+		}
+		return "", "", fmt.Errorf("%s on account %q", formatModelCooldownReason(canonical, cd), account)
 	}
 	levels, allOff := allowedReasoningLevelsForAccount(policy, account, harness, canonical, info)
 	effort = strings.ToLower(strings.TrimSpace(effort))

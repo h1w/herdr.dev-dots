@@ -13,8 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-
-	"herdr-pool/internal/hindroute"
 )
 
 func isUnderHostSysRoot(p string) bool {
@@ -1040,7 +1038,7 @@ func stageOpencodeAPIConfig(path string, keyProvider apiKeyProvider, model Model
 	settings["apiKey"] = "{env:" + keyProvider.Env + "}"
 	if keyProvider.ID == googleStudioKeys.ID {
 		provider["package"] = "@opencode/ai/providers/google"
-		settings["baseURL"] = hindroute.GoogleGeminiBaseURL
+		settings["baseURL"] = keyProvider.BaseURL
 	} else if keyProvider.ID != openRouterKeys.ID {
 		settings["baseURL"] = keyProvider.BaseURL
 	}

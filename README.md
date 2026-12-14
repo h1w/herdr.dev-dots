@@ -110,9 +110,48 @@ the cached chat catalog after changing keys or proxies.
   routing or the existing model order.
 
 Headless setup uses `herdr-pool api-keys google-ai-studio add --stdin`
-and `herdr-pool api-keys google-ai-studio models`. An existing Hindsight
-sidecar needs the updated image (`herdr-hindsight rebuild`) before it can
-serve the new provider.
+and `herdr-pool api-keys google-ai-studio models`. Rebuild an existing
+Hindsight sidecar with `herdr-hindsight rebuild` to share quota state.
+
+#### Request routing and quotas
+
+Google applies [Gemini API limits](https://ai.google.dev/gemini-api/docs/rate-limits)
+per Google Cloud project. Pool assumes each key belongs to a separate project.
+If two keys belong to the same project, give both the same **Project** alias in
+Accounts before use. For example, `herdr-pool api-keys google-ai-studio set gai-1 --quota-project=research`
+assigns a local alias. An empty value clears it. Use only projects authorized
+for this workload and respect the [Google APIs terms](https://developers.google.com/terms).
+
+With automatic account selection, Pool rotates requests across eligible projects
+for the selected model. A local gateway keeps the actual keys outside the
+OpenCode sandbox and uses each key's configured proxy. The original Space,
+model, effort, key permissions and exclusions bound the session. Revoking a
+key affects subsequent requests. Explicit account selection pins one key.
+Hindsight keeps its own key permissions and model priority. Antigravity OAuth
+accounts do not participate.
+
+An HTTP 429 before generation can move the same request to another available
+project once per project. Pool never replays a started stream. If every project
+is cooling down, Pool returns the earliest retry time. JEV skips blocked
+project/model pairs and drops a model when no eligible project can serve it.
+A project-wide quota affects all models on that project.
+
+- Run `herdr-pool api-keys google-ai-studio quotas` for JSON reports. The
+  optional `--import-sessions` flag imports still-active Google 429 errors from
+  the last 26 hours of pre-gateway OpenCode sessions. It uses local session
+  metadata and structured provider errors and makes no Google requests.
+- `observed_limits` comes from provider responses. `local_usage` counts local
+  attempts and reported input tokens per minute and per day (RPM, TPM, RPD,
+  TPD). A row without a model contains the project total. External clients
+  and other machines can consume quota independently. Check
+  [AI Studio](https://aistudio.google.com/rate-limit) for current project limits.
+- Pool honors provider retry hints. Daily limits default to midnight Pacific
+  time and unspecified throttling to one minute. Positive observed limits
+  inform future reservations for seven days. The Accounts view shows active
+  limits and reset times. The on-disk state in
+  `~/.local/share/herdr-pool/quotas/` contains local identifiers, counters
+  and quota metadata only. Running OpenCode sessions pick up the gateway
+  on their next Pool launch.
 
 ### Custom OpenAI-compatible providers
 

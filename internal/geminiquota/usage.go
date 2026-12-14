@@ -1,6 +1,7 @@
 package geminiquota
 
 import (
+	"cmp"
 	"errors"
 	"slices"
 	"strings"
@@ -33,21 +34,25 @@ func (b *bucket) expire(now time.Time) bool {
 }
 
 func (b *bucket) add(at time.Time, requests, tokens int64) {
+	end := defaultUntil(at, "rpd").Unix()
 	if at.Unix() >= b.DayEnd {
-		b.DayEnd = defaultUntil(at, "rpd").Unix()
+		b.DayEnd = end
 		b.Requests, b.Tokens = 0, 0
 	}
-	if defaultUntil(at, "rpd").Unix() == b.DayEnd {
+	if end == b.DayEnd {
 		b.Requests += requests
 		b.Tokens += tokens
 	}
+	// Streams finish out of order. Keep the rolling window in request order
+	// so retryTime can find the exact second that frees up the next slot.
 	sec := at.Unix()
-	if n := len(b.Recent); n > 0 && b.Recent[n-1].Second == sec {
-		b.Recent[n-1].Requests += requests
-		b.Recent[n-1].Tokens += tokens
+	i, found := slices.BinarySearchFunc(b.Recent, sec, func(u usage, t int64) int { return cmp.Compare(u.Second, t) })
+	if found {
+		b.Recent[i].Requests += requests
+		b.Recent[i].Tokens += tokens
 		return
 	}
-	b.Recent = append(b.Recent, usage{sec, requests, tokens})
+	b.Recent = slices.Insert(b.Recent, i, usage{sec, requests, tokens})
 }
 
 func (b *bucket) retryTime(window string, l observation, now time.Time) time.Time {

@@ -42,16 +42,22 @@ type AccountQuotaLimitsSnap struct {
 	ThirdParty *QuotaGroupSnap `json:"third_party,omitempty"`
 }
 
+type ModelCooldown struct {
+	ResetTime string `json:"reset_time"`
+	Reason    string `json:"reason"`
+}
+
 type AccountQuotaSnap struct {
-	AccountID     string                 `json:"account_id"`
-	Harness       string                 `json:"harness"`
-	APIKeyAccount bool                   `json:"-"`
-	Status        string                 `json:"status"`
-	Error         string                 `json:"error,omitempty"`
-	Email         string                 `json:"email,omitempty"`
-	PlanType      string                 `json:"plan_type,omitempty"`
-	Limits        AccountQuotaLimitsSnap `json:"limits"`
-	Models        []ModelInfoSnap        `json:"models,omitempty"`
+	AccountID      string                   `json:"account_id"`
+	Harness        string                   `json:"harness"`
+	APIKeyAccount  bool                     `json:"-"`
+	Status         string                   `json:"status"`
+	Error          string                   `json:"error,omitempty"`
+	Email          string                   `json:"email,omitempty"`
+	PlanType       string                   `json:"plan_type,omitempty"`
+	Limits         AccountQuotaLimitsSnap   `json:"limits"`
+	Models         []ModelInfoSnap          `json:"models,omitempty"`
+	ModelCooldowns map[string]ModelCooldown `json:"-"`
 }
 
 type RankedAccount struct {
@@ -347,6 +353,56 @@ func evalQuotaGroup(qg *QuotaGroupSnap, minQuotaPct int) (p5, pw, pm, minP int, 
 	return p5, pw, pm, minP, reset, unlockReset, exhausted
 }
 
+func modelCooldownForSnap(snap AccountQuotaSnap, canonicalID string) (ModelCooldown, bool) {
+	if snap.PlanType != googleStudioKeys.ID {
+		return ModelCooldown{}, false
+	}
+	cd, ok := snap.ModelCooldowns[canonicalID]
+	return cd, ok
+}
+
+func formatModelCooldownReason(modelID string, cd ModelCooldown) string {
+	reason := strings.TrimSpace(cd.Reason)
+	if reason != "" {
+		return "model " + modelID + " cooldown: " + reason
+	}
+	return "model " + modelID + " in quota cooldown"
+}
+
+func summarizeAccountModelCooldown(harness, accID string, snap AccountQuotaSnap, policy ResolvedSpacePolicy, freeModelsOnly bool) (reason, earliestReset string, ok bool) {
+	if len(snap.ModelCooldowns) == 0 {
+		return "", "", false
+	}
+	withoutCooldowns := snap
+	withoutCooldowns.ModelCooldowns = nil
+	eligible := extractUsableModelsForAccount(harness, accID, withoutCooldowns, policy, freeModelsOnly)
+	var earliestID, earliestReason string
+	blockedCount := 0
+	for _, id := range eligible {
+		cd, inCooldown := modelCooldownForSnap(snap, id)
+		if !inCooldown {
+			continue
+		}
+		blockedCount++
+		prevEarliestReset := earliestReset
+		earliestReset = earliestResetISO(earliestReset, cd.ResetTime)
+		if earliestID == "" || earliestReset != prevEarliestReset {
+			earliestID = id
+			earliestReason = cd.Reason
+		}
+	}
+	if blockedCount == 0 {
+		return "", "", false
+	}
+	if blockedCount == 1 {
+		return formatModelCooldownReason(earliestID, ModelCooldown{Reason: earliestReason}), earliestReset, true
+	}
+	if earliestReason != "" {
+		return "all enabled models in cooldown (" + earliestID + ": " + earliestReason + ")", earliestReset, true
+	}
+	return "all enabled models in quota cooldown", earliestReset, true
+}
+
 func extractFreeModels(harness string, snap AccountQuotaSnap) []string {
 	return extractFreeModelsForAccount(harness, "", snap, ResolvedSpacePolicy{})
 }
@@ -370,6 +426,9 @@ func extractFreeModelsForAccount(harness, accID string, snap AccountQuotaSnap, p
 			if _, allOff := allowedReasoningLevelsForAccount(policy, accID, harness, id, m); allOff {
 				continue
 			}
+		}
+		if _, inCooldown := modelCooldownForSnap(snap, id); inCooldown {
+			continue
 		}
 		seen[id] = true
 		// For OpenCode, prefer Zen Free models (opencode/...) ahead of Go-group contributor models (opencode-go/...)
@@ -414,6 +473,9 @@ func extractUsableModelsForAccount(harness, accID string, snap AccountQuotaSnap,
 			if _, allOff := allowedReasoningLevelsForAccount(policy, accID, harness, id, m); allOff {
 				continue
 			}
+		}
+		if _, inCooldown := modelCooldownForSnap(snap, id); inCooldown {
+			continue
 		}
 		if !isModelFree(m) && !snap.APIKeyAccount {
 			qg, _ := quotaGroupForModel(harness, snap, &m)
@@ -809,17 +871,26 @@ func rankAccountsForHarness(
 
 		usableModels := extractUsableModelsForAccount(acc.Harness, acc.ID, snap, policy, freeModelsOnly)
 		if _, strict := policy.EffectiveEnabledModels[acc.ID]; len(usableModels) == 0 && (strict || countAgentCatalogModels(acc.Harness, snap) > 0) {
+			status := "disabled"
+			reason := "all models disabled or unavailable by policy"
+			exhReset := reset
+			if cdReason, cdReset, hasCooldown := summarizeAccountModelCooldown(acc.Harness, acc.ID, snap, policy, freeModelsOnly); hasCooldown {
+				status = "exhausted"
+				reason = cdReason
+				exhReset = cdReset
+				earliestReset = earliestResetISO(earliestReset, cdReset)
+			}
 			// Corner case: account is online with quota, but all its usable models are disabled by policy (or their specific quota pools are exhausted).
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:   acc.ID,
 				Label:       acc.Label,
 				Harness:     acc.Harness,
-				Status:      "disabled",
-				Reason:      "all models disabled or unavailable by policy",
+				Status:      status,
+				Reason:      reason,
 				FiveHourPct: p5,
 				WeeklyPct:   pw,
 				MonthlyPct:  pm,
-				ResetTime:   reset,
+				ResetTime:   exhReset,
 				FreeModels:  freeModels,
 			})
 			continue
@@ -1074,6 +1145,25 @@ func rankCandidatesForModelWithEffort(
 			continue
 		}
 
+		if cd, inCooldown := modelCooldownForSnap(snap, resolvedModel); inCooldown {
+			p5, pw, pm := -1, -1, -1
+			cdReset := strings.TrimSpace(cd.ResetTime)
+			earliestReset = earliestResetISO(earliestReset, cdReset)
+			exhausted = append(exhausted, ExhaustedAccount{
+				AccountID:   acc.ID,
+				Label:       acc.Label,
+				Harness:     acc.Harness,
+				Status:      "exhausted",
+				Reason:      formatModelCooldownReason(resolvedModel, cd),
+				FiveHourPct: p5,
+				WeeklyPct:   pw,
+				MonthlyPct:  pm,
+				ResetTime:   cdReset,
+				FreeModels:  freeModels,
+			})
+			continue
+		}
+
 		var qg *QuotaGroupSnap
 		var poolName string
 		if matched {
@@ -1228,6 +1318,9 @@ func buildModelsByHarness(
 			if isModelIDDisabledOnAccount(policy, acc.ID, acc.Harness, fid, m.ID) {
 				continue
 			}
+			if _, inCooldown := modelCooldownForSnap(snap, fid); inCooldown {
+				continue
+			}
 			qg, _ := quotaGroupForModel(acc.Harness, snap, &m)
 			qgHealthy := isOpencodeAPIAccount(acc.Harness, acc.Provider)
 			if qg != nil {
@@ -1361,6 +1454,9 @@ func buildOrchestratorCatalog(
 				}
 				allowedLvls, allEffOff := allowedReasoningLevelsForAccount(policy, ra.AccountID, h, fid, m)
 				if allEffOff {
+					continue
+				}
+				if _, inCooldown := modelCooldownForSnap(snap, fid); inCooldown {
 					continue
 				}
 				free := isModelFree(m)
@@ -1547,7 +1643,6 @@ func cmdAvailable(p Paths, args []string) {
 	accountsByHarness := map[string][]RankedAccount{}
 	exhaustedByHarness := map[string][]ExhaustedAccount{}
 	var earliestReset string
-
 	for _, spec := range harnessSpecs {
 		if harnessFilter != "" && spec.Meta.ID != harnessFilter {
 			continue
@@ -1577,11 +1672,16 @@ func cmdAvailable(p Paths, args []string) {
 		"earliest_reset_time":  earliestReset,
 	}
 	if modelFilter != "" || roleFilter != "" {
-		cands, _, _ := rankCandidatesForModel(reg, st, snaps, policy, harnessFilter, roleFilter, modelFilter, exclude, leaseCounts)
+		cands, candExh, candReset := rankCandidatesForModel(reg, st, snaps, policy, harnessFilter, roleFilter, modelFilter, exclude, leaseCounts)
 		if cands == nil {
 			cands = []RankedAccount{}
 		}
+		if candExh == nil {
+			candExh = []ExhaustedAccount{}
+		}
 		out["candidates"] = redactRankedAccountsForFull(cands)
+		out["exhausted_candidates"] = candExh
+		out["earliest_reset_time"] = candReset
 	}
 	printJSON(out)
 }

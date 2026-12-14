@@ -13,20 +13,27 @@ import (
 // delaying the first byte or replaying a stream. Missing usage stays unknown.
 func (s Store) TrackResponse(resp *http.Response, key Key, model string) {
 	stream := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+	started := time.Now()
 	resp.Body = &usageBody{ReadCloser: resp.Body, stream: stream, record: func(n int64) {
 		// Once streaming has begun the response must remain usable even if
 		// the local volume becomes temporarily unwritable.
-		_ = s.AddTokens(key, model, time.Now(), n)
+		_ = s.AddTokens(key, model, started, n)
+	}, limited: func(raw []byte) {
+		// Google may signal an error inside a successful HTTP stream. Keep
+		// the stream intact and block future requests, never replay this one.
+		now := time.Now()
+		_ = s.Observe(key, model, now, Parse429(now, nil, raw))
 	}}
 }
 
 type usageBody struct {
 	io.ReadCloser
-	stream bool
-	buf    []byte
-	skip   bool
-	tokens int64
-	record func(int64)
+	stream  bool
+	buf     []byte
+	skip    bool
+	tokens  int64
+	record  func(int64)
+	limited func([]byte)
 }
 
 func (b *usageBody) Read(p []byte) (int, error) {
@@ -70,6 +77,10 @@ func (b *usageBody) consume() {
 		}
 	}
 	var reply struct {
+		Error *struct {
+			Code   int
+			Status string
+		}
 		UsageMetadata struct{ PromptTokenCount int64 }
 		Usage         struct {
 			PromptTokens int64 `json:"prompt_tokens"`
@@ -78,5 +89,9 @@ func (b *usageBody) consume() {
 	if json.Unmarshal(line, &reply) == nil {
 		// SSE frames can repeat the cumulative count.
 		b.tokens = max(b.tokens, reply.UsageMetadata.PromptTokenCount, reply.Usage.PromptTokens)
+		if b.limited != nil && reply.Error != nil && reply.Error.Code == 429 && reply.Error.Status == "RESOURCE_EXHAUSTED" {
+			b.limited(line)
+			b.limited = nil
+		}
 	}
 }

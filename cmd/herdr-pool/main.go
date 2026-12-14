@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
 
@@ -47,6 +48,7 @@ func harnessRank(id string) int {
 }
 
 type Account struct {
+	QuotaProject    string              `json:"-"` // From the Google API key store only.
 	Pending         bool                `json:"pending,omitempty"`
 	Provider        string              `json:"provider,omitempty"`
 	ID              string              `json:"id"`
@@ -115,32 +117,33 @@ type ContainerStatus struct {
 }
 
 type AccountStatus struct {
-	Pending         bool                `json:"pending,omitempty"`
-	Provider        string              `json:"provider,omitempty"`
-	ShareModels     *bool               `json:"share_models,omitempty"`
-	CatalogModels   []ModelInfoSnap     `json:"catalog_models,omitempty"`
-	ID              string              `json:"id"`
-	Harness         string              `json:"harness"`
-	Number          int                 `json:"number"`
-	Label           string              `json:"label"`
-	ShowUsage       bool                `json:"show_usage"`
-	AllowHerdr      bool                `json:"allow_herdr"`
-	Active          bool                `json:"active"`
-	VaultPath       string              `json:"vault_path"`
-	Container       string              `json:"container,omitempty"`
-	Port            int                 `json:"port,omitempty"`
-	BaseURL         string              `json:"base_url,omitempty"`
-	UsageURL        string              `json:"usage_url,omitempty"`
-	ProxyID         string              `json:"proxy_id,omitempty"`
-	ProxyLabel      string              `json:"proxy_label,omitempty"`
-	ProxyHost       string              `json:"proxy_host,omitempty"`
-	ProxyStatus     string              `json:"proxy_status,omitempty"`
-	ProxyExitIP     string              `json:"proxy_exit_ip,omitempty"`
-	ProxyCountry    string              `json:"proxy_country,omitempty"`
-	ProxyPingMs     int                 `json:"proxy_ping_ms,omitempty"`
-	EnabledModels   []string            `json:"enabled_models"`
-	DisabledModels  []string            `json:"disabled_models,omitempty"`
-	DisabledEfforts map[string][]string `json:"disabled_efforts,omitempty"`
+	Pending         bool                     `json:"pending,omitempty"`
+	Provider        string                   `json:"provider,omitempty"`
+	ShareModels     *bool                    `json:"share_models,omitempty"`
+	CatalogModels   []ModelInfoSnap          `json:"catalog_models,omitempty"`
+	ID              string                   `json:"id"`
+	Harness         string                   `json:"harness"`
+	Number          int                      `json:"number"`
+	Label           string                   `json:"label"`
+	ShowUsage       bool                     `json:"show_usage"`
+	AllowHerdr      bool                     `json:"allow_herdr"`
+	Active          bool                     `json:"active"`
+	VaultPath       string                   `json:"vault_path"`
+	Container       string                   `json:"container,omitempty"`
+	Port            int                      `json:"port,omitempty"`
+	BaseURL         string                   `json:"base_url,omitempty"`
+	UsageURL        string                   `json:"usage_url,omitempty"`
+	ProxyID         string                   `json:"proxy_id,omitempty"`
+	ProxyLabel      string                   `json:"proxy_label,omitempty"`
+	ProxyHost       string                   `json:"proxy_host,omitempty"`
+	ProxyStatus     string                   `json:"proxy_status,omitempty"`
+	ProxyExitIP     string                   `json:"proxy_exit_ip,omitempty"`
+	ProxyCountry    string                   `json:"proxy_country,omitempty"`
+	ProxyPingMs     int                      `json:"proxy_ping_ms,omitempty"`
+	EnabledModels   []string                 `json:"enabled_models"`
+	DisabledModels  []string                 `json:"disabled_models,omitempty"`
+	DisabledEfforts map[string][]string      `json:"disabled_efforts,omitempty"`
+	ModelCooldowns  map[string]ModelCooldown `json:"model_cooldowns,omitempty"`
 }
 
 type PoolStatus struct {
@@ -521,6 +524,8 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 
 	sorted := reg.routingAccounts()
 	sortAccounts(sorted)
+	quotas, quotaErr := (geminiquota.Store{DataDir: p.DataDir}).Load()
+	now := time.Now()
 	apiCatalogs := map[string][]ModelInfoSnap{}
 	accounts := make([]AccountStatus, 0, len(sorted))
 	for _, a := range sorted {
@@ -548,6 +553,9 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 				apiCatalogs[provider.ID] = opencodeAPIModelCatalog(p, provider)
 			}
 			as.CatalogModels = apiCatalogs[provider.ID]
+			if provider.ID == googleStudioKeys.ID {
+				as.ModelCooldowns = googleModelCooldowns(quotas, quotaErr, a, as.CatalogModels, now)
+			}
 		}
 		if a.ProxyID != "" {
 			if pr, ok := proxyByID[a.ProxyID]; ok {
@@ -1457,6 +1465,8 @@ Usage:
   herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
   herdr-pool proxy <list|add|edit|remove|check> ...
   herdr-pool api-keys providers
+  herdr-pool api-keys google-ai-studio quotas [--import-sessions]
+  herdr-pool api-keys google-ai-studio set <key-id> --quota-project=<alias>
   herdr-pool api-keys <provider> <list|add|set|remove|override|reveal|share-models> ...
   herdr-pool sync-api-keys <list|export|import> ...
   herdr-pool profile <list|add|set|remove|path> ...

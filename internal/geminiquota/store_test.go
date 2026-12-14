@@ -135,6 +135,42 @@ func TestMinuteAndTokenBudgetsAndExpiration(t *testing.T) {
 	}
 }
 
+func TestOutOfOrderStreamsAndLocalUsageReport(t *testing.T) {
+	store := Store{DataDir: t.TempDir()}
+	key := Key{ID: "gai-1"}
+	keys := []Key{key}
+	const model = "gemini-test"
+	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+	if err := store.Observe(key, model, now, []Violation{{Window: "tpm", Limit: 100, Until: now}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.Reserve(keys, model, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, seconds := range []int{20, 10, 0, 10} {
+		if err := store.AddTokens(key, model, now.Add(time.Duration(seconds)*time.Second), 40); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports := st.Reports(keys, now.Add(30*time.Second))
+	if len(reports) != 2 || reports[0].Model != "" || reports[1].Model != model ||
+		reports[1].Limits["tpm"] != 100 || reports[1].Local["tpm"] != 160 ||
+		reports[1].Local["rpd"] != 1 || reports[1].Reset != "2026-12-14T14:01:11Z" {
+		t.Fatalf("unexpected report of overlapping streams: %+v", reports)
+	}
+	reports = st.Reports(keys, now.Add(2*time.Minute))
+	if reports[1].Reset != "" || reports[1].Local["tpm"] != 0 || reports[1].Local["tpd"] != 160 {
+		t.Fatalf("rolling window didn't expire: %+v", reports)
+	}
+	if rows := st.Reports(keys, now.Add(8*24*time.Hour)); len(rows) != 0 {
+		t.Fatalf("stale quota report: %v", rows)
+	}
+}
+
 func TestInvalidStateIsNotOverwritten(t *testing.T) {
 	store := Store{DataDir: t.TempDir()}
 	if err := os.MkdirAll(store.dir(), 0700); err != nil {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func TestTrackStreamingAndJSONUsage(t *testing.T) {
@@ -42,5 +43,25 @@ func TestTrackStreamingAndJSONUsage(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestQuotaErrorInsideStreamIsRecordedWithoutChangingFrames(t *testing.T) {
+	const payload = "data: " + `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 25s."}}` + "\n\n"
+	store := Store{DataDir: t.TempDir()}
+	key := Key{ID: "gai-1"}
+	resp := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(payload)))}
+	now := time.Now()
+	store.TrackResponse(resp, key, "gemini-text")
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || string(data) != payload {
+		t.Fatal("stream changed")
+	}
+	st, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := st.Blocked(key, "gemini-text", now); v.Window != "unknown" || v.Until.Before(now.Add(25*time.Second)) {
+		t.Fatalf("quota missing: %+v", v)
 	}
 }

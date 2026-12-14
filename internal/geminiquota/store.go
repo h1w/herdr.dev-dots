@@ -30,8 +30,13 @@ func (k Key) scope() string {
 
 var validAlias = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,62}$`)
 
+// ValidProject accepts a local alias or the default one-project-per-key setting.
+func ValidProject(project string) bool {
+	return project == "" || validAlias.MatchString(project)
+}
+
 func (k Key) valid() bool {
-	return validAlias.MatchString(k.ID) && (k.Project == "" || validAlias.MatchString(k.Project))
+	return validAlias.MatchString(k.ID) && ValidProject(k.Project)
 }
 
 func (v Violation) Reason() string {

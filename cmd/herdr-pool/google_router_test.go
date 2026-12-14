@@ -1,0 +1,272 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"testing/iotest"
+	"time"
+
+	"herdr-pool/internal/geminiquota"
+	"herdr-pool/internal/hindroute"
+)
+
+const googleTestModel = "google/gemini-4-hydrogen"
+const googleTestPath = "/v1beta/models/gemini-4-hydrogen:streamGenerateContent?alt=sse"
+const googleQuotaReply = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 17h30m16.387216036s.","details":[
+{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaMetric":"generativelanguage.googleapis.com/generate_content_free_tier_requests","quotaId":"GenerateRequestsPerDayPerProjectPerModel-FreeTier","quotaDimensions":{"location":"global","model":"gemini-4-hydrogen"},"quotaValue":"20"}]},
+{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"63016s"}]}}`
+
+type googleTestTransport func(*http.Request) (*http.Response, error)
+
+func (f googleTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func newGoogleRouteFixture(t *testing.T) (googleRoute, Registry, APIKeyConfig) {
+	t.Helper()
+	p := routerTestPaths(t)
+	p.DataDir = t.TempDir()
+	p.RegistryFile = filepath.Join(p.ConfigDir, "accounts.json")
+	p.HarnessesDir, p.OrchestratorsDir, p.LeasesDir = t.TempDir(), t.TempDir(), t.TempDir()
+	reg := defaultRegistry()
+	reg.Proxies = []ProxyEntry{{ID: "fixture-proxy", URL: "socks5://127.0.0.1:1234"}}
+	cfg := APIKeyConfig{Keys: []APIKeyEntry{
+		{ID: "gai-1", APIKey: "private-1", AllowHerdr: true, QuotaProject: "a", EnabledModels: []string{googleTestModel}},
+		{ID: "gai-2", APIKey: "private-2", AllowHerdr: true, QuotaProject: "a"},
+		{ID: "gai-3", APIKey: "private-3", AllowHerdr: true, QuotaProject: "b", ProxyID: "fixture-proxy"},
+		{ID: "gai-4", APIKey: "hindsight-only", Enabled: true},
+		{ID: "gai-5", APIKey: "excluded-by-space", AllowHerdr: true},
+		{ID: "gai-6", APIKey: "excluded-at-launch", AllowHerdr: true},
+	}}
+	reg.setOpenCodeAPIAccounts(googleStudioKeys, cfg)
+	ws := WorkspaceResolution{SpaceKey: t.TempDir(), explicitSpace: true}
+	sp := defaultSpacePolicy("test")
+	sp.UseDefaultAccounts = false
+	sp.AllowedAccounts = []string{"gai-1", "gai-2", "gai-3", "gai-4", "gai-6"}
+	reg.Spaces[ws.SpaceKey] = sp
+	if err := saveRegistry(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAPIKeyConfig(p, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	model := ModelInfoSnap{ID: googleTestModel}
+	if err := saveWorkerAPICatalog(p, googleStudioKeys, []ModelInfoSnap{model, {ID: "google/gemini-other"}}); err != nil {
+		t.Fatal(err)
+	}
+	route := newGoogleRoute(p, ws, reg, resolveWorkspacePolicy(reg, nil, ws), "gai-1", false, map[string]bool{"gai-6": true}, model, "")
+	if !slices.Equal(route.allowed, []string{"gai-1", "gai-2", "gai-3"}) {
+		t.Fatalf("incorrect launch grant: %v", route.allowed)
+	}
+	return route, reg, cfg
+}
+
+func callGoogleGateway(g *googleGateway, path, token string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"contents":[]}`))
+	r.Header.Set("x-goog-api-key", token)
+	r.Header.Set("x-goog-user-project", "ignore-me")
+	r.Header.Set("Authorization", "Bearer ignore-me")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	return w
+}
+
+func TestGoogleQuotaSameSessionFallbackAndJEV(t *testing.T) {
+	route, reg, _ := newGoogleRouteFixture(t)
+	const body = "data: {\"usageMetadata\":{\"promptTokenCount\":17}}\n\n"
+	var sent []string
+	g := googleGateway{route: route, token: "fixture-nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(req.Body)
+		if string(raw) != `{"contents":[]}` || req.URL.String() != hindroute.GoogleGeminiBaseURL+"/models/gemini-4-hydrogen:streamGenerateContent?alt=sse" ||
+			req.Header.Get("Authorization") != "" || req.Header.Get("x-goog-user-project") != "" {
+			t.Fatal("unexpected target, headers or changed body")
+		}
+		secret := req.Header.Get("x-goog-api-key")
+		sent = append(sent, secret)
+		if secret == "private-1" {
+			return &http.Response{StatusCode: 429, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(googleQuotaReply))}, nil
+		}
+		proxy, _ := req.Context().Value(googleProxyContextKey{}).(*url.URL)
+		if secret != "private-3" || proxy == nil || proxy.Host != "127.0.0.1:1234" {
+			t.Fatal("wrong fallback or proxy")
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}, "Set-Cookie": {"private-3"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}}
+	started := time.Now()
+	for i := 0; i < 2; i++ {
+		w := callGoogleGateway(&g, googleTestPath+"&key=forged&userProject=other", g.token)
+		if w.Code != 200 || w.Body.String() != body || !w.Flushed || w.Header().Get("Set-Cookie") != "" {
+			t.Fatalf("stream: %d %q", w.Code, w.Body.String())
+		}
+	}
+	if !slices.Equal(sent, []string{"private-1", "private-3", "private-3"}) {
+		t.Fatal("replayed a request on a blocked project")
+	}
+	p := route.paths
+	st := assemblePoolStatus(p, reg, nil, nil, nil)
+	for _, acc := range st.Accounts {
+		if acc.ID == "gai-1" || acc.ID == "gai-2" {
+			cd := acc.ModelCooldowns[googleTestModel]
+			reset, err := time.Parse(time.RFC3339, cd.ResetTime)
+			if err != nil || reset.Sub(started) < 17*time.Hour || !strings.Contains(cd.Reason, "RPD limit 20") || len(acc.ModelCooldowns) != 1 {
+				t.Errorf("cooldown: %+v", acc.ModelCooldowns)
+			}
+		} else if len(acc.ModelCooldowns) > 0 {
+			t.Fatal("other project was blocked")
+		}
+	}
+	sp := resolveWorkspacePolicy(reg, nil, route.ws)
+	sp.AllowedAccounts = []string{"gai-1", "gai-2", "gai-3"}
+	snaps := fetchAllQuotaSnapshots(st)
+	ranked, _, _ := rankCandidatesForModel(reg, st, snaps, sp, "opencode", "", googleTestModel, nil, nil)
+	if len(ranked) != 1 || ranked[0].AccountID != "gai-3" {
+		t.Fatalf("healthy candidates: %v", ranked)
+	}
+	st.Profiles = []ProfileInfo{{ID: "opencode/developer", Harness: "opencode", Name: "developer", Enabled: true}}
+	sp.AllowedProfiles = []string{"opencode/developer"}
+	cat := buildOrchestratorCatalog(reg, st, snaps, sp, "", "", map[string]bool{"gai-3": true}, nil)
+	if len(cat.ModelsByHarness) != 0 || cat.EarliestResetTime == "" {
+		t.Fatalf("JEV still sees exhausted model: %+v", cat)
+	}
+	for _, data := range []any{st, cat} {
+		raw, _ := json.Marshal(data)
+		if strings.Contains(string(raw), "private-") || strings.Contains(string(raw), "fixture-nonce") {
+			t.Fatal("credential leaked in routing output")
+		}
+	}
+}
+
+func TestGoogleGatewayAuthorizationAndLivePolicy(t *testing.T) {
+	route, reg, cfg := newGoogleRouteFixture(t)
+	policy := resolveWorkspacePolicy(reg, nil, route.ws)
+	pinned := newGoogleRoute(route.paths, route.ws, reg, policy, "gai-2", true, nil, route.model, "")
+	if !slices.Equal(pinned.allowed, []string{"gai-2"}) {
+		t.Fatal("explicit account got a pool")
+	}
+	policy.EffectiveDisabledEfforts = map[string]map[string][]string{"gai-1": {googleTestModel: {"high"}}}
+	if allowsGoogleModel(policy, "gai-1", ModelInfoSnap{ID: googleTestModel, ReasoningLevels: []string{"high", "low"}}, "high") {
+		t.Fatal("disabled effort was allowed")
+	}
+	g := googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("disallowed traffic reached upstream")
+		return nil, nil
+	})}}
+	for _, test := range []struct {
+		path, token string
+		want        int
+	}{
+		{googleTestPath, "", 401}, {googleTestPath, "other", 401}, {"/v1beta/models/gemini-other:generateContent", "nonce", 403}, {"/v1beta/files", "nonce", 403},
+	} {
+		if w := callGoogleGateway(&g, test.path, test.token); w.Code != test.want {
+			t.Fatalf("got %d want %d", w.Code, test.want)
+		}
+	}
+	cfg.Keys[0].AllowHerdr = false
+	cfg.Keys[1].AllowHerdr = false
+	cfg.Keys[2].ProxyID = "missing"
+	cfg.Keys[3].AllowHerdr = true // Newly enabled keys can't broaden a running session.
+	if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if w := callGoogleGateway(&g, googleTestPath, g.token); w.Code != 403 {
+		t.Fatalf("revoked routes: %d", w.Code)
+	}
+}
+
+func TestGoogleGatewayExhaustionAndNoReplay(t *testing.T) {
+	for _, code := range []int{429, 401, 403, 502, 0} {
+		route, _, _ := newGoogleRouteFixture(t)
+		calls := 0
+		g := googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+			calls++
+			if code == 0 {
+				return nil, errors.New("private-network-message")
+			}
+			return &http.Response{StatusCode: code, Header: http.Header{"Retry-After": {"120"}}, Body: io.NopCloser(strings.NewReader("private-1"))}, nil
+		})}}
+		w := callGoogleGateway(&g, googleTestPath, g.token)
+		if strings.Contains(w.Body.String(), "private-") {
+			t.Fatal("untrusted response leaked")
+		}
+		if code == 429 {
+			if w.Code != 429 || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), "earliest reset") {
+				t.Fatalf("missing reset: %d %q", w.Code, w.Body.String())
+			}
+			w = callGoogleGateway(&g, googleTestPath, g.token)
+			if w.Code != 429 || calls != 2 {
+				t.Fatalf("all cooling: HTTP %d after %d calls", w.Code, calls)
+			}
+		} else if calls != 1 || (w.Code != code && !(code == 0 && w.Code == 502)) {
+			t.Fatalf("status %d: %d calls returned %d", code, calls, w.Code)
+		}
+	}
+}
+
+func TestGoogleGatewayNetworkModesAndStaging(t *testing.T) {
+	route, _, _ := newGoogleRouteFixture(t)
+	for mode, prefix := range map[string]string{NetModeHost: "http://127.0.0.1:", NetModeIsolated: "http://169.254.1.2:", NetModeOffline: "http://127.0.0.1:0/"} {
+		base, token, closeGateway, err := startGoogleGateway(route, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(base, prefix) || token == "" || strings.Contains(token, "private-") {
+			t.Fatalf("bad gateway for %s", mode)
+		}
+		if mode == NetModeHost {
+			res, err := http.Post(base+"/models/gemini-4-hydrogen:generateContent", "application/json", strings.NewReader("{}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != 401 {
+				t.Fatal("listener must require run token")
+			}
+		}
+		closeGateway()
+		provider := googleStudioKeys
+		provider.BaseURL = base
+		path := filepath.Join(t.TempDir(), "opencode.json")
+		routerTestFile(t, path, "{}")
+		if err := stageOpencodeAPIConfig(path, provider, route.model); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), base) || strings.Contains(string(data), token) || strings.Contains(string(data), "private-") {
+			t.Fatal("staged URL/credential mismatch")
+		}
+	}
+}
+
+func TestGoogleGatewayStreamErrorNeverReplays(t *testing.T) {
+	route, _, _ := newGoogleRouteFixture(t)
+	calls := 0
+	g := &googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		body := io.MultiReader(strings.NewReader("data: {}\n\n"), iotest.ErrReader(io.ErrUnexpectedEOF))
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(body)}, nil
+	})}}
+	defer func() {
+		if got := recover(); got != http.ErrAbortHandler || calls != 1 {
+			t.Fatalf("want stream aborted after one attempt, got %v after %d", got, calls)
+		}
+	}()
+	callGoogleGateway(g, googleTestPath, g.token)
+}
+
+func TestGoogleQuotaCorruptFilePreventsLaunch(t *testing.T) {
+	route, reg, _ := newGoogleRouteFixture(t)
+	store := geminiquota.Store{DataDir: route.paths.DataDir}
+	routerTestFile(t, filepath.Join(store.DataDir, "quotas", "google-ai-studio.json"), "{broken")
+	st := assemblePoolStatus(route.paths, reg, nil, nil, nil)
+	ranked, _, _ := rankAccountsForHarness(reg, st, fetchAllQuotaSnapshots(st), resolveWorkspacePolicy(reg, nil, route.ws), "opencode", nil, nil)
+	if len(ranked) != 0 {
+		t.Fatal("bad quota state was treated as available")
+	}
+}

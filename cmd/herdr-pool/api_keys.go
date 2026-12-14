@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
 
@@ -294,6 +295,10 @@ func cmdAPIKeys(p Paths, args []string) {
 		sharedOnly = true
 	}
 	action, rest := args[1], args[2:]
+	if provider.ID == googleStudioKeys.ID && action == "quotas" {
+		cmdGoogleQuotas(p, rest)
+		return
+	}
 	if provider.ID == googleStudioKeys.ID && action == "models" {
 		if len(rest) > 1 {
 			fatal("usage: herdr-pool api-keys google-ai-studio models [key-id]")
@@ -376,7 +381,7 @@ func cmdAPIKeys(p Paths, args []string) {
 			fatal("--quota-project is only valid for Google AI Studio keys")
 		}
 		quotaProjectValue = strings.TrimSpace(quotaProjectValue)
-		if quotaProjectValue != "" && (len(quotaProjectValue) > 63 || !validQuotaProject(quotaProjectValue)) {
+		if !geminiquota.ValidProject(quotaProjectValue) {
 			fatal("invalid --quota-project; use a lowercase project alias")
 		}
 		quotaProject = &quotaProjectValue
@@ -535,18 +540,6 @@ func cmdAPIKeys(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	printJSON(view)
-}
-
-func validQuotaProject(value string) bool {
-	if len(value) == 0 || !((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= '0' && value[0] <= '9')) {
-		return false
-	}
-	for _, r := range value {
-		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '-') {
-			return false
-		}
-	}
-	return true
 }
 
 func registeredAPIKeyProvider(p Paths, id string) (apiKeyProvider, error) {
