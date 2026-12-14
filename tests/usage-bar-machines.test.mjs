@@ -37,6 +37,7 @@ function element(id) {
       if (name === "children") return (children) => { target.items.push(...children); return el; };
       if (name === "trigger" || name === "content") return (child) => { target.items.push(child); return el; };
       if (name === "when") return (condition, fn) => condition ? fn(el) : el;
+      if (name === "tooltip") return (value) => { target.tooltipText = value; target.styles.add(name); return el; };
       if (name.startsWith("on_")) return (...args) => { target.events[name] = args.at(-1); return el; };
       return () => { target.styles.add(name); return el; };
     },
@@ -1253,7 +1254,7 @@ test("Google project editor rejects invalid input before the CLI and keeps faile
 test("shared OpenRouter and Google key rows separate notes and delete from routing controls", async () => {
   const { view } = await fixture({ view: "settings" });
   for (const [provider, id] of [["openrouter", "or-1"], ["google-ai-studio", "gai-1"]]) {
-    const row = view.renderAPIKeyRow({}, provider, "shared", { id, enabled: true, note: "Work account" },
+    const row = view.renderAPIKeyRow({}, provider, "shared", { id, enabled: true, allow_herdr: true, note: "Work account" },
       new Map([[id, { successes: 12345, errors: 6789, rate_limits: 100 }]]));
     const identity = findNode(row, `api-key-identity-${id}`);
     const routing = findNode(row, `api-key-routing-${id}`);
@@ -1261,12 +1262,257 @@ test("shared OpenRouter and Google key rows separate notes and delete from routi
       assert.ok(findNode(identity, `api-key-${action}-${id}`));
       assert.equal(findNode(routing, `api-key-${action}-${id}`), undefined);
     }
-    for (const action of ["chk", "hindsight", "px-pop"]) {
+    const routingActions = provider === "google-ai-studio" ? ["herdr", "hindsight", "px-pop"] : ["chk", "hindsight", "px-pop"];
+    for (const action of routingActions) {
       assert.ok(findNode(routing, `api-key-${action}-${id}`));
       assert.equal(findNode(identity, `api-key-${action}-${id}`), undefined);
     }
+    if (provider === "google-ai-studio") {
+      assert.equal(findNode(row, `api-key-chk-${id}`), undefined);
+    }
     assert.ok(findNode(routing, `settings-acc-models-${id}`));
   }
+});
+
+test("Google AI Studio segmented Herdr control reflects apiKeyConfigs truth, stable indicators, and plain tooltips", async () => {
+  const f = await fixture({ view: "settings" });
+  const keys = [
+    { id: "gai-pool", label: "Pool Key", allow_herdr: true, manual_only: false, enabled: true },
+    { id: "gai-sep", label: "Sep Key", allow_herdr: true, manual_only: true, enabled: false },
+    { id: "gai-off", label: "Off Key", allow_herdr: false, manual_only: true, enabled: true },
+  ];
+  // Stale status accounts must not override apiKeyConfigs.
+  f.view.accounts = [
+    { id: "gai-pool", provider: "google-ai-studio", harness: "opencode", allow_herdr: false },
+    { id: "gai-sep", provider: "google-ai-studio", harness: "opencode", allow_herdr: false, model_cooldowns: { "google/gemini-2.5-pro": { reset_time: new Date(Date.now() + 60000).toISOString(), reason: "rate limit" } } },
+    { id: "gai-off", provider: "google-ai-studio", harness: "opencode", allow_herdr: true },
+  ];
+  f.view.apiKeyConfigs["google-ai-studio"] = { keys };
+
+  const expected = [
+    [keys[0], "pool"],
+    [keys[1], "separate"],
+    [keys[2], "off"],
+  ];
+  for (const [key, activeMode] of expected) {
+    const row = f.view.renderAPIKeyRow({}, "google-ai-studio", "shared", key);
+    for (const mode of ["pool", "separate", "off"]) {
+      const seg = findNode(row, `api-key-pool-${key.id}-${mode}`);
+      assert.ok(seg, `${key.id} missing segment ${mode}`);
+      assert.equal(seg.items.length, 2, "fixed check slot keeps segment width stable");
+      assert.equal(hasText(seg, "✓"), mode === activeMode, `${key.id} indicator on ${mode}`);
+      assert.equal(seg.tooltipText.includes(":"), false, `${mode} tooltip avoids colons`);
+      assert.match(seg.tooltipText, /Hindsight.*same Google project quota/i);
+    }
+    assert.match(findNode(row, `api-key-pool-${key.id}-pool`).tooltipText, /JEV and automatic routing/i);
+    assert.match(findNode(row, `api-key-pool-${key.id}-separate`).tooltipText, /manual selection only/i);
+    assert.match(findNode(row, `api-key-pool-${key.id}-off`).tooltipText, /unavailable to Herdr/i);
+    const hindsightTip = findNode(row, `api-key-hindsight-${key.id}`).tooltipText;
+    assert.match(hindsightTip, /independently of Herdr.*same Google project quota/i);
+    assert.equal(hindsightTip.includes(":"), false);
+  }
+  const cooldownTip = findNode(f.view.renderAPIKeyRow({}, "google-ai-studio", "shared", keys[1]), "api-key-cooldowns-gai-sep").tooltipText;
+  assert.match(cooldownTip, /other clients.*may not be reflected/i);
+
+  // Other providers keep the binary Herdr checkbox.
+  const orRow = f.view.renderAPIKeyRow({}, "openrouter", "shared", { id: "or-1", enabled: true, allow_herdr: true });
+  assert.ok(findNode(orRow, "api-key-chk-or-1"));
+  assert.equal(findNode(orRow, "api-key-herdr-or-1"), undefined);
+});
+
+test("Google AI Studio card places compact dot filters under input with concise hint and empty states", async () => {
+  const f = await fixture({ view: "settings" });
+  const google = { id: "google-ai-studio", label: "Google AI Studio" };
+  f.view.extraAPIKeyProviders = [google];
+  f.view.ensureAPIKeyForm(google.id, "shared", google.label);
+
+  const renderCard = () => f.view.renderAPIKeyCard({}, (id) => element(id), google.id, "shared");
+
+  // Unloaded state before initial api-keys list completes.
+  let card = renderCard();
+  assert.ok(findNode(card, "google-ai-studio-empty"));
+  assert.equal(findNode(card, "google-ai-studio-pool-filters"), undefined);
+
+  // Loaded empty state shows short hint alongside empty row without a guidance paragraph.
+  f.view.apiKeyConfigs[google.id] = { keys: [] };
+  card = renderCard();
+  assert.ok(findNode(card, "google-ai-studio-empty"));
+  assert.ok(hasText(findNode(card, "google-ai-studio-pool-hint"), "New keys join Pool"));
+  assert.equal(findNode(card, "google-ai-studio-pool-filters"), undefined);
+
+  // Non-empty counts, mode dots, and filtering.
+  f.view.apiKeyConfigs[google.id] = {
+    keys: [
+      { id: "gai-1", label: "G1", allow_herdr: true, manual_only: false, enabled: true },
+      { id: "gai-2", label: "G2", allow_herdr: true, enabled: true },
+      { id: "gai-3", label: "G3", allow_herdr: true, manual_only: true, enabled: false },
+    ],
+  };
+  card = renderCard();
+  const filterBar = findNode(card, "google-ai-studio-pool-filters");
+  assert.ok(filterBar.styles.has("flex_wrap"));
+  assert.ok(findNode(filterBar, "google-ai-studio-pool-hint"));
+  assert.ok(hasText(findNode(filterBar, "google-ai-studio-filter-all"), "All (3)"));
+  for (const [mode, count] of [["pool", 2], ["separate", 1], ["off", 0]]) {
+    const pill = findNode(filterBar, `google-ai-studio-filter-${mode}`);
+    assert.ok(hasText(pill, `${mode[0].toUpperCase()}${mode.slice(1)} (${count})`));
+    assert.ok(pill.items[0].styles.has("rounded_full"), `${mode} filter includes mode dot`);
+    assert.equal(pill.tooltipText.includes(":"), false);
+  }
+  assert.ok(findNode(card, "api-key-gai-1"));
+  assert.ok(findNode(card, "api-key-gai-2"));
+  assert.ok(findNode(card, "api-key-gai-3"));
+
+  eventFor(card, "google-ai-studio-filter-pool", "on_click")(null, f.cx);
+  card = renderCard();
+  assert.ok(findNode(card, "api-key-gai-1"));
+  assert.ok(findNode(card, "api-key-gai-2"));
+  assert.equal(findNode(card, "api-key-gai-3"), undefined);
+
+  eventFor(card, "google-ai-studio-filter-separate", "on_click")(null, f.cx);
+  card = renderCard();
+  assert.equal(findNode(card, "api-key-gai-1"), undefined);
+  assert.ok(findNode(card, "api-key-gai-3"));
+
+  eventFor(card, "google-ai-studio-filter-off", "on_click")(null, f.cx);
+  card = renderCard();
+  assert.equal(findNode(card, "api-key-gai-1"), undefined);
+  assert.equal(findNode(card, "api-key-gai-3"), undefined);
+  assert.ok(findNode(card, "google-ai-studio-filter-empty"));
+  eventFor(card, "google-ai-studio-filter-reset", "on_click")(null, f.cx);
+  card = renderCard();
+  assert.ok(findNode(card, "api-key-gai-1"));
+  assert.ok(findNode(card, "api-key-gai-3"));
+});
+
+test("Google pool mode clicks update atomically without router reload, respect busy/errors, and keep Hindsight independent", async () => {
+  const f = await fixture({ view: "settings" });
+  const google = { id: "google-ai-studio", label: "Google AI Studio" };
+  f.view.extraAPIKeyProviders = [google];
+  f.view.ensureAPIKeyForm(google.id, "shared", google.label);
+  let keys = [
+    { id: "gai-1", label: "G1", allow_herdr: true, manual_only: false, enabled: true, note: "owner", quota_project: "proj-a", pending: true, proxy_id: "px-1" },
+    { id: "gai-2", label: "G2", allow_herdr: false, enabled: false },
+  ];
+  f.view.apiKeyConfigs[google.id] = { keys };
+  let runtimeReloads = 0;
+  let hindsightRefreshes = 0;
+  f.view.hsPriority.readRuntime = async () => { runtimeReloads++; };
+  f.view.refreshHindsightStatus = () => { hindsightRefreshes++; };
+
+  f.stubs.status = (_on, args) => {
+    if (args[0] === "api-keys" && args[1] === "google-ai-studio" && args[2] === "set") {
+      const id = args[3];
+      const flag = args[4];
+      keys = keys.map((k) => {
+        if (k.id !== id) return k;
+        if (flag === "--pool-mode=pool") return { ...k, allow_herdr: true, manual_only: false };
+        if (flag === "--pool-mode=separate") return { ...k, allow_herdr: true, manual_only: true };
+        if (flag === "--pool-mode=off") return { ...k, allow_herdr: false, manual_only: false };
+        if (flag.startsWith("--enabled=")) return { ...k, enabled: flag === "--enabled=true" };
+        return k;
+      });
+      return ok({ keys });
+    }
+    if (args[0] === "api-keys" && args[1] === "google-ai-studio" && args[2] === "list") {
+      return ok({ keys });
+    }
+    if (args[0] === "api-keys" && args[1] === "providers") return ok({ providers: [google] });
+    if (args[0] === "status") return ok({ accounts: [] });
+    return ok({ keys: [] });
+  };
+
+  const renderCard = () => f.view.renderAPIKeyCard({}, (id) => element(id), google.id, "shared");
+
+  // Single-click Pool -> Separate: atomic set with reloadRouter: false (no sidecar restart).
+  eventFor(renderCard(), "api-key-pool-gai-1-separate", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.ok(f.calls.some((c) => c.args?.join(" ") === "api-keys google-ai-studio set gai-1 --pool-mode=separate"));
+  assert.equal(runtimeReloads, 0);
+  assert.equal(hindsightRefreshes, 0);
+  let card = renderCard();
+  assert.ok(hasText(findNode(card, "google-ai-studio-filter-pool"), "Pool (0)"));
+  assert.ok(hasText(findNode(card, "google-ai-studio-filter-separate"), "Separate (1)"));
+  assert.ok(hasText(findNode(card, "api-key-pool-gai-1-separate"), "✓"));
+
+  // Clicking already-active mode is a no-op.
+  const callsBeforeActiveClick = f.calls.length;
+  eventFor(card, "api-key-pool-gai-1-separate", "on_click")(null, f.cx);
+  assert.equal(f.calls.length, callsBeforeActiveClick);
+
+  // Hindsight checkbox remains independent of pool mode.
+  eventFor(card, "api-key-hindsight-gai-1", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.ok(f.calls.some((c) => c.args?.join(" ") === "api-keys google-ai-studio set gai-1 --enabled=false"));
+  assert.equal(runtimeReloads, 1, "Hindsight toggle still reloads router as before");
+  assert.equal(hindsightRefreshes, 1);
+  card = renderCard();
+  assert.ok(hasText(findNode(card, "api-key-pool-gai-1-separate"), "✓"), "pool mode unchanged by Hindsight toggle");
+
+  // Pool mode Off preserves Hindsight enabled, Note, Project, pending, and proxy.
+  eventFor(card, "api-key-pool-gai-1-off", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.equal(runtimeReloads, 1);
+  assert.equal(hindsightRefreshes, 1);
+  card = renderCard();
+  assert.ok(hasText(findNode(card, "api-key-pool-gai-1-off"), "✓"));
+  assert.equal(f.view.apiKeyConfigs[google.id].keys[0].enabled, false);
+  assert.ok(findNode(card, "api-key-note-text-gai-1"));
+  assert.ok(hasText(findNode(card, "api-key-project-gai-1"), "proj-a"));
+  assert.ok(hasText(findNode(card, "api-key-copy-gai-1"), "Needs local key"));
+
+  // Busy disables pool mode clicks.
+  f.view.apiKeyBusy = true;
+  const busyCard = renderCard();
+  assert.equal(findNode(busyCard, "api-key-pool-gai-1-pool").events.on_click, undefined);
+  const callsBeforeBusy = f.calls.length;
+  f.view.setGooglePoolMode(f.cx, keys[0], "pool");
+  assert.equal(f.calls.length, callsBeforeBusy);
+  f.view.apiKeyBusy = false;
+
+  // CLI failure preserves previous state and surfaces error.
+  const baseStub = f.stubs.status;
+  f.stubs.status = (_on, args) => args[2] === "set"
+    ? { code: 1, stderr: "pool mode failed", stdout: "" }
+    : baseStub(_on, args);
+  eventFor(renderCard(), "api-key-pool-gai-1-pool", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.match(f.view.apiKeyErrors[google.id], /pool mode failed/);
+  assert.ok(hasText(findNode(renderCard(), "api-key-pool-gai-1-off"), "✓"));
+  assert.equal(f.view.apiKeyBusy, false);
+
+  // Fresh data from refreshAPIKeyConfigs updates UI state and counts.
+  keys = [
+    { id: "gai-1", label: "G1", allow_herdr: true, manual_only: false, enabled: false },
+    { id: "gai-2", label: "G2", allow_herdr: true, manual_only: true, enabled: true },
+  ];
+  f.stubs.status = baseStub;
+  f.view.refreshAPIKeyConfigs(f.cx);
+  await f.tasks.at(-1);
+  card = renderCard();
+  assert.ok(hasText(findNode(card, "google-ai-studio-filter-pool"), "Pool (1)"));
+  assert.ok(hasText(findNode(card, "google-ai-studio-filter-separate"), "Separate (1)"));
+  assert.ok(hasText(findNode(card, "google-ai-studio-filter-off"), "Off (0)"));
+  assert.ok(hasText(findNode(card, "api-key-pool-gai-1-pool"), "✓"));
+  assert.ok(hasText(findNode(card, "api-key-pool-gai-2-separate"), "✓"));
+
+  // Adding a new Google key while filtered away from Pool resets filter to All so it is visible.
+  f.view.googlePoolFilter = "off";
+  f.view.apiKeyForms["google-ai-studio-shared"].input.set_value("fixture-google-key-value");
+  f.stubs.status = (_on, args) => {
+    if (args[2] === "add") {
+      const added = { id: "gai-3", label: "G3", allow_herdr: true, manual_only: false, enabled: true };
+      keys = [...keys, added];
+      return ok({ keys, added });
+    }
+    return baseStub(_on, args);
+  };
+  f.view.addAPIKey(f.cx, google.id, "shared");
+  await f.tasks.at(-1);
+  card = renderCard();
+  assert.equal(f.view.googlePoolFilter, "all");
+  assert.ok(findNode(card, "api-key-gai-3"));
+  assert.ok(hasText(findNode(card, "api-key-pool-gai-3-pool"), "✓"));
 });
 
 test("API model sharing offers a global checkbox and an independent three-way Space choice", async () => {

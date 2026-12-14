@@ -428,6 +428,30 @@ function catalogModelsForAccount(acc, snap) {
 
 const GOOGLE_STUDIO = "google-ai-studio";
 const WORKER_KEY_LABELS = new Map([["openrouter", "OpenRouter"], [GOOGLE_STUDIO, "Google AI Studio"]]);
+const GOOGLE_POOL_MODES = [
+  {
+    mode: "pool",
+    label: "Pool",
+    color: () => PROXY_COLORS.green,
+    activeBg: () => "#16a34a22",
+    tooltip: "Used by JEV and automatic routing. Hindsight access is independent, though Hindsight requests count toward the same Google project quota.",
+  },
+  {
+    mode: "separate",
+    label: "Separate",
+    color: (t) => t.accent,
+    activeBg: (t) => t.selected,
+    tooltip: "Explicit manual selection only in a Space allowing it. Excluded from JEV and automatic routing. Hindsight access is independent, though Hindsight requests count toward the same Google project quota.",
+  },
+  {
+    mode: "off",
+    label: "Off",
+    color: (t) => t.muted,
+    activeBg: (t) => t.raised,
+    tooltip: "Unavailable to Herdr agents and JEV. Hindsight access is independent, and its requests still count toward the same Google project quota.",
+  },
+];
+
 
 function isWorkerKeyProvider(provider) {
   return WORKER_KEY_LABELS.has(provider);
@@ -1208,6 +1232,7 @@ export default class UsageBar extends View {
       this.ensureAPIModelInput("openrouter");
       this.apiKeyProxyPickerId = null;
       this.apiKeyConfirmDeleteId = null;
+      this.googlePoolFilter = "all";
       this.editingAPIKeyNote = null;
       this.apiKeyNoteFocused = false;
       this.apiKeyNoteInput = InputState.new({ placeholder: "Email, phone number, or any note…" });
@@ -3257,7 +3282,26 @@ export default class UsageBar extends View {
         await exec("rm", ["-f", "--", path], { timeout: 5000 }).catch(() => {});
         await exec("rmdir", ["--", dir], { timeout: 5000 }).catch(() => {});
       }
+    }, {
+      onSuccess: () => {
+        if (provider === GOOGLE_STUDIO && scope === "shared" &&
+            this.googlePoolFilter && this.googlePoolFilter !== "all" && this.googlePoolFilter !== "pool") {
+          this.googlePoolFilter = "all";
+        }
+      },
     });
+  }
+
+  setGooglePoolMode(cx, key, mode) {
+    if (this.apiKeyBusy || this.busy || this.hsPriority?.saving) return;
+    if (!["pool", "separate", "off"].includes(mode)) return;
+    if (googlePoolMode(key) === mode) return;
+    this.updateAPIKeys(
+      cx,
+      GOOGLE_STUDIO,
+      () => this.target.pool(["api-keys", GOOGLE_STUDIO, "set", key.id, `--pool-mode=${mode}`]),
+      { reloadRouter: false }
+    );
   }
 
   editAPIKey(cx, provider, scope, key, action, ...flags) {
@@ -7163,6 +7207,68 @@ export default class UsageBar extends View {
       );
   }
 
+  renderGooglePoolControl(t, k) {
+    const mode = googlePoolMode(k);
+    const disabled = Boolean(this.apiKeyBusy || this.busy || this.hsPriority?.saving);
+    return h_flex()
+      .id(`api-key-herdr-${k.id}`)
+      .gap(6)
+      .items_center()
+      .flex_none()
+      .when(disabled, (el) => el.opacity(0.55))
+      .child(div().text_size(11).font_medium().text_color(mode === "off" ? t.muted : t.foreground).child("Herdr"))
+      .child(
+        h_flex()
+          .id(`api-key-pool-seg-${k.id}`)
+          .h(24)
+          .p(1)
+          .gap(2)
+          .items_center()
+          .rounded(5)
+          .border_1()
+          .border_color(t.border)
+          .bg(t.surface)
+          .children(
+            GOOGLE_POOL_MODES.map((opt) => {
+              const active = mode === opt.mode;
+              const modeColor = opt.color(t);
+              return h_flex()
+                .id(`api-key-pool-${k.id}-${opt.mode}`)
+                .h(20)
+                .px(6)
+                .gap(3)
+                .items_center()
+                .flex_none()
+                .rounded(4)
+                .border_1()
+                .border_color(active ? modeColor : t.surface)
+                .bg(active ? opt.activeBg(t) : t.surface)
+                .text_size(10)
+                .font_medium()
+                .text_color(active ? t.foreground : t.muted)
+                .tooltip(opt.tooltip)
+                .when(!disabled, (el) =>
+                  el
+                    .when(!active, (s) => s.cursor_pointer().hover((h) => h.bg(t.hover).text_color(t.foreground)))
+                    .on_click((_e, cx) => this.setGooglePoolMode(cx, k, opt.mode))
+                )
+                .child(
+                  h_flex()
+                    .w(9)
+                    .items_center()
+                    .justify_center()
+                    .flex_none()
+                    .text_size(9.5)
+                    .font_semibold()
+                    .text_color(modeColor)
+                    .child(active ? "✓" : "")
+                )
+                .child(opt.label);
+            })
+          )
+      );
+  }
+
   renderAPIKeyRow(t, provider, scope, k, liveById) {
     const live = liveById?.get(k.id);
     const isConfirming = this.apiKeyConfirmDeleteId === k.id;
@@ -7238,7 +7344,7 @@ export default class UsageBar extends View {
           )
         : div());
 
-    const usageToggle = this.renderCheckbox(
+    const usageToggle = googleKey ? null : this.renderCheckbox(
       t,
       `api-key-chk-${k.id}`,
       acc ? Boolean(acc.allow_herdr) : Boolean(k.enabled),
@@ -7336,11 +7442,14 @@ export default class UsageBar extends View {
       .child(identity)
       .when(Boolean(acc), (el) => el.child(
         h_flex().id(`api-key-routing-${k.id}`).w_full().min_w(0).flex_wrap().gap(8).items_center()
-          .child(usageToggle)
+          .child(googleKey ? this.renderGooglePoolControl(t, k) : usageToggle)
           .child(this.renderModelsToggle(t, acc, modelInfo))
           .child(this.renderCheckbox(
             t, `api-key-hindsight-${k.id}`, Boolean(k.enabled), "Hindsight",
-            "Allow Hindsight to use this shared key independently of Herdr", this.apiKeyBusy || this.busy,
+            googleKey
+              ? "Allow Hindsight to use this shared key independently of Herdr pool mode. Hindsight requests count toward the same Google project quota."
+              : "Allow Hindsight to use this shared key independently of Herdr",
+            this.apiKeyBusy || this.busy,
             (_e, cx) => this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
           ))
           .child(div().flex_1().min_w(0))
@@ -7362,7 +7471,7 @@ export default class UsageBar extends View {
       ))
       .when(quotaLines.length > 0, (el) => el.child(
         div().id(`api-key-cooldowns-${k.id}`).w_full().px(10).truncate().text_size(9.5).text_color(t.muted)
-          .tooltip([...quotaLines, "Pool counts local requests and reported input tokens. Other clients can use the same project."].join("\n"))
+          .tooltip([...quotaLines, "Herdr Pool counts local requests and reported input tokens, including Hindsight. Usage by other clients on the same project may not be reflected, and quotas do not change pool membership."].join("\n"))
           .child(quotaLines[0] + (quotaLines.length > 1 ? ` · +${quotaLines.length - 1} more` : ""))
       ))
       .when(Boolean(modelsOpen), (el) => el.child(this.renderGlobalModelEditor(t, acc, modelInfo.models, modelInfo)));
@@ -7395,10 +7504,134 @@ export default class UsageBar extends View {
         .child(button("cancel", "Cancel", false, (_e, cx) => this.cancelAPIKeyNote(cx))));
   }
 
+  renderGooglePoolList(t, keys, error, hasConfig) {
+    const counts = { all: keys.length, pool: 0, separate: 0, off: 0 };
+    for (const key of keys) counts[googlePoolMode(key)]++;
+    const activeFilter = ["all", "pool", "separate", "off"].includes(this.googlePoolFilter)
+      ? this.googlePoolFilter
+      : "all";
+    const visibleKeys = activeFilter === "all"
+      ? keys
+      : keys.filter((key) => googlePoolMode(key) === activeFilter);
+    const filterItems = [
+      { key: "all", label: "All", count: counts.all, color: null, tooltip: "Show all Google AI Studio keys regardless of Herdr pool mode." },
+      ...GOOGLE_POOL_MODES.map((opt) => ({
+        key: opt.mode, label: opt.label, count: counts[opt.mode], color: opt.color(t), tooltip: opt.tooltip,
+      })),
+    ];
+    const hint = div()
+      .id("google-ai-studio-pool-hint")
+      .text_size(10)
+      .text_color(t.muted)
+      .flex_none()
+      .tooltip("New Google AI Studio keys join Pool by default. Pool membership is separate from Hindsight access and Google project quotas.")
+      .child(this.apiKeyBusy ? "Updating…" : "New keys join Pool");
+
+    const bar = keys.length > 0
+      ? h_flex()
+          .id("google-ai-studio-pool-filters")
+          .w_full()
+          .py(1)
+          .gap(6)
+          .items_center()
+          .flex_wrap()
+          .children(
+            filterItems.map((item) => {
+              const active = activeFilter === item.key;
+              return h_flex()
+                .id(`google-ai-studio-filter-${item.key}`)
+                .h(22)
+                .px(8)
+                .gap(5)
+                .items_center()
+                .flex_none()
+                .rounded(5)
+                .border_1()
+                .border_color(active ? (item.color || t.accent) : t.border)
+                .bg(active ? t.selected : t.background)
+                .text_size(10)
+                .font_medium()
+                .text_color(active ? t.foreground : t.muted)
+                .cursor_pointer()
+                .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
+                .tooltip(item.tooltip)
+                .on_click((_e, cx) => {
+                  this.googlePoolFilter = item.key;
+                  cx.notify();
+                })
+                .when(item.key !== "all", (s) =>
+                  s.child(div().size(6).rounded_full().bg(item.color).flex_none())
+                )
+                .child(`${item.label} (${item.count})`);
+            })
+          )
+          .child(div().flex_1().min_w(0))
+          .child(hint)
+      : null;
+
+    let empty = null;
+    if (keys.length === 0) {
+      empty = h_flex()
+        .id("google-ai-studio-empty")
+        .w_full()
+        .px(8)
+        .py(6)
+        .gap(8)
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .rounded(5)
+        .bg(t.background)
+        .child(div().text_size(10.5).text_color(t.muted).child(!hasConfig && !error ? "Loading Google AI Studio keys…" : "No Google AI Studio keys yet."))
+        .child(hint);
+    } else if (visibleKeys.length === 0) {
+      const activeMeta = filterItems.find((item) => item.key === activeFilter) ?? filterItems[0];
+      empty = h_flex()
+        .id("google-ai-studio-filter-empty")
+        .w_full()
+        .px(8)
+        .py(6)
+        .gap(8)
+        .items_center()
+        .justify_between()
+        .rounded(5)
+        .bg(t.background)
+        .child(div().text_size(10.5).text_color(t.muted).child(`No keys in ${activeMeta.label}.`))
+        .child(
+          h_flex()
+            .id("google-ai-studio-filter-reset")
+            .h(22)
+            .px(8)
+            .items_center()
+            .flex_none()
+            .rounded(4)
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface)
+            .text_size(10)
+            .text_color(t.muted)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => {
+              this.googlePoolFilter = "all";
+              cx.notify();
+            })
+            .child(`Show all (${keys.length})`)
+        );
+    }
+
+    return { bar, empty, visibleKeys };
+  }
+
   renderAPIKeyCard(t, actionBtn, provider, scope, status = null) {
     const shared = scope === "shared";
+    const hasConfig = Object.hasOwn(this.apiKeyConfigs, provider) && this.apiKeyConfigs[provider] != null;
     const view = this.apiKeyConfigs[provider] ?? {};
     const keys = (shared ? view.keys : view.override_keys) ?? [];
+    const googleList = shared && provider === GOOGLE_STUDIO
+      ? this.renderGooglePoolList(t, keys, this.apiKeyErrors[provider], hasConfig)
+      : null;
+    const visibleKeys = googleList ? googleList.visibleKeys : keys;
     const override = Boolean(view.override_enabled);
     const error = this.apiKeyErrors[provider];
     const form = this.apiKeyForms[`${provider}-${scope}`];
@@ -7466,7 +7699,9 @@ export default class UsageBar extends View {
             (_e, cx) => this.addAPIKey(cx, provider, scope)))
       )
       .when(Boolean(error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(error)))
-      .children(keys.map((key) => this.renderAPIKeyRow(t, provider, scope, key, liveById)));
+      .when(Boolean(googleList?.bar), (el) => el.child(googleList.bar))
+      .when(Boolean(googleList?.empty), (el) => el.child(googleList.empty))
+      .children(visibleKeys.map((key) => this.renderAPIKeyRow(t, provider, scope, key, liveById)));
   }
 
   renderSharedAPIKeys(t, actionBtn) {
