@@ -185,6 +185,10 @@ function googleQuotaLines(account) {
   const known = [];
   const usage = [];
   const seen = new Set();
+  const reset = (iso) => {
+    const seconds = Math.max(1, Math.ceil((Date.parse(iso) - Date.now()) / 1000));
+    return `${seconds < 60 ? seconds + "s" : formatReset(iso)} (${formatClock(iso)})`;
+  };
   const metrics = (values) => ["rpd", "rpm", "tpm", "tpd"]
     .filter((name) => Number.isFinite(values?.[name]) && values[name] > 0)
     .map((name) => `${values[name]} ${name.toUpperCase()}`).join(", ");
@@ -195,7 +199,7 @@ function googleQuotaLines(account) {
     const limited = row.reset_time && Date.parse(row.reset_time) > Date.now();
     if (limited) {
       const reason = (row.reason || "Limited").replace(/^Google AI Studio (project )?/, "");
-      active.push(`${name} · ${reason} · resets in ${formatReset(row.reset_time)} (${formatClock(row.reset_time)})`);
+      active.push(`${name} · ${reason} · resets in ${reset(row.reset_time)}`);
       seen.add(row.model || "*");
     }
     if ((limits && !limited) || local) {
@@ -208,7 +212,7 @@ function googleQuotaLines(account) {
     if (!cd.reset_time && cd.reason) return [cd.reason];
     const name = id.slice("google/".length);
     if (!seen.has(name) && Date.parse(cd.reset_time) > Date.now()) {
-      active.push(`${name} · ${cd.reason || "Limited"} · resets in ${formatReset(cd.reset_time)} (${formatClock(cd.reset_time)})`);
+      active.push(`${name} · ${cd.reason || "Limited"} · resets in ${reset(cd.reset_time)}`);
     }
   }
   return [...active, ...known, ...usage];

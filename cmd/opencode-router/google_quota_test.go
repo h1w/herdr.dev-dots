@@ -270,6 +270,34 @@ func TestGoogleSharedBlockSurvivesRestartAndExpires(t *testing.T) {
 	}
 }
 
+func TestGoogle503FromWorkerAndSidecarStopsFanout(t *testing.T) {
+	fixture := &googleFixture{respond: func(auth, model string) (int, http.Header, string) {
+		if model == "gemini-a" {
+			return 503, nil, "unavailable"
+		}
+		return 200, nil, `{"choices":[]}`
+	}}
+	keys := `{"keys":[
+	 {"id":"gai-1","api_key":"key-a","enabled":true,"proxy_id":"proxy-1"},
+	 {"id":"gai-2","api_key":"key-b","enabled":true,"proxy_id":"proxy-1"},
+	 {"id":"gai-3","api_key":"key-c","enabled":true,"proxy_id":"proxy-1"}
+	]}`
+	r, h := setupGoogleRouter(t, fixture, keys, googleEntries(googleEntry("one", "gemini-a")+","+googleEntry("two", "gemini-b")))
+	store := geminiquota.Store{DataDir: r.dataDir}
+	if _, err := store.ObserveUnavailable(geminiquota.Key{ID: "gai-1"}, "google/gemini-a", time.Now(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	w := routeRequest(h, "/v1/chat/completions", `{}`)
+	hits := fixture.snapshot()
+	if w.Code != 200 || len(hits) != 2 || hits[0].Auth == "key-a" || hits[0].Model != "gemini-a" || hits[1].Model != "gemini-b" {
+		t.Fatalf("model backoff should preserve the fallback route: HTTP %d %v", w.Code, hits)
+	}
+	rows, _ := googleRows(t, h)
+	if row := rows["one"]; !row.Shared || row.Status != "cooldown" || !strings.Contains(row.SharedReason, "503") {
+		t.Fatalf("missing shared service pause: %+v", row)
+	}
+}
+
 func TestGoogleDirectKeyAndMissingConfiguredProxy(t *testing.T) {
 	proxied := &googleFixture{}
 	direct := &googleFixture{}

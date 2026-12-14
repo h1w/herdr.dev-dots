@@ -70,8 +70,8 @@ func loadLosAngeles() *time.Location {
 	return location
 }
 
-// Parse429 extracts recognized quota fields from a Google AI Studio 429.
-func Parse429(now time.Time, header http.Header, body []byte) []Violation {
+// Both 429 and 503 can carry Google RPC or HTTP retry hints.
+func parseProviderError(now time.Time, header http.Header, body []byte) ([]parsedViolation, time.Duration) {
 	var violations []parsedViolation
 	var messages []string
 	var providerDelay time.Duration
@@ -141,6 +141,12 @@ func Parse429(now time.Time, header http.Header, body []byte) []Violation {
 			}
 		}
 	}
+	return violations, providerDelay
+}
+
+// Parse429 extracts recognized quota fields from a Google AI Studio 429.
+func Parse429(now time.Time, header http.Header, body []byte) []Violation {
+	violations, providerDelay := parseProviderError(now, header, body)
 	if len(violations) == 0 {
 		until := now.Add(shortRetry)
 		if providerDelay > 0 {

@@ -804,13 +804,19 @@ func (r *Router) executeFailover(
 				attemptCancel()
 
 				shouldFallback, cdDur, errType, shortReason := classifyUpstreamFailure(upResp.StatusCode, errBody)
-				google429 := isGoogleChat && upResp.StatusCode == http.StatusTooManyRequests
-				if google429 {
+				sharedCooldown := false
+				if isGoogleChat && upResp.StatusCode == http.StatusTooManyRequests {
 					// Single source of truth when Observe succeeds: no
 					// duplicate local cooldown (see observeGoogle429).
 					shortReason = r.observeGoogle429(plan, target, quotaKey, upResp.Header, errBody)
+					sharedCooldown = true
+				} else if isGoogleChat && upResp.StatusCode == http.StatusServiceUnavailable {
+					store := geminiquota.Store{DataDir: r.dataDir}
+					if v, err := store.ObserveUnavailable(quotaKey, target.Model, time.Now(), upResp.Header, errBody); err == nil {
+						shortReason, sharedCooldown = v.Reason(), true
+					}
 				}
-				if shouldFallback && !google429 {
+				if shouldFallback && !sharedCooldown {
 					r.setCooldown(cred.AccountID, target, cdDur, upResp.StatusCode, errType, shortReason)
 				}
 				r.recordAttempt(cred.AccountID, target, false, upResp.StatusCode == http.StatusTooManyRequests, latMs, shortReason)

@@ -136,6 +136,14 @@ is cooling down, Pool returns the earliest retry time. JEV skips blocked
 project/model pairs and drops a model when no eligible project can serve it.
 A project-wide quota affects all models on that project.
 
+Google [counts HTTP errors against quota](https://aistudio.google.com/docs/billing).
+A 503 pauses the affected model on that project. A second project failing
+on the same model within three minutes without an intervening success
+triggers a pause across projects. The delay starts at five seconds and
+doubles up to two minutes. A longer Google retry hint is honored on the
+affected project. Pool reports shared pauses under `model_unavailable_until`
+separately from daily limits.
+
 - Run `herdr-pool api-keys google-ai-studio quotas` for JSON reports. The
   optional `--import-sessions` flag imports still-active Google 429 errors from
   the last 26 hours of pre-gateway OpenCode sessions. It uses local session

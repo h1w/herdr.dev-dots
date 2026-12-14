@@ -1209,6 +1209,10 @@ test("Google API keys distinguish observed project limits from local activity", 
   assert.ok(!quota().items.some((line) => line.includes("resets in")));
   f.view.accounts = [{ id: key.id, model_cooldowns: { "google/gemini-text": { reset_time: "", reason: "quota state unavailable" } } }];
   assert.ok(quota().items.includes("quota state unavailable"));
+  f.view.accounts[0].model_cooldowns["google/gemini-text"] = {
+    reset_time: new Date(Date.now() + 20000).toISOString(), reason: "temporarily unavailable (503)",
+  };
+  assert.ok(quota().items.some((line) => /503\) · resets in \d+s/.test(line)));
 });
 
 test("Google project editor rejects invalid input before the CLI and keeps failed saves editable", async () => {

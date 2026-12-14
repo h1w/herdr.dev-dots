@@ -248,6 +248,34 @@ func TestGoogleGatewayExhaustionAndNoReplay(t *testing.T) {
 	}
 }
 
+func TestGoogle503BackoffIsSharedWithoutReplayingRequests(t *testing.T) {
+	route, reg, _ := newGoogleRouteFixture(t)
+	var sent []string
+	g := &googleGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+		sent = append(sent, req.Header.Get("x-goog-api-key"))
+		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("private-1"))}, nil
+	})}}
+	for i := 0; i < 3; i++ {
+		w := callGoogleGateway(g, googleTestPath, g.token)
+		if w.Code != 503 || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), "UNAVAILABLE") ||
+			strings.Contains(w.Body.String(), "private-") || strings.Contains(w.Body.String(), "RESOURCE_EXHAUSTED") {
+			t.Fatalf("wrong error after attempt %d: %d %q", i, w.Code, w.Body.String())
+		}
+		if len(sent) != min(2, i+1) {
+			t.Fatalf("replayed 503 or ignored shared pause: %v", sent)
+		}
+	}
+	if !slices.Equal(sent, []string{"private-1", "private-3"}) {
+		t.Fatal("expected failures from two distinct projects")
+	}
+	st := assemblePoolStatus(route.paths, reg, nil, nil, nil)
+	for _, acc := range st.Accounts {
+		if acc.Provider == googleStudioKeys.ID && !strings.Contains(acc.ModelCooldowns[googleTestModel].Reason, "503") {
+			t.Fatal("picker cannot see shared service pause")
+		}
+	}
+}
+
 func TestGoogleGatewayNetworkModesAndStaging(t *testing.T) {
 	route, _, _ := newGoogleRouteFixture(t)
 	for mode, prefix := range map[string]string{NetModeHost: "http://127.0.0.1:", NetModeIsolated: "http://169.254.1.2:", NetModeOffline: "http://127.0.0.1:0/"} {

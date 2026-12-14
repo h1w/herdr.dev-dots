@@ -49,6 +49,9 @@ func cmdGoogleQuotas(p Paths, args []string) {
 		fatal("read Google AI Studio quotas: %v", err)
 	}
 	out["quotas"] = state.Reports(keys, now)
+	if pauses := state.ModelPauses(now); len(pauses) > 0 {
+		out["model_unavailable_until"] = pauses
+	}
 	printJSON(out)
 }
 

@@ -93,6 +93,9 @@ func (b *bucket) retryTime(window string, l observation, now time.Time) time.Tim
 // A zero Until means that we have no evidence of exhaustion.
 func (s Snapshot) Blocked(key Key, model string, now time.Time) Violation {
 	var result Violation
+	if end := s.Availability[strings.TrimPrefix(model, "google/")].Until; end.After(now) {
+		result = Violation{Window: "unavailable", Limit: -1, Until: end}
+	}
 	for i, id := range scopes(key, model) {
 		b := s.Buckets[id]
 		if b == nil {

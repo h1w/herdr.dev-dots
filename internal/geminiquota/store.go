@@ -41,6 +41,9 @@ func (k Key) valid() bool {
 
 func (v Violation) Reason() string {
 	name := "Google AI Studio"
+	if v.Window == "unavailable" {
+		return name + " temporarily unavailable (503)"
+	}
 	if v.FreeTier {
 		name += " Free Tier"
 	}
@@ -66,8 +69,9 @@ func (s Store) dir() string {
 }
 
 type Snapshot struct {
-	Buckets  map[string]*bucket `json:"buckets"`
-	Sequence uint64             `json:"sequence"`
+	Buckets      map[string]*bucket `json:"buckets"`
+	Sequence     uint64             `json:"sequence"`
+	Availability map[string]outage  `json:"availability,omitempty"`
 }
 
 type bucket struct {
@@ -140,6 +144,11 @@ func (s Store) update(now time.Time, change func(*Snapshot) bool) error {
 	for id, b := range state.Buckets {
 		if b == nil || b.expire(now) {
 			delete(state.Buckets, id)
+		}
+	}
+	for model, failure := range state.Availability {
+		if now.Sub(failure.Seen) > outageLifetime {
+			delete(state.Availability, model)
 		}
 	}
 	if !change(&state) {

@@ -14,6 +14,7 @@ import (
 func (s Store) TrackResponse(resp *http.Response, key Key, model string) {
 	stream := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	started := time.Now()
+	s.markAvailable(model, started)
 	resp.Body = &usageBody{ReadCloser: resp.Body, stream: stream, record: func(n int64) {
 		// Once streaming has begun the response must remain usable even if
 		// the local volume becomes temporarily unwritable.

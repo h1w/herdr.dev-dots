@@ -176,9 +176,26 @@ func startGoogleGateway(route googleRoute, network string) (baseURL, token strin
 }
 
 func googleError(w http.ResponseWriter, code int, message string) {
+	detail := map[string]any{"code": code, "message": message}
+	switch code {
+	case http.StatusTooManyRequests:
+		detail["status"] = "RESOURCE_EXHAUSTED"
+	case http.StatusServiceUnavailable:
+		detail["status"] = "UNAVAILABLE"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": message}})
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": detail})
+}
+
+func googleRetryAfter(w http.ResponseWriter, model string, block geminiquota.Violation) {
+	delay := max(1, int((time.Until(block.Until)+time.Second-1)/time.Second))
+	w.Header().Set("Retry-After", strconv.Itoa(delay))
+	code := http.StatusTooManyRequests
+	if block.Window == "unavailable" {
+		code = http.StatusServiceUnavailable
+	}
+	googleError(w, code, block.Reason()+" for "+model+", earliest reset "+geminiquota.ResetTime(block.Until))
 }
 
 func (g *googleGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -244,10 +261,21 @@ func (g *googleGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			googleError(w, 502, "Google AI Studio connection failed")
 			return
 		}
-		if resp.StatusCode == http.StatusTooManyRequests {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			_ = resp.Body.Close()
 			now := time.Now()
+			if resp.StatusCode == http.StatusServiceUnavailable {
+				// Do not replay a failed generation. If the caller retries,
+				// workers and the sidecar will share this backoff.
+				v, err := store.ObserveUnavailable(key, model, now, resp.Header, raw)
+				if err != nil {
+					googleError(w, 503, "Could not record Google AI Studio availability")
+					return
+				}
+				googleRetryAfter(w, model, v)
+				return
+			}
 			violations := geminiquota.Parse429(now, resp.Header, raw)
 			if err := store.Observe(key, model, now, violations); err != nil {
 				googleError(w, 503, "Could not record Google AI Studio quota")
@@ -301,7 +329,5 @@ func (g *googleGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	delay := max(1, int((time.Until(earliest.Until)+time.Second-1)/time.Second))
-	w.Header().Set("Retry-After", strconv.Itoa(delay))
-	googleError(w, 429, earliest.Reason()+" for "+model+"; earliest reset "+geminiquota.ResetTime(earliest.Until))
+	googleRetryAfter(w, model, earliest)
 }
