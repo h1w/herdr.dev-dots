@@ -804,6 +804,114 @@ test("launchers follow the selected pane and keep orchestrator Space routing sep
   }
 });
 
+test("the sidebar gear opens the launch Space policy for regular and linked checkouts", async () => {
+  const source = await readFile(new URL("../herdr/mods/pool-side/spaces.js", import.meta.url), "utf8");
+  const context = vm.createContext({});
+  const shim = (exports) => new vm.SyntheticModule(Object.keys(exports), function () {
+    for (const [k, v] of Object.entries(exports)) this.setExport(k, v);
+  }, { context });
+  let overlay;
+  const api = {
+    spaces: () => [], machines() {}, run() {}, exec() {}, hc() {}, watchFolder() {}, window() {}, setShared() {},
+    panes: () => [{ tab: "old", cwd: "/old" }, { tab: "tab", cwd: "/other" }, { tab: "tab", cwd: "/live", focused: true }],
+    openOverlay: (value) => { overlay = value; }, checking: () => true, layoutOptions: () => ({}),
+    shared: (key) => key === 'herdrPool.spaceOverrides:"vps"' ? { "/repo": true, "/old": true } : {},
+  };
+  const deps = {
+    "gpui-kit": shim({ div: element, svg: element }), "gpui-base": shim({ v_flex: element, h_flex: element }),
+    herdr: shim(api), "./machine-scope.js": new vm.SourceTextModule(sidebarSource, { context }),
+  };
+  const mod = new vm.SourceTextModule(source, { context });
+  await mod.link(name => deps[name]);
+  await mod.evaluate();
+  const list = new mod.namespace.SpaceList({}, false);
+  for (const [folder, tree, expected, custom] of [
+    ["/repo", false, "/repo", true], ["/linked", true, "/linked", false], ["", false, "/live", false],
+  ]) {
+    const w = { id: "s", name: "Example", folder, machine: "vps", tabs: [{ id: "old" }, { id: "tab", active: true }] };
+    const row = list.row({ w, i: 0, tree }, {}, "", -1, [w]);
+    const id = "space-policy-btn-s";
+    assert.equal(findNode(row, id).tooltipText.includes("custom override"), custom);
+    eventFor(row, id, "on_click")(null, { stop_propagation() {} });
+    assert.equal(overlay.props.view, "space-policy");
+    assert.equal(overlay.props.machine, "vps");
+    assert.equal(overlay.props.space.folder, expected);
+  }
+});
+
+test("the gear for an empty Space never edits another Space's active pane", async () => {
+  for (const [machine, folder] of [[null, LOCAL_HOME], ["vps", "."]]) {
+    const f = await fixture({ view: "space-policy", machine, space: { id: "inactive", folder: "" } });
+    f.setPaneCwd("/other-space");
+    f.view.loadSpacePolicy(f.cx);
+    await f.tasks.at(-1);
+    const call = f.calls.find((c) => c.args?.includes("space") && c.args.includes("get"));
+    assert.equal(call.on, machine);
+    assert.equal(call.args.at(-1), folder);
+  }
+});
+
+test("both launch pickers respect Space key modes without changing the Accounts view", async () => {
+  const key = { label: "Example", harness: "opencode", allow_herdr: true, enabled_models: ["m"] };
+  const accounts = [
+    { ...key, id: "gai-1", provider: "google-ai-studio" },
+    { ...key, id: "or-1", provider: "openrouter" },
+    { ...key, id: "vendor-1", provider: "custom-api" },
+  ];
+  const profile = { id: "orchestrator/opencode", harness: "opencode", name: "orchestrator", orchestrator: true };
+  const spaces = {
+    "/projects/repo": {
+      has_overrides: true,
+      effective_api_key_modes: { "gai-1": "off", "or-1": "separate", "vendor-1": "pool" },
+      effective_disabled_models: { "vendor-1": ["M"] },
+    },
+    "/live": { effective_api_key_modes: { "gai-1": "pool", "or-1": "pool", "vendor-1": "pool" } },
+  };
+  const st = { accounts, containers: [], spaces, orchestrators: [profile] };
+  const bar = await fixture();
+  bar.stubs.status = () => ok(st);
+  await bar.view.doRefreshAll(bar.cx, false, true);
+  bar.view.openOrchestratorLauncher();
+  const f = await fixture(bar.overlays.at(-1).props);
+  f.setPaneCwd("/live");
+  let tree = f.view.render(f.cx);
+  assert.equal(findNode(tree, "orch-launch-acc-gai-1"), undefined);
+  assert.equal(findNode(tree, "orch-launch-acc-vendor-1"), undefined);
+  assert.equal(findNode(tree, "orch-launch-auto-opencode").events.on_click, undefined);
+  assert.ok(hasText(findNode(tree, "orch-launch-acc-or-1"), "Separate"));
+  eventFor(tree, "orch-launch-acc-or-1", "on_click")(null, f.cx);
+  const args = f.commands.at(-1).args.argv;
+  assert.equal(args[args.indexOf("--account") + 1], "or-1");
+  assert.equal(args[args.indexOf("--space") + 1], "/projects/repo");
+
+  bar.view.openSettingsDialog("profiles");
+  const settings = await fixture(bar.overlays.at(-1).props);
+  eventFor(settings.view.render(settings.cx), "prof-open-" + profile.id, "on_click")(null, settings.cx);
+  tree = settings.view.render(settings.cx);
+  assert.equal(findNode(tree, "prof-acc-auto-" + profile.id), undefined);
+  assert.equal(findNode(tree, "prof-acc-opt-" + profile.id + "-gai-1"), undefined);
+  assert.ok(hasText(findNode(tree, "prof-acc-opt-" + profile.id + "-or-1"), "Separate"));
+  assert.equal(settings.view.accounts[1].manual_only, undefined);
+  assert.equal(settings.view.accounts[0].allow_herdr, true);
+
+  // An incomplete modern map cannot authorize a missing key.
+  settings.view.updateLaunchModes({ "/projects/repo": { effective_api_key_modes: { "or-1": "separate" } } });
+  assert.deepEqual([...settings.view.orchestratorAccounts("opencode")].map((a) => a.id), ["or-1"]);
+
+  // An old custom allowlist can still exclude every key. Resetting it restores Auto.
+  settings.stubs.status = () => ok({ ...st, spaces: { "/projects/repo": { allowed_accounts: [] } } });
+  settings.view.reloadSettings(settings.cx);
+  await settings.tasks.at(-1);
+  assert.equal(findNode(settings.view.render(settings.cx), "prof-open-" + profile.id).events.on_click, undefined);
+  f.stubs.status = () => ok({ ...st, spaces: {} });
+  f.view.reloadOrchestratorLauncher(f.cx);
+  await f.tasks.at(-1);
+  tree = f.view.render(f.cx);
+  eventFor(tree, "orch-launch-auto-opencode", "on_click");
+  assert.ok(findNode(tree, "orch-launch-acc-gai-1"));
+  assert.ok(!hasText(findNode(tree, "orch-launch-acc-or-1"), "Separate"));
+});
+
 test("late replies cannot overwrite the selected machine, including A → B → A", async () => {
   const f = await fixture();
   let reply;
@@ -1457,7 +1565,7 @@ test("Google AI Studio card places compact dot filters under input with concise 
   for (const [mode, count] of [["pool", 2], ["separate", 1], ["off", 0]]) {
     const pill = findNode(filterBar, `google-ai-studio-filter-${mode}`);
     assert.ok(hasText(pill, `${mode[0].toUpperCase()}${mode.slice(1)} (${count})`));
-    assert.ok(pill.items[0].styles.has("rounded_full"), `${mode} filter includes mode dot`);
+    assert.ok(pill.items.some((item) => item?.styles?.has("rounded_full")), `${mode} filter includes mode dot`);
   }
   assert.ok(findNode(card, "api-key-google-ai-studio-shared-gai-1"));
   assert.ok(findNode(card, "api-key-google-ai-studio-shared-gai-2"));
@@ -1762,8 +1870,7 @@ test("API model sharing offers a global checkbox and an independent three-way Sp
 
 test("Space API model sharing includes discovered custom providers", async () => {
   const f = await fixture({ view: "settings" });
-  f.view.extraAPIKeyProviders = [{ id: "custom-api", label: "Custom API" }];
-  f.view.accounts = [{ provider: "custom-api" }];
+  f.view.accounts = [{ provider: "custom-api", provider_label: "Custom API" }];
   f.view.policy = {
     global_api_model_sharing: { "custom-api": true },
     raw_policy: { api_model_sharing: {} },
@@ -1775,6 +1882,187 @@ test("Space API model sharing includes discovered custom providers", async () =>
   f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
   eventFor(space, "sp-api-model-sharing-custom-api-separate", "on_click")(null, f.cx);
   assert.deepEqual(writes, [["--api-model-sharing=custom-api=separate"]]);
+});
+
+test("Space API key modes are grouped, bounded by global modes, and inherit per key", async () => {
+  const f = await fixture({ view: "space-policy" });
+  const customProvider = "custom-acme";
+  f.view.spLoading = false;
+  f.view.accounts = [
+    { id: "gai-pool", label: "Studio pool", provider: "google-ai-studio", provider_label: "Google AI Studio", harness: "opencode", allow_herdr: true, manual_only: false,
+      quota_usage: [{ model: "google/gemini-test", reason: "Rate limited", reset_time: new Date(Date.now() + 3600000).toISOString() }] },
+    { id: "gai-separate", label: "Studio separate", provider: "google-ai-studio", provider_label: "Google AI Studio", harness: "opencode", allow_herdr: true, manual_only: true },
+    { id: "gai-off", label: "Studio off", provider: "google-ai-studio", provider_label: "Google AI Studio", harness: "opencode", allow_herdr: false, manual_only: false },
+    { id: "acme-key", label: "Acme key", provider: customProvider, provider_label: "Acme AI", harness: "opencode", allow_herdr: true, manual_only: false,
+      model_cooldowns: { "custom-acme/model": { reason: "Rate limited", reset_time: new Date(Date.now() + 3600000).toISOString() } } },
+  ];
+  f.view.policy = {
+    has_overrides: true,
+    effective_api_key_modes: { "gai-pool": "pool", "gai-separate": "separate", "gai-off": "off", "acme-key": "pool" },
+    allowed_accounts: ["gai-pool", "gai-off"],
+    raw_policy: { use_default_accounts: false, allowed_accounts: ["gai-pool", "gai-separate", "gai-off", "hidden-key"], api_key_modes: { "gai-separate": "off", "hidden-key": "separate" } },
+  };
+  f.view.defaults = {};
+  f.view.profiles = [];
+  f.view.proxies = [];
+  f.view.containers = [];
+  const writes = [];
+  f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
+
+  const render = () => { f.built.length = 0; return f.view.render(f.cx); };
+  let tree = render();
+  assert.ok(findNode(tree, "sp-api-provider-google-ai-studio"));
+  assert.ok(findNode(tree, "sp-api-provider-custom-acme"));
+  assert.ok(hasText(findNode(tree, "sp-api-provider-google-ai-studio"), "Google AI Studio"));
+  assert.ok(hasText(findNode(tree, "sp-api-provider-custom-acme"), "Acme AI"),
+    "Space get provider labels work without Accounts provider discovery");
+  assert.ok(hasText(findNode(tree, "sp-api-filter-google-ai-studio-all"), "All (3)"));
+  assert.ok(hasText(findNode(tree, "sp-api-filter-google-ai-studio-pool"), "Pool (1)"));
+  assert.ok(hasText(findNode(tree, "sp-api-filter-google-ai-studio-separate"), "Separate (1)"));
+  assert.ok(hasText(findNode(tree, "sp-api-filter-google-ai-studio-off"), "Off (1)"));
+  assert.ok(findNode(tree, "sp-api-key-mode-gai-pool-pool"));
+  assert.ok(findNode(tree, "sp-api-key-mode-gai-separate-separate"));
+  assert.ok(findNode(tree, "sp-api-key-mode-gai-off-off"));
+  assert.ok(findNode(tree, "sp-api-quota-gai-pool"), "Google project quota hints appear when limited");
+  assert.ok(findNode(tree, "sp-api-quota-acme-key"), "custom provider cooldown hints appear when limited");
+  assert.equal(findNode(tree, "sp-chk-acc-gai-separate"), undefined,
+    "modern API key rows use the mode segment instead of the legacy checkbox");
+  assert.ok(findTooltip(tree, "Global Separate keeps this key manual-only, even if Space is set to Pool."));
+  assert.ok(findTooltip(tree, "Global API key settings disable Herdr access for this key."));
+  assert.equal(findNode(tree, "sp-api-key-mode-gai-separate-pool").events.on_click, undefined,
+    "global Separate cannot be promoted to Pool");
+  assert.equal(findNode(tree, "sp-api-key-mode-gai-off-separate").events.on_click, undefined,
+    "global Off cannot be enabled in a Space");
+  assert.equal(findNode(tree, "sp-chk-acc-gai-pool"), undefined);
+  assert.ok(findNode(tree, "sp-api-key-inherit-gai-separate"), "local per-key restrictions can be cleared");
+
+  eventFor(tree, "sp-api-key-mode-gai-pool-separate", "on_click")(null, f.cx);
+  eventFor(tree, "sp-api-key-inherit-gai-separate", "on_click")(null, f.cx);
+  eventFor(tree, "sp-api-filter-google-ai-studio-off", "on_click")(null, f.cx);
+  tree = render();
+  assert.deepEqual(writes, [["--api-key-mode=gai-pool=separate"], ["--api-key-mode=gai-separate=inherit"]]);
+  assert.ok(writes.every((args) => !args.some((arg) => arg.startsWith("--allowed-accounts="))),
+    "per-key edits leave the full custom allowlist, including hidden IDs, to the CLI transaction");
+  assert.equal(findNode(tree, "sp-acc-gai-pool"), undefined, "provider mode filters show effective Off keys only");
+  assert.ok(findNode(tree, "sp-acc-gai-off"));
+  assert.ok(!findNode(tree, "sp-api-key-mode-gai-pool-pool"), "a filtered key row is not rendered");
+  eventFor(tree, "sp-api-filter-custom-acme-off", "on_click")(null, f.cx);
+  tree = render();
+  assert.ok(findNode(tree, "sp-api-filter-empty-custom-acme"), "empty Space filters explain why no rows are shown");
+});
+
+test("clicking an active effective Space key mode does not pin or replace a local restriction", async () => {
+  const f = await fixture({ view: "space-policy" });
+  f.view.spLoading = false;
+  f.view.accounts = [
+    { id: "global-separate", label: "Global Separate", provider: "google-ai-studio", provider_label: "Google AI Studio", harness: "opencode", allow_herdr: true, manual_only: true },
+    { id: "global-off", label: "Global Off", provider: "google-ai-studio", provider_label: "Google AI Studio", harness: "opencode", allow_herdr: false, manual_only: false },
+    { id: "excluded-separate", label: "Excluded Separate", provider: "google-ai-studio", provider_label: "Google AI Studio", harness: "opencode", allow_herdr: true, manual_only: false },
+    { id: "separate-local-off", label: "Separate with local Off", provider: "google-ai-studio", provider_label: "Google AI Studio", harness: "opencode", allow_herdr: true, manual_only: true },
+  ];
+  f.view.policy = {
+    effective_api_key_modes: {
+      "global-separate": "separate", "global-off": "off", "excluded-separate": "off", "separate-local-off": "off",
+    },
+    allowed_accounts: ["global-separate", "global-off", "separate-local-off"],
+    raw_policy: {
+      use_default_accounts: false,
+      allowed_accounts: ["global-separate", "global-off", "separate-local-off"],
+      api_key_modes: { "excluded-separate": "separate", "separate-local-off": "off" },
+    },
+  };
+  f.view.defaults = {};
+  f.view.profiles = [];
+  f.view.proxies = [];
+  f.view.containers = [];
+  const writes = [];
+  f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
+  const tree = f.view.render(f.cx);
+
+  assert.equal(findNode(tree, "sp-api-key-mode-global-separate-separate").events.on_click, undefined,
+    "an inherited global Separate value stays inherited when clicked");
+  assert.equal(findNode(tree, "sp-api-key-mode-global-off-off").events.on_click, undefined,
+    "an inherited global Off value stays inherited when clicked");
+  assert.equal(findNode(tree, "sp-api-key-mode-excluded-separate-off").events.on_click, undefined,
+    "clicking effective Off does not replace a local Separate restriction while excluded");
+  assert.equal(findNode(tree, "sp-api-key-mode-separate-local-off-pool").events.on_click, undefined);
+  assert.ok(findTooltip(tree, "This key is set to Separate in global Accounts. Change it there to allow automatic routing."),
+    "disabled buttons describe the global bound, not a local Off mode");
+  assert.deepEqual(writes, []);
+});
+
+test("older Space policy responses omit API key mode controls", async () => {
+  const f = await fixture({ view: "space-policy" });
+  f.view.spLoading = false;
+  f.view.accounts = [{ id: "gai-legacy", label: "Legacy key", provider: "google-ai-studio", harness: "opencode", allow_herdr: true }];
+  f.view.policy = {
+    allowed_accounts: ["gai-legacy"], global_api_model_sharing: { "google-ai-studio": true },
+    raw_policy: { use_default_accounts: true, allowed_accounts: [] },
+  };
+  f.view.defaults = {};
+  f.view.profiles = [];
+  f.view.proxies = [];
+  f.view.containers = [];
+  const tree = f.view.render(f.cx);
+  assert.ok(findNode(tree, "sp-acc-gai-legacy"));
+  assert.ok(findNode(tree, "sp-api-model-sharing-google-ai-studio-inherit"),
+    "older CLI responses retain provider-level API model sharing controls");
+  assert.equal(findNode(tree, "sp-api-provider-google-ai-studio"), undefined);
+  assert.equal(findNode(tree, "sp-api-key-mode-gai-legacy-pool"), undefined);
+});
+
+test("switching defaults to a custom account list preserves locally Off keys for per-key inherit", async () => {
+  const f = await fixture({ view: "space-policy" });
+  f.view.spLoading = false;
+  f.view.accounts = ["gai-1", "gai-2", "gai-3", "gai-pending"].map((id) => ({
+    id, label: id, provider: "google-ai-studio", provider_label: "Google AI Studio", harness: "opencode",
+    allow_herdr: true, manual_only: false, pending: id === "gai-pending",
+  }));
+  f.view.policy = {
+    has_overrides: true,
+    effective_api_key_modes: { "gai-1": "off", "gai-2": "pool", "gai-3": "pool", "gai-pending": "off" },
+    allowed_accounts: ["gai-2", "gai-3"],
+    raw_policy: { use_default_accounts: true, allowed_accounts: [], api_key_modes: { "gai-1": "off" } },
+  };
+  f.view.defaults = {};
+  f.view.profiles = [];
+  f.view.proxies = [];
+  f.view.containers = [];
+  const writes = [];
+  f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
+
+  let tree = f.view.render(f.cx);
+  assert.ok(hasText(findNode(tree, "sp-def-accs"), "Use global account list"));
+  eventFor(tree, "sp-def-accs", "on_click")(null, f.cx);
+  assert.deepEqual(writes[0], ["--use-default-accounts=false", "--allowed-accounts=gai-1,gai-2,gai-3"]);
+  f.view.policy.raw_policy.use_default_accounts = false;
+  f.view.policy.raw_policy.allowed_accounts = ["gai-1", "gai-2", "gai-3"];
+  tree = f.view.render(f.cx);
+  assert.ok(findNode(tree, "sp-api-key-list-gai-1"), "explicit-list membership stays independent of the Off restriction");
+  eventFor(tree, "sp-api-key-inherit-gai-1", "on_click")(null, f.cx);
+  assert.deepEqual(writes[1], ["--api-key-mode=gai-1=inherit"]);
+});
+
+test("Space custom provider model refresh uses Space status and skips Hindsight refresh", async () => {
+  const f = await fixture({ view: "space-policy" });
+  const account = { id: "acme-key", label: "Acme key", provider: "custom-acme", provider_label: "Acme AI", harness: "opencode" };
+  f.view.accounts = [account];
+  f.view.customAPIModelDiscovery = false;
+  let hindsightRefreshes = 0;
+  f.view.refreshHindsightStatus = () => { hindsightRefreshes++; };
+  const calls = [];
+  f.view.target.pool = async (args) => {
+    calls.push(Array.from(args));
+    if (args[0] === "status") return { accounts: [{ ...account, catalog_models: [{ id: "acme/model" }] }] };
+    return {};
+  };
+
+  assert.equal(f.view.canRefreshAccountModelCatalog(account), true);
+  f.view.refreshAccountModels(f.cx, account);
+  await f.tasks.at(-1);
+  assert.deepEqual(calls, [["api-keys", "custom-acme", "models", "acme-key"], ["status"]]);
+  assert.equal(f.view.accounts[0].catalog_models[0].id, "acme/model");
+  assert.equal(hindsightRefreshes, 0);
 });
 
 test("native grip handlers mark insertion during motion and save exactly once on a valid release", async () => {

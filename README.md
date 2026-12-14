@@ -30,7 +30,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
       - Optionally tick **Sync all API keys · no OAuth** (or individual **Copy API key** rows) to copy missing or empty API keys only—covering OpenRouter, Google AI Studio, TypeSafe, custom OpenAI-compatible providers, API-key-backed ZCode/OpenCode/Kimi accounts, and the JEV direct OpenCode key. Secrets pipe directly from source export to destination import over `stdin` without touching CLI arguments; existing destination keys and all OAuth files are never copied or overwritten.
       - Review global routing and sandbox defaults, individual models and efforts, model notes, profile prompts and account settings. The Hindsight checkbox replaces the priority list when compatible. If catalogs differ, review the skipped models and reasoning defaults. In that case the destination keeps its other routes after the compatible entries. Check the text of prompts and notes for sensitive content before copying.
       - Accounts match by provider, harness and ID. Verify both labels because IDs are local to each machine. Use **Accounts** on the destination to sign in OAuth accounts or manage local overrides. Sync leaves OAuth files, proxy definitions, host paths, MCP servers, skills, Space overrides and Hindsight banks on their original machines.
-  - **Per-Space Policy (`⚙` in `pool-side` sidebar)**: override accounts, models, reasoning levels, profiles, and sandbox settings. Explicit Space settings win over machine defaults. Orchestrator launches carry the Space folder separately from the worker worktree.
+  - **Per-Space Policy** (`⚙` beside a Space in the sidebar) controls accounts, models, reasoning levels, profiles, and sandbox settings. A Space can [restrict API key modes](#api-keys-in-one-space) within global permissions. Orchestrator launches carry the Space folder separately from the worker worktree.
   - Adaptive footer pills ordered `AGY 1, AGY 2, ..., CODEX 1, CODEX 2, ...` showing live 5h & weekly limits.
 - **Sandboxed Orchestration (`bwrap` + Split-Proxy + Handoff)**:
   - Launches isolated per-agent Bubblewrap (`bwrap`) sandboxes with read-only host tools, auto-mounted Space + Herdr worktrees (`~/.herdr/worktrees/<repo>`), copy-in/sync-back OAuth (no `EBUSY`), PID lease tracking, and a pure-Go HTTP CONNECT + SOCKS5h split-proxy router.
@@ -261,9 +261,9 @@ Accounts only and do not influence routing.
 
 OpenRouter, Google AI Studio, and custom OpenAI-compatible providers share
 one OpenCode model list across their keys by default. Change **Share model selection
-across keys** on the provider card to edit keys individually. In **Space
-Policy → Allowed Accounts → API key model selection**, choose **Inherit**,
-**Shared**, or **Separate** per provider. Changing modes preserves the
+across keys** on the provider card to edit keys individually. Under **Space
+Policy → Allowed Accounts**, choose **Inherit**, **Shared**, or **Per key**
+for each provider's model selection. Changing modes preserves the
 lists and overrides from the other mode. Key permissions, proxy settings,
 and Hindsight model priority are independent of this setting.
 
@@ -302,6 +302,38 @@ or sync. The older `set <id> --allow-herdr=true|false` changes only access.
 Re-enabling a separate key this way keeps it separate. On machines running
 an older Pool, Accounts keeps the Herdr checkbox and Sync warns before
 skipping unsupported mode changes.
+
+### API keys in one Space
+
+Open **⚙** beside the Space name and scroll to **Allowed Accounts**. Google AI
+Studio, OpenRouter, and each custom OpenAI-compatible provider have their own
+**All / Pool / Separate / Off** filters. Counts show the
+mode in this Space, including keys temporarily waiting for a quota reset.
+The same key can be in **Pool** in one Space and **Separate** or **Off** in
+another. The launch menus and JEV use the Space's permissions. Hindsight
+continues to use its own global settings. Policies belong to the Space folder.
+Two Spaces pointing to the same folder share the policy.
+
+Spaces inherit the global mode by default. A global **Separate** key can
+only be **Separate** or **Off** in a Space. A global **Off** key stays off.
+Use **Inherit** on a key to remove its local restriction. This keeps the
+Space's other settings, including its account list and model choices.
+
+Leave **Use global account list** checked to include new keys automatically,
+even when you restrict individual keys. In a custom list, click **Listed**
+or **Excluded** to change membership. Choosing **Pool** or **Separate** also
+includes the key in that list. **Off** and **Inherit** leave membership intact.
+
+```bash
+# Reserve this key for manual launches in the example Space.
+herdr-pool space set /projects/example --api-key-mode=gai-1=separate
+
+# Restore the previous list and global permissions for this key.
+herdr-pool space set /projects/example --api-key-mode=gai-1=inherit
+```
+
+The CLI also accepts `pool` and `off`. Machines with an older Pool CLI
+keep the account checkboxes until their CLI is updated.
 
 ### OpenRouter and custom API routing
 

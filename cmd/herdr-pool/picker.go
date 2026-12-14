@@ -740,8 +740,14 @@ func sortRankedAccounts(ranked []RankedAccount, accounts []AccountStatus, strate
 
 // Keep explicit-only accounts in the Space permission list for a pinned
 // launch. They contribute neither capacity nor reset times to auto selection.
-func (a AccountStatus) inAutoPool(allowed, excluded map[string]bool) bool {
-	return !a.ManualOnly && allowed[a.ID] && !excluded[a.ID]
+func (a AccountStatus) inAutoPool(allowed, excluded map[string]bool, policy ResolvedSpacePolicy) bool {
+	if !allowed[a.ID] || excluded[a.ID] || a.ManualOnly {
+		return false
+	}
+	if isOpencodeAPIAccount(a.Harness, a.Provider) {
+		return apiKeyModeAllows(policy, a.ID, false, a.AllowHerdr, a.ManualOnly)
+	}
+	return true
 }
 
 func rankAccountsForHarness(
@@ -770,7 +776,7 @@ func rankAccountsForHarness(
 		if harness != "" && acc.Harness != harness {
 			continue
 		}
-		if !acc.inAutoPool(allowedSet, exclude) {
+		if !acc.inAutoPool(allowedSet, exclude, policy) {
 			continue
 		}
 		snap, hasSnap := snaps[acc.ID]
@@ -1034,7 +1040,7 @@ func rankCandidatesForModelWithEffort(
 		if harnessFilter != "" && acc.Harness != harnessFilter {
 			continue
 		}
-		if !acc.inAutoPool(allowedAccSet, exclude) {
+		if !acc.inAutoPool(allowedAccSet, exclude, policy) {
 			continue
 		}
 		// When routing by role (or cross-harness without explicit harness), require an allowed profile on this harness.
@@ -1301,7 +1307,7 @@ func buildModelsByHarness(
 		if harnessFilter != "" && acc.Harness != harnessFilter {
 			continue
 		}
-		if !acc.inAutoPool(allowedAccSet, exclude) {
+		if !acc.inAutoPool(allowedAccSet, exclude, policy) {
 			continue
 		}
 		snap, ok := snaps[acc.ID]

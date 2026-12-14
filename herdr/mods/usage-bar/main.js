@@ -45,6 +45,28 @@ function activeSpaceFolder(active) {
   }
 }
 
+// Only pass the launch decision to the two pickers. Account objects stay
+// global for Accounts, Sync and profile setup, even on a restricted Space.
+function launchKeyModes(spacesMap, accounts) {
+  const keys = accounts.filter(isAPIKeyAccount);
+  const bySpace = Object.create(null);
+  for (const [folder, policy] of Object.entries(spacesMap ?? {})) {
+    const modes = Object.create(null);
+    const allowed = Array.isArray(policy.allowed_accounts) ? new Set(policy.allowed_accounts) : null;
+    const hasKeyModes = Object.hasOwn(policy, "effective_api_key_modes");
+    for (const key of keys) {
+      const id = key.id;
+      const enabled = policy.effective_enabled_models?.[id] ?? key.enabled_models;
+      const disabled = makeDisabledModelSet(policy.effective_disabled_models?.[id]);
+      const hasModels = Array.isArray(enabled) && enabled.some((model) => !disabled.has(model.trim().toLowerCase()));
+      modes[id] = !hasModels || (allowed && !allowed.has(id)) ? "off"
+        : hasKeyModes ? policy.effective_api_key_modes?.[id] ?? "off" : apiKeyPoolMode(key);
+    }
+    bySpace[folder] = modes;
+  }
+  return bySpace;
+}
+
 function publishSpaceOverrides(spacesMap, machine) {
   try {
     const out = Object.create(null);
@@ -877,6 +899,7 @@ export default class UsageBar extends View {
       : this.view === "space-policy" && p.space?.machine !== undefined ? p.space.machine
       : selectedMachine(spaces());
     this.target = poolMachine(machine);
+    this.launchModes = p.launchModes ?? {};
     this.overlayId = p.overlay ?? null;
     this.modelsScrollHandle = null;
     this.refreshingModelCatalogs = new Set();
@@ -1074,6 +1097,7 @@ export default class UsageBar extends View {
       this.spLoading = true;
       this.spError = "";
       this.spProfileProxyPickerId = null;
+      this.spAPIKeyProviderFilters = Object.create(null);
       this.spExpandedAccountModelsId = null;
       this.spModelsFilter = "all";
       this.modelsScrollHandle = ScrollHandle.new();
@@ -1528,6 +1552,7 @@ export default class UsageBar extends View {
 
   resetBarData() {
     this.harnesses = DEFAULT_HARNESSES;
+    this.launchModes = {};
     this.accounts = [];
     this.containers = [];
     this.proxies = [];
@@ -1696,6 +1721,7 @@ export default class UsageBar extends View {
       props: {
         view: "orchestrator-launcher",
         machine: this.target.machine,
+        launchModes: this.launchModes,
         harnesses: this.harnesses,
         accounts: this.accounts,
         containers: this.containers,
@@ -1716,14 +1742,7 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const st = await this.target.pool(["status"]);
-        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
-        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
-        this.containers = Array.isArray(st.containers) ? st.containers : [];
-        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
-        if (Array.isArray(st.profiles)) this.profiles = st.profiles;
-        if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
-        if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        this.applyPoolTopology(st, ...this.poolRows(st));
         this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
       } catch (err) {
         this.orchError = String(err?.message || err);
@@ -1784,6 +1803,7 @@ export default class UsageBar extends View {
       props: {
         view: "settings",
         machine: this.target.machine,
+        launchModes: this.launchModes,
         poolMissing: Boolean(this.poolMissing),
         tab,
         harnesses: this.harnesses,
@@ -1868,6 +1888,31 @@ export default class UsageBar extends View {
     return [Array.isArray(st.accounts) ? st.accounts : [], Array.isArray(st.containers) ? st.containers : []];
   }
 
+  updateLaunchModes(spacesMap) {
+    publishSpaceOverrides(spacesMap, this.target.machine);
+    return this.replacePolled("launchModes", launchKeyModes(spacesMap, this.accounts));
+  }
+
+  orchestratorAccounts(harness) {
+    const space = activeSpace();
+    const folder = space?.folder || activeSpaceFolder(space);
+    const modes = this.launchModes[folder.replace(/\/+$/, "") || "/"];
+    const result = [];
+    for (const account of this.accounts) {
+      if (account.harness !== harness) continue;
+      if (!isAPIKeyAccount(account)) {
+        result.push(account);
+        continue;
+      }
+      if (account.pending || !account.allow_herdr) continue;
+      const mode = modes?.[account.id] ?? (account.enabled_models?.length ? apiKeyPoolMode(account) : "off");
+      if (mode === "pool" || mode === "separate") {
+        result.push(mode === "separate" ? { ...account, manual_only: true } : account);
+      }
+    }
+    return result;
+  }
+
   applyPoolTopology(st, accounts, containers) {
     let changed = this.replacePolled("accounts", accounts);
     changed = this.replacePolled("containers", containers) || changed;
@@ -1877,7 +1922,7 @@ export default class UsageBar extends View {
       }
     }
     if (st.defaults) changed = this.replacePolled("defaults", st.defaults) || changed;
-    if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+    if (st.spaces) changed = this.updateLaunchModes(st.spaces) || changed;
     return changed;
   }
 
@@ -2034,14 +2079,7 @@ export default class UsageBar extends View {
           this.settingsError = String(err?.message || err);
           st = await this.target.pool(["status"]);
         }
-        if (Array.isArray(st.harnesses) && st.harnesses.length > 0) this.harnesses = st.harnesses;
-        this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
-        this.containers = Array.isArray(st.containers) ? st.containers : [];
-        if (Array.isArray(st.proxies)) this.proxies = st.proxies;
-        if (Array.isArray(st.profiles)) this.profiles = st.profiles;
-        if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
-        if (st.defaults) this.defaults = st.defaults;
-        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        this.applyPoolTopology(st, ...this.poolRows(st));
         this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
         run("usage-bar.sync");
         if (this.settingsError) return;
@@ -2192,7 +2230,7 @@ export default class UsageBar extends View {
       try {
         const st = await this.target.pool(["set", account.id, flagArg]);
         if (Array.isArray(st.accounts)) this.accounts = st.accounts;
-        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        if (st.spaces) this.updateLaunchModes(st.spaces);
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
@@ -2219,7 +2257,7 @@ export default class UsageBar extends View {
       try {
         const st = await this.target.pool(["set", account.id, flagArg]);
         if (Array.isArray(st.accounts)) this.accounts = st.accounts;
-        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        if (st.spaces) this.updateLaunchModes(st.spaces);
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
@@ -2264,7 +2302,7 @@ export default class UsageBar extends View {
       try {
         const st = await this.target.pool(["set", account.id, flagArg]);
         if (Array.isArray(st.accounts)) this.accounts = st.accounts;
-        if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
+        if (st.spaces) this.updateLaunchModes(st.spaces);
         run("usage-bar.sync");
       } catch (err) {
         this.settingsError = String(err?.message || err);
@@ -3158,16 +3196,21 @@ export default class UsageBar extends View {
   }
 
   isAPIKeyWorkerProvider(provider) {
-    return isWorkerKeyProvider(provider) || (this.extraAPIKeyProviders ?? []).some((item) => item.id === provider);
+    return isWorkerKeyProvider(provider) || (this.extraAPIKeyProviders ?? []).some((item) => item.id === provider) ||
+      (this.view === "space-policy" && (this.accounts ?? []).some((account) =>
+        account.provider === provider && Boolean(account.provider_label)));
   }
 
   apiKeyProviderLabel(provider) {
-    return WORKER_KEY_LABELS.get(provider) || this.extraAPIKeyProviders?.find((item) => item.id === provider)?.label;
+    return WORKER_KEY_LABELS.get(provider) || this.extraAPIKeyProviders?.find((item) => item.id === provider)?.label ||
+      this.accounts?.find((account) => account.provider === provider)?.provider_label;
   }
 
   canRefreshAccountModelCatalog(account) {
     return this.isAPIKeyWorkerProvider(account?.provider)
-      ? this.canDiscoverAPIModels(account.provider) : canRefreshAccountModels(account);
+      ? this.canDiscoverAPIModels(account.provider) ||
+        (this.view === "space-policy" && Boolean(account?.provider_label))
+      : canRefreshAccountModels(account);
   }
 
   canDiscoverAPIModels(provider) {
@@ -3241,7 +3284,7 @@ export default class UsageBar extends View {
         const status = await this.target.pool(["status"]);
         if (Array.isArray(status.accounts)) this.accounts = status.accounts;
         if (Array.isArray(status.containers)) this.containers = status.containers;
-        if (status.spaces) publishSpaceOverrides(status.spaces, this.target.machine);
+        if (status.spaces) this.updateLaunchModes(status.spaces);
         this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
         run("usage-bar.sync");
         await this.hsPriority.readRuntime("/admin/reload", { method: "POST" }).catch(() => {});
@@ -3286,7 +3329,7 @@ export default class UsageBar extends View {
           const status = await this.target.pool(["status"]);
           if (Array.isArray(status.accounts)) this.accounts = status.accounts;
           if (Array.isArray(status.containers)) this.containers = status.containers;
-          if (status.spaces) publishSpaceOverrides(status.spaces, this.target.machine);
+          if (status.spaces) this.updateLaunchModes(status.spaces);
           this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
           run("usage-bar.sync");
         } else if (provider === "typesafe") {
@@ -3472,7 +3515,7 @@ export default class UsageBar extends View {
           if (this.accounts) this.accounts = this.accounts.map(update);
           if (this.view === "popup") this.account = update(this.account);
           if (this.apiKeyErrors) this.apiKeyErrors[acc.provider] = "";
-          if (this.view !== "popup") this.refreshHindsightStatus(cx, true);
+          if (this.view === "settings") this.refreshHindsightStatus(cx, true);
         } else {
           const url = `${acc.base_url}/models/refresh?account=${encodeURIComponent(acc.id)}`;
           const res = await this.target.request(url, { method: "POST" });
@@ -3726,7 +3769,8 @@ export default class UsageBar extends View {
   }
 
   loadSpacePolicy(cx) {
-    const folder = this.spaceInfo?.folder || (this.target.machine ? "." : activeSpaceFolder());
+    // The gear can belong to a different Space than the active terminal.
+    const folder = this.spaceInfo?.folder || (this.target.machine ? "." : home());
     cx.spawn(async (cx) => {
       try {
         const res = await this.target.pool(["space", "get", folder]);
@@ -5940,9 +5984,10 @@ export default class UsageBar extends View {
       const isConfirming = !isOrch && this.confirmDeleteProfileId === pr.id;
       const isEditing = this.editingProfile?.id === pr.id;
       const isAccOpen = this.profileAccPickerId === pr.id;
-      const matchingAccs = isAccOpen || isOrch ? this.accounts.filter((a) => a.harness === pr.harness &&
-        (!isAPIKeyAccount(a) || (isOrch && a.allow_herdr && a.enabled_models?.length))) : [];
+      const matchingAccs = isOrch ? this.orchestratorAccounts(pr.harness)
+        : isAccOpen ? this.accounts.filter((a) => a.harness === pr.harness && !isAPIKeyAccount(a)) : [];
       const manualOnly = isOrch && matchingAccs.length > 0 && matchingAccs.every((a) => a.manual_only);
+      const noKeys = isOrch && pr.harness === "opencode" && matchingAccs.length === 0;
       const preview = promptPreview(pr.system_prompt);
       const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
         (cx, value) => this.assignProfileProxy(cx, pr, value));
@@ -5990,7 +6035,7 @@ export default class UsageBar extends View {
                 .text_color(t.dim)
                 .child(isOrch ? "Launch orchestrator as…" : "Open setup tab as…")
             )
-            .when(!manualOnly, (el) => el.child(
+            .when(!manualOnly && !noKeys, (el) => el.child(
               h_flex()
                 .id(`prof-acc-auto-${pr.id}`)
                 .px(8)
@@ -6009,7 +6054,7 @@ export default class UsageBar extends View {
                 .child(isOrch ? "Auto (best quota)" : "Auto (by strategy)")
             ))
             .when(matchingAccs.length === 0, (el) =>
-              el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No accounts yet"))
+              el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child(noKeys ? "No accounts in this Space" : "No accounts yet"))
             )
             .children(
               matchingAccs.map((a) =>
@@ -6050,18 +6095,16 @@ export default class UsageBar extends View {
             .text_color(t.solid_foreground)
             .text_size(10.5)
             .font_medium()
-            .cursor_pointer()
-            .hover((s) => s.opacity(0.88))
-            .tooltip(
-              manualOnly ? "Choose a separate key for this launch" : isOrch
+            .when(noKeys, (el) => el.opacity(0.5).tooltip("Check the keys and models allowed in this Space"))
+            .when(!noKeys, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88))
+              .tooltip(manualOnly ? "Choose a separate key for this launch" : isOrch
                 ? `Launch sandboxed ${harnessBadgeLabel(pr.harness)} Team Lead Orchestrator in active Space using Auto account`
-                : "Open this profile in a new Herdr sandbox tab using Auto strategy (--edit-profile)"
-            )
-            .on_click((_e, cx) => {
-              if (!manualOnly) return this.openProfileInTab(pr, "auto");
-              this.profileAccPickerId = pr.id;
-              cx.notify();
-            })
+                : "Open this profile in a new Herdr sandbox tab using Auto strategy (--edit-profile)")
+              .on_click((_e, cx) => {
+                if (!manualOnly) return this.openProfileInTab(pr, "auto");
+                this.profileAccPickerId = pr.id;
+                cx.notify();
+              }))
             .child(manualOnly ? "Choose key" : "Open tab")
         )
         .child(openAsPopover);
@@ -7288,56 +7331,49 @@ export default class UsageBar extends View {
       .flex_none()
       .when(disabled, (el) => el.opacity(0.55))
       .child(div().text_size(11).font_medium().text_color(mode === "off" ? t.muted : t.foreground).child("Herdr"))
-      .child(
-        h_flex()
-          .id(`api-key-pool-seg-${provider}-${k.id}`)
-          .h(24)
-          .p(1)
-          .gap(2)
-          .items_center()
-          .rounded(5)
-          .border_1()
-          .border_color(t.border)
-          .bg(t.surface)
-          .children(
-            API_KEY_POOL_MODES.map((opt) => {
-              const active = mode === opt.mode;
-              const modeColor = opt.color(t);
-              return h_flex()
-                .id(`api-key-pool-${provider}-${k.id}-${opt.mode}`)
-                .h(20)
-                .px(6)
-                .gap(3)
-                .items_center()
-                .flex_none()
-                .rounded(4)
-                .border_1()
-                .border_color(active ? modeColor : t.surface)
-                .bg(active ? opt.activeBg(t) : t.surface)
-                .text_size(10)
-                .font_medium()
-                .text_color(active ? t.foreground : t.muted)
-                .tooltip(opt.tooltip)
-                .when(!disabled, (el) =>
-                  el
-                    .when(!active, (s) => s.cursor_pointer().hover((h) => h.bg(t.hover).text_color(t.foreground)))
-                    .on_click((_e, cx) => this.setAPIKeyPoolMode(cx, provider, k, opt.mode))
-                )
-                .child(
-                  h_flex()
-                    .w(9)
-                    .items_center()
-                    .justify_center()
-                    .flex_none()
-                    .text_size(9.5)
-                    .font_semibold()
-                    .text_color(modeColor)
-                    .child(active ? "✓" : "")
-                )
-                .child(opt.label);
-            })
-          )
-      );
+      .child(this.renderAPIKeyModeSegment(t, `api-key-pool-seg-${provider}-${k.id}`, mode,
+        (_e, cx, nextMode) => this.setAPIKeyPoolMode(cx, provider, k, nextMode), {
+          disabled,
+          buttonPrefix: `api-key-pool-${provider}-${k.id}`,
+        }));
+  }
+
+  renderAPIKeyModeSegment(t, id, mode, onSelect, {
+    disabled = false, buttonPrefix = id, globalMode = null,
+  } = {}) {
+    return h_flex().id(id).h(24).p(1).gap(2).items_center().rounded(5)
+      .border_1().border_color(t.border).bg(t.surface).when(disabled, (el) => el.opacity(0.55))
+      .children(API_KEY_POOL_MODES.map((opt) => {
+        const active = mode === opt.mode;
+        const isBlocked = (globalMode === "off" && opt.mode !== "off") ||
+          (globalMode === "separate" && opt.mode === "pool");
+        const modeColor = opt.color(t);
+        return h_flex().id(`${buttonPrefix}-${opt.mode}`).h(20).px(6).gap(3).items_center().flex_none()
+          .rounded(4).border_1().border_color(active ? modeColor : t.surface)
+          .bg(active ? opt.activeBg(t) : t.surface).text_size(10).font_medium()
+          .text_color(active ? t.foreground : t.muted)
+          .tooltip(!isBlocked ? opt.tooltip : globalMode === "off"
+            ? "Enable this key in global Accounts first."
+            : "This key is set to Separate in global Accounts. Change it there to allow automatic routing.")
+          .when(isBlocked && !active, (el) => el.opacity(0.5))
+          .when(!disabled && !isBlocked && (!active || globalMode === null), (el) => el
+            .when(!active, (button) => button.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
+            .on_click((_e, cx) => onSelect(_e, cx, opt.mode)))
+          .child(h_flex().w(9).items_center().justify_center().flex_none().text_size(9.5)
+            .font_semibold().text_color(modeColor).child(active ? "✓" : ""))
+          .child(opt.label);
+      }));
+  }
+
+  renderAPIKeyModeFilter(t, id, label, count, active, color, onClick, tooltip, showDot = Boolean(color)) {
+    return h_flex().id(id).h(22).px(8).gap(5).items_center().flex_none().rounded(5)
+      .border_1().border_color(active ? (color || t.accent) : t.border)
+      .bg(active ? t.selected : t.background).text_size(10).font_medium()
+      .text_color(active ? t.foreground : t.muted).cursor_pointer()
+      .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
+      .tooltip(tooltip).on_click(onClick)
+      .when(showDot, (el) => el.child(div().size(6).rounded_full().bg(color || t.muted).flex_none()))
+      .child(`${label} (${count})`);
   }
 
   renderAPIKeyRow(t, provider, scope, k, liveById) {
@@ -7652,31 +7688,11 @@ export default class UsageBar extends View {
           .children(
             filterItems.map((item) => {
               const active = activeFilter === item.key;
-              return h_flex()
-                .id(`${provider}-filter-${item.key}`)
-                .h(22)
-                .px(8)
-                .gap(5)
-                .items_center()
-                .flex_none()
-                .rounded(5)
-                .border_1()
-                .border_color(active ? (item.color || t.accent) : t.border)
-                .bg(active ? t.selected : t.background)
-                .text_size(10)
-                .font_medium()
-                .text_color(active ? t.foreground : t.muted)
-                .cursor_pointer()
-                .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
-                .tooltip(item.tooltip)
-                .on_click((_e, cx) => {
+              return this.renderAPIKeyModeFilter(t, `${provider}-filter-${item.key}`, item.label, item.count,
+                active, item.color, (_e, cx) => {
                   this.apiKeyPoolFilters[provider] = item.key;
                   cx.notify();
-                })
-                .when(item.key !== "all", (s) =>
-                  s.child(div().size(6).rounded_full().bg(item.color).flex_none())
-                )
-                .child(`${item.label} (${item.count})`);
+                }, item.tooltip, item.key !== "all");
             })
           )
           .child(div().flex_1().min_w(0))
@@ -8426,27 +8442,32 @@ export default class UsageBar extends View {
       );
   }
 
-  renderSpaceAPIModelSharing(t, segBtn) {
+  renderSpaceAPIModelSharing(t, segBtn, onlyProvider = null) {
     const global = this.policy?.global_api_model_sharing ?? {};
     const overrides = this.policy?.raw_policy?.api_model_sharing ?? {};
-    const providers = [
-      ...WORKER_KEY_LABELS,
-      ...(this.extraAPIKeyProviders ?? []).map(({ id, label }) => [id, label]),
-    ].filter(([id]) => Object.hasOwn(global, id) && this.accounts.some((a) => a.provider === id));
+    const controls = (id) => {
+      const setting = overrides[id];
+      const mode = setting === undefined ? "inherit" : setting ? "shared" : "separate";
+      return h_flex().gap(4).items_center().flex_wrap()
+        .child(div().text_size(9).text_color(t.dim).child("Models"))
+        .children([
+          ["inherit", `Inherit (${global[id] ? "shared" : "per key"})`],
+          ["shared", "Shared"],
+          ["separate", "Per key"],
+        ].map(([value, name]) =>
+          segBtn(`sp-api-model-sharing-${id}-${value}`, name, mode === value, (_e, cx) =>
+            this.saveSpacePolicy(cx, [`--api-model-sharing=${id}=${value}`]))));
+    };
+    if (onlyProvider) return Object.hasOwn(global, onlyProvider) ? controls(onlyProvider) : null;
+    // Older Pool versions show provider controls above the ungrouped account list.
+    const present = new Set(this.accounts.map((account) => account.provider));
+    const providers = Object.keys(global).filter((id) => present.has(id));
     return v_flex().when(providers.length > 0, (el) => el.gap(5).p(7).rounded(5).bg(t.background)
       .child(div().text_size(10.5).text_color(t.muted).child("API key model selection"))
-      .children(providers.map(([id, label]) => {
-        const setting = overrides[id];
-        const mode = setting === undefined ? "inherit" : setting ? "shared" : "separate";
+      .children(providers.map((id) => {
         return h_flex().gap(6).items_center().flex_wrap()
-          .child(div().w(112).flex_none().text_size(10.5).child(label))
-          .children([
-            ["inherit", `Inherit (${global[id] ? "shared" : "separate"})`],
-            ["shared", "Shared"],
-            ["separate", "Separate"],
-          ].map(([value, name]) =>
-            segBtn(`sp-api-model-sharing-${id}-${value}`, name, mode === value, (_e, cx) =>
-              this.saveSpacePolicy(cx, [`--api-model-sharing=${id}=${value}`]))));
+          .child(div().w(112).flex_none().text_size(10.5).child(this.apiKeyProviderLabel(id) || id))
+          .child(controls(id));
       })));
   }
 
@@ -8502,8 +8523,42 @@ export default class UsageBar extends View {
         .child(label);
 
     const allowedProfSet = new Set(this.policy?.allowed_profiles ?? []);
-    const allowedAccSet = new Set(this.policy?.allowed_accounts ?? []);
+    const hasSpaceAPIKeyModes = Object.hasOwn(this.policy ?? {}, "effective_api_key_modes");
+    const globalBaseAccountIDs = [...new Set(
+      this.accounts.filter((account) => account.allow_herdr === true && !account.pending).map((account) => account.id)
+    )];
+    const allowedAccSet = new Set(raw.use_default_accounts === false
+      ? raw.allowed_accounts ?? []
+      : hasSpaceAPIKeyModes
+        ? globalBaseAccountIDs
+        : this.policy?.allowed_accounts ?? []);
     const rawProfileProxies = raw.profile_proxies ?? {};
+    const effectiveAPIKeyModes = this.policy?.effective_api_key_modes ?? {};
+    const rawAPIKeyModes = raw.api_key_modes ?? {};
+    this.spAPIKeyProviderFilters ??= Object.create(null);
+    const accountDisplayRows = [];
+    const apiGroups = new Map();
+    for (const acc of this.accounts) {
+      if (!hasSpaceAPIKeyModes || !isAPIKeyAccount(acc)) {
+        accountDisplayRows.push(acc);
+        continue;
+      }
+      if (!apiGroups.has(acc.provider)) apiGroups.set(acc.provider, []);
+      apiGroups.get(acc.provider).push(acc);
+    }
+    for (const [provider, accounts] of apiGroups) {
+      const label = accounts.find((acc) => acc.provider_label)?.provider_label ||
+        this.apiKeyProviderLabel(provider) || provider;
+      const counts = { all: accounts.length, pool: 0, separate: 0, off: 0 };
+      for (const acc of accounts) {
+        const mode = effectiveAPIKeyModes[acc.id];
+        if (Object.hasOwn(counts, mode)) counts[mode]++;
+      }
+      const filter = this.spAPIKeyProviderFilters[provider] ?? "all";
+      const visible = filter === "all" ? accounts : accounts.filter((acc) => effectiveAPIKeyModes[acc.id] === filter);
+      accountDisplayRows.push({ spaceAPIProvider: provider, label, counts });
+      accountDisplayRows.push(...visible);
+    }
 
     const renderSpaceProfileProxy = (pr) => {
       const globalProxy = pr.sandbox_proxy || "same_as_account";
@@ -9003,25 +9058,25 @@ export default class UsageBar extends View {
                         t,
                         "sp-def-accs",
                         Boolean(raw.use_default_accounts),
-                        "Use global defaults",
-                        "Allow all accounts with Herdr enabled",
+                        "Use global account list",
+                        "Base account list only. Per-key modes apply separately.",
                         this.spBusy,
                         (_e, cx) => {
                           const next = !raw.use_default_accounts;
                           if (next) {
                             this.saveSpacePolicy(cx, ["--use-default-accounts=true"]);
                           } else {
-                            const cur = this.policy?.allowed_accounts ?? [];
                             this.saveSpacePolicy(cx, [
                               "--use-default-accounts=false",
-                              `--allowed-accounts=${cur.length ? cur.join(",") : "none"}`,
+                              `--allowed-accounts=${globalBaseAccountIDs.length ? globalBaseAccountIDs.join(",") : "none"}`,
                             ]);
                           }
                         }
                       )
                     )
                 )
-                .child(this.renderSpaceAPIModelSharing(t, segBtn))
+                .when(!hasSpaceAPIKeyModes, (el) =>
+                  el.child(this.renderSpaceAPIModelSharing(t, segBtn)))
                 .when(this.accounts.length === 0, (el) =>
                   el.child(div().text_size(11).text_color(t.dim).child("No accounts added yet."))
                 )
@@ -9030,7 +9085,33 @@ export default class UsageBar extends View {
                     v_flex()
                       .gap(5)
                       .children(
-                        this.accounts.map((acc) => {
+                        accountDisplayRows.map((entry) => {
+                          if (entry?.spaceAPIProvider) {
+                            const { spaceAPIProvider: provider, label, counts } = entry;
+                            const filter = this.spAPIKeyProviderFilters[provider] ?? "all";
+                            const filterItems = [
+                              { key: "all", label: "All" },
+                              ...API_KEY_POOL_MODES.map(({ mode, label: modeLabel, color }) => ({ key: mode, label: modeLabel, color: color(t) })),
+                            ];
+                            return v_flex().id(`sp-api-provider-${provider}`).w_full().gap(4).pt(4)
+                              .child(h_flex().w_full().gap(6).items_center().flex_wrap()
+                                .child(div().min_w(0).flex_1().text_size(11.5).font_semibold().text_color(t.foreground)
+                                  .truncate().tooltip(label).child(label))
+                                .children(filterItems.map((item) => {
+                                  const active = filter === item.key;
+                                  return this.renderAPIKeyModeFilter(t, `sp-api-filter-${provider}-${item.key}`,
+                                    item.label, counts[item.key], active, item.color,
+                                    (_e, cx) => { this.spAPIKeyProviderFilters[provider] = item.key; cx.notify(); },
+                                    `Show ${item.key === "all" ? "all" : item.key} keys for ${label}.`, item.key !== "all");
+                                }))
+                                .child(this.renderSpaceAPIModelSharing(t, segBtn, provider)))
+                              .when(counts[filter] === 0, (el) => el.child(div().id(`sp-api-filter-empty-${provider}`)
+                                .w_full().px(7).py(3).text_size(10).text_color(t.dim)
+                                .child(`No API keys in ${filter === "all" ? "this provider" : filter + " mode"}.`)));
+                          }
+                          const acc = entry;
+                          const apiKeyAccount = isAPIKeyAccount(acc);
+                          const modernKey = hasSpaceAPIKeyModes && apiKeyAccount;
                           const snap = this.snapshots[acc.id];
                           const lim = primaryLimits(snap);
                           const accModels = catalogModelsForAccount(acc, snap);
@@ -9066,10 +9147,16 @@ export default class UsageBar extends View {
                           if (lim?.weekly) qParts.push(`W ${lim.weekly.remaining_percent}%`);
                           if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
                           if (freeCount > 0) qParts.push(`${freeCount} free`);
-                          if (snap?.plan_type) qParts.push(snap.plan_type);
-                          const globallyOff = this.isAPIKeyWorkerProvider(acc.provider) && !acc.allow_herdr;
-                          if (globallyOff) qParts.push("Herdr off globally");
-                          else if (acc.manual_only) qParts.push("Separate · manual selection only");
+                          if (snap?.plan_type && !apiKeyAccount) qParts.push(snap.plan_type);
+                          const globalAPIKeyMode = apiKeyAccount ? apiKeyPoolMode(acc) : null;
+                          const globallyOff = globalAPIKeyMode === "off";
+                          const globallySeparate = globalAPIKeyMode === "separate";
+                          const localAPIKeyMode = rawAPIKeyModes[acc.id];
+                          const effectiveAPIKeyMode = effectiveAPIKeyModes[acc.id];
+                          const inCustomList = raw.use_default_accounts !== true && allowedAccSet.has(acc.id);
+                          const customListExcluded = hasSpaceAPIKeyModes && raw.use_default_accounts === false && !inCustomList;
+                          const apiQuotaLines = acc.provider === GOOGLE_STUDIO
+                            ? googleQuotaLines(acc) : modernKey ? modelCooldownLines(acc) : [];
                           const detail = qParts.join(" · ") || snap?.status || "";
 
                           return v_flex()
@@ -9081,20 +9168,24 @@ export default class UsageBar extends View {
                             .bg(t.background)
                             .child(
                               h_flex()
-                                .gap(8)
+                                .w_full()
+                                .gap(5)
                                 .items_center()
-                                .child(
-                                  this.renderCheckbox(
+                                .flex_wrap()
+                                .when(modernKey, (el) =>
+                                  el.child(div().id(`sp-api-key-label-${acc.id}`).w(145).flex_none().text_size(11)
+                                    .font_medium().text_color(t.foreground).truncate().tooltip(acc.label).child(acc.label)))
+                                .when(!modernKey, (el) =>
+                                  el.child(this.renderCheckbox(
                                     t,
                                     `sp-chk-acc-${acc.id}`,
                                     allowedAccSet.has(acc.id),
                                     acc.label,
-                                    detail,
+                                    `Base account list membership only. ${detail || ""}`,
                                     this.spBusy || globallyOff,
                                     (_e, cx) => toggleAccountAllowed(cx, acc.id)
-                                  )
-                                )
-                                .child(
+                                  )))
+                                .when(!modernKey, (el) => el.child(
                                   div()
                                     .flex_1()
                                     .min_w(0)
@@ -9102,7 +9193,41 @@ export default class UsageBar extends View {
                                     .text_color(t.dim)
                                     .truncate()
                                     .child(detail)
+                                ))
+                                .when(modernKey, (el) =>
+                                  el.child(this.renderAPIKeyModeSegment(t, `sp-api-key-seg-${acc.id}`, effectiveAPIKeyMode,
+                                    (_e, cx, mode) => this.saveSpacePolicy(cx, [`--api-key-mode=${acc.id}=${mode}`]), {
+                                      disabled: this.spBusy,
+                                      buttonPrefix: `sp-api-key-mode-${acc.id}`,
+                                      globalMode: globalAPIKeyMode,
+                                    }))
+                                    .when(localAPIKeyMode === "separate" || localAPIKeyMode === "off", (row) =>
+                                      row.child(h_flex().id(`sp-api-key-inherit-${acc.id}`).h(22).px(7).items_center().rounded(4)
+                                        .border_1().border_color(t.border).bg(t.background).text_size(9.5).text_color(t.muted)
+                                        .tooltip("Remove this Space restriction and inherit the effective global and account-list mode")
+                                        .when(!this.spBusy, (button) => button.cursor_pointer().hover((s) => s.bg(t.hover))
+                                          .on_click((_e, cx) => this.saveSpacePolicy(cx, [`--api-key-mode=${acc.id}=inherit`])))
+                                        .when(this.spBusy, (button) => button.opacity(0.5)).child("Inherit")))
+                                    .when(globallyOff || globallySeparate, (row) =>
+                                      row.child(div().id(`sp-api-global-${acc.id}`).px(5).py(2).flex_none().rounded(4)
+                                        .bg(globallyOff ? t.blocked : t.raised).text_size(9).text_color(globallyOff ? t.solid_foreground : t.muted)
+                                        .tooltip(globallyOff ? "Global API key settings disable Herdr access for this key."
+                                          : "Global Separate keeps this key manual-only, even if Space is set to Pool.")
+                                        .child(globallyOff ? "Global Off" : "Global Separate")))
                                 )
+                                .when(modernKey && raw.use_default_accounts === false, (el) =>
+                                  el.child(h_flex().id(`sp-api-key-list-${acc.id}`).h(22).px(6).items_center().rounded(4)
+                                    .border_1().border_color(customListExcluded ? t.accent : t.border)
+                                    .bg(customListExcluded ? t.selected : t.background).text_size(9.5)
+                                    .text_color(customListExcluded ? t.foreground : t.muted)
+                                    .tooltip(customListExcluded
+                                      ? "Click to include this key in the Space account list. Pool or Separate also adds it."
+                                      : "Click to exclude this key from the Space account list and keep its local settings.")
+                                    .when(!this.spBusy, (button) => button.cursor_pointer().hover((s) => s.bg(t.hover))
+                                      .on_click((_e, cx) => toggleAccountAllowed(cx, acc.id)))
+                                    .when(this.spBusy, (button) => button.opacity(0.5))
+                                    .child(customListExcluded ? "Excluded" : "Listed")))
+                                .when(modernKey, (el) => el.child(div().flex_1().min_w(0)))
                                 .when(accModels.length > 0 || this.canRefreshAccountModelCatalog(acc), (el) =>
                                   el.child(
                                     h_flex()
@@ -9132,6 +9257,10 @@ export default class UsageBar extends View {
                                   )
                                 )
                             )
+                            .when(modernKey && apiQuotaLines.length > 0, (el) =>
+                              el.child(div().id(`sp-api-quota-${acc.id}`).w_full().pl(152).truncate()
+                                .text_size(9.5).text_color(t.dim).tooltip(apiQuotaLines.join("\n"))
+                                .child(apiQuotaLines[0] + (apiQuotaLines.length > 1 ? ` · +${apiQuotaLines.length - 1} more` : ""))))
                             .when(isModelsOpen, (el) => {
                               const providerLabel = this.apiKeyProviderLabel(acc.provider);
                               const spFilterOpts = modelFilterOptions(acc, accModels);
@@ -9447,7 +9576,7 @@ export default class UsageBar extends View {
           .border_color(t.border)
           .items_center()
           .justify_between()
-          .child(div().text_size(10.5).text_color(t.dim).child("Worktrees automatically inherit their parent Space policy"))
+          .child(div().text_size(10.5).text_color(t.dim).child("Changes apply only to this Space. Hindsight uses global settings."))
           .child(
             h_flex()
               .id("sp-done-btn")
@@ -12668,7 +12797,7 @@ export default class UsageBar extends View {
               : t.blocked;
       const quotaText =
         status === "ok"
-          ? parts.join(" · ") || (acc.manual_only ? "Separate" : isAPIKeyAccount(acc) ? "API key" : "ok")
+          ? parts.join(" · ") || (acc.manual_only ? "" : isAPIKeyAccount(acc) ? "API key" : "ok")
           : status === "unauthenticated"
             ? "sign in"
             : status === "loading"
@@ -12692,7 +12821,8 @@ export default class UsageBar extends View {
         .on_click(() => this.openOrchestratorInTab(acc.harness, acc.id, acc.label))
         .child(div().size(6).rounded_full().bg(dotColor).flex_none())
         .child(div().text_size(11).font_medium().text_color(t.foreground).child(acc.label))
-        .child(div().text_size(10).text_color(t.dim).child(quotaText));
+        .when(acc.manual_only, (el) => el.child(div().text_size(10).text_color(t.accent).child("Separate")))
+        .when(Boolean(quotaText), (el) => el.child(div().text_size(10).text_color(t.dim).child(quotaText)));
     };
 
     return v_flex()
@@ -12792,10 +12922,7 @@ export default class UsageBar extends View {
           .overflow_y_scroll()
           .children(
             orchs.map((orch) => {
-              const matchingAccs = (this.accounts ?? []).filter((a) =>
-                a.harness === orch.harness &&
-                (!isAPIKeyAccount(a) || (a.allow_herdr && a.enabled_models?.length))
-              );
+              const matchingAccs = this.orchestratorAccounts(orch.harness);
               const hasAccs = matchingAccs.length > 0;
               const canAuto = matchingAccs.some((a) => !a.manual_only);
               const proxyLabel = sandboxProxyLabel(orch.sandbox_proxy || "same_as_account", this.proxies);
@@ -12916,7 +13043,9 @@ export default class UsageBar extends View {
                     div()
                       .text_size(10.5)
                       .text_color(t.dim)
-                      .child(`No ${harnessBadgeLabel(orch.harness)} accounts added yet — add one in Settings → Accounts.`)
+                      .child(orch.harness === "opencode" && this.accounts.some(isAPIKeyAccount)
+                        ? "No OpenCode accounts available. Check the keys and models allowed in this Space."
+                        : `No ${harnessBadgeLabel(orch.harness)} accounts added yet — add one in Settings → Accounts.`)
                   )
                 );
             })

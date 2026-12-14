@@ -1118,6 +1118,8 @@ func cmdRun(p Paths, args []string) {
 		sandboxProxy  string
 		binPath       string
 	)
+	requestedAccount := strings.TrimSpace(*accountFlag)
+	pinned := requestedAccount != "" && !strings.EqualFold(requestedAccount, "auto")
 
 	// Atomically validate policy, pick harness/profile/account, and acquire lease under flock
 	err = p.withLock(func() error {
@@ -1143,9 +1145,8 @@ func cmdRun(p Paths, args []string) {
 				return err
 			}
 		}
-		accReq := strings.TrimSpace(*accountFlag)
-		if exclude[accReq] {
-			return fmt.Errorf("account %q is excluded for this run", accReq)
+		if exclude[requestedAccount] {
+			return fmt.Errorf("account %q is excluded for this run", requestedAccount)
 		}
 		if resumeSessionValid {
 			if modelQuery == "" {
@@ -1161,7 +1162,7 @@ func cmdRun(p Paths, args []string) {
 
 		// If --role was given without --profile, auto-route harness + account by --model and Space quota policy
 		if roleStr != "" {
-			if accReq == "" || strings.EqualFold(accReq, "auto") {
+			if !pinned {
 				snaps := fetchAllQuotaSnapshots(st)
 				leases := pruneAndListLeases(p)
 				leaseCounts := countLeasesByAccount(leases)
@@ -1198,7 +1199,7 @@ func cmdRun(p Paths, args []string) {
 			} else {
 				found := false
 				for _, a := range st.Accounts {
-					if a.ID == accReq {
+					if a.ID == requestedAccount {
 						chosenAcc = a
 						harness = a.Harness
 						profName = roleStr
@@ -1207,7 +1208,7 @@ func cmdRun(p Paths, args []string) {
 					}
 				}
 				if !found {
-					return fmt.Errorf("account %q not found", accReq)
+					return fmt.Errorf("account %q not found", requestedAccount)
 				}
 				var ok bool
 				spec, _, ok = findHarnessSpec(harness)
@@ -1301,7 +1302,7 @@ func cmdRun(p Paths, args []string) {
 
 		// Pick or validate account (if not already selected by --role routing)
 		if chosenAcc.ID == "" {
-			if accReq == "" || strings.EqualFold(accReq, "auto") {
+			if !pinned {
 				snaps := fetchAllQuotaSnapshots(st)
 				leases := pruneAndListLeases(p)
 				leaseCounts := countLeasesByAccount(leases)
@@ -1353,14 +1354,14 @@ func cmdRun(p Paths, args []string) {
 			} else {
 				found := false
 				for _, a := range st.Accounts {
-					if a.ID == accReq {
+					if a.ID == requestedAccount {
 						chosenAcc = a
 						found = true
 						break
 					}
 				}
 				if !found {
-					return fmt.Errorf("account %q not found", accReq)
+					return fmt.Errorf("account %q not found", requestedAccount)
 				}
 				if !isOrchestrator && !*editProfileFlag {
 					allowed := false
@@ -1383,7 +1384,7 @@ func cmdRun(p Paths, args []string) {
 			return fmt.Errorf("account %q is harness %q, expected %q", chosenAcc.ID, chosenAcc.Harness, harness)
 		}
 		if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
-			if *editProfileFlag || !chosenAcc.AllowHerdr || !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
+			if *editProfileFlag || !apiKeyModeAllows(policy, chosenAcc.ID, pinned, chosenAcc.AllowHerdr, chosenAcc.ManualOnly) || !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
 				return fmt.Errorf("%s key %q is not enabled for Herdr in this Space", provider.Label, chosenAcc.ID)
 			}
 		}
@@ -1510,8 +1511,6 @@ func cmdRun(p Paths, args []string) {
 		if launchAPIModel.ID == "" {
 			fatal("choose an enabled %s model from the local catalog", apiProvider.Label)
 		}
-		requested := strings.TrimSpace(*accountFlag)
-		pinned := requested != "" && !strings.EqualFold(requested, "auto")
 		route := newAPIRoute(p, ws, reg, policy, apiProvider, chosenAcc.ID, pinned, exclude, launchAPIModel, effortQuery)
 		base, token, closeGateway, err := startAPIGateway(route, netMode)
 		if err != nil {

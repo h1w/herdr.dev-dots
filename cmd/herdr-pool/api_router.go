@@ -40,8 +40,9 @@ func allowsAPIModel(policy ResolvedSpacePolicy, account string, model ModelInfoS
 func newAPIRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedSpacePolicy, provider apiKeyProvider, selected string, pinned bool, exclude map[string]bool, model ModelInfoSnap, effort string) apiRoute {
 	route := apiRoute{provider: provider, paths: p, ws: ws, model: model, effort: effort, pinned: pinned}
 	for _, a := range reg.OpenCodeAPIAccounts {
-		if a.Provider != provider.ID || !a.AllowHerdr || exclude[a.ID] ||
-			(pinned && a.ID != selected) || (!pinned && a.ManualOnly) ||
+		if a.Provider != provider.ID || exclude[a.ID] ||
+			(pinned && a.ID != selected) ||
+			!apiKeyModeAllows(policy, a.ID, pinned, a.AllowHerdr, a.ManualOnly) ||
 			!allowsAPIModel(policy, a.ID, model, effort) {
 			continue
 		}
@@ -92,7 +93,7 @@ func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) 
 			continue
 		}
 		k := cfg.Keys[i]
-		if !k.AllowHerdr || (!route.pinned && k.ManualOnly) || !validAPIKey(k.APIKey) {
+		if !apiKeyModeAllows(policy, id, route.pinned, k.AllowHerdr, k.ManualOnly) || !validAPIKey(k.APIKey) {
 			continue
 		}
 		var proxy *url.URL

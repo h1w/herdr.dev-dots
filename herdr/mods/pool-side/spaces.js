@@ -15,6 +15,17 @@ export function place(s, ps) {
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 
+// Keep the gear and its badge on the same --space path as the launcher.
+// Only Spaces without a folder derive their policy from the selected pane.
+function policyFolder(space) {
+  if (space.folder) return space.folder;
+  const tabs = space.tabs ?? [];
+  const selected = tabs.find((tab) => tab.active);
+  const candidates = panes().filter((p) => p.cwd &&
+    (selected ? p.tab === selected.id : tabs.some((tab) => tab.id === p.tab)));
+  return (candidates.find((p) => p.focused) ?? candidates[0])?.cwd || "";
+}
+
 function spaceLocations(sp, ps) {
   const spaceByTab = new Map();
   const cwdBySpace = new Map();
@@ -532,9 +543,8 @@ export class SpaceList {
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
     const overrides = shared(`herdrPool.spaceOverrides:${JSON.stringify(w.machine ?? null)}`) ?? {};
-    const liveFolder = place(w, panes()) || w.folder || "";
-    const repoKey = g?.repo ? (g.repo.endsWith("/.git") ? g.repo.slice(0, -5) : g.repo) : liveFolder;
-    const hasOverride = Boolean(overrides[repoKey] || overrides[liveFolder] || overrides[w.folder]);
+    const folder = policyFolder(w);
+    const hasOverride = Boolean(folder && overrides[folder.replace(/\/+$/, "") || "/"]);
 
     const openSpacePolicy = (_e, cx) => {
       cx.stop_propagation();
@@ -544,15 +554,15 @@ export class SpaceList {
         mod: "usage-bar",
         kind: "dialog",
         modal: false,
-        width: 680,
-        height: 580,
+        width: 780,
+        height: 660,
         props: {
           view: "space-policy",
           machine: w.machine ?? null,
           space: {
             id: w.id,
             name: w.name,
-            folder: liveFolder || w.folder || "",
+            folder,
           },
         },
       });
@@ -609,7 +619,7 @@ export class SpaceList {
             .child(emoji ? div().text_size(13).child(emoji) : div().size(9).rounded(3).bg(fill))))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(on ? t.foreground : t.muted).child(emoji && !tree ? w.name.slice(emoji.length).trimStart() : w.name))
           .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
-          .when(!tree, el => el.child(
+          .child(
             h_flex()
               .id(`space-policy-btn-${w.id}`)
               .size(20)
@@ -626,7 +636,7 @@ export class SpaceList {
               .on_mouse_up("left", (_e, cx) => cx.stop_propagation())
               .on_click(openSpacePolicy)
               .child("⚙")
-          )),
+          ),
       );
   }
 

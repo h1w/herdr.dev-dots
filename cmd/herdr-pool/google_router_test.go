@@ -185,6 +185,56 @@ func TestGoogleGatewayAuthorizationAndLivePolicy(t *testing.T) {
 	}
 }
 
+func TestSpaceKeyModeNarrowsEstablishedAndPinnedGatewayRoutes(t *testing.T) {
+	route, reg, _ := newGoogleRouteFixture(t)
+	if !slices.Equal(route.allowed, []string{"gai-1", "gai-2", "gai-3"}) {
+		t.Fatalf("fixture auto route = %v", route.allowed)
+	}
+	sp := reg.Spaces[route.ws.SpaceKey]
+	sp.APIKeyModes = map[string]string{"gai-1": "off", "gai-2": "separate"}
+	reg.Spaces[route.ws.SpaceKey] = sp
+	custom := apiKeyProvider{ID: "fixture-compatible", Label: "Fixture Compatible", Prefix: "fix", OpenCode: true}
+	customConfig := APIKeyConfig{Keys: []APIKeyEntry{{ID: "fix-1", APIKey: "fixture-custom", Enabled: true, AllowHerdr: true}}}
+	reg.setOpenCodeAPIAccounts(custom, customConfig)
+	if err := saveAPIKeyConfig(route.paths, custom, customConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	policy := resolveWorkspacePolicy(reg, nil, route.ws)
+	st := assemblePoolStatus(route.paths, reg, nil, nil, nil)
+	idx := slices.IndexFunc(st.Accounts, func(a AccountStatus) bool { return a.ID == "gai-1" })
+	if idx < 0 || st.Accounts[idx].ProviderLabel != googleStudioKeys.Label {
+		t.Fatalf("built-in provider label missing from status: %+v", st.Accounts)
+	}
+	idx = slices.IndexFunc(st.Accounts, func(a AccountStatus) bool { return a.ID == "fix-1" })
+	if idx < 0 || st.Accounts[idx].ProviderLabel != custom.Label {
+		t.Fatalf("registered provider label missing from status: %+v", st.Accounts)
+	}
+	pinned := newAPIRoute(route.paths, route.ws, reg, policy, googleStudioKeys, "gai-2", true, nil, route.model, "")
+	if !slices.Equal(pinned.allowed, []string{"gai-2"}) {
+		t.Fatalf("Space Separate key was not explicitly routable: %v", pinned.allowed)
+	}
+	checkCredentials := func(got apiRoute, want ...string) {
+		t.Helper()
+		ids, _, err := got.credentials()
+		if err != nil || !slices.Equal(ids, want) {
+			t.Fatalf("refreshed credentials %v, want %v, err=%v", ids, want, err)
+		}
+	}
+	// The established automatic route originally included gai-2, but the live
+	// Space restriction immediately removes it from refresh and failover.
+	checkCredentials(route, "gai-3")
+	checkCredentials(pinned, "gai-2")
+	sp.APIKeyModes["gai-2"] = "off"
+	reg.Spaces[route.ws.SpaceKey] = sp
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	checkCredentials(pinned)
+}
+
 func TestGooglePoolMembershipAndPinnedRoutes(t *testing.T) {
 	running, reg, cfg := newGoogleRouteFixture(t)
 	cfg.Keys[1].ManualOnly = true

@@ -81,6 +81,7 @@ type SpacePolicy struct {
 	AllowedProfiles       []string                      `json:"allowed_profiles,omitempty"`         // used when UseDefaultProfiles == false
 	UseDefaultAccounts    bool                          `json:"use_default_accounts"`               // true => all allow_herdr accounts
 	AllowedAccounts       []string                      `json:"allowed_accounts,omitempty"`         // used when UseDefaultAccounts == false
+	APIKeyModes           map[string]string             `json:"api_key_modes,omitempty"`            // per-key restrictions: separate | off
 	AccountModelOverrides map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`  // per-account model enable/disable overrides
 	APIModelSharing       map[string]bool               `json:"api_model_sharing,omitempty"`        // provider -> shared/separate; absent inherits
 	APIModelOverrides     map[string]AccountModelPolicy `json:"api_model_overrides,omitempty"`      // provider model overrides in shared mode
@@ -118,6 +119,7 @@ type ResolvedSpacePolicy struct {
 	AllowedProfiles            []string                       `json:"allowed_profiles"`
 	UseDefaultAccounts         bool                           `json:"use_default_accounts"`
 	AllowedAccounts            []string                       `json:"allowed_accounts"`
+	EffectiveAPIKeyModes       map[string]string              `json:"effective_api_key_modes"`
 	EffectiveEnabledModels     map[string][]string            `json:"effective_enabled_models,omitempty"`
 	EffectiveDisabledModels    map[string][]string            `json:"effective_disabled_models,omitempty"`
 	EffectiveDisabledEfforts   map[string]map[string][]string `json:"effective_disabled_efforts,omitempty"`
@@ -631,6 +633,9 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 	if len(sp.APIModelSharing) > 0 || len(sp.APIModelOverrides) > 0 {
 		return true
 	}
+	if len(sp.APIKeyModes) > 0 {
+		return true
+	}
 	if len(cleanModelNotesMap(sp.ModelNotes, true)) > 0 {
 		return true
 	}
@@ -915,14 +920,15 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		allowedProfiles = []string{}
 	}
 
+	allAccounts := reg.routingAccounts()
 	accountExists := map[string]bool{}
-	for _, a := range reg.routingAccounts() {
+	for _, a := range allAccounts {
 		_, isAPIKeyAccount := reg.apiKeyProvider(a.Provider)
 		accountExists[a.ID] = !a.Pending && (!isAPIKeyAccount || a.AllowHerdr)
 	}
 	var allowedAccounts []string
 	if sp.UseDefaultAccounts {
-		for _, a := range reg.routingAccounts() {
+		for _, a := range allAccounts {
 			if !a.Pending && a.AllowHerdr {
 				allowedAccounts = append(allowedAccounts, a.ID)
 			}
@@ -967,17 +973,54 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		gpuAccess = *sp.GPUAccess
 	}
 
-	modelAccounts := reg.routingAccounts()
-	globalAPISharing, effAPISharing, sharedAPIOverrides, modelOverrides := reg.resolveSpaceAPIModels(sp, modelAccounts)
-	effDisabledModels := resolveEffectiveDisabledModels(modelAccounts, modelOverrides)
+	effectiveAPIKeyModes := make(map[string]string)
+	baseAllowedAccounts := map[string]bool{}
+	for _, id := range allowedAccounts {
+		baseAllowedAccounts[id] = true
+	}
+	for _, account := range allAccounts {
+		if !isOpencodeAPIAccount(account.Harness, account.Provider) {
+			continue
+		}
+		mode := "off"
+		if account.AllowHerdr && !account.Pending {
+			mode = "pool"
+			if account.ManualOnly {
+				mode = "separate"
+			}
+		}
+		if !baseAllowedAccounts[account.ID] {
+			mode = "off"
+		}
+		if restriction, exists := sp.APIKeyModes[account.ID]; exists {
+			switch restriction {
+			case "off":
+				mode = "off"
+			case "separate":
+				if mode == "pool" {
+					mode = "separate"
+				}
+			default:
+				// An invalid persisted restriction must never broaden access.
+				mode = "off"
+			}
+		}
+		effectiveAPIKeyModes[account.ID] = mode
+	}
+	allowedAccounts = slices.DeleteFunc(allowedAccounts, func(id string) bool {
+		mode, isAPIKey := effectiveAPIKeyModes[id]
+		return isAPIKey && mode == "off"
+	})
+	globalAPISharing, effAPISharing, sharedAPIOverrides, modelOverrides := reg.resolveSpaceAPIModels(sp, allAccounts)
+	effDisabledModels := resolveEffectiveDisabledModels(allAccounts, modelOverrides)
 	effectiveEnabledModels := make(map[string][]string)
-	for _, acc := range modelAccounts {
+	for _, acc := range allAccounts {
 		if acc.EnabledModels != nil {
 			models := cleanModelIDList(append(append([]string{}, acc.EnabledModels...), modelOverrides[acc.ID].EnabledModels...))
 			effectiveEnabledModels[acc.ID] = models
 		}
 	}
-	effDisabledEfforts := resolveEffectiveDisabledEfforts(reg.routingAccounts(), sp.AccountModelOverrides)
+	effDisabledEfforts := resolveEffectiveDisabledEfforts(allAccounts, sp.AccountModelOverrides)
 	effModelNotes := resolveEffectiveModelNotes(defs.ModelNotes, sp.ModelNotes)
 
 	return ResolvedSpacePolicy{
@@ -997,6 +1040,7 @@ func resolveSpacePolicyInternal(reg Registry, profiles []ProfileInfo, spaceKey s
 		AllowedProfiles:            allowedProfiles,
 		UseDefaultAccounts:         sp.UseDefaultAccounts,
 		AllowedAccounts:            allowedAccounts,
+		EffectiveAPIKeyModes:       effectiveAPIKeyModes,
 		EffectiveEnabledModels:     effectiveEnabledModels,
 		EffectiveDisabledModels:    effDisabledModels,
 		EffectiveDisabledEfforts:   effDisabledEfforts,
@@ -1436,7 +1480,7 @@ func cmdSpaceGet(p Paths, args []string) {
 
 func cmdSpaceSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool space set <folder-path> [--gpu-access=inherit|true|false] [--account-strategy=...] [--network-mode=...] [--sandbox-proxy=...] [--keep-free-model-accounts=inherit|true|false] [--use-default-profiles=true|false] [--allowed-profiles=...] [--use-default-accounts=true|false] [--allowed-accounts=...]")
+		fatal("usage: herdr-pool space set <folder-path> [--api-key-mode=<account-id>=pool|separate|off|inherit] [--gpu-access=inherit|true|false] [--account-strategy=...] [--network-mode=...] [--sandbox-proxy=...] [--keep-free-model-accounts=inherit|true|false] [--use-default-profiles=true|false] [--allowed-profiles=...] [--use-default-accounts=true|false] [--allowed-accounts=...]")
 	}
 	ws, err := resolveWorkspace(args[0], args[0])
 	if err != nil {
@@ -1454,6 +1498,7 @@ func cmdSpaceSet(p Paths, args []string) {
 	jevAutoFlag := fs.String("jev-auto-select", "", "inherit, true, or false")
 	accountModelFlag := fs.String("account-model", "", "comma-separated per-account model overrides: <account-id>:<model-id>=<inherit|enabled|disabled>")
 	apiSharingFlag := fs.String("api-model-sharing", "", "API key model selection: <provider>=<inherit|shared|separate>")
+	apiKeyModeFlag := fs.String("api-key-mode", "", "per-Space API key mode: <account-id>=<pool|separate|off|inherit>")
 	accountEffortFlag := fs.String("account-effort", "", "comma-separated per-account reasoning effort overrides: <account-id>:<model-id>:<effort>=<inherit|enabled|disabled>")
 	resetAccountModelsFlag := fs.String("reset-account-models", "", "comma-separated account IDs whose per-Space model/effort overrides to reset (or 'all')")
 	useDefProfStr := fs.String("use-default-profiles", "", "true or false")
@@ -1466,6 +1511,7 @@ func cmdSpaceSet(p Paths, args []string) {
 
 	allowedProfSet := false
 	allowedAccSet := false
+	apiKeyModeSet := false
 	extraROSet := false
 	extraRWSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -1474,6 +1520,8 @@ func cmdSpaceSet(p Paths, args []string) {
 			allowedProfSet = true
 		case "allowed-accounts":
 			allowedAccSet = true
+		case "api-key-mode":
+			apiKeyModeSet = true
 		case "extra-ro":
 			extraROSet = true
 		case "extra-rw":
@@ -1768,6 +1816,11 @@ func cmdSpaceSet(p Paths, args []string) {
 				sp.AllowedAccounts = []string{}
 			} else {
 				sp.AllowedAccounts = splitCSV(raw)
+			}
+		}
+		if apiKeyModeSet {
+			if err := reg.setSpaceAPIKeyMode(&sp, *apiKeyModeFlag); err != nil {
+				return err
 			}
 		}
 		if extraROSet {

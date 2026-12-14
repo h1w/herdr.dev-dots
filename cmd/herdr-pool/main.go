@@ -125,6 +125,7 @@ type AccountStatus struct {
 
 	Pending         bool                     `json:"pending,omitempty"`
 	Provider        string                   `json:"provider,omitempty"`
+	ProviderLabel   string                   `json:"provider_label,omitempty"`
 	ShareModels     *bool                    `json:"share_models,omitempty"`
 	CatalogModels   []ModelInfoSnap          `json:"catalog_models,omitempty"`
 	ID              string                   `json:"id"`
@@ -574,6 +575,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 		if provider, ok := reg.apiKeyProvider(a.Provider); ok {
 			as.VaultPath = "" // Raw key stays in the API-key store, not an OAuth vault.
 			as.SupportsPoolModes = true
+			as.ProviderLabel = provider.Label
 			as.ShareModels = boolPtr(reg.sharesAPIModels(provider.ID))
 			if *as.ShareModels {
 				as.EnabledModels = reg.sharedAPIModels(provider.ID)
