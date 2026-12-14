@@ -3255,6 +3255,12 @@ export default class UsageBar extends View {
     if (this.apiKeyBusy) return;
     const isGoogle = provider === GOOGLE_STUDIO && scope === "shared";
     if (isGoogle) this.googleAddMenu = false;
+    const supportsMode = isGoogle && this.apiKeyConfigs[provider]?.supports_pool_modes;
+    if (isGoogle && !supportsMode && mode !== "pool") {
+      this.apiKeyErrors[provider] = "Update Herdr Pool on this machine to choose a mode before adding a key.";
+      cx.notify();
+      return;
+    }
     const form = this.apiKeyForms[`${provider}-${scope}`];
     const raw = form.input.value().trim();
     if (!raw) {
@@ -3273,7 +3279,7 @@ export default class UsageBar extends View {
         // made by mktemp so it never appears in process arguments.
         await writeTextFile(path, raw, null);
         const args = ["api-keys", provider, "add", "--file", path];
-        if (isGoogle) args.push(`--pool-mode=${mode}`);
+        if (supportsMode) args.push(`--pool-mode=${mode}`);
         if (scope === "override") args.push("--override");
         if (this.isAPIKeyWorkerProvider(provider)) {
           const proxy = (this.proxies ?? []).find((p) => p.status === "ok") ?? this.proxies?.[0];
@@ -7354,13 +7360,15 @@ export default class UsageBar extends View {
           )
         : div());
 
-    const usageToggle = googleKey ? null : this.renderCheckbox(
+    const showPoolModes = googleKey && this.apiKeyConfigs[provider]?.supports_pool_modes;
+    const usageToggle = showPoolModes ? null : this.renderCheckbox(
       t,
       `api-key-chk-${k.id}`,
       acc ? Boolean(acc.allow_herdr) : Boolean(k.enabled),
       acc ? "Herdr" : "",
-      acc ? "Allow Herdr agents to use this key via OpenCode" : "Enable or disable this API key",
-      this.apiKeyBusy || this.busy,
+      googleKey && k.pending ? "Update Herdr Pool to change access before filling a pending key"
+        : acc ? "Allow Herdr agents to use this key via OpenCode" : "Enable or disable this API key",
+      this.apiKeyBusy || this.busy || (googleKey && k.pending),
       (_e, cx) => acc ? this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
         : this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
     );
@@ -7452,7 +7460,7 @@ export default class UsageBar extends View {
       .child(identity)
       .when(Boolean(acc), (el) => el.child(
         h_flex().id(`api-key-routing-${k.id}`).w_full().min_w(0).flex_wrap().gap(8).items_center()
-          .child(googleKey ? this.renderGooglePoolControl(t, k) : usageToggle)
+          .child(showPoolModes ? this.renderGooglePoolControl(t, k) : usageToggle)
           .child(this.renderModelsToggle(t, acc, modelInfo))
           .child(this.renderCheckbox(
             t, `api-key-hindsight-${k.id}`, Boolean(k.enabled), "Hindsight",
@@ -7515,7 +7523,7 @@ export default class UsageBar extends View {
   }
 
   renderGoogleAddKey(t, id) {
-    const disabled = this.apiKeyBusy || this.busy || this.hsPriority.saving;
+    const disabled = this.apiKeyBusy || this.busy || this.hsPriority.saving || !this.apiKeyConfigs[GOOGLE_STUDIO];
     const open = this.googleAddMenu && !disabled;
     const add = (mode) => (_e, cx) => this.addAPIKey(cx, GOOGLE_STUDIO, "shared", mode);
     const menu = Popover.new(`${id}-menu`)
@@ -7668,7 +7676,8 @@ export default class UsageBar extends View {
     const hasConfig = Object.hasOwn(this.apiKeyConfigs, provider) && this.apiKeyConfigs[provider] != null;
     const view = this.apiKeyConfigs[provider] ?? {};
     const keys = (shared ? view.keys : view.override_keys) ?? [];
-    const googleList = shared && provider === GOOGLE_STUDIO
+    const legacyGoogle = shared && provider === GOOGLE_STUDIO && hasConfig && !view.supports_pool_modes;
+    const googleList = shared && provider === GOOGLE_STUDIO && !legacyGoogle
       ? this.renderGooglePoolList(t, keys, this.apiKeyErrors[provider], hasConfig)
       : null;
     const visibleKeys = googleList ? googleList.visibleKeys : keys;
@@ -7740,6 +7749,8 @@ export default class UsageBar extends View {
               (_e, cx) => this.addAPIKey(cx, provider, scope)))
       )
       .when(Boolean(error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(error)))
+      .when(legacyGoogle, (el) => el.child(div().text_size(10.5).text_color(t.muted)
+        .child("Update Herdr Pool on this machine to use Pool, Separate and Off.")))
       .when(Boolean(googleList?.bar), (el) => el.child(googleList.bar))
       .when(Boolean(googleList?.empty), (el) => el.child(googleList.empty))
       .children(visibleKeys.map((key) => this.renderAPIKeyRow(t, provider, scope, key, liveById)));
@@ -9758,7 +9769,7 @@ export default class UsageBar extends View {
           .child(this.stagingPool ? "Uploading installer…" : "Install Herdr Pool")));
   }
 
-  async readKeySettings(from, to, provider, pendingIDs = new Set(), accounts = [], registration = null) {
+  async readKeySettings(from, to, provider, pendingIDs = new Set(), accounts = [], registration = null, warnings = new Set()) {
     const [source, destination] = await Promise.all([from, to].map(m => m === to && registration ? {} : m.pool(["api-keys", provider, "list"])));
     const rows = [];
     const group = "API key settings";
@@ -9772,6 +9783,12 @@ export default class UsageBar extends View {
       for (const key of source[scope] || []) {
         const current = destination[scope]?.find(item => item.id === key.id);
         if (!/^[a-z0-9-]+$/.test(key.id)) continue;
+        const mode = provider === GOOGLE_STUDIO && !override ? googlePoolMode(key) : null;
+        const unsupported = mode === "separate" && !destination.supports_pool_modes;
+        if (unsupported) {
+          warnings.add("Update Herdr Pool on the destination to sync Separate Google keys.");
+          if (!current) continue; // Never create a pooled slot in place of a separate key.
+        }
         if (!current) {
           const account = accounts.find(a => a.provider === provider && a.id === key.id);
           const row = createAccountRow(account, provider, key, override, source.share_models);
@@ -9786,8 +9803,16 @@ export default class UsageBar extends View {
           group, label: `${title} · ${setting}`, detail: `Labels ${labels} · ${detail}`,
           args: ["api-keys", provider, "set", key.id, flag, ...(override ? ["--override"] : [])],
         });
-        if (provider === GOOGLE_STUDIO && !override && googlePoolMode(key) !== googlePoolMode(current)) {
-          add("Herdr mode", `${googlePoolMode(current)} → ${googlePoolMode(key)}`, `--pool-mode=${googlePoolMode(key)}`);
+        if (mode && !unsupported && mode !== googlePoolMode(current)) {
+          const change = `${googlePoolMode(current)} → ${mode}`;
+          if (destination.supports_pool_modes) {
+            add("Herdr mode", change, `--pool-mode=${mode}`);
+          } else if (current.pending) {
+            warnings.add("Update Herdr Pool on the destination to change access on pending Google keys.");
+          } else {
+            rows.push({ group, label: `${title} · Herdr`, detail: `Labels ${labels} · ${change}`,
+              args: ["set", key.id, `--allow-herdr=${mode === "pool"}`] });
+          }
         }
         if (typeof key.enabled === "boolean" && current.enabled === !key.enabled) {
           add(provider === "typesafe" ? "JEV" : "Hindsight", `${current.enabled} → ${key.enabled}`, `--enabled=${key.enabled}`);
@@ -9854,8 +9879,10 @@ export default class UsageBar extends View {
     for (const account of source.accounts || []) {
       if (account.provider && account.provider !== "typesafe" && /^[a-z][a-z0-9-]{0,47}$/.test(account.provider)) providers.add(account.provider);
     }
+    const keyWarnings = new Set();
     const keyRows = await Promise.all([...providers].map(provider =>
-      this.readKeySettings(from, to, provider, pendingIDs, source.accounts, absent.get(provider)).catch(() => null)));
+      this.readKeySettings(from, to, provider, pendingIDs, source.accounts, absent.get(provider), keyWarnings).catch(() => null)));
+    for (const message of keyWarnings) warning += " " + message;
     if (keyRows.includes(null)) warning += " Some API key settings could not be compared.";
     for (const changes of keyRows) if (changes) rows.push(...changes);
     const existingCreateIDs = new Set(rows.filter(r => r.accountID).map(r => r.accountID));

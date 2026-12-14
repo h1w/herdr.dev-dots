@@ -1281,6 +1281,7 @@ test("Google project editor rejects invalid input before the CLI and keeps faile
 
 test("shared OpenRouter and Google key rows separate notes and delete from routing controls", async () => {
   const { view } = await fixture({ view: "settings" });
+  view.apiKeyConfigs["google-ai-studio"] = { supports_pool_modes: true };
   for (const [provider, id] of [["openrouter", "or-1"], ["google-ai-studio", "gai-1"]]) {
     const row = view.renderAPIKeyRow({}, provider, "shared", { id, enabled: true, allow_herdr: true, note: "Work account" },
       new Map([[id, { successes: 12345, errors: 6789, rate_limits: 100 }]]));
@@ -1315,7 +1316,7 @@ test("Google AI Studio segmented Herdr control reflects apiKeyConfigs truth, sta
     { id: "gai-sep", provider: "google-ai-studio", harness: "opencode", allow_herdr: false, model_cooldowns: { "google/gemini-2.5-pro": { reset_time: new Date(Date.now() + 60000).toISOString(), reason: "rate limit" } } },
     { id: "gai-off", provider: "google-ai-studio", harness: "opencode", allow_herdr: true },
   ];
-  f.view.apiKeyConfigs["google-ai-studio"] = { keys };
+  f.view.apiKeyConfigs["google-ai-studio"] = { keys, supports_pool_modes: true };
 
   const expected = [
     [keys[0], "pool"],
@@ -1359,7 +1360,7 @@ test("Google AI Studio card places compact dot filters under input with concise 
   assert.equal(findNode(card, "google-ai-studio-pool-filters"), undefined);
 
   // Loaded empty state shows short hint alongside empty row without a guidance paragraph.
-  f.view.apiKeyConfigs[google.id] = { keys: [] };
+  f.view.apiKeyConfigs[google.id] = { keys: [], supports_pool_modes: true };
   card = renderCard();
   assert.ok(findNode(card, "google-ai-studio-empty"));
   assert.ok(hasText(findNode(card, "google-ai-studio-pool-hint"), "New keys join Pool"));
@@ -1367,6 +1368,7 @@ test("Google AI Studio card places compact dot filters under input with concise 
 
   // Non-empty counts, mode dots, and filtering.
   f.view.apiKeyConfigs[google.id] = {
+    supports_pool_modes: true,
     keys: [
       { id: "gai-1", label: "G1", allow_herdr: true, manual_only: false, enabled: true },
       { id: "gai-2", label: "G2", allow_herdr: true, enabled: true },
@@ -1418,7 +1420,7 @@ test("Google pool mode clicks update atomically without router reload, respect b
     { id: "gai-1", label: "G1", allow_herdr: true, manual_only: false, enabled: true, note: "owner", quota_project: "proj-a", pending: true, proxy_id: "px-1" },
     { id: "gai-2", label: "G2", allow_herdr: false, enabled: false },
   ];
-  f.view.apiKeyConfigs[google.id] = { keys };
+  f.view.apiKeyConfigs[google.id] = { keys, supports_pool_modes: true };
   let runtimeReloads = 0;
   let hindsightRefreshes = 0;
   f.view.hsPriority.readRuntime = async () => { runtimeReloads++; };
@@ -1436,10 +1438,10 @@ test("Google pool mode clicks update atomically without router reload, respect b
         if (flag.startsWith("--enabled=")) return { ...k, enabled: flag === "--enabled=true" };
         return k;
       });
-      return ok({ keys });
+      return ok({ keys, supports_pool_modes: true });
     }
     if (args[0] === "api-keys" && args[1] === "google-ai-studio" && args[2] === "list") {
-      return ok({ keys });
+      return ok({ keys, supports_pool_modes: true });
     }
     if (args[0] === "api-keys" && args[1] === "providers") return ok({ providers: [google] });
     if (args[0] === "status") return ok({ accounts: [] });
@@ -1527,7 +1529,7 @@ test("Google pool mode clicks update atomically without router reload, respect b
     if (args[2] === "add") {
       const added = { id: "gai-3", label: "G3", allow_herdr: true, manual_only: false, enabled: true };
       keys = [...keys, added];
-      return ok({ keys, added });
+      return ok({ keys, added, supports_pool_modes: true });
     }
     return baseStub(_on, args);
   };
@@ -1543,6 +1545,7 @@ test("Google add menu saves the chosen mode with the key, Enter defaults to pool
   const { view, cx, stubs, tasks, calls } = await fixture({ view: "settings" });
   const provider = "google-ai-studio";
   view.ensureAPIKeyForm(provider, "shared", "Google AI Studio");
+  view.apiKeyConfigs[provider] = { keys: [], supports_pool_modes: true };
   view.hsPriority.readRuntime = async () => {};
   view.refreshHindsightStatus = () => {};
   const form = view.apiKeyForms[provider + "-shared"];
@@ -1552,7 +1555,7 @@ test("Google add menu saves the chosen mode with the key, Enter defaults to pool
   stubs.status = (_, args) => {
     if (args[0] === "status") return ok({ accounts: [] });
     writes.push(args);
-    return ok({ keys: [] });
+    return ok({ keys: [], supports_pool_modes: true });
   };
   for (const mode of ["separate", "off", "pool", "enter"]) {
     form.input.set_value("fixture-only-google-key");
@@ -1748,9 +1751,35 @@ test("Sync copies individual API settings without forwarding key material", asyn
   assert.ok(!JSON.stringify(rows).includes("private"));
 });
 
+test("Older Pool keeps Google access controls without promoting Separate keys on sync", async () => {
+  const { view } = await fixture({ view: "settings" });
+  const provider = "google-ai-studio";
+  const pooled = { id: "gai-1", enabled: true, allow_herdr: true };
+  const off = { id: "gai-1", enabled: true };
+  const separate = { ...pooled, manual_only: true };
+  view.ensureAPIKeyForm(provider, "shared", "Google AI Studio");
+  view.apiKeyConfigs[provider] = { keys: [off] };
+  const card = view.renderAPIKeyCard({}, (id) => element(id), provider, "shared");
+  assert.ok(findNode(card, "api-key-chk-gai-1"));
+  assert.equal(findNode(card, "google-ai-studio-pool-filters"), undefined);
+  assert.equal(findNode(card, "google-ai-studio-shared-api-key-menu"), undefined);
+  const warnings = new Set();
+  const legacy = keys => ({ pool: async () => ({ keys }) });
+  const source = key => ({ pool: async () => ({ keys: [key], supports_pool_modes: true }) });
+  const compare = (key, keys) => view.readKeySettings(source(key), legacy(keys), provider, new Set(), [], null, warnings);
+  assert.equal((await compare(pooled, [off]))[0].args.join(" "), "set gai-1 --allow-herdr=true");
+  assert.equal((await compare(off, [pooled]))[0].args.join(" "), "set gai-1 --allow-herdr=false");
+  assert.equal(warnings.size, 0);
+  assert.equal((await compare(separate, [off])).length, 0);
+  assert.equal((await compare(separate, [])).length, 0);
+  assert.match([...warnings].join(), /Update.*Separate/);
+  assert.equal((await compare(pooled, [{ ...off, pending: true }])).length, 0);
+  assert.match([...warnings].join(), /pending Google keys/);
+});
+
 test("Google Sync copies Herdr mode separately from Hindsight, including pending slots", async () => {
   const { view } = await syncFixture();
-  const machine = keys => ({ pool: async () => ({ keys }) });
+  const machine = keys => ({ pool: async () => ({ keys, supports_pool_modes: true }) });
   const pooled = { id: "gai-1", allow_herdr: true, enabled: true, key_masked: "private" };
   const separate = { ...pooled, manual_only: true, enabled: false };
   const off = { ...pooled, allow_herdr: false, pending: true };
@@ -1770,6 +1799,9 @@ test("Google Sync copies Herdr mode separately from Hindsight, including pending
   assert.equal(payload.manual_only, true);
   assert.equal(payload.enabled, false);
   assert.ok(!JSON.stringify([...rows, create]).includes("private"));
+  const stale = { ...pooled, provider: "google-ai-studio", number: 1 };
+  const [disabled] = await view.readKeySettings(machine([off]), machine([]), "google-ai-studio", new Set(), [stale]);
+  assert.equal(JSON.parse(disabled.args[1].slice("--json=".length)).allow_herdr, false);
 });
 
 test("Sync can copy remote to remote, clears previous selections and never writes to the source", async () => {

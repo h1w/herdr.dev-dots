@@ -133,6 +133,10 @@ and `herdr-pool api-keys google-ai-studio models`. Pass
 `--pool-mode=pool|separate|off` to `add` or `set`, for example
 `herdr-pool api-keys google-ai-studio set gai-2 --pool-mode=separate`.
 Filling a pending key keeps the mode chosen during setup or sync.
+The older `set <id> --allow-herdr=true|false` command only changes access.
+Re-enabling a separate key this way keeps it separate. On machines running
+an older Pool, Accounts keeps the Herdr checkbox and Sync warns before
+skipping unsupported mode changes.
 Rebuild an existing Hindsight sidecar with `herdr-hindsight rebuild` to share
 quota state.
 

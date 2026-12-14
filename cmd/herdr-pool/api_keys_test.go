@@ -153,7 +153,7 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		t.Fatal("clearing a note modified another key")
 	}
 	g := must(googleSecret, "google-ai-studio", "add", "--stdin")
-	if g.Added == nil || !g.Added.AllowHerdr || g.Added.ManualOnly || !g.Added.Enabled || or.Keys[1].AllowHerdr {
+	if !g.SupportsPoolModes || or.SupportsPoolModes || g.Added == nil || !g.Added.AllowHerdr || g.Added.ManualOnly || !g.Added.Enabled || or.Keys[1].AllowHerdr {
 		t.Fatal("only new Google accounts should join the Herdr pool by default")
 	}
 	googleID := g.Added.ID
@@ -217,6 +217,22 @@ func TestAPIKeyCLIMigrationAndKeyScopes(t *testing.T) {
 		key := cfg.Added
 		if key == nil || !key.Enabled || key.QuotaProject != "new" || key.AllowHerdr != (mode == "separate") || key.ManualOnly != (mode == "separate") {
 			t.Fatalf("new key did not start in %q mode", mode)
+		}
+		if mode == "separate" {
+			// A legacy permission toggle must never silently promote a manual key.
+			for _, enabled := range []string{"false", "true"} {
+				if _, err := call("", "account-set", key.ID, "--allow-herdr="+enabled); err != nil {
+					t.Fatal(err)
+				}
+				stored, err := loadAPIKeyConfig(p, googleStudioKeys, "")
+				if err != nil || len(stored.Keys) == 0 {
+					t.Fatal("cannot read Google keys after legacy edit")
+				}
+				got := stored.Keys[len(stored.Keys)-1]
+				if got.ID != key.ID || got.AllowHerdr != (enabled == "true") || !got.ManualOnly || !got.Enabled {
+					t.Fatal("legacy access edit cleared manual selection or changed Hindsight")
+				}
+			}
 		}
 	}
 	routingView, err := json.Marshal(apiKeyViews(stored.Keys, nil))

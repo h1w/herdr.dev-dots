@@ -287,8 +287,10 @@ export function createAccountRow(account, provider, key, override, sharing) {
   if (provider) Object.assign(payload, {
     provider, enabled: !!key.enabled, note: key.note || "", override, share_models: sharing,
   });
-  if (provider === "google-ai-studio" && (key.manual_only ?? account?.manual_only) === true) {
-    payload.manual_only = true;
+  if (provider === "google-ai-studio") {
+    // Both flags must come from the same API key read. Status can predate an edit.
+    payload.allow_herdr = key.allow_herdr === true;
+    if (key.manual_only === true) payload.manual_only = true;
   }
   const blocked = Object.entries(payload.disabled_efforts).map(([m, levels]) => m + " · " + levels.join(", "));
   return {

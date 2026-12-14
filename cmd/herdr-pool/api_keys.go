@@ -72,12 +72,13 @@ type APIKeyView struct {
 }
 
 type APIKeyConfigView struct {
-	Keys            []APIKeyAccountsView `json:"keys"`
-	OverrideKeys    []APIKeyAccountsView `json:"override_keys"`
-	OverrideEnabled bool                 `json:"override_enabled"`
-	ShareModels     *bool                `json:"share_models,omitempty"`
-	Added           *APIKeyAccountsView  `json:"added,omitempty"`
-	Path            string               `json:"path,omitempty"`
+	SupportsPoolModes bool                 `json:"supports_pool_modes,omitempty"`
+	Keys              []APIKeyAccountsView `json:"keys"`
+	OverrideKeys      []APIKeyAccountsView `json:"override_keys"`
+	OverrideEnabled   bool                 `json:"override_enabled"`
+	ShareModels       *bool                `json:"share_models,omitempty"`
+	Added             *APIKeyAccountsView  `json:"added,omitempty"`
+	Path              string               `json:"path,omitempty"`
 }
 
 // Keep personal notes out of the key views used by routing status and JEV.
@@ -555,6 +556,7 @@ func cmdAPIKeys(p Paths, args []string) {
 			}
 		}
 		view.Keys = apiKeyAccountViews(cfg.Keys, reg.Proxies)
+		view.SupportsPoolModes = provider.ID == googleStudioKeys.ID
 		view.OverrideKeys = apiKeyAccountViews(cfg.OverrideKeys, reg.Proxies)
 		view.OverrideEnabled = cfg.OverrideEnabled
 		if provider.OpenCode {
