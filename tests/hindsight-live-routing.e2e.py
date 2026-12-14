@@ -42,6 +42,11 @@ def main(pool, router, check_opencode=False):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             model = payload["model"]
             calls.append((model, payload.get("reasoning_effort"), self.headers["Authorization"]))
+            if model == "limited" and self.headers["Authorization"] == "Bearer fixture-manual-key":
+                self.send_response(429)
+                self.send_header("Retry-After", "90")
+                self.end_headers()
+                return
             if model == "first":
                 entered_first.set()
                 if not release_first.wait(12):
@@ -187,7 +192,7 @@ def main(pool, router, check_opencode=False):
                     empty_catalog = next(p for p in cli("router", "models")["providers"] if p["id"] == provider)
                     assert not empty_catalog["available"]
                     first_key = cli("api-keys", provider, "add", "--stdin", stdin="fixture-manual-key\n")["added"]
-                    assert first_key["enabled"]
+                    assert first_key["enabled"] and first_key["allow_herdr"] and not first_key.get("manual_only")
                     key = first_key["id"]
                     extra = cli("api-keys", provider, "add", "--stdin", stdin="fixture-extra-key\n")
                     extra_key = extra["added"]["id"]
@@ -211,7 +216,7 @@ def main(pool, router, check_opencode=False):
                     revision = save(emptied, [dict(id="manual", model=model, enabled=True, provider=provider)])["revision"]
                     assert api("/v1/chat/completions", request_body)["model"] == model
                     assert calls[-1] == (model, None, "Bearer fixture-manual-key")
-                    save(revision, [dict(id="discovered", model=discovered, enabled=True, provider=provider)])
+                    revision = save(revision, [dict(id="discovered", model=discovered, enabled=True, provider=provider)])["revision"]
                     assert api("/v1/chat/completions", request_body)["model"] == discovered
                     cli("api-keys", provider, "set", key, "--enabled=false")
                     account = next(a for a in cli("status")["accounts"] if a["id"] == key)
@@ -241,6 +246,27 @@ def main(pool, router, check_opencode=False):
                         assert len(calls) > hit_count
                         assert all(call == (discovered, None, "Bearer fixture-manual-key") for call in calls[hit_count:])
                         print("Native OpenCode called the discovered model using the custom base URL and key")
+
+                    # Hindsight can opt into a Separate key. An actual 429 from
+                    # it reaches Pool status and is skipped on the next call.
+                    cli("api-keys", provider, "add-model", "--id=limited")
+                    cli("api-keys", provider, "set", key, "--pool-mode=separate", "--enabled=true")
+                    save(revision, [dict(id="limited", model="limited", enabled=True, provider=provider)])
+                    before_limit = len(calls)
+                    for _ in range(2):
+                        try:
+                            api("/v1/chat/completions", request_body)
+                        except urllib.error.HTTPError as error:
+                            assert error.code == 503, error.code
+                        else:
+                            raise AssertionError("an exhausted key should not generate responses")
+                    assert len(calls) == before_limit + 1 and calls[-1][0] == "limited"
+                    account = next(a for a in cli("status")["accounts"] if a["id"] == key)
+                    blocked = account["model_cooldowns"][f"{provider}/limited"]
+                    assert account["manual_only"] and "429" in blocked["reason"] and blocked["reset_time"]
+                    cli("api-keys", provider, "set", extra_key, "--pool-mode=off", "--enabled=true")
+                    assert api("/v1/chat/completions", request_body)["model"] == "limited"
+                    assert calls[-1] == ("limited", None, "Bearer fixture-extra-key")
                 finally:
                     release_first.set()
                     if process.poll() is None:
