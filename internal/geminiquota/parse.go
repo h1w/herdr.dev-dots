@@ -26,10 +26,11 @@ const (
 )
 
 var (
-	quotaText = regexp.MustCompile(`^Quota exceeded for metric:\s*([A-Za-z0-9._/-]+),\s*limit:\s*([0-9]+)(.*)$`)
-	textModel = regexp.MustCompile(`(?:^|,)\s*model:\s*([A-Za-z0-9._-]+)`)
-	textDesc  = regexp.MustCompile(`(?:^|,)\s*description:\s*(.*)`)
-	retryText = regexp.MustCompile(`(?i)please retry in\s+([0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h)(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))*)`)
+	quotaText  = regexp.MustCompile(`^Quota exceeded for metric:\s*([A-Za-z0-9._/-]+),\s*limit:\s*([0-9]+)(.*)$`)
+	textModel  = regexp.MustCompile(`(?:^|,)\s*model:\s*([A-Za-z0-9._-]+)`)
+	textDesc   = regexp.MustCompile(`(?:^|,)\s*description:\s*(.*)`)
+	retryText  = regexp.MustCompile(`(?i)please retry in\s+([0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h)(?:[0-9]+(?:\.[0-9]+)?(?:ns|us|µs|μs|ms|s|m|h))*)`)
+	normalizer = strings.NewReplacer("_", "", "-", "", " ", "", ".", "", "/", "", ":", "")
 )
 
 type quotaViolation struct {
@@ -271,8 +272,7 @@ func classify(id, metric, description string) string {
 }
 
 func normalize(value string) string {
-	value = strings.ToLower(value)
-	return strings.NewReplacer("_", "", "-", "", " ", "", ".", "", "/", "", ":", "").Replace(value)
+	return normalizer.Replace(strings.ToLower(value))
 }
 
 func containsAny(s string, values ...string) bool {
@@ -305,6 +305,9 @@ func scope(id, metric string, dimensions map[string]any) bool {
 		return false
 	}
 	if strings.Contains(id, "allmodels") || strings.Contains(id, "aggregate") {
+		return true
+	}
+	if strings.Contains(id, "perproject") {
 		return true
 	}
 	return isProjectMetric(metric)
