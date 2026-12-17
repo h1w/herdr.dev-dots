@@ -61,7 +61,7 @@ func (a *apiActivity) stopBeforeAttempt(w http.ResponseWriter, r *http.Request) 
 const apiDeadlineReason = "Initial response deadline reached"
 
 func (a *apiActivity) stopForDeadline(w http.ResponseWriter) {
-	a.emit("blocked", "", http.StatusGatewayTimeout, apiDeadlineReason, time.Time{})
+	a.emitFrom("deadline", "blocked", "", http.StatusGatewayTimeout, apiDeadlineReason, time.Time{})
 	compatibleError(w, http.StatusBadRequest, apiDeadlineReason)
 }
 
@@ -81,19 +81,21 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 	}
 	var status int
 	var headers http.Header
+	var source string
 	var spentBudget bool
 	if err != nil {
 		if r.Context().Err() != nil {
 			a.emit("canceled", id, 0, "Request canceled", time.Time{})
 			return nil, false
 		}
+		source = "network"
 		status = apiTransportFailureStatus(err)
 		spentBudget = status == http.StatusGatewayTimeout && !time.Now().Before(a.deadline)
 		// Pause a silent key that had a full opportunity to respond. Allow
 		// up to 10% for setup and fast preceding failures, but don't punish a
 		// fallback which only inherited the tail of someone else's deadline.
 		if spentBudget && a.deadline.Sub(a.attemptStarted) < g.initialResponseTimeout()*9/10 {
-			a.emit("error", id, status, apiDeadlineReason, time.Time{})
+			a.emitFrom("deadline", "error", id, status, apiDeadlineReason, time.Time{})
 			a.stopForDeadline(w)
 			return nil, false
 		}
@@ -115,11 +117,11 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 		return nil, false
 	}
 	if spentBudget {
-		a.emit("error", id, status, apiDeadlineReason, block.Until)
+		a.emitFrom("deadline", "error", id, status, apiDeadlineReason, block.Until)
 		a.stopForDeadline(w)
 		return nil, false
 	}
-	a.emit("error", id, status, apiStatusReason(status), block.Until)
+	a.emitFrom(source, "error", id, status, apiStatusReason(status), block.Until)
 	return nil, true
 }
 
@@ -136,7 +138,7 @@ func (a *apiActivity) streamFailure(account string, status int, headers http.Hea
 	} else if apipool.IsKeyFailure(status) {
 		block, _ = store.ObserveKeyFailure(route.provider.ID, account, model, time.Now(), status, headers)
 	}
-	a.emit("error", account, status, apiStatusReason(status)+" during streaming", block.Until)
+	a.emitFrom("stream", "error", account, status, apiStatusReason(status)+" during streaming", block.Until)
 }
 
 // The provider status belongs to the activity event. A terminal local

@@ -85,7 +85,7 @@ test("a slow new request stays waiting and shows the most recent unrecovered ups
   const status = activityStatus("live", [
     { request: 55, attempt: 1, kind: "attempt", at_ms: now - 92_000, account: "gai-15" },
   ], events, accounts, now);
-  assert.equal(status.tone, "bad", "long pending work must be prominent without implying success");
+  assert.equal(status.tone, "warn", "a pending key is neither a success nor a confirmed outage");
   assert.match(status.compact, /Slow · #55 waiting 1m 32s/);
   assert.match(status.compact, /#54 HTTP 503 GAI 16/);
   assert.doesNotMatch(status.compact, /Pool retry|succeeded|ready/i, "a new OpenCode request is not a Pool retry");
@@ -128,6 +128,21 @@ test("latest terminal state follows oldest-to-newest snapshots including success
     { request: 4, kind: "attempt", at_ms: 350 },
   ], accounts, 400);
   assert.doesNotMatch(afterCanceled.compact, /#1 HTTP 503/);
+});
+
+test("local deadlines and transport failures are distinct from HTTP responses", () => {
+  const deadline = { request: 5, attempt: 1, kind: "blocked", source: "deadline", status: 504, reason: "Initial response deadline reached" };
+  const old = { ...deadline, source: undefined };
+  for (const e of [old, deadline]) {
+    const status = activityStatus("live", [], [e], new Map([["a", { until_ms: 20 }]]), 10);
+    assert.match(status.compact, /#5 stopped · response time limit reached/);
+    assert.doesNotMatch(status.compact, /No keys|HTTP 504/);
+    assert.doesNotMatch(eventText(e), /HTTP 504/);
+  }
+  const error = { request: 2, attempt: 1, kind: "error", status: 502 };
+  assert.match(eventText(error), /HTTP 502/);
+  assert.match(eventText({ ...error, source: "network" }), /Network 502/);
+  assert.match(eventText({ ...error, source: "stream", status: 503 }), /Stream 503/);
 });
 
 test("monitor binds polling to its captured machine and closes its overlay", async () => {

@@ -22,6 +22,7 @@ type apiEvent struct {
 	Kind       string `json:"kind"`
 	Account    string `json:"account,omitempty"`
 	Status     int    `json:"status,omitempty"`
+	Source     string `json:"source,omitempty"`
 	Reason     string `json:"reason,omitempty"`
 	UntilMS    int64  `json:"until_ms,omitempty"`
 	DurationMS int64  `json:"duration_ms,omitempty"`
@@ -52,6 +53,10 @@ func (a *apiActivity) beginAttempt(account string) {
 }
 
 func (a *apiActivity) emit(kind, account string, status int, reason string, until time.Time) {
+	a.emitFrom("", kind, account, status, reason, until)
+}
+
+func (a *apiActivity) emitFrom(source, kind, account string, status int, reason string, until time.Time) {
 	g := a.gateway
 	if g.route.activity == nil {
 		return
@@ -61,7 +66,7 @@ func (a *apiActivity) emit(kind, account string, status int, reason string, unti
 	}
 	e := apiEvent{
 		AtMS: time.Now().UnixMilli(), Request: a.request, Attempt: a.attempt,
-		Kind: kind, Account: account, Status: status, Reason: reason,
+		Kind: kind, Account: account, Status: status, Reason: reason, Source: source,
 	}
 	if !until.IsZero() {
 		e.UntilMS = until.UnixMilli()

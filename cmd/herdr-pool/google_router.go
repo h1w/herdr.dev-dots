@@ -187,7 +187,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 			inStreamFailure.Store(true)
 			if status == http.StatusTooManyRequests {
 				latest := latestGoogleViolation(violations)
-				activity.emit("error", key.ID, status, latest.Reason(), latest.Until)
+				activity.emitFrom("stream", "error", key.ID, status, latest.Reason(), latest.Until)
 				return
 			}
 			activity.streamFailure(key.ID, status, resp.Header)

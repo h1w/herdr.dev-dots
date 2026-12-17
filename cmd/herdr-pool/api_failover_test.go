@@ -144,7 +144,8 @@ func TestAPIResponseBudget(t *testing.T) {
 			}
 			s := monitor.snapshot(nil, nil)
 			if len(s.Active) != 0 || s.Attempts != uint64(wantCalls) || s.Requests != 1 || s.Retries != uint64(wantCalls-1) ||
-				len(s.Events) != 2*wantCalls+1 || s.Events[len(s.Events)-1].Kind != "blocked" {
+				len(s.Events) != 2*wantCalls+1 || s.Events[len(s.Events)-1].Kind != "blocked" ||
+				s.Events[len(s.Events)-1].Source != "deadline" || s.Events[len(s.Events)-2].Source != "deadline" {
 				t.Fatalf("budget events = %+v", s)
 			}
 			deadline := s.Events[0].DeadlineMS

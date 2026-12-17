@@ -351,6 +351,9 @@ func TestAPIActivityClassifiesProviderAndTransportFailures(t *testing.T) {
 			}
 			for i, id := range route.allowed {
 				start, failure := events[2*i], events[2*i+1]
+				if (failure.Source == "network") != test.transportErr {
+					t.Fatalf("network vs HTTP classification: %+v", failure)
+				}
 				if start.Kind != "attempt" || start.Account != id || start.Attempt != i+1 ||
 					failure.Kind != "error" || failure.Account != id || failure.Attempt != i+1 ||
 					failure.Status != status || !strings.Contains(failure.Reason, test.reason) || failure.UntilMS <= 0 {
