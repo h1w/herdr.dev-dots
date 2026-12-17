@@ -133,15 +133,19 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
       (accounts.get(unrecoveredFailure.account)?.label ?? unrecoveredFailure.account) &&
         shortAccount(accounts.get(unrecoveredFailure.account)?.label ?? unrecoveredFailure.account),
     ].filter(Boolean).join(" ");
-    const rows = active.map(item => {
+    const pendingRows = pending.map(item => {
       const request = Number.isFinite(item.request) ? `#${item.request}` : "request";
       const retry = Number.isFinite(item.attempt) && item.attempt > 1 ? `Pool retry ${item.attempt - 1} · ${request}` : request;
-      const label = accounts.get(item.account)?.label ?? item.account;
-      if (item.kind === "streaming") return `Streaming${Number.isFinite(item.request) ? ` ${request}` : ""}${label ? ` · ${label}` : ""}`;
       const duration = Number.isFinite(item.at_ms) ? elapsed(Math.max(0, now - item.at_ms)) : "elapsed unknown";
       const slow = Number.isFinite(item.at_ms) && now - item.at_ms >= SLOW_WAIT_MS;
       return `${slow ? "Slow · " : ""}${retry} waiting ${duration}`;
     });
+    const streamingRows = streaming.map(item => {
+      const request = Number.isFinite(item.request) ? ` #${item.request}` : "";
+      const label = pending.length ? "" : accounts.get(item.account)?.label ?? item.account;
+      return `Streaming${request}${label ? ` · ${label}` : ""}`;
+    });
+    const rows = [...pendingRows, ...streamingRows];
     if (pending.length && unrecoveredFailure) rows.push(failure);
     const compact = rows.join(" · ");
     const onlyStreaming = streaming.length === active.length;
@@ -200,8 +204,13 @@ function accountRow(t, account, state, now, activeEvents = []) {
     ? `${streams} streaming · ${activeCount - streams} pending`
     : (streams ? "Streaming" : "Pending") + (activeCount > 1 ? ` ×${activeCount}` : "");
   const activeStarted = activeEvents.reduce((at, event) => Number.isFinite(event.at_ms) ? Math.min(at, event.at_ms) : at, Infinity);
+  const slowPending = activeEvents.filter(event => event.kind !== "streaming" && Number.isFinite(event.at_ms) && now - event.at_ms >= SLOW_WAIT_MS);
+  const slowPendingStarted = slowPending.reduce((at, event) => Math.min(at, event.at_ms), Infinity);
   const activeLabel = activeCount
-    ? `Active · ${activeKind} · ${elapsed(Number.isFinite(activeStarted) ? Math.max(0, now - activeStarted) : 0)}` : null;
+    ? slowPending.length
+      ? `Active · Slow pending ${elapsed(Math.max(0, now - slowPendingStarted))}${activeCount > 1 ? ` · ${activeKind}` : ""}`
+      : `Active · ${activeKind} · ${elapsed(Number.isFinite(activeStarted) ? Math.max(0, now - activeStarted) : 0)}`
+    : null;
   const statusLabel = activeLabel
     ? `${activeLabel}${remaining || unavailable ? ` · ${accountState(account, now)}` : ""}`
     : accountState(account, now);
@@ -209,13 +218,13 @@ function accountRow(t, account, state, now, activeEvents = []) {
     .when(activeCount > 0, el => el.bg(t.selected).border_l(2).border_color(t.accent))
     .hover(s => s.bg(t.hover))
     .child(div().size(6).rounded_full().flex_none()
-      .bg(remaining ? t.bad : activeCount ? t.accent : t.dim))
+      .bg(remaining || slowPending.length ? t.bad : activeCount ? t.accent : t.dim))
     .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.fg)
       .tooltip(account.label && account.label !== account.id ? `${account.label} · ${account.id}` : account.id)
       .child(account.label || account.id))
     .when(Boolean(usageText), el => el.child(div().flex_none().text_size(11).text_color(tight ? t.bad : t.muted)
       .tooltip(`Local requests for this Google project · ${usage.rpm ?? "—"} in the last minute · ${usageText}`).child(usageText)))
-    .child(div().flex_none().max_w(334).truncate().text_size(11.5).text_color(remaining ? t.bad : activeLabel ? t.accent : t.muted)
+    .child(div().flex_none().max_w(334).truncate().text_size(11.5).text_color(remaining || slowPending.length ? t.bad : activeLabel ? t.accent : t.muted)
       .tooltip(remaining ? `${account.reason || "Cooling down"} · until ${deadline(account.until_ms)}`
         : unavailable ? `${account.reason} · unavailable` : "No cooldown is currently observed. This does not verify that the key is healthy.")
       .child(statusLabel));
@@ -228,11 +237,12 @@ function timelineRow(t, event, accounts, index, events, allEvents, active, now) 
   const request = Number.isFinite(event.request) ? `#${event.request}` : "—";
   const attempt = event.attempt > 1 ? ` · retry ${event.attempt - 1}` : "";
   const activeEvent = active.get(`${event.request ?? "x"}/${event.attempt ?? 0}`);
-  const currentKind = activeEvent?.kind === "streaming" ? "streaming" : activeEvent ? "attempt" : event.kind;
-  const kind = { attempt: activeEvent ? "Waiting" : "Started", streaming: "Streaming", success: "Succeeded", error: "Failed", blocked: "Blocked", canceled: "Canceled" }[currentKind] ?? "Event";
+  const activeKindMatches = activeEvent?.kind === event.kind;
+  const kind = event.kind === "attempt" && activeKindMatches ? "Waiting"
+    : { attempt: "Started", streaming: "Streaming", success: "Succeeded", error: "Failed", blocked: "Blocked", canceled: "Canceled" }[event.kind] ?? "Event";
   const status = event.kind === "blocked" ? event.attempt ? "No further retry" : "Blocked locally"
     : event.status >= 400 ? `${kind} · HTTP ${event.status}` : kind;
-  const duration = activeEvent && Number.isFinite(activeEvent.at_ms)
+  const duration = activeKindMatches && Number.isFinite(activeEvent.at_ms)
     ? elapsed(Math.max(0, now - activeEvent.at_ms))
     : Number.isFinite(event.duration_ms) ? elapsed(event.duration_ms) : "";
   const rawReason = reason || (event.status === 429 ? "Rate limited" : event.status === 503 ? "Temporarily unavailable" : "");

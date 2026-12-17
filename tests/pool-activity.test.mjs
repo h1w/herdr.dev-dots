@@ -289,6 +289,50 @@ test("attempt history retains key changes and expands to every event", () => {
   assert.match(text(allEvents[3]), /Started GAI 14\s+From GAI 12/);
 });
 
+test("All events keeps the historical attempt and live stream distinct while pending stays prominent", () => {
+  const now = Date.now();
+  const streamStart = now - 8000;
+  const monitor = new PoolActivity();
+  monitor.session = { id: "worker", provider: "Google AI Studio" };
+  monitor.agentName = "Worker";
+  monitor.model = "fixed-model";
+  monitor.state = "live";
+  monitor.receivedAt = now;
+  monitor.snapshot = {
+    now_ms: now,
+    accounts: [
+      { id: "stream", label: "Google AI Studio project with a deliberately long account label" },
+      { id: "pending", label: "Google AI Studio second project with another long account label" },
+    ],
+    active: [
+      { request: 7, attempt: 1, kind: "streaming", account: "stream", at_ms: now - 5000 },
+      { request: 8, attempt: 1, kind: "attempt", account: "pending", at_ms: now - 20_000 },
+    ],
+    events: [
+      { request: 7, attempt: 1, kind: "attempt", account: "stream", at_ms: streamStart, duration_ms: 842 },
+      { request: 7, attempt: 1, kind: "streaming", account: "stream", at_ms: now - 5000, duration_ms: 900 },
+      { request: 8, attempt: 1, kind: "attempt", account: "pending", at_ms: now - 20_000 },
+    ],
+  };
+  const find = (node, id) => node?.key === id ? node : node?.items?.map(child => find(child, id)).find(Boolean);
+  const text = node => typeof node === "string" ? node : (node?.items ?? []).map(text).join(" ");
+  const accounts = new Map(monitor.snapshot.accounts.map(account => [account.id, account]));
+  const status = activityStatus("live", monitor.snapshot.active, monitor.snapshot.events, accounts, now);
+  assert.match(status.compact, /^Slow · #8 waiting 20s · Streaming #7/);
+  assert.doesNotMatch(status.compact, /deliberately long|another long/);
+
+  const tree = monitor.render();
+  find(tree, "pool-activity-mode-1").events.on_click(null, { notify() {} });
+  const rows = find(monitor.render(), "pool-activity-events").items;
+  const streamRow = rows.find(row => text(row).includes("#7 Streaming"));
+  const attemptRow = rows.find(row => text(row).includes("#7 Started"));
+  assert.ok(streamRow, "the streaming event retains its own live row");
+  assert.ok(attemptRow, "the historical attempt retains its original row");
+  assert.match(text(streamRow), /#7 Streaming .*5s/);
+  assert.match(text(attemptRow), /#7 Started .*842ms/);
+  assert.match(text(tree), /Active · Slow pending 20s/);
+});
+
 test("activity view shows provider state, usage, attempt sequence and legacy limits", () => {
   const monitor = new PoolActivity();
   monitor.session = { id: "work519", provider: "Google AI Studio" };
@@ -362,7 +406,7 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   };
   const inFlight = monitor.render();
   const activeText = text(inFlight);
-  assert.match(activeText, /Streaming #4.*#5 waiting/);
+  assert.match(activeText, /#5 waiting .*Streaming #4/);
   assert.match(activeText, /ACTIVE NOW/);
   assert.match(activeText, /GAI 4, GAI 5/);
   assert.match(activeText, /Active · Streaming · 2s/);
