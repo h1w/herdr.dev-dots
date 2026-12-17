@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"errors"
 	"net/http"
 	"slices"
 	"sync"
@@ -148,10 +149,11 @@ func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 	model := workerAPIModelID(route.provider, route.model.ID)
 	var google geminiquota.Snapshot
 	var usage map[string][]geminiquota.Report
-	var compatible apipool.Snapshot
-	var readErr error
+	compatible, readErr := (apipool.Store{DataDir: route.paths.DataDir}).Load()
 	if route.provider.ID == googleStudioKeys.ID {
-		google, readErr = (geminiquota.Store{DataDir: route.paths.DataDir}).Load()
+		var quotaErr error
+		google, quotaErr = (geminiquota.Store{DataDir: route.paths.DataDir}).Load()
+		readErr = errors.Join(readErr, quotaErr)
 		keys := make([]geminiquota.Key, 0, len(ids))
 		for _, id := range ids {
 			keys = append(keys, geminiquota.Key{ID: id, Project: creds[id].project})
@@ -163,7 +165,6 @@ func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 			s.SharedPause = &activityPause{Status: http.StatusServiceUnavailable, UntilMS: until.UnixMilli()}
 		}
 	} else {
-		compatible, readErr = (apipool.Store{DataDir: route.paths.DataDir}).Load()
 		if block := compatible.Blocked(route.provider.ID, "", model, now); readErr == nil && len(ids) != 0 && block.Shared {
 			s.SharedPause = &activityPause{Status: block.Status, UntilMS: block.Until.UnixMilli()}
 		}
@@ -186,9 +187,9 @@ func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 					break
 				}
 			}
-			block := google.Blocked(geminiquota.Key{ID: id, Project: cred.project}, model, now)
-			if !block.Until.IsZero() {
-				row.UntilMS, row.Reason = block.Until.UnixMilli(), block.Reason()
+			until, reason := googleKeyCooldown(google, compatible, geminiquota.Key{ID: id, Project: cred.project}, model, now)
+			if !until.IsZero() {
+				row.UntilMS, row.Reason = until.UnixMilli(), reason
 			}
 		default:
 			block := compatible.Blocked(route.provider.ID, id, model, now)

@@ -277,6 +277,40 @@ func TestAPIActivitySharedCooldownAndLegacy(t *testing.T) {
 	}
 }
 
+func TestGoogleKeyFailureScopeAndProjectQuota(t *testing.T) {
+	route, reg, _ := newGoogleRouteFixture(t)
+	now := time.Now().UTC()
+	failures := apipool.Store{DataDir: route.paths.DataDir}
+	block, err := failures.ObserveKeyFailure(googleStudioKeys.ID, "gai-1", googleStudioModelID(route.model.ID), now, 504, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	monitor := newActivityMonitor(route)
+	got := monitor.snapshot(nil, nil)
+	if got.SharedPause != nil || len(got.Accounts) != 3 || got.Accounts[0].UntilMS != block.Until.UnixMilli() ||
+		got.Accounts[1].UntilMS != 0 || got.Accounts[2].UntilMS != 0 || !strings.Contains(got.Accounts[0].Reason, "504") {
+		t.Fatalf("key-specific failure = %+v", got.Accounts)
+	}
+	st := assemblePoolStatus(route.paths, reg, nil, nil, nil)
+	policy := resolveWorkspacePolicy(reg, nil, route.ws)
+	policy.AllowedAccounts = route.allowed
+	ranked, _, _ := rankCandidatesForModel(reg, st, fetchAllQuotaSnapshots(st), policy, "opencode", "", route.model.ID, nil, nil)
+	if len(ranked) != 2 || ranked[0].AccountID == "gai-1" || ranked[1].AccountID == "gai-1" {
+		t.Fatalf("wrong candidates after a timeout: %+v", ranked)
+	}
+
+	quota := geminiquota.Store{DataDir: route.paths.DataDir}
+	key := geminiquota.Key{ID: "gai-1", Project: "a"}
+	if err := quota.Observe(key, googleStudioModelID(route.model.ID), now, geminiquota.Parse429(now, nil, []byte(googleQuotaReply))); err != nil {
+		t.Fatal(err)
+	}
+	got = monitor.snapshot(nil, nil)
+	if got.Accounts[0].UntilMS <= block.Until.UnixMilli() || got.Accounts[0].UntilMS != got.Accounts[1].UntilMS ||
+		got.Accounts[2].UntilMS != 0 || !strings.Contains(got.Accounts[0].Reason, "RPD") {
+		t.Fatalf("longer project quota lost: %+v", got.Accounts)
+	}
+}
+
 func TestAPIActivityGoogleUnavailableScope(t *testing.T) {
 	route, _, _ := newGoogleRouteFixture(t)
 	store := geminiquota.Store{DataDir: route.paths.DataDir}

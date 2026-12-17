@@ -547,7 +547,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 	}
 	var compatible apipool.Snapshot
 	var compatibleErr error
-	if hasCompatibleKeys {
+	if hasCompatibleKeys || len(keys) > 0 {
 		compatible, compatibleErr = (apipool.Store{DataDir: p.DataDir}).Load()
 	}
 	var quotas geminiquota.Snapshot
@@ -589,7 +589,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 			}
 			as.CatalogModels = apiCatalogs[provider.ID]
 			if provider.ID == googleStudioKeys.ID {
-				as.ModelCooldowns = googleModelCooldowns(quotas, quotaErr, a, as.CatalogModels, now)
+				as.ModelCooldowns = googleModelCooldowns(quotas, compatible, errors.Join(quotaErr, compatibleErr), a, as.CatalogModels, now)
 				as.QuotaUsage = usage[a.ID]
 			} else {
 				as.ModelCooldowns = compatibleModelCooldowns(compatible, compatibleErr, provider, a.ID, as.CatalogModels, now)

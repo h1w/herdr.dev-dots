@@ -10,19 +10,34 @@ import (
 	"sync/atomic"
 	"time"
 
+	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
 
-func googleModelCooldowns(state geminiquota.Snapshot, readErr error, account Account, models []ModelInfoSnap, now time.Time) map[string]ModelCooldown {
+// A key's last request may both time out and consume its project's remaining
+// quota. Both windows must end before the key can serve another request.
+func googleKeyCooldown(state geminiquota.Snapshot, failures apipool.Snapshot, key geminiquota.Key, model string, now time.Time) (time.Time, string) {
+	quota := state.Blocked(key, model, now)
+	fail := failures.Blocked(googleStudioKeys.ID, key.ID, strings.TrimPrefix(model, "google/"), now)
+	if fail.Until.After(quota.Until) {
+		return fail.Until, fail.Reason()
+	}
+	if !quota.Until.IsZero() {
+		return quota.Until, quota.Reason()
+	}
+	return time.Time{}, ""
+}
+
+func googleModelCooldowns(state geminiquota.Snapshot, failures apipool.Snapshot, readErr error, account Account, models []ModelInfoSnap, now time.Time) map[string]ModelCooldown {
 	var out map[string]ModelCooldown
 	key := geminiquota.Key{ID: account.ID, Project: account.QuotaProject}
 	for _, model := range models {
 		var cd ModelCooldown
 		if readErr != nil {
 			cd.Reason = "Google AI Studio quota state unavailable"
-		} else if v := state.Blocked(key, model.ID, now); !v.Until.IsZero() {
-			cd = ModelCooldown{ResetTime: geminiquota.ResetTime(v.Until), Reason: v.Reason()}
+		} else if until, reason := googleKeyCooldown(state, failures, key, model.ID, now); !until.IsZero() {
+			cd = ModelCooldown{ResetTime: geminiquota.ResetTime(until), Reason: reason}
 		} else {
 			continue
 		}
