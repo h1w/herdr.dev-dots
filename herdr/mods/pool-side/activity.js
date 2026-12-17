@@ -160,11 +160,17 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
   const streaming = active.filter(item => item.kind === "streaming");
   if (active.length) {
     const pending = active.filter(item => item.kind !== "streaming");
+    const retrying = new Set(pending.filter(item => item.attempt > 1).map(item => item.request));
     let unrecoveredFailure = null;
+    let recovered = false;
     for (let index = events.length - 1; index >= 0; index--) {
       const event = events[index];
-      if (event.kind === "success" || event.kind === "canceled") break;
-      if (event.kind === "error") { unrecoveredFailure = event; break; }
+      if (event.kind === "success" || event.kind === "canceled") recovered = true;
+      if (event.kind !== "error") continue;
+      // Another OpenCode call (for example a title request) can finish
+      // while the request being retried is still waiting on its next key.
+      if (retrying.has(event.request)) { unrecoveredFailure = event; break; }
+      if (!recovered && !unrecoveredFailure) unrecoveredFailure = event;
     }
     const failure = unrecoveredFailure && [
       Number.isFinite(unrecoveredFailure.request) && `#${unrecoveredFailure.request}`,
@@ -192,6 +198,16 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
     return { compact, detail: compact, tone: slow ? "warn" : onlyStreaming ? "good" : "muted" };
   }
   const latest = [...events].reverse().find(item => ["error", "blocked", "success", "canceled"].includes(item.kind));
+  // Another worker or the final successful request can use the last slot.
+  // The account snapshot is fresher than the previous request's outcome.
+  const rows = [...accounts.values()];
+  const exhausted = rows.length > 0 && rows.every(row => row.until_ms > now ||
+    (!Number.isFinite(row.until_ms) && row.reason));
+  const earliest = exhausted ? Math.min(...rows.map(row => row.until_ms > now ? row.until_ms : Infinity)) : Infinity;
+  if (exhausted && (!latest || latest.kind === "success" || latest.kind === "canceled")) {
+    const compact = Number.isFinite(earliest) ? `No keys ready · until ${deadline(earliest)}` : "No eligible keys";
+    return { compact, detail: compact, tone: "bad" };
+  }
   if (!latest) return { compact: "Idle", detail: "Idle", tone: "muted" };
   const account = accounts.get(latest.account);
   const label = account?.label ?? latest.account;
@@ -200,11 +216,9 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
       detail: "The gateway stopped waiting for a response. Other keys may still be available.", tone: "bad" };
   }
   if (latest.kind === "blocked") {
-    const rows = [...accounts.values()];
-    const exhausted = rows.length > 0 && rows.every(row => row.until_ms > now ||
-      (!Number.isFinite(row.until_ms) && row.reason));
     const title = exhausted ? "No keys ready" : latest.attempt ? "Last request stopped" : "Last request blocked";
-    const wait = latest.until_ms > now ? `until ${deadline(latest.until_ms)}` : "";
+    const until = Number.isFinite(earliest) ? earliest : latest.until_ms;
+    const wait = until > now ? `until ${deadline(until)}` : "";
     const compact = [title, wait, latest.status, shortReason(latest.reason)].filter(Boolean).join(" · ");
     return { compact, detail: compact, tone: "bad" };
   }
@@ -468,7 +482,7 @@ export default class PoolActivity {
       ["OpenCode requests", data.requests, "Requests received from OpenCode, including its own retries"],
       ["Attempts", data.attempts, "All attempts sent to the provider, including retries"],
       ["Pool retries", data.retries, "Extra attempts within one request. An OpenCode retry starts a new request."],
-      ["Errors", data.errors, "Failed upstream attempts, including those followed by a successful retry"],
+      ["Errors", data.errors, "Failed attempts, including network errors, timeouts and failures followed by a successful retry"],
       ["Blocked", data.blocked, "Requests stopped locally before contacting the provider"],
     ];
     const close = h_flex().id("pool-activity-close").size(28).flex_none().items_center().justify_center().rounded(6)

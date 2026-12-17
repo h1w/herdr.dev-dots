@@ -130,6 +130,26 @@ test("latest terminal state follows oldest-to-newest snapshots including success
   assert.doesNotMatch(afterCanceled.compact, /#1 HTTP 503/);
 });
 
+test("overlapping calls and a successful final slot cannot hide an exhausted pool or an active retry", () => {
+  const now = 5000;
+  const accounts = new Map([
+    ["a", { label: "A", until_ms: 60_000 }],
+    ["b", { label: "B", until_ms: 80_000 }],
+  ]);
+  const events = [
+    { request: 1, attempt: 1, kind: "error", status: 503, account: "a" },
+    { request: 1, attempt: 2, kind: "attempt", at_ms: now - 100, account: "b" },
+    { request: 2, attempt: 1, kind: "success", account: "b" },
+  ];
+  assert.match(activityStatus("live", [events[1]], events, accounts, now).compact, /Pool retry 1 .*#1 HTTP 503 A/);
+  const exhausted = activityStatus("live", [], events, accounts, now);
+  assert.equal(exhausted.tone, "bad");
+  assert.match(exhausted.compact, /^No keys ready · until/);
+  assert.match(activityStatus("live", [], events, accounts, 62_000).compact, /^Idle · last success/);
+  const paused = new Map([["a", { label: "A", reason: "No longer eligible" }]]);
+  assert.equal(activityStatus("live", [], events, paused, now).compact, "No eligible keys");
+});
+
 test("local deadlines and transport failures are distinct from HTTP responses", () => {
   const deadline = { request: 5, attempt: 1, kind: "blocked", source: "deadline", status: 504, reason: "Initial response deadline reached" };
   const old = { ...deadline, source: undefined };
