@@ -173,9 +173,8 @@ func TestCompatibleRotationAndCatalog(t *testing.T) {
 			}
 			check(true)
 			w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
-			retry, _ := strconv.Atoi(w.Header().Get("Retry-After"))
-			if w.Code != 429 || retry < 88 || retry > 90 || len(attempts) != 3 {
-				t.Fatalf("cooldown %v %v, attempts %v", w.Code, retry, len(attempts))
+			if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" || len(attempts) != 3 {
+				t.Fatalf("cooldown %v, attempts %v", w.Code, len(attempts))
 			}
 		})
 	}
@@ -197,7 +196,7 @@ func TestCompatiblePinnedAndRevokedKeys(t *testing.T) {
 		}
 		return fixtureReply(429, selected.APIKey), nil
 	})}}
-	if w := compatibleCall(&g, "/v1/responses", sampleAPIRequest); w.Code != 429 || strings.Contains(w.Body.String(), selected.APIKey) || calls != 1 {
+	if w := compatibleCall(&g, "/v1/responses", sampleAPIRequest); w.Code != 400 || !strings.Contains(w.Body.String(), "Account unavailable") || strings.Contains(w.Body.String(), selected.APIKey) || calls != 1 || w.Header().Get("X-Should-Retry") != "false" {
 		t.Fatal("a manual launch changed keys or leaked the error")
 	}
 	cfg.Keys[2].AllowHerdr = false
@@ -220,7 +219,7 @@ func TestCompatiblePinnedAndRevokedKeys(t *testing.T) {
 		}
 		return fixtureReply(429, ""), nil
 	})
-	if w := compatibleCall(&g, "/v1/responses", sampleAPIRequest); w.Code != 429 || calls != 2 {
+	if w := compatibleCall(&g, "/v1/responses", sampleAPIRequest); w.Code != 400 || calls != 2 {
 		t.Fatal("failed to recheck permissions")
 	}
 }
@@ -254,7 +253,7 @@ func TestCompatibleRequestScope(t *testing.T) {
 }
 
 func TestCompatibleNeverReplayUnconfirmedFailures(t *testing.T) {
-	for _, code := range []int{0, 400, 401, 402, 403, 500, 503, 200} {
+	for _, code := range []int{0, 302, 307, 400, 401, 402, 403, 408, 500, 502, 503, 504, 200} {
 		t.Run(strconv.Itoa(code), func(t *testing.T) {
 			route, _, _ := compatibleFixture(t, "fixture", "")
 			calls := 0
@@ -277,14 +276,15 @@ func TestCompatibleNeverReplayUnconfirmedFailures(t *testing.T) {
 				}()
 			}
 			w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
-			if code == 503 {
-				w = compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
-				if w.Header().Get("Retry-After") == "" {
-					t.Fatal("missing retry duration")
-				}
+			wantCalls, wantStatus := 1, code
+			if code == 0 || apipool.IsKeyFailure(code) {
+				wantCalls, wantStatus = 2, http.StatusBadRequest
 			}
-			if calls != 1 || strings.Contains(w.Body.String(), "mock-secret") || code != 0 && w.Code != code || code == 0 && w.Code != 502 {
-				t.Errorf("invalid error or replay: %d attempts, status %d", calls, w.Code)
+			if calls != wantCalls || strings.Contains(w.Body.String(), "mock-secret") || w.Code != wantStatus {
+				t.Errorf("invalid failover result: %d attempts, status %d (want %d, %d)", calls, w.Code, wantCalls, wantStatus)
+			}
+			if wantStatus == http.StatusBadRequest && (w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "") {
+				t.Error("exhaustion response is retryable or includes a retry hint")
 			}
 		})
 	}
@@ -378,7 +378,8 @@ func TestOpenRouterFreeCapStopsRotation(t *testing.T) {
 	})}}
 	for i := 0; i < 2; i++ {
 		w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
-		if w.Code != 429 || !strings.Contains(w.Body.String(), "shared") || calls != 1 {
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "Pool exhausted") || calls != 1 ||
+			w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" {
 			t.Fatal("global free-tier cap caused a second request")
 		}
 	}
