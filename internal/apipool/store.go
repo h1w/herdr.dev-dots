@@ -51,8 +51,20 @@ func (b Block) Reason() string {
 			return "shared provider temporarily unavailable (503)"
 		}
 		return "provider temporarily unavailable (503)"
+	case http.StatusUnauthorized:
+		return "provider authentication failed (401)"
+	case http.StatusPaymentRequired:
+		return "provider billing denied the request (402)"
+	case http.StatusForbidden:
+		return "provider access denied (403)"
+	case http.StatusRequestTimeout:
+		return "provider request timed out (408)"
+	case http.StatusBadGateway:
+		return "provider connection failed (502)"
+	case http.StatusGatewayTimeout:
+		return "provider response timed out (504)"
 	default:
-		return "provider temporarily unavailable"
+		return "provider temporarily unavailable (" + strconv.Itoa(b.Status) + ")"
 	}
 }
 
@@ -64,6 +76,9 @@ type cooldown struct {
 type accountState struct {
 	LastUsed map[string]int64    `json:"last_used,omitempty"`
 	Models   map[string]cooldown `json:"models,omitempty"`
+	// Older gateways validate Models as 429 or 503 only. A separate field
+	// keeps their quota files readable during a rolling upgrade.
+	Failures map[string]cooldown `json:"failures,omitempty"`
 }
 
 type providerState struct {
@@ -161,6 +176,52 @@ func (s Store) Reserve(provider string, ids []string, model string, at time.Time
 		return true
 	})
 	return selected, blocked, err
+}
+
+// IsKeyFailure identifies failures that can move an unanswered request to
+// another key. Rate limits have their own provider-specific quota logic.
+func IsKeyFailure(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusPaymentRequired ||
+		status == http.StatusForbidden || status == http.StatusRequestTimeout ||
+		(status >= 500 && status <= 599)
+}
+
+// ObserveKeyFailure pauses only the failing credential for this model. A
+// timeout or 503 on one attempt says nothing about another account's health.
+func (s Store) ObserveKeyFailure(provider, account, model string, at time.Time, status int, headers http.Header) (Block, error) {
+	if err := validScope(provider, model); err != nil {
+		return Block{}, err
+	}
+	if err := validIdentifier(account); err != nil {
+		return Block{}, err
+	}
+	if !IsKeyFailure(status) {
+		return Block{}, errors.New("invalid key failure status")
+	}
+	at = at.UTC()
+	until := retryAfter(at, headers)
+	if !until.After(at) || until.After(at.Add(maxLifetime)) {
+		delay := default503
+		if status == http.StatusUnauthorized || status == http.StatusPaymentRequired || status == http.StatusForbidden {
+			delay = 5 * time.Minute
+		}
+		until = at.Add(delay)
+	}
+	var result Block
+	err := s.update(at, func(state *diskState) bool {
+		p := ensureProvider(state, provider)
+		a := ensureAccount(p, account)
+		if a.Failures == nil {
+			a.Failures = make(map[string]cooldown)
+		}
+		extend := until.After(a.Failures[model].Until)
+		if extend {
+			a.Failures[model] = cooldown{Status: status, Until: until}
+		}
+		result = lookupBlock(p, a, model, at)
+		return extend
+	})
+	return result, err
 }
 
 // Observe records only 429 and 503 responses. Header-derived deadlines are
@@ -315,6 +376,11 @@ func validateState(s *diskState) error {
 					return errors.New("bad cooldown")
 				}
 			}
+			for model, c := range a.Failures {
+				if validIdentifier(model) != nil || !IsKeyFailure(c.Status) || c.Until.IsZero() {
+					return errors.New("bad key failure")
+				}
+			}
 		}
 		for model, c := range p.Models {
 			if validIdentifier(model) != nil || !validCooldown(c) {
@@ -378,6 +444,7 @@ func lookupBlock(p *providerState, a *accountState, model string, now time.Time)
 	}
 	if a != nil {
 		consider(a.Models[model], false)
+		consider(a.Failures[model], false)
 	}
 	consider(p.Models[model], true)
 	if isFreeModel(model) && p.Free != nil {
@@ -408,7 +475,12 @@ func prune(s *diskState, now time.Time) {
 					delete(a.Models, model)
 				}
 			}
-			if len(a.Models) == 0 && len(a.LastUsed) == 0 {
+			for model, c := range a.Failures {
+				if !c.Until.After(now) {
+					delete(a.Failures, model)
+				}
+			}
+			if len(a.Models) == 0 && len(a.LastUsed) == 0 && len(a.Failures) == 0 {
 				delete(p.Accounts, id)
 			}
 		}
