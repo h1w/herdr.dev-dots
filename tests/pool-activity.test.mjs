@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import vm from "node:vm";
+
+const source = await readFile(new URL("../herdr/mods/pool-side/activity.js", import.meta.url), "utf8");
+const context = vm.createContext({ console });
+const calls = [];
+let response = { state: "ended", revision: 1, now_ms: 10000 };
+let execImpl = async () => ({ code: 0, stdout: JSON.stringify(response) });
+let liveTerminals = [{ address: "vps/work519", created_ms: 1234, state: "live" }];
+let visible = true;
+const api = {
+  closeOverlay: id => calls.push({ close: id }),
+  exec: async (command, args, options) => { calls.push({ command, args, options }); return execImpl(command, args, options); },
+  home: () => "/home/test",
+  props: () => ({}),
+  terminals: () => liveTerminals,
+  theme: () => ({ background: "#fff", foreground: "#111", muted: "#555", dim: "#777", border: "#ddd", hover: "#eee", selected: "#eee", accent: "#06c", done: "#080", blocked: "#b00", input: "#ddd" }),
+  window: () => ({ visible }),
+};
+const element = () => {
+  const node = { items: [], events: {}, styles: new Set() };
+  return new Proxy(node, { get(target, name, el) {
+    if (name in target) return target[name];
+    if (name === "id") return value => { target.key = value; return el; };
+    if (name === "child") return child => { target.items.push(child); return el; };
+    if (name === "children") return children => { target.items.push(...children); return el; };
+    if (name === "when") return (condition, fn) => condition ? fn(el) : el;
+    if (name === "tooltip") return value => { target.tooltipText = value; return el; };
+    if (String(name).startsWith("on_")) return (...args) => { target.events[name] = args.at(-1); return el; };
+    return () => el;
+  } });
+};
+const shim = (exports) => new vm.SyntheticModule(Object.keys(exports), function () {
+  for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
+}, { context });
+const mod = new vm.SourceTextModule(source, { context });
+await mod.link((name) => name === "gpui-kit" ? shim({ View: class {}, div: element, svg: () => element() }) :
+  name === "gpui-base" ? shim({ h_flex: element, v_flex: element }) : shim(api));
+await mod.evaluate();
+const { activityArgs, activityStatus, countdown, eligibleActivity, eventText, default: PoolActivity } = mod.namespace;
+
+test("only sidebar sessions with activity are eligible, and command identity is machine-safe", () => {
+  assert.equal(eligibleActivity({ activity: { run_id: "run" } }), true);
+  assert.equal(eligibleActivity({}), false);
+  assert.equal(eligibleActivity({ activity: null }), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(activityArgs({
+    activity: { run_id: "run-7", started_at: "2026-12-17T10:00:00Z" },
+    id: "work519", created_ms: 1234,
+  }, 8))), ["sessions", "--activity", JSON.stringify({
+    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234, after: 8,
+  })]);
+  assert.deepEqual(JSON.parse(JSON.stringify(activityArgs({
+    activity: { run_id: "run-7", started_at: "2026-12-17T10:00:00Z" }, id: "work519", created_ms: 1234,
+  }))), ["sessions", "--activity", JSON.stringify({
+    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234,
+  })]);
+});
+
+test("signals distinguish streaming, blocked, and an error with an account cooldown", () => {
+  const account = new Map([["key-1", { id: "key-1", label: "Google key 1", until_ms: 91_000 }]]);
+  assert.equal(activityStatus("live", [{ kind: "streaming", account: "key-1" }], [], account, 0).compact, "Streaming · Google key 1");
+  assert.equal(activityStatus("live", [{ kind: "blocked", reason: "All keys cooling down" }], [], account, 0).compact, "Blocked");
+  const failed = activityStatus("live", [], [{ kind: "error", status: 503, account: "key-1", reason: "Google 503" }], account, 0);
+  assert.match(failed.compact, /Failed · HTTP 503 · Google key 1 · 1m 31s/);
+  assert.match(failed.detail, /Google 503 · Google key 1 cooling down 1m 31s/);
+  assert.equal(activityStatus("live", [], [], account, 0, { status: 503, until_ms: 38_000 }).compact, "Model paused · 503 · all accounts · 38s");
+  assert.equal(activityStatus("legacy", [], [], account, 0, { status: 429, until_ms: 38_000 }).compact, "Shared rate limit · 429 · 38s");
+  assert.equal(countdown(1_049 * 60_000 + 47_000), "17h 29m");
+  assert.match(eventText({ request: 8, attempt: 2, kind: "error", status: 503 }), /Request 8 · Failed · Retry 1 \(attempt 2\) · HTTP 503/);
+  assert.match(eventText({ request: 8, attempt: 1, kind: "attempt" }), /Request 8 · Attempt 1/);
+});
+
+test("monitor binds polling to its captured machine and closes its overlay", async () => {
+  calls.length = 0;
+  response = { state: "ended", revision: 4, now_ms: 9000 };
+  const monitor = new PoolActivity();
+  const tasks = [];
+  const cx = {
+    spawn: task => tasks.push(task(cx)),
+    sleep: async () => {},
+    notify() {},
+    timer: { every() {} },
+  };
+  monitor.init({ overlay: "overlay-7", session: {
+    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234,
+    machine: "vps", provider: "Google AI Studio", pinned: false,
+  }, agentName: "Helper", model: "fixed-model" }, cx);
+  await tasks[0];
+  assert.equal(calls[0].command, "sh");
+  assert.equal(calls[0].options.on, "vps");
+  assert.equal(calls[0].options.timeout, 8000);
+  assert.deepEqual(JSON.parse(calls[0].args.at(-1)), {
+    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234,
+  });
+  assert.equal(monitor.state, "ended");
+  monitor.close();
+  assert.deepEqual(calls.at(-1), { close: "overlay-7" });
+});
+
+test("closing during a pending poll ignores its late active response and retry never overlaps", async () => {
+  calls.length = 0;
+  let release;
+  execImpl = () => new Promise(resolve => { release = resolve; });
+  const monitor = new PoolActivity();
+  const tasks = [];
+  const cx = { spawn: task => tasks.push(task(cx)), sleep: async () => {}, notify() {}, timer: { every() {} } };
+  monitor.init({ overlay: "late-overlay", session: {
+    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234, machine: "vps",
+  } }, cx);
+  monitor.retry(cx);
+  assert.equal(calls.length, 1);
+  monitor.close();
+  release({ code: 0, stdout: JSON.stringify({ state: "live", active: [{ kind: "streaming", account: "key-1" }] }) });
+  await tasks[0];
+  assert.equal(monitor.state, null);
+  assert.equal(monitor.snapshot, null);
+  assert.deepEqual(calls.at(-1), { close: "late-overlay" });
+  execImpl = async () => ({ code: 0, stdout: JSON.stringify(response) });
+});
+
+test("failed polls back off, clear stale account activity, and recover without overlap", async () => {
+  calls.length = 0;
+  let polls = 0;
+  let sleeps = 0;
+  execImpl = async () => {
+    polls++;
+    return polls === 1 ? { code: 1, stdout: "" } : { code: 0, stdout: JSON.stringify({ state: "unavailable" }) };
+  };
+  const monitor = new PoolActivity();
+  monitor.session = { run_id: "run-7", started_at: "start", id: "work519", created_ms: 1234, machine: "vps" };
+  monitor.state = "live";
+  monitor.snapshot = { active: [{ kind: "streaming", account: "key-1" }], accounts: [{ id: "key-1" }] };
+  const task = [];
+  const cx = { spawn: callback => task.push(callback(cx)), sleep: async () => { sleeps++; }, notify() {} };
+  monitor.start(cx);
+  await task[0];
+  assert.equal(polls, 2);
+  assert.ok(sleeps >= 1, "a failed request waits before retrying");
+  assert.equal(monitor.state, "unavailable");
+  assert.deepEqual(calls.map(call => call.options?.timeout), [8000, 8000]);
+  execImpl = async () => ({ code: 0, stdout: JSON.stringify(response) });
+});
+
+test("hidden monitors wait before polling and terminal identity changes discard late activity", async () => {
+  calls.length = 0;
+  visible = false;
+  response = { state: "ended" };
+  const monitor = new PoolActivity();
+  const tasks = [];
+  const cx = {
+    spawn: task => tasks.push(task(cx)),
+    sleep: async () => { assert.equal(calls.length, 0); visible = true; },
+    notify() {}, timer: { every() {} },
+  };
+  monitor.init({ session: { run_id: "run", started_at: "start", id: "work519", created_ms: 1234, machine: "vps" } }, cx);
+  await tasks[0];
+  assert.equal(calls.length, 1);
+  monitor.close();
+
+  calls.length = 0;
+  let release;
+  execImpl = () => new Promise(resolve => { release = resolve; });
+  const changed = new PoolActivity();
+  const pending = [];
+  const cx2 = { spawn: task => pending.push(task(cx2)), sleep: async () => {}, notify() {}, timer: { every() {} } };
+  changed.init({ session: { run_id: "run", started_at: "start", id: "work519", created_ms: 1234, machine: "vps" } }, cx2);
+  liveTerminals = [{ address: "vps/work519", created_ms: 9999, state: "live" }];
+  release({ code: 0, stdout: JSON.stringify({ state: "live", active: [{ kind: "streaming", account: "key-1" }] }) });
+  await pending[0];
+  assert.equal(changed.state, "ended");
+  assert.equal(changed.snapshot, null);
+  changed.close();
+  liveTerminals = [{ address: "vps/work519", created_ms: 1234, state: "live" }];
+  visible = true;
+  execImpl = async () => ({ code: 0, stdout: JSON.stringify(response) });
+});
+
+test("activity view shows provider state, usage, attempt sequence and legacy limits", () => {
+  const monitor = new PoolActivity();
+  monitor.session = { id: "work519", provider: "Google AI Studio" };
+  monitor.agentName = "Worker";
+  monitor.model = "fixed-model";
+  monitor.state = "live";
+  monitor.snapshot = {
+    now_ms: Date.now(), requests: 3, attempts: 4, retries: 1, errors: 1,
+    accounts: [{ id: "key-1", label: "Key one", usage: { rpd: 13, rpd_limit: 20, rpm: 1 } }],
+    events: [{ at_ms: Date.now(), request: 3, attempt: 2, kind: "error", account: "key-1", status: 503, reason: "Google 503", duration_ms: 842 }],
+    active: [],
+  };
+  const tree = monitor.render();
+  const text = node => typeof node === "string" ? node : (node?.items ?? []).flatMap(child => [text(child)]).join(" ");
+  const allText = text(tree);
+  assert.match(allText, /Google AI Studio/);
+  assert.match(allText, /13\/20 today/);
+  assert.match(allText, /Ready/);
+  assert.match(allText, /#3 · retry 1 Failed · HTTP 503 Key one 842ms/);
+  assert.match(allText, /LAST USED/);
+  assert.match(allText, /Pool activity · Worker/);
+  assert.match(allText, /Temporarily unavailable/);
+  assert.ok(tree.items);
+  const tooltips = [];
+  const collectTooltips = node => { if (node?.tooltipText) tooltips.push(node.tooltipText); for (const child of node?.items ?? []) collectTooltips(child); };
+  collectTooltips(tree);
+  assert.ok(tooltips.some(value => String(value).includes("Google 503")), "the timeline keeps its full failure reason in a tooltip");
+  assert.ok(tooltips.some(value => String(value).includes("not the provider's exact remaining quota")), "usage explains its local scope");
+
+  monitor.snapshot = {
+    now_ms: Date.now(), requests: 4, attempts: 4, retries: 0, errors: 0,
+    accounts: [{ id: "key-4", label: "GAI 4" }, { id: "key-5", label: "GAI 5" }],
+    active: [
+      { kind: "streaming", request: 4, attempt: 1, account: "key-4", at_ms: Date.now() - 2300 },
+      { kind: "attempt", request: 5, attempt: 1, account: "key-5", at_ms: Date.now() - 1100 },
+    ],
+    events: [
+      { at_ms: 5000, request: 1, attempt: 1, kind: "error", account: "key-4", status: 503 },
+      { at_ms: 5000, request: 1, attempt: 1, kind: "error", account: "key-4", status: 503 },
+    ],
+  };
+  const inFlight = monitor.render();
+  const activeText = text(inFlight);
+  assert.match(activeText, /ACTIVE NOW/);
+  assert.match(activeText, /GAI 4, GAI 5/);
+  assert.match(activeText, /Active · Streaming · 2s/);
+  assert.match(activeText, /Active · Pending · 1s/);
+  const ids = [];
+  const visit = node => { if (typeof node?.key === "string" && node.key.startsWith("pool-activity-event-")) ids.push(node.key); for (const child of node?.items ?? []) visit(child); };
+  visit(inFlight);
+  assert.equal(new Set(ids).size, ids.length, "same-millisecond request events have unique timeline IDs");
+
+  monitor.state = "legacy";
+  monitor.snapshot = { now_ms: Date.now(), requests: 0, attempts: 0, retries: 0, errors: 0,
+    shared_pause: { status: 429, until_ms: Date.now() + 38_000 },
+    accounts: [{ id: "pool-key", label: "Shared key", usage: { rpd: 13, rpd_limit: 20 } }], events: [] };
+  const legacyView = monitor.render();
+  assert.match(text(legacyView), /key identity and history unknown/);
+  assert.doesNotMatch(text(legacyView), /Ready/);
+  assert.match(text(legacyView), /Shared rate limit · 429/);
+  assert.match(text(legacyView), /Requests — Attempts — Retries — Errors —/);
+});

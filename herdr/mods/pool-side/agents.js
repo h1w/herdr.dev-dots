@@ -1,7 +1,8 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, exec, home, hc, run, shared, spaces, setAgentOrder, window, layoutOptions } from "herdr";
+import { agents, terminals, panes, focused, exec, home, hc, run, shared, spaces, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
 import { machineTerminals, selectedMachine } from "./machine-scope.js";
+import { eligibleActivity } from "./activity.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
@@ -28,6 +29,17 @@ function sessionLabel(session) {
   const { harness, profile, account, model, effort } = session;
   return [harness?.toUpperCase(), account ? `${profile} (${account})` : profile, session.model_label || model, effort]
     .filter(Boolean).join(" · ");
+}
+
+function openActivityMonitor(address, activity, agentName, machine) {
+  if (!eligibleActivity({ activity })) return;
+  const terminal = terminals().find(item => item.address === address);
+  if (!terminal || terminal.state !== "live") return;
+  const bareId = address.slice(address.indexOf("/") + 1);
+  openOverlay({ mod: "pool-side", kind: "window", key: `pool-activity:${address}`, width: 620, height: 570,
+    props: { activityMonitor: true,
+      session: { ...activity, id: bareId, created_ms: terminal.created_ms, machine },
+      agentName, model: activity.model || "Model unavailable" } });
 }
 
 // Keep the same title rules as the shipped Agents list.
@@ -139,8 +151,11 @@ export class AgentList {
           ? await exec("sh", ["-c", 'if [ -x "$HOME/.local/bin/herdr-pool" ]; then exec "$HOME/.local/bin/herdr-pool" "$@"; fi; exec herdr-pool "$@"', "herdr-pool", ...args], { on: machine, timeout: 5000 })
           : await exec(`${home()}/.local/bin/herdr-pool`, args, { timeout: 5000 });
         if (reply.code !== 0 || reply.stdout === this.poolDetails.get(machine)?.raw) return;
-        const labels = new Map(Object.entries(JSON.parse(reply.stdout)).map(([id, session]) => [id, sessionLabel(session)]));
-        this.poolDetails.set(machine, { raw: reply.stdout, labels });
+        const sessions = JSON.parse(reply.stdout);
+        const labels = new Map(Object.entries(sessions).map(([id, session]) => [id, sessionLabel(session)]));
+        const activity = new Map(Object.entries(sessions).filter(([, session]) => eligibleActivity(session))
+          .map(([id, session]) => [id, { ...session.activity, model: session.model_label || session.model }]));
+        this.poolDetails.set(machine, { raw: reply.stdout, labels, activity });
         if (selectedMachine(spaces()) === machine) cx.notify();
       } catch {
         // A missing/unreachable Pool should not affect the native agent list.
@@ -242,7 +257,7 @@ export class AgentList {
     if (this.persist) localStorage.setItem("agents.changed", JSON.stringify(this.changed));
   }
 
-  row(t, a, { label, detail }, metadata, members, now, byPriority, folded, forced) {
+  row(t, a, { label, detail }, metadata, members, now, byPriority, folded, forced, activity) {
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -255,10 +270,12 @@ export class AgentList {
     const generatedOrchestratorTab = metadata && /^\S+ · Orchestrator(?: \(.*\))?$/.test(detail ?? "");
     const title = full || generatedOrchestratorTab ? a.space_name || label : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
+    const monitor = activity && (() => openActivityMonitor(a.address, activity, title, machine));
     return h_flex().id(`agent-${a.address}`).h(metadata ? 42 : 30).px(8).gap(7).rounded(7).flex_none().items_center()
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
-      .tooltip([a.space_name, generatedOrchestratorTab ? null : detail, metadata, machine].filter(Boolean).join(" · "))
+      .tooltip([a.space_name, generatedOrchestratorTab ? null : detail, metadata, machine, activity && "Right-click to monitor pool activity"].filter(Boolean).join(" · "))
+      .when(Boolean(monitor), el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); monitor(); }))
       .on_hover((over, cx) => {
         const next = over ? a.address : this.hovered === a.address ? null : this.hovered;
         if (next === this.hovered) return;
@@ -295,12 +312,16 @@ export class AgentList {
       .child(mark(t, a.status, byPriority && !a.pinned));
   }
 
-  subRow(t, parent, { terminal: k, status, lines }, metadata, shown, listed, byPriority) {
+  subRow(t, parent, { terminal: k, status, lines }, metadata, shown, listed, byPriority, activity) {
     const pic = appIcon(k.program, 14, t);
     const title = k.name || k.template || k.program?.name || k.address;
+    const machine = k.address.includes("/") ? k.address.slice(0, k.address.indexOf("/")) : null;
+    const monitor = activity && (() => openActivityMonitor(k.address, activity, title, machine));
     return h_flex().id(`helper-${parent}-${k.address}`).h(metadata ? 38 : 26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
       .when(Boolean(metadata), el => el.tooltip(`${title} · ${metadata}`))
+      .when(Boolean(monitor), el => el.tooltip(`${title} · ${metadata} · Right-click to monitor pool activity`))
+      .when(Boolean(monitor), el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); monitor(); }))
       .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(metadata ? 23 : 17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
@@ -316,6 +337,8 @@ export class AgentList {
     const all = terminals();
     const labels = this.poolDetails.get(machine)?.labels;
     const metadata = address => labels?.get(address.slice(address.indexOf("/") + 1));
+    const activities = this.poolDetails.get(machine)?.activity;
+    const activityFor = address => activities?.get(address.slice(address.indexOf("/") + 1));
     if (this.persist) this.restorePins(all);
     const list = shownAgents.map(agent => {
       const request = this.pendingPins.get(agent.address);
@@ -358,11 +381,20 @@ export class AgentList {
     const ordered = [...pinned, ...rest];
     setAgentOrder(ordered.map(({ agent }) => agent.address));
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
-    if (rail) return ordered.map(({ agent: a }, i) => h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
-      .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
-      .tooltip([a.space_name, metadata(a.address) ?? a.tab_name].filter(Boolean).join(" · ")).on_click(() => run("pane.focus", { pane: a.pane }))
-      .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
-      .child(mark(t, a.status, true))));
+    if (rail) return ordered.map(({ agent: a }, i) => {
+      const activity = activityFor(a.address);
+      const terminal = all.find(item => item.address === a.address);
+      const bareId = a.address.slice(a.address.indexOf("/") + 1);
+      const monitor = eligibleActivity({ activity }) && terminal?.state === "live" &&
+        (() => openActivityMonitor(a.address, activity, a.space_name || a.tab_name || a.program?.name || bareId, machine));
+      return h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
+        .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
+        .tooltip([a.space_name, metadata(a.address) ?? a.tab_name, monitor && "Right-click to monitor pool activity"].filter(Boolean).join(" · "))
+        .when(Boolean(monitor), el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); monitor(); }))
+        .on_click(() => run("pane.focus", { pane: a.pane }))
+        .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
+        .child(mark(t, a.status, true)));
+    });
 
     const titles = labelsFor(ordered.map(({ agent }) => agent), allSpaces);
     const shown = focused()?.agent;
@@ -400,8 +432,8 @@ export class AgentList {
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? foldByDefault) && !forced;
-        return [this.row(t, a, titles.get(a.address), metadata(a.address), kids, now, byPriority, folded, forced),
-          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, metadata(k.terminal.address), shown, listed, byPriority)))];
+        return [this.row(t, a, titles.get(a.address), metadata(a.address), kids, now, byPriority, folded, forced, activityFor(a.address)),
+          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, metadata(k.terminal.address), shown, listed, byPriority, activityFor(k.terminal.address))))];
       }) : [])];
     });
   }
