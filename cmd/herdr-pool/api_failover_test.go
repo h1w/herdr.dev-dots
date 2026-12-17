@@ -157,14 +157,54 @@ func TestAPIResponseBudget(t *testing.T) {
 				}
 			}
 			for _, a := range s.Accounts {
-				if !route.pinned && a.ID == s.Events[0].Account {
-					if a.UntilMS <= s.NowMS || !strings.Contains(a.Reason, "503") {
-						t.Fatalf("actual 503 not recorded: %+v", a)
+				if a.ID == s.Events[0].Account {
+					code := "503"
+					if route.pinned {
+						code = "504"
+					}
+					if a.UntilMS <= s.NowMS || !strings.Contains(a.Reason, code) {
+						t.Fatalf("actual %s not recorded: %+v", code, a)
 					}
 				} else if a.UntilMS != 0 || a.Reason != "" {
 					t.Fatalf("request deadline counted as key failure: %+v", a)
 				}
 			}
+			if route.pinned {
+				w = callGoogleGateway(g, googleTestPath, g.token)
+				if calls != 1 || w.Code != 400 || !strings.Contains(w.Body.String(), "Account unavailable") {
+					t.Fatalf("pinned key was used repeatedly after a full timeout: %d calls, %s", calls, w.Body.String())
+				}
+			}
 		})
+	}
+}
+
+func TestAPIResponseBudgetPausesOnlySilentKey(t *testing.T) {
+	route, _, _ := newGoogleRouteFixture(t)
+	monitor := newActivityMonitor(route)
+	route.activity = monitor.record
+	calls := 0
+	g := &apiGateway{route: route, token: "fixture", initialResponseTimeoutOverride: 300 * time.Millisecond,
+		client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}
+			return fixtureReply(200, "data: {}\n\n"), nil
+		})}}
+	if w := callGoogleGateway(g, googleTestPath, g.token); calls != 1 || w.Code != 400 || !strings.Contains(w.Body.String(), apiDeadlineReason) {
+		t.Fatalf("unbounded timeout: %d calls, %d %q", calls, w.Code, w.Body.String())
+	}
+	s := monitor.snapshot(nil, nil)
+	if s.Accounts[0].UntilMS <= s.NowMS || s.Accounts[1].UntilMS != 0 || s.Accounts[2].UntilMS != 0 {
+		t.Fatalf("expected only the silent key paused: %+v", s.Accounts)
+	}
+	if w := callGoogleGateway(g, googleTestPath, g.token); w.Code != 200 || calls != 2 {
+		t.Fatalf("healthy key unavailable after timeout: %d calls, %d %q", calls, w.Code, w.Body.String())
+	}
+	s = monitor.snapshot(nil, nil)
+	if last := s.Events[len(s.Events)-1]; last.Kind != "success" || last.Account == s.Accounts[0].ID {
+		t.Fatalf("silent key immediately reused: %+v", s.Events)
 	}
 }

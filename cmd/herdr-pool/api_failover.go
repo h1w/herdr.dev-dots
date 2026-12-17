@@ -58,10 +58,11 @@ func (a *apiActivity) stopBeforeAttempt(w http.ResponseWriter, r *http.Request) 
 	return true
 }
 
+const apiDeadlineReason = "Initial response deadline reached"
+
 func (a *apiActivity) stopForDeadline(w http.ResponseWriter) {
-	const reason = "Initial response deadline reached"
-	a.emit("blocked", "", http.StatusGatewayTimeout, reason, time.Time{})
-	compatibleError(w, http.StatusBadRequest, reason)
+	a.emit("blocked", "", http.StatusGatewayTimeout, apiDeadlineReason, time.Time{})
+	compatibleError(w, http.StatusBadRequest, apiDeadlineReason)
 }
 
 // tryKey handles pre-output failures shared by the Google and compatible
@@ -80,16 +81,19 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 	}
 	var status int
 	var headers http.Header
+	var spentBudget bool
 	if err != nil {
 		if r.Context().Err() != nil {
 			a.emit("canceled", id, 0, "Request canceled", time.Time{})
 			return nil, false
 		}
 		status = apiTransportFailureStatus(err)
-		if status == http.StatusGatewayTimeout && !time.Now().Before(a.deadline) {
-			// A key might only have had a small fraction of a second left.
-			// Do not attribute a spent request budget to the last key.
-			a.emit("error", id, status, "Initial response deadline reached", time.Time{})
+		spentBudget = status == http.StatusGatewayTimeout && !time.Now().Before(a.deadline)
+		// Pause a silent key that had a full opportunity to respond. Allow
+		// up to 10% for setup and fast preceding failures, but don't punish a
+		// fallback which only inherited the tail of someone else's deadline.
+		if spentBudget && a.deadline.Sub(a.attemptStarted) < g.initialResponseTimeout()*9/10 {
+			a.emit("error", id, status, apiDeadlineReason, time.Time{})
 			a.stopForDeadline(w)
 			return nil, false
 		}
@@ -108,6 +112,11 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 		} else {
 			compatibleError(w, 503, "API cooldown state unavailable")
 		}
+		return nil, false
+	}
+	if spentBudget {
+		a.emit("error", id, status, apiDeadlineReason, block.Until)
+		a.stopForDeadline(w)
 		return nil, false
 	}
 	a.emit("error", id, status, apiStatusReason(status), block.Until)
