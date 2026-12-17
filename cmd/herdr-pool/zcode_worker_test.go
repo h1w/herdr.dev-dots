@@ -162,6 +162,39 @@ func TestVerifyZcodeModelIOTailsLargeLogsAndRejectsStaleMatchingRecord(t *testin
 	}
 }
 
+func TestZcodeVerificationSkipsOlderDamageAndTitlesButRejectsStaleMainTurn(t *testing.T) {
+	state := t.TempDir()
+	const id = "sess_123e4567-e89b-12d3-a456-426614174000"
+	const model = "GLM-5.3-Flash"
+	path := filepath.Join(state, "zcode", "cli", "rollout", "model-io-"+id+".jsonl")
+	writeTestZcodeModelIO(t, state, id, "turn-old", model, "low")
+	appendLine := func(text string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString(text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verify := func(turn string) error { return verifyZcodeModelIO(state, id, turn, model, "low") }
+	appendLine("damaged\n")
+	if verify("") == nil {
+		t.Fatal("resumed across a damaged final record")
+	}
+	appendTestZcodeModelIO(t, path, id, "turn-new", "zai-api", model, "low")
+	appendLine("{\"type\":\"model_io\",\"querySource\":\"session_title\"}\n{")
+	if err := verify("turn-new"); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(fmt.Sprintf("\"type\":\"model_io\",\"querySource\":\"main_turn\",\"sessionId\":%q,\"turnId\":\"turn-new\",\"model\":{\"providerId\":\"zai-api\",\"modelId\":%q},\"request\":{\"body\":{\"model\":\"GLM-5.4\",\"output_config\":{\"effort\":\"low\"}}}}\n", id, model))
+	if verify("turn-new") == nil {
+		t.Fatal("accepted a different model in the request body")
+	}
+}
+
 func TestVerifyZcodeModelIONeverFollowsSymlinks(t *testing.T) {
 	root := t.TempDir()
 	state := filepath.Join(root, "state")

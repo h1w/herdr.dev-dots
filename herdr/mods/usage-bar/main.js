@@ -13478,7 +13478,8 @@ export default class UsageBar extends View {
           .children(this.workerHistorySessions.map((session) => {
             const detailsOpen = this.workerHistoryDetailsId === session.run_id;
             const details = this.workerHistoryDetails;
-            const meta = [session.profile, session.model, formatWorkerHistoryDate(session.started_at), session.branch ? `⎇ ${session.branch}` : ""]
+            const meta = [session.profile, session.model, session.effort, session.jev_selected ? "JEV" : "",
+              formatWorkerHistoryDate(session.started_at), session.branch ? `⎇ ${session.branch}` : ""]
               .filter(Boolean).join(" · ");
             const status = workerHistoryStatus(session);
             return v_flex()

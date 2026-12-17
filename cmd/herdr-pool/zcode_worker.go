@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,6 +27,7 @@ type zcodeModelIORecord struct {
 	} `json:"model"`
 	Request struct {
 		Body struct {
+			Model        string `json:"model"`
 			OutputConfig struct {
 				Effort string `json:"effort"`
 			} `json:"output_config"`
@@ -52,7 +51,7 @@ func verifyZcodeModelIO(stateDir, sessionID, turnID, model, effort string) error
 	if !info.Mode().IsRegular() || info.Size() < 0 {
 		return errors.New("ZCode model I/O record is not a regular file")
 	}
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return fmt.Errorf("open ZCode model I/O record safely: %w", err)
 	}
@@ -62,18 +61,15 @@ func verifyZcodeModelIO(stateDir, sessionID, turnID, model, effort string) error
 	if err != nil {
 		return fmt.Errorf("stat ZCode model I/O record: %w", err)
 	}
-	if !openedInfo.Mode().IsRegular() || openedInfo.Size() < 0 {
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(info, openedInfo) || openedInfo.Size() < 0 {
 		return errors.New("opened ZCode model I/O record is not regular")
 	}
 	start := openedInfo.Size() - zcodeLogTailLimit
 	if start < 0 {
 		start = 0
 	}
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return fmt.Errorf("seek ZCode model I/O tail: %w", err)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, zcodeLogTailLimit))
-	if err != nil {
+	data := make([]byte, openedInfo.Size()-start)
+	if _, err := f.ReadAt(data, start); err != nil {
 		return fmt.Errorf("read ZCode model I/O tail: %w", err)
 	}
 	if start > 0 {
@@ -83,33 +79,28 @@ func verifyZcodeModelIO(stateDir, sessionID, turnID, model, effort string) error
 			data = nil
 		}
 	}
-	if newline := bytes.LastIndexByte(data, '\n'); newline >= 0 {
-		data = data[:newline+1]
-	} else {
-		data = nil
-	}
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 4096), zcodeLogTailLimit)
+	// Scan from the end. A title request may follow the main turn. Never
+	// reach past a newer damaged complete record to accept a stale match.
 	var latest zcodeModelIORecord
-	foundMainTurn := false
-	for scanner.Scan() {
-		var record zcodeModelIORecord
-		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil {
-			// An older torn record must not invalidate a later complete turn.
-			// Never fall back to a stale match across a damaged final line.
-			foundMainTurn = false
+	for end := bytes.LastIndexByte(data, '\n'); end > 0; {
+		prev := bytes.LastIndexByte(data[:end], '\n')
+		line := data[prev+1 : end]
+		end = prev
+		if len(bytes.TrimSpace(line)) == 0 {
 			continue
+		}
+		var record zcodeModelIORecord
+		if err := json.Unmarshal(line, &record); err != nil {
+			return errors.New("invalid latest ZCode model I/O record")
 		}
 		if record.Type == "model_io" && record.QuerySource == "main_turn" {
 			latest = record
-			foundMainTurn = true
+			break
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scan ZCode model I/O record: %w", err)
-	}
-	if !foundMainTurn || latest.SessionID != sessionID || (turnID != "" && latest.TurnID != turnID) ||
+	if latest.SessionID != sessionID || latest.TurnID == "" || (turnID != "" && latest.TurnID != turnID) ||
 		(latest.Model.ProviderID != "zai-api" && latest.Model.ProviderID != "bigmodel-api") || latest.Model.ModelID != model ||
+		(latest.Request.Body.Model != "" && latest.Request.Body.Model != model) ||
 		latest.Request.Body.OutputConfig.Effort != effort {
 		return errors.New("latest ZCode main turn could not be verified against its saved model I/O record")
 	}

@@ -92,6 +92,7 @@ def write(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj))
 
+
 def interactive(pool, env, work, args, turns):
     """Simulate Core's PTY and status events without accessing any Core socket."""
     master, slave = pty.openpty()
@@ -117,6 +118,8 @@ def interactive(pool, env, work, args, turns):
                     if not index:
                         assert b"\x1b[?1049h" in output and b"\x1b[?2004h" in output
                         assert b"ZCode" in output and FLASH.encode() in output
+                        if "--no-prompt" in args:
+                            assert b"POOL_FIRST_719" in output and b"POOL_RESUMED_334" in output
                     if marker:
                         assert marker in output, output[-500:]
                         assert b"7501;state=working:app=zcode" in output
@@ -250,6 +253,7 @@ def verify(pool, binary, root, server):
     history = json.loads(invoke("history", "--space", str(other), "--space-id", "qa-a"))
     stopped = [r for r in history["sessions"] if r.get("can_resume")]
     assert len(stopped) == 1, history
+    assert stopped[0]["model"] == FLASH and stopped[0]["effort"] == "low" and stopped[0]["jev_selected"]
     run_id = stopped[0]["run_id"]
     details = json.loads(invoke("history", "--space", str(other), "--space-id", "qa-a", "--session-id", run_id))
     assert "POOL_RESUMED_334" in details["summary"]
@@ -267,9 +271,34 @@ def verify(pool, binary, root, server):
     assert len(server.calls) == before + 1
     interactive(pool, env, work, [*resume, "--task", "Check resume with task"], [(None, b"POOL_RESUMED_334")])
     assert len(server.calls) == before + 2
-    assert json.loads(meta.read_text())["native_session_id"] == initial["native_session_id"]
+    final = json.loads(meta.read_text())
+    assert final["native_session_id"] == initial["native_session_id"] and final["jev_selected"]
     assert server.calls[-4:] == [(FLASH, "low", again) for again in [False, True, True, True]], server.calls
     assert all(model == FLASH for model in server.background)
+    cli = meta.parent / "state/zcode/cli"
+    records = cli / "rollout" / f"model-io-{initial['native_session_id']}.jsonl"
+    with records.open() as stream:
+        prompts = [event["request"]["messages"][-1]["content"] for event in map(json.loads, stream)
+                   if event.get("querySource") == "main_turn"]
+    # A paste and Enter in one TUI frame can carry the previous draft into
+    # the next input. Checking only the number of turns misses that error.
+    assert prompts == ["Check terminal", "Check a\nmultiline follow-up", "Check context",
+                       "Check resume with task"], prompts
+    ready = False
+    starts = 0
+    for path in sorted((cli / "log").glob("zcode-*.jsonl")):
+        with path.open() as stream:
+            for event in map(json.loads, stream):
+                if event.get("sessionId") != initial["native_session_id"]:
+                    continue
+                if event.get("event") == "bootstrap.app.startup.started":
+                    ready = False
+                elif event.get("event") == "mcp.startup.completed":
+                    ready = True
+                elif event.get("event") == "turn.started":
+                    assert ready, "first turn started without the native MCP catalog"
+                    starts += 1
+    assert starts == 4
     print("ZCode native TUI, multiline input, Worker history and verified resume passed")
 
 

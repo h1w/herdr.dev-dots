@@ -1075,6 +1075,8 @@ func cmdRun(p Paths, args []string) {
 		fatal("worker session %q has an incompatible harness or profile", sessionID)
 	}
 	if resumeSessionValid {
+		// A resume keeps the saved selection and its provenance.
+		jevSelected, jevProvider, jevModel = source.JevSelected, source.JevProvider, source.JevModel
 		if state, err := os.Lstat(filepath.Join(sessionDir, "state")); err != nil || !state.IsDir() {
 			fatal("worker %q has no saved state; continue with --handoff-from %s", sourceID, sourceID)
 		}

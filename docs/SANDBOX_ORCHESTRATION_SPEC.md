@@ -414,13 +414,21 @@ account. An active session, missing state, an unavailable account or a
 disallowed model prevents reopening. OpenCode also needs its verified native
 session ID.
 
-For an autonomous ZCode worker in a Core terminal, Pool runs each turn
-through the CLI's JSON mode. A follow-up resumes the exact session ID
-recorded in `meta.json`. The adapter verifies the latest main turn in the
-bounded tail of `zcode/cli/rollout/model-io-<session-id>.jsonl` against
-the session ID, turn ID, provider, model and effort. Pool also checks the
-original account on reopen. A history launch with `--no-prompt` displays
-the saved excerpt and waits for input. A missing verification marker,
+An autonomous ZCode worker runs the native interactive UI in a transparent
+PTY. Pool waits for bracketed paste, the selected model and MCP startup.
+An optional MCP server can delay the task for up to 20 seconds. The initial
+paste and Enter are separate so OpenTUI can clear the draft between turns.
+Follow-ups use the same running CLI. Non-interactive launches retain
+ZCode's one-shot `--prompt` mode.
+
+Pool translates new turn events from the worker's private `zcode/cli/log`
+into Core status updates. Before marking a session resumable, it verifies
+the latest main turn in `zcode/cli/rollout/model-io-<session-id>.jsonl`
+against the session ID, turn ID, provider, model and effort. Reopen checks
+the original account and invokes the native `/resume <id>` command to load
+the saved transcript. Pool waits for confirmation of the exact ID before
+sending any follow-up. A history launch with `--no-prompt` waits for input
+without sending a model request. A missing verification marker,
 unavailable model or different account requires handoff. Only conversation
 text is included in history and handoff excerpts.
 

@@ -129,11 +129,12 @@ permitted by the account and Space. With only Flash enabled, a stale default
 of GLM-5.4 cannot select that model. A saved session tied to a disabled
 model may require a new conversation or a handoff.
 
-A ZCode worker launched by Core in an autonomous terminal accepts follow-up
-messages in the same chat. Pool verifies its session ID, model and reasoning
-level against the main turn record. Worker history can reopen a verified
-session on its original account. Use handoff for older, unverified sessions
-or to change accounts.
+ZCode workers in Core use the official interactive terminal UI. Pool waits
+for the model and MCP tools to load before submitting the task. You can
+watch tools run and send follow-up messages in the same chat. Worker
+history shows the model, reasoning level and JEV selection. **Resume**
+restores the original conversation and its transcript on the same account.
+Use handoff for older, unverified sessions or to change accounts.
 
 To test a Pool build with the installed CLI, run
 `python3 tests/zcode-native.e2e.py /path/to/herdr-pool`. It uses a temporary
