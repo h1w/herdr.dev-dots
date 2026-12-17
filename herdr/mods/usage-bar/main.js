@@ -1368,8 +1368,6 @@ export default class UsageBar extends View {
       this.apiKeyProxyPickerId = null;
       this.apiKeyConfirmDeleteId = null;
       this.apiKeyPoolFilters = Object.create(null);
-      this.apiKeyBulkPoolConfirm = null;
-      this.apiKeyBulkPoolNotice = null;
       this.apiKeyAddMenus = Object.create(null);
       this.editingAPIKeyNote = null;
       this.apiKeyNoteFocused = false;
@@ -3666,7 +3664,9 @@ export default class UsageBar extends View {
   addAPIKey(cx, provider, scope, mode = "pool") {
     if (this.showRemoteSetupHint("Add API key")) return;
     if (this.apiKeyBusy) return;
-    const supportsMode = scope === "shared" && this.apiKeyConfigs[provider]?.supports_pool_modes === true;
+    const config = this.apiKeyConfigs[provider] ?? {};
+    const supportsMode = scope === "shared" && (config.supports_pool_modes === true ||
+      typeof config.pool_herdr_enabled === "boolean");
     if (supportsMode) this.apiKeyAddMenus[provider] = false;
     if (scope === "shared" && !supportsMode && mode !== "pool") {
       this.apiKeyErrors[provider] = "Update Herdr Pool on this machine to choose a mode before adding a key.";
@@ -3716,11 +3716,16 @@ export default class UsageBar extends View {
   setAPIKeyPoolMode(cx, provider, key, mode) {
     if (this.apiKeyBusy || this.busy || this.hsPriority?.saving) return;
     if (!API_KEY_POOL_MODES.some((opt) => opt.mode === mode)) return;
-    if (this.apiKeyConfigs[provider]?.supports_pool_modes !== true || apiKeyPoolMode(key) === mode) return;
-    if (this.apiKeyBulkPoolConfirm?.provider === provider) {
-      this.apiKeyBulkPoolConfirm = null;
-      this.apiKeyBulkPoolNotice = { provider, message: "A key's mode changed. Choose a bulk mode again." };
+    const config = this.apiKeyConfigs[provider] ?? {};
+    if (!(config.supports_pool_modes === true || typeof config.pool_herdr_enabled === "boolean") ||
+        apiKeyPoolMode(key) === mode) return;
+    const currentKey = config.keys?.find((item) => item.id === key.id);
+    if (!currentKey || apiKeyPoolMode(currentKey) !== apiKeyPoolMode(key)) {
+      this.apiKeyErrors[provider] = "This key's Herdr mode changed. Refresh the key list before changing it again.";
+      cx.notify();
+      return;
     }
+    if (apiKeyPoolMode(currentKey) === mode) return;
     this.updateAPIKeys(
       cx,
       provider,
@@ -3729,59 +3734,45 @@ export default class UsageBar extends View {
     );
   }
 
-  requestBulkAPIKeyPoolMode(cx, provider, mode) {
+  setPoolHerdrEnabled(cx, provider, enabled, expectedEnabled = !enabled) {
     if (this.apiKeyBusy || this.busy || this.hsPriority?.saving) return;
-    if (!API_KEY_POOL_MODES.some((opt) => opt.mode === mode)) return;
     const config = this.apiKeyConfigs[provider];
-    if (config?.supports_pool_modes !== true || config?.supports_bulk_pool_modes !== true) return;
-    const keys = config.keys ?? [];
-    const snapshot = keys.map((key) => [key.id, apiKeyPoolMode(key)]);
-    const changedCount = snapshot.filter(([, current]) => current !== mode).length;
-    this.apiKeyBulkPoolNotice = null;
-    if (keys.length < 2 || changedCount === 0) {
-      this.apiKeyBulkPoolConfirm = null;
+    if (typeof config?.pool_herdr_enabled !== "boolean" || config.pool_herdr_enabled === enabled) return;
+    if (config.pool_herdr_enabled !== expectedEnabled) {
+      this.apiKeyErrors[provider] = "The Pool Herdr setting changed. Refresh the key list before changing it again.";
       cx.notify();
       return;
     }
-    this.apiKeyBulkPoolConfirm = {
-      provider,
-      mode,
-      keys: snapshot,
-      changedCount,
-      totalCount: keys.length,
-    };
-    cx.notify();
+    this.updateAPIKeys(cx, provider,
+      () => this.target.pool(["api-keys", provider, "pool-herdr", `--enabled=${enabled}`]),
+      { reloadRouter: false });
   }
 
-  applyBulkAPIKeyPoolMode(cx, provider) {
+  setSeparateHerdrEnabled(cx, provider, key, enabled, expectedEnabled) {
     if (this.apiKeyBusy || this.busy || this.hsPriority?.saving) return;
-    const confirmation = this.apiKeyBulkPoolConfirm;
     const config = this.apiKeyConfigs[provider];
-    if (!confirmation || confirmation.provider !== provider ||
-        config?.supports_pool_modes !== true || config?.supports_bulk_pool_modes !== true) return;
-    const keys = config.keys ?? [];
-    if (keys.length !== confirmation.totalCount || keys.some((key, i) =>
-        key.id !== confirmation.keys[i][0] || apiKeyPoolMode(key) !== confirmation.keys[i][1])) {
-      this.apiKeyBulkPoolConfirm = null;
-      this.apiKeyBulkPoolNotice = {
-        provider,
-        message: "The key list or modes changed. Choose a bulk mode again.",
-      };
+    if (typeof config?.pool_herdr_enabled !== "boolean") return;
+    const currentKey = config.keys?.find((item) => item.id === key.id);
+    if (!currentKey || apiKeyPoolMode(currentKey) !== "separate") {
+      this.apiKeyErrors[provider] = "This key is no longer Separate. Refresh the key list before changing Herdr access.";
       cx.notify();
       return;
     }
-    const mode = confirmation.mode;
-    this.apiKeyBulkPoolConfirm = null;
+    const currentEnabled = typeof currentKey.separate_herdr_enabled === "boolean"
+      ? currentKey.separate_herdr_enabled
+      : currentKey.allow_herdr === true;
+    const renderedEnabled = typeof key.separate_herdr_enabled === "boolean"
+      ? key.separate_herdr_enabled
+      : key.allow_herdr === true;
+    if (currentEnabled !== (expectedEnabled ?? renderedEnabled)) {
+      this.apiKeyErrors[provider] = "This key's Herdr setting changed. Refresh the key list before changing it again.";
+      cx.notify();
+      return;
+    }
+    if (currentEnabled === enabled) return;
     this.updateAPIKeys(cx, provider,
-      () => this.target.pool(["api-keys", provider, "set-all", `--pool-mode=${mode}`]),
-      {
-        reloadRouter: false,
-        onSuccess: () => {
-          this.apiKeyPoolFilters[provider] = "all";
-          this.apiKeyBulkPoolNotice = null;
-        },
-      }
-    );
+      () => this.target.pool(["api-keys", provider, "set", currentKey.id, `--separate-herdr=${enabled}`]),
+      { reloadRouter: false });
   }
 
   editAPIKey(cx, provider, scope, key, action, ...flags) {
@@ -7891,16 +7882,27 @@ export default class UsageBar extends View {
       .items_center()
       .flex_none()
       .when(disabled, (el) => el.opacity(0.55))
-      .child(div().text_size(11).font_medium().text_color(mode === "off" ? t.muted : t.foreground).child("Herdr"))
+      .child(div().text_size(11).font_medium().text_color(mode === "off" ? t.muted : t.foreground).child("Mode"))
       .child(this.renderAPIKeyModeSegment(t, `api-key-pool-seg-${provider}-${k.id}`, mode,
         (_e, cx, nextMode) => this.setAPIKeyPoolMode(cx, provider, k, nextMode), {
           disabled,
           buttonPrefix: `api-key-pool-${provider}-${k.id}`,
+          poolPaused: this.apiKeyConfigs[provider]?.pool_herdr_enabled === false,
         }));
   }
 
+  renderSeparateHerdrControl(t, provider, k) {
+    const enabled = typeof k.separate_herdr_enabled === "boolean"
+      ? k.separate_herdr_enabled
+      : k.allow_herdr === true;
+    return this.renderCheckbox(t, `api-key-separate-herdr-${provider}-${k.id}`, enabled, "Herdr",
+      "Allow this Separate key in OpenCode Orchestrator. Separate keys remain unavailable to JEV and Auto.",
+      this.apiKeyBusy || this.busy || this.hsPriority?.saving,
+      (_e, cx) => this.setSeparateHerdrEnabled(cx, provider, k, !enabled, enabled));
+  }
+
   renderAPIKeyModeSegment(t, id, mode, onSelect, {
-    disabled = false, buttonPrefix = id, globalMode = null,
+    disabled = false, buttonPrefix = id, globalMode = null, poolPaused = false,
   } = {}) {
     return h_flex().id(id).h(24).p(1).gap(2).items_center().rounded(5)
       .border_1().border_color(t.border).bg(t.surface).when(disabled, (el) => el.opacity(0.55))
@@ -7913,7 +7915,9 @@ export default class UsageBar extends View {
           .rounded(4).border_1().border_color(active ? modeColor : t.surface)
           .bg(active ? opt.activeBg(t) : t.surface).text_size(10).font_medium()
           .text_color(active ? t.foreground : t.muted)
-          .tooltip(!isBlocked ? opt.tooltip : globalMode === "off"
+          .tooltip(!isBlocked ? (poolPaused && opt.mode === "pool"
+            ? "Herdr is paused for Pool. New Pool keys stay paused."
+            : opt.tooltip) : globalMode === "off"
             ? "Enable this key in global Accounts first."
             : "This key is set to Separate in global Accounts. Change it there to allow automatic routing.")
           .when(isBlocked && !active, (el) => el.opacity(0.5))
@@ -7956,7 +7960,9 @@ export default class UsageBar extends View {
     const editingNote = this.editingAPIKeyNote?.id === k.id &&
       this.editingAPIKeyNote.provider === provider && this.editingAPIKeyNote.scope === scope;
     const googleKey = provider === GOOGLE_STUDIO && scope === "shared";
-    const poolModeKey = scope === "shared" && this.apiKeyConfigs[provider]?.supports_pool_modes === true;
+    const keyConfig = this.apiKeyConfigs[provider] ?? {};
+    const poolModeKey = scope === "shared" && (keyConfig.supports_pool_modes === true ||
+      typeof keyConfig.pool_herdr_enabled === "boolean");
     const editingQuotaProject = googleKey && this.editingQuotaProjectId === k.id;
     const quotaLines = googleKey ? googleQuotaLines(this.accounts.find((account) => account.id === k.id &&
       (account.provider === provider || account.provider == null))) : [];
@@ -8118,6 +8124,8 @@ export default class UsageBar extends View {
       .when(Boolean(acc), (el) => el.child(
         h_flex().id(`api-key-routing-${rowID}`).w_full().min_w(0).flex_wrap().gap(8).items_center()
           .child(showPoolModes ? this.renderPoolModeControl(t, provider, k) : usageToggle)
+          .when(showPoolModes && typeof this.apiKeyConfigs[provider]?.pool_herdr_enabled === "boolean" &&
+            apiKeyPoolMode(k) === "separate", (row) => row.child(this.renderSeparateHerdrControl(t, provider, k)))
           .child(this.renderModelsToggle(t, acc, modelInfo))
           .child(this.renderCheckbox(
             t, `api-key-hindsight-${rowID}`, Boolean(k.enabled), "Hindsight",
@@ -8186,6 +8194,7 @@ export default class UsageBar extends View {
 
   renderPoolModeAddKey(t, id, provider) {
     const disabled = this.apiKeyBusy || this.busy || this.hsPriority.saving || !this.apiKeyConfigs[provider];
+    const poolPaused = this.apiKeyConfigs[provider]?.pool_herdr_enabled === false;
     const open = this.apiKeyAddMenus[provider] && !disabled;
     const add = (mode) => (_e, cx) => this.addAPIKey(cx, provider, "shared", mode);
     const menu = Popover.new(`${id}-menu`)
@@ -8205,10 +8214,12 @@ export default class UsageBar extends View {
             .tooltip(opt.tooltip).on_click(add(opt.mode))
             .child(div().size(6).flex_none().rounded_full().bg(opt.color(t)))
             .child(opt.mode === "separate" ? "Add as Separate" : "Add with Herdr off")))
-        .child(div().px(7).py(4).text_size(10).text_color(t.muted).child("Hindsight starts enabled.")) : div());
+        .child(div().px(7).py(4).text_size(10).text_color(t.muted)
+          .child(poolPaused ? "Herdr is paused for Pool · new Pool keys stay paused" : "Hindsight starts enabled.")) : div());
     return h_flex().items_center().flex_none().when(disabled, (el) => el.opacity(0.5))
       .child(h_flex().id(`${id}-add`).h(28).px(10).items_center().rounded_l(6).bg(t.solid)
-        .text_color(t.solid_foreground).text_size(11.5).font_medium().tooltip("Add to Herdr Pool with Hindsight enabled")
+        .text_color(t.solid_foreground).text_size(11.5).font_medium()
+        .tooltip(poolPaused ? "Add to Pool while Herdr is paused for this provider." : "Add to Herdr Pool with Hindsight enabled")
         .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(add("pool")))
         .child("+ Add to Pool"))
       .child(menu);
@@ -8217,6 +8228,9 @@ export default class UsageBar extends View {
   renderPoolModeList(t, provider, keys, error, hasConfig) {
     const counts = { all: keys.length, pool: 0, separate: 0, off: 0 };
     for (const key of keys) counts[apiKeyPoolMode(key)]++;
+    const poolHerdrSupported = typeof this.apiKeyConfigs[provider]?.pool_herdr_enabled === "boolean";
+    const poolHerdrEnabled = poolHerdrSupported ? this.apiKeyConfigs[provider].pool_herdr_enabled : null;
+    const poolPaused = poolHerdrEnabled === false;
     const filter = this.apiKeyPoolFilters[provider] ?? "all";
     const activeFilter = ["all", "pool", "separate", "off"].includes(filter)
       ? filter
@@ -8230,58 +8244,22 @@ export default class UsageBar extends View {
         key: opt.mode, label: opt.label, count: counts[opt.mode], color: opt.color(t), tooltip: opt.tooltip,
       })),
     ];
-    const hint = div()
+    const hintText = poolPaused
+      ? "Herdr paused for Pool · new Pool keys stay paused"
+      : counts.pool > 0 ? "New Pool keys follow this setting · Separate is manual only" : null;
+    const hint = hintText ? div()
       .id(`${provider}-pool-hint`)
+      .min_w(0)
       .text_size(10)
       .text_color(t.muted)
       .flex_none()
-      .tooltip("New keys join Pool by default. Hindsight has its own switch.")
-      .child(this.apiKeyBusy ? "Updating…" : "New keys join Pool · Separate is manual only");
-
-    const bulkSupported = this.apiKeyConfigs[provider]?.supports_bulk_pool_modes === true && keys.length > 1;
-    const bulkConfirm = this.apiKeyBulkPoolConfirm?.provider === provider
-      ? this.apiKeyBulkPoolConfirm
-      : null;
-    const bulkNotice = this.apiKeyBulkPoolNotice?.provider === provider
-      ? this.apiKeyBulkPoolNotice
-      : null;
-    const bulkDisabled = this.apiKeyBusy || this.busy || this.hsPriority?.saving || !hasConfig;
-    const providerLabel = this.apiKeyProviderLabel(provider) || "this provider";
-    const bulkControl = bulkSupported
-      ? h_flex().id(`${provider}-pool-bulk`).w_full().min_w(0).gap(4).items_center().flex_wrap()
-          .child(div().flex_none().text_size(11).font_medium().text_color(t.muted).child(`Set all ${keys.length}`))
-          .children(API_KEY_POOL_MODES.map((opt) => {
-            const current = counts[opt.mode] === counts.all;
-            return h_flex()
-              .id(`${provider}-bulk-pool-${opt.mode}`).h(22).px(7).items_center().flex_none().rounded(4)
-              .border_1().border_color(current ? opt.color(t) : t.border)
-              .bg(current ? opt.activeBg(t) : t.background)
-              .text_size(10).text_color(t.foreground)
-              .tooltip(current
-                ? `All ${keys.length} ${providerLabel} keys are already ${opt.label}.`
-                : `Set every ${providerLabel} key to ${opt.label}, including keys hidden by the current filter.`)
-              .when(bulkDisabled, (el) => el.opacity(0.58))
-              .when(!bulkDisabled && !current, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
-                .on_click((_e, cx) => this.requestBulkAPIKeyPoolMode(cx, provider, opt.mode)))
-              .child(current ? `✓ ${opt.label}` : opt.label);
-          }))
-          .when(Boolean(bulkConfirm), (el) => el
-            .child(div().id(`${provider}-bulk-pool-confirm`).min_w(0).text_size(11).text_color(t.foreground)
-              .child(`Change ${bulkConfirm.changedCount} of ${bulkConfirm.totalCount} ${providerLabel} keys to ${
-                API_KEY_POOL_MODES.find((opt) => opt.mode === bulkConfirm.mode)?.label ?? bulkConfirm.mode
-              }?${visibleKeys.length < counts.all ? " Includes hidden keys." : ""}`))
-            .child(h_flex().id(`${provider}-bulk-pool-apply`).h(22).px(8).items_center().flex_none()
-              .rounded(4).border_1().border_color(t.solid).bg(t.solid).text_size(10.5)
-              .text_color(t.solid_foreground).when(!bulkDisabled, (btn) => btn.cursor_pointer().hover((s) => s.opacity(0.88))
-                .on_click((_e, cx) => this.applyBulkAPIKeyPoolMode(cx, provider)))
-              .when(bulkDisabled, (btn) => btn.opacity(0.5)).child("Apply"))
-            .child(h_flex().id(`${provider}-bulk-pool-cancel`).h(22).px(8).items_center().flex_none()
-              .rounded(4).border_1().border_color(t.border).bg(t.background).text_size(10.5)
-              .text_color(t.muted).when(!this.apiKeyBusy, (btn) => btn.cursor_pointer().hover((s) => s.bg(t.hover))
-                .on_click((_e, cx) => { this.apiKeyBulkPoolConfirm = null; cx.notify(); }))
-              .when(this.apiKeyBusy, (btn) => btn.opacity(0.5)).child("Cancel")))
-          .when(Boolean(bulkNotice), (el) => el.child(div().id(`${provider}-bulk-pool-notice`).min_w(0).text_size(11).text_color(t.blocked)
-            .child(bulkNotice.message)))
+      .tooltip("Hindsight has its own switch.")
+      .child(hintText) : null;
+    const poolHerdrControl = poolHerdrSupported && counts.pool > 0
+      ? this.renderCheckbox(t, `${provider}-pool-herdr`, this.apiKeyConfigs[provider].pool_herdr_enabled,
+          `Herdr for Pool (${counts.pool})`, "Pause or enable Herdr access for keys configured in Pool. Separate and Hindsight settings are unchanged.",
+          this.apiKeyBusy || this.busy || this.hsPriority?.saving || !hasConfig,
+          (_e, cx) => this.setPoolHerdrEnabled(cx, provider, !poolHerdrEnabled, poolHerdrEnabled))
       : null;
 
     const bar = keys.length > 0
@@ -8303,7 +8281,8 @@ export default class UsageBar extends View {
             })
           )
           .child(div().flex_1().min_w(0))
-          .child(hint)
+          .when(Boolean(poolHerdrControl), (el) => el.child(poolHerdrControl))
+          .when(Boolean(hint), (el) => el.child(hint))
       : null;
 
     let empty = null;
@@ -8320,7 +8299,7 @@ export default class UsageBar extends View {
         .rounded(5)
         .bg(t.background)
         .child(div().text_size(10.5).text_color(t.muted).child(!hasConfig && !error ? `Loading ${provider} keys…` : `No ${provider} keys yet.`))
-        .child(hint);
+        .when(Boolean(hint), (el) => el.child(hint));
     } else if (visibleKeys.length === 0) {
       const activeMeta = filterItems.find((item) => item.key === activeFilter) ?? filterItems[0];
       empty = h_flex()
@@ -8357,7 +8336,7 @@ export default class UsageBar extends View {
         );
     }
 
-    return { bar, bulkControl, empty, visibleKeys };
+    return { bar, empty, visibleKeys };
   }
 
   renderAPIKeyCard(t, actionBtn, provider, scope, status = null) {
@@ -8365,8 +8344,11 @@ export default class UsageBar extends View {
     const hasConfig = Object.hasOwn(this.apiKeyConfigs, provider) && this.apiKeyConfigs[provider] != null;
     const view = this.apiKeyConfigs[provider] ?? {};
     const keys = (shared ? view.keys : view.override_keys) ?? [];
-    const legacyGoogle = shared && provider === GOOGLE_STUDIO && hasConfig && !view.supports_pool_modes;
-    const poolList = shared && ((provider === GOOGLE_STUDIO && !legacyGoogle) || view.supports_pool_modes === true)
+    const supportsPoolHerdr = typeof view.pool_herdr_enabled === "boolean";
+    const legacyGoogle = shared && provider === GOOGLE_STUDIO && hasConfig &&
+      !view.supports_pool_modes && !supportsPoolHerdr;
+    const poolList = shared && ((provider === GOOGLE_STUDIO && !legacyGoogle) ||
+      view.supports_pool_modes === true || supportsPoolHerdr)
       ? this.renderPoolModeList(t, provider, keys, this.apiKeyErrors[provider], hasConfig)
       : null;
     const visibleKeys = poolList ? poolList.visibleKeys : keys;
@@ -8441,7 +8423,6 @@ export default class UsageBar extends View {
       .when(legacyGoogle, (el) => el.child(div().text_size(10.5).text_color(t.muted)
         .child("Update Herdr Pool on this machine to use Pool, Separate and Off.")))
       .when(Boolean(poolList?.bar), (el) => el.child(poolList.bar))
-      .when(Boolean(poolList?.bulkControl), (el) => el.child(poolList.bulkControl))
       .when(Boolean(poolList?.empty), (el) => el.child(poolList.empty))
       .children(visibleKeys.map((key) => this.renderAPIKeyRow(t, provider, scope, key, liveById)));
   }

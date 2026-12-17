@@ -2218,11 +2218,18 @@ test("Google AI Studio card places compact dot filters under input with concise 
   assert.ok(findNode(card, "google-ai-studio-empty"));
   assert.equal(findNode(card, "google-ai-studio-pool-filters"), undefined);
 
-  // Loaded empty state shows short hint alongside empty row without a guidance paragraph.
-  f.view.apiKeyConfigs[google.id] = { keys: [], supports_pool_modes: true };
+  // An enabled empty provider has no pool switch or paused-state hint.
+  f.view.apiKeyConfigs[google.id] = { keys: [], supports_pool_modes: true, pool_herdr_enabled: true };
+  card = renderCard();
+  assert.equal(findNode(card, "google-ai-studio-pool-hint"), undefined);
+  assert.equal(findNode(card, "google-ai-studio-pool-herdr"), undefined);
+
+  // A paused empty provider keeps the preference visible as one short hint.
+  f.view.apiKeyConfigs[google.id] = { keys: [], supports_pool_modes: true, pool_herdr_enabled: false };
   card = renderCard();
   assert.ok(findNode(card, "google-ai-studio-empty"));
-  assert.ok(hasText(findNode(card, "google-ai-studio-pool-hint"), "New keys join Pool · Separate is manual only"));
+  assert.ok(containsText(findNode(card, "google-ai-studio-pool-hint"), "Herdr paused for Pool"));
+  assert.equal(findNode(card, "google-ai-studio-pool-herdr"), undefined);
   assert.equal(findNode(card, "google-ai-studio-pool-filters"), undefined);
 
   // Non-empty counts, mode dots, and filtering.
@@ -2290,7 +2297,7 @@ test("shared provider Pool controls keep filters, actions, and add choices provi
   assert.ok(findNode(tree, `api-key-pool-${custom}-same-key-separate`));
   assert.ok(findNode(tree, "api-key-openrouter-shared-same-key"));
   assert.ok(findNode(tree, `api-key-${custom}-shared-same-key`));
-  assert.ok(hasText(findNode(tree, "openrouter-pool-hint"), "New keys join Pool · Separate is manual only"));
+  assert.ok(containsText(findNode(tree, "openrouter-pool-hint"), "New Pool keys follow this setting"));
   assert.ok(hasText(findNode(tree, "openrouter-filter-pool"), "Pool (1)"));
   assert.ok(hasText(findNode(tree, `${custom}-filter-separate`), "Separate (1)"));
 
@@ -2478,112 +2485,197 @@ test("Google pool mode clicks update atomically without router reload, respect b
   assert.ok(hasText(findNode(card, "api-key-pool-google-ai-studio-gai-3-pool"), "✓"));
 });
 
-test("bulk shared pool mode confirms the provider-wide count and sends one stale-safe set-all request", async () => {
+test("shared Herdr switches preserve configured modes, filters, and Hindsight", async () => {
   const f = await fixture({ view: "settings" });
   const provider = "google-ai-studio";
-  const initialKeys = [
-    { id: "key-1", allow_herdr: true, manual_only: false, enabled: true, note: "keep", proxy_id: "px-1", models: ["model-a"] },
-    { id: "key-2", allow_herdr: true, manual_only: true, enabled: false },
-    { id: "key-3", allow_herdr: false, enabled: true },
-  ];
-  let keys = initialKeys;
   f.view.extraAPIKeyProviders = [{ id: provider, label: "Google AI Studio" }];
   f.view.ensureAPIKeyForm(provider, "shared", "Google AI Studio");
-  f.view.apiKeyConfigs[provider] = {
-    keys, supports_pool_modes: true, supports_bulk_pool_modes: true,
-  };
-  f.view.apiKeyPoolFilters[provider] = "off";
-  let reloads = 0;
-  f.view.hsPriority.readRuntime = async () => { reloads++; };
+  let keys = [
+    { id: "pool-1", pool_mode: "pool", allow_herdr: true, enabled: true },
+    { id: "separate-1", pool_mode: "separate", allow_herdr: true, separate_herdr_enabled: true, enabled: true },
+    { id: "off-1", pool_mode: "off", allow_herdr: false, separate_herdr_enabled: true, enabled: true },
+  ];
+  let poolHerdrEnabled = true;
+  f.view.apiKeyConfigs[provider] = { keys, supports_pool_modes: true, pool_herdr_enabled: poolHerdrEnabled };
+  let runtimeReloads = 0;
+  f.view.hsPriority.readRuntime = async () => { runtimeReloads++; };
   f.view.refreshHindsightStatus = () => {};
+  const config = () => ({ keys, supports_pool_modes: true, pool_herdr_enabled: poolHerdrEnabled });
   f.stubs.status = (_on, args) => {
-    if (args[0] === "api-keys" && args[1] === provider && args[2] === "set-all") {
-      assert.equal(Array.from(args.slice(3)).join(" "), "--pool-mode=pool");
-      keys = keys.map((key) => ({ ...key, allow_herdr: true, manual_only: false }));
-      return ok({ keys, supports_pool_modes: true, supports_bulk_pool_modes: true });
+    if (args[0] === "api-keys" && args[1] === provider && args[2] === "pool-herdr") {
+      poolHerdrEnabled = args[3] === "--enabled=true";
+      keys = keys.map((key) => key.pool_mode === "pool"
+        ? { ...key, allow_herdr: poolHerdrEnabled } : key);
+      return ok(config());
     }
-    if (args[0] === "api-keys" && args[1] === provider && args[2] === "list") {
-      return ok({ keys, supports_pool_modes: true, supports_bulk_pool_modes: true });
+    if (args[0] === "api-keys" && args[1] === provider && args[2] === "set") {
+      const id = args[3];
+      const flag = args[4];
+      keys = keys.map((key) => {
+        if (key.id !== id) return key;
+        if (flag.startsWith("--separate-herdr=")) {
+          const enabled = flag === "--separate-herdr=true";
+          return { ...key, separate_herdr_enabled: enabled, allow_herdr: enabled };
+        }
+        if (flag.startsWith("--pool-mode=")) {
+          const mode = flag.slice("--pool-mode=".length);
+          const separateEnabled = key.separate_herdr_enabled ?? (poolHerdrEnabled || key.pool_mode !== "pool");
+          return { ...key, pool_mode: mode,
+            allow_herdr: mode === "off" ? false : mode === "pool" ? poolHerdrEnabled : separateEnabled,
+            ...(mode === "separate" ? { separate_herdr_enabled: separateEnabled } : {}) };
+        }
+        return key;
+      });
+      return ok(config());
     }
-    if (args[0] === "api-keys" && args[1] === "providers") return ok({ providers: [{ id: provider }] });
+    if (args[0] === "api-keys" && args[1] === provider && args[2] === "add") {
+      const added = { id: "new-1", pool_mode: "pool", allow_herdr: poolHerdrEnabled, enabled: true };
+      keys = [...keys, added];
+      return ok({ ...config(), added });
+    }
+    if (args[0] === "api-keys" && args[1] === provider && args[2] === "list") return ok(config());
+    if (args[0] === "api-keys" && args[1] === "providers") return ok({ providers: [] });
     if (args[0] === "status") return ok({ accounts: [], containers: [] });
-    return ok({ keys: [] });
+    return ok({});
   };
   const render = () => f.view.renderAPIKeyCard({}, (id) => element(id), provider, "shared");
+  const originalUpdate = f.view.updateAPIKeys.bind(f.view);
+  const updateOptions = [];
+  f.view.updateAPIKeys = (cx, targetProvider, update, options) => {
+    if (targetProvider === provider) updateOptions.push(options);
+    return originalUpdate(cx, targetProvider, update, options);
+  };
 
   let card = render();
-  assert.ok(findNode(card, `${provider}-bulk-pool-pool`));
-  assert.ok(hasText(findNode(card, `${provider}-pool-bulk`), "Set all 3"));
-  assert.equal(findNode(card, "api-key-google-ai-studio-shared-key-1"), undefined,
-    "the off filter hides pool keys while the bulk scope remains provider-wide");
-  eventFor(card, `${provider}-bulk-pool-off`, "on_click")(null, f.cx);
+  assert.ok(containsText(findNode(card, provider + "-pool-herdr"), "Herdr for Pool (1)"));
+  assert.equal(findNode(card, "api-key-separate-herdr-" + provider + "-pool-1"), undefined);
+  assert.ok(findNode(card, "api-key-separate-herdr-" + provider + "-separate-1"));
+  assert.equal(findNode(card, "api-key-separate-herdr-" + provider + "-off-1"), undefined);
+  assert.equal(findNode(card, provider + "-pool-bulk"), undefined);
+  assert.equal(findNode(card, provider + "-bulk-pool-confirm"), undefined);
+
+  // The provider preference remains visible while the current filter hides every Pool row.
+  eventFor(card, provider + "-filter-separate", "on_click")(null, f.cx);
   card = render();
-  assert.ok(hasText(findNode(card, `${provider}-bulk-pool-confirm`),
-    "Change 2 of 3 Google AI Studio keys to Off? Includes hidden keys."));
-  const bulkRow = findNode(card, `${provider}-pool-bulk`);
-  assert.ok(bulkRow.items.includes(findNode(card, `${provider}-bulk-pool-confirm`)),
-    "confirmation stays inline in the bulk controls row");
-  const writesBeforeCancel = f.calls.filter((call) => call.args?.[2] === "set-all").length;
-  eventFor(card, `${provider}-bulk-pool-cancel`, "on_click")(null, f.cx);
-  assert.equal(f.calls.filter((call) => call.args?.[2] === "set-all").length, writesBeforeCancel);
-
-  eventFor(render(), `${provider}-bulk-pool-separate`, "on_click")(null, f.cx);
-  const updateAPIKeys = f.view.updateAPIKeys;
-  f.view.updateAPIKeys = () => {};
-  f.view.setAPIKeyPoolMode(f.cx, provider, keys[0], "off");
-  f.view.updateAPIKeys = updateAPIKeys;
-  assert.equal(f.view.apiKeyBulkPoolConfirm, null, "individual mode changes clear a pending bulk confirmation");
-  assert.ok(f.view.apiKeyBulkPoolNotice?.message.includes("A key's mode changed"));
-
-  eventFor(render(), `${provider}-bulk-pool-separate`, "on_click")(null, f.cx);
-  // A changed key set invalidates the inline confirmation instead of applying stale scope.
-  f.view.apiKeyConfigs[provider].keys = [...keys, { id: "new-key", allow_herdr: true, manual_only: false }];
-  const callsBeforeStaleApply = f.calls.length;
-  eventFor(render(), `${provider}-bulk-pool-apply`, "on_click")(null, f.cx);
-  assert.equal(f.calls.length, callsBeforeStaleApply);
-  assert.equal(f.view.apiKeyBulkPoolConfirm, null);
-  assert.ok(containsText(findNode(render(), `${provider}-bulk-pool-notice`), "key list or modes changed"),
-    "stale confirmation shows visible feedback instead of silently disappearing");
-
-  // All keys are already Pool: the selected mode is visibly marked and disabled.
-  f.view.apiKeyConfigs[provider].keys = keys.map((key) => ({ ...key, allow_herdr: true, manual_only: false }));
-  card = render();
-  assert.equal(findNode(card, `${provider}-bulk-pool-pool`).events.on_click, undefined);
-  assert.ok(containsText(findNode(card, `${provider}-bulk-pool-pool`), "✓"));
-  // A no-op remains impossible even if a stale native event is delivered.
-  f.view.requestBulkAPIKeyPoolMode(f.cx, provider, "pool");
-  assert.equal(f.view.apiKeyBulkPoolConfirm, null);
-  assert.equal(f.calls.filter((call) => call.args?.[2] === "set-all").length, writesBeforeCancel);
-
-  keys = initialKeys;
-  f.view.apiKeyConfigs[provider].keys = keys;
-  f.view.apiKeyPoolFilters[provider] = "off";
-  eventFor(render(), `${provider}-bulk-pool-pool`, "on_click")(null, f.cx);
-  card = render();
-  assert.ok(hasText(findNode(card, `${provider}-bulk-pool-confirm`),
-    "Change 2 of 3 Google AI Studio keys to Pool? Includes hidden keys."));
-  const applyBulk = eventFor(card, `${provider}-bulk-pool-apply`, "on_click");
-  applyBulk(null, f.cx);
-  applyBulk(null, f.cx); // A rapid duplicate event is ignored while the first write is busy.
+  assert.ok(findNode(card, "api-key-" + provider + "-shared-separate-1"));
+  assert.ok(containsText(findNode(card, provider + "-pool-herdr"), "Herdr for Pool (1)"));
+  eventFor(card, provider + "-pool-herdr", "on_click")(null, f.cx);
   await f.tasks.at(-1);
-  assert.equal(f.calls.filter((call) => call.args?.[2] === "set-all").length, 1);
-  assert.ok(f.calls.some((call) => call.args?.join(" ") ===
-    `api-keys ${provider} set-all --pool-mode=pool`));
-  assert.equal(reloads, 0, "bulk pool mode does not reload the router");
-  assert.equal(f.view.apiKeyPoolFilters[provider], "all", "success restores the full key list");
-  assert.equal(f.view.apiKeyConfigs[provider].keys[0].enabled, true, "Hindsight stays unchanged");
-  assert.equal(f.view.apiKeyConfigs[provider].keys[0].note, "keep");
-  assert.equal(f.view.apiKeyConfigs[provider].keys[0].proxy_id, "px-1");
-  assert.deepEqual(Array.from(f.view.apiKeyConfigs[provider].keys[0].models), ["model-a"]);
+  assert.equal(updateOptions.at(-1)?.reloadRouter, false, "pool access toggle does not reload Hindsight");
+  assert.ok(f.calls.some((call) => call.args?.join(" ") === "api-keys " + provider + " pool-herdr --enabled=false"));
+  assert.equal(f.view.apiKeyConfigs[provider].pool_herdr_enabled, false);
+  assert.equal(f.view.apiKeyConfigs[provider].keys[0].pool_mode, "pool", "pausing access preserves Pool membership");
+  assert.equal(f.view.apiKeyConfigs[provider].keys[0].allow_herdr, false, "allow_herdr reports effective access");
+  card = render();
+  assert.ok(hasText(findNode(card, provider + "-filter-pool"), "Pool (1)"));
+  assert.ok(containsText(findNode(card, provider + "-pool-hint"), "Herdr paused for Pool"));
 
-  f.view.apiKeyConfigs[provider].supports_bulk_pool_modes = false;
-  assert.equal(findNode(render(), `${provider}-pool-bulk`), undefined,
-    "older CLI capability responses keep the existing per-key controls only");
-  f.view.apiKeyConfigs[provider].supports_bulk_pool_modes = true;
-  f.view.apiKeyConfigs[provider].keys = [initialKeys[0]];
-  assert.equal(findNode(render(), `${provider}-pool-bulk`), undefined, "one-key providers do not show bulk controls");
-  f.view.apiKeyConfigs[provider].keys = [];
-  assert.equal(findNode(render(), `${provider}-pool-bulk`), undefined, "empty providers do not show bulk controls");
+  // The Separate checkbox writes only its preference and never changes Hindsight or mode counts.
+  eventFor(card, "api-key-separate-herdr-" + provider + "-separate-1", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.equal(updateOptions.at(-1)?.reloadRouter, false, "Separate access toggle does not reload Hindsight");
+  assert.ok(f.calls.some((call) => call.args?.join(" ") ===
+    "api-keys " + provider + " set separate-1 --separate-herdr=false"));
+  assert.equal(f.view.apiKeyConfigs[provider].keys[1].pool_mode, "separate");
+  assert.equal(f.view.apiKeyConfigs[provider].keys[1].separate_herdr_enabled, false);
+  assert.equal(f.view.apiKeyConfigs[provider].keys[1].enabled, true);
+  assert.ok(hasText(findNode(render(), provider + "-filter-separate"), "Separate (1)"));
+  assert.equal(runtimeReloads, 0);
+
+  // Off to Separate delegates saved preference handling to the CLI with only the mode flag.
+  f.view.apiKeyPoolFilters[provider] = "all";
+  eventFor(render(), "api-key-pool-" + provider + "-off-1-separate", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.ok(f.calls.some((call) => call.args?.join(" ") ===
+    "api-keys " + provider + " set off-1 --pool-mode=separate"));
+  assert.equal(f.view.apiKeyConfigs[provider].keys[2].separate_herdr_enabled, true);
+
+  // If a captured Separate checkbox becomes stale, the current configured mode prevents the write.
+  const staleCheckbox = eventFor(render(), "api-key-separate-herdr-" + provider + "-separate-1", "on_click");
+  keys = keys.map((key) => key.id === "separate-1" ? { ...key, pool_mode: "pool" } : key);
+  f.view.apiKeyConfigs[provider].keys = keys;
+  const callsBeforeStale = f.calls.length;
+  staleCheckbox(null, f.cx);
+  assert.equal(f.calls.length, callsBeforeStale);
+  assert.match(f.view.apiKeyErrors[provider], /no longer Separate/);
+
+  // Per-key mode changes remain available on paused pools and are decided by the CLI.
+  f.view.apiKeyPoolFilters[provider] = "all";
+  eventFor(render(), "api-key-pool-" + provider + "-pool-1-separate", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.ok(f.calls.some((call) => call.args?.join(" ") ===
+    "api-keys " + provider + " set pool-1 --pool-mode=separate"));
+
+  // Busy and error paths retain the saved provider preference.
+  f.view.apiKeyConfigs[provider].keys = keys.map((key) => key.id === "pool-1"
+    ? { ...key, pool_mode: "pool" } : key);
+  f.view.apiKeyBusy = true;
+  const busyCard = render();
+  const callsBeforeBusy = f.calls.length;
+  eventFor(busyCard, provider + "-pool-herdr", "on_click")(null, f.cx);
+  f.view.setPoolHerdrEnabled(f.cx, provider, true);
+  assert.equal(f.calls.length, callsBeforeBusy);
+  f.view.apiKeyBusy = false;
+  const baseStatus = f.stubs.status;
+  f.stubs.status = (_on, args) => args[2] === "pool-herdr"
+    ? { code: 1, stderr: "pool preference failed", stdout: "" } : baseStatus(_on, args);
+  eventFor(render(), provider + "-pool-herdr", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.match(f.view.apiKeyErrors[provider], /pool preference failed/);
+  assert.equal(f.view.apiKeyConfigs[provider].pool_herdr_enabled, false);
+
+  // A new key joins configured Pool and follows the saved paused preference.
+  f.stubs.status = baseStatus;
+  f.view.apiKeyPoolFilters[provider] = "off";
+  f.view.apiKeyForms[provider + "-shared"].input.set_value("synthetic-key-value");
+  card = render();
+  eventFor(card, provider + "-shared-api-key-menu", "on_open_change")(true, f.cx);
+  card = render();
+  assert.ok(containsText(findNode(card, provider + "-shared-api-key-menu"), "new Pool keys stay paused"));
+  eventFor(card, provider + "-shared-api-key-add", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.equal(f.view.apiKeyPoolFilters[provider], "all");
+  assert.equal(f.view.apiKeyConfigs[provider].keys.at(-1).pool_mode, "pool");
+  assert.equal(f.view.apiKeyConfigs[provider].keys.at(-1).allow_herdr, false);
+
+  // Zero configured Pool members show one paused hint and no provider checkbox.
+  f.view.apiKeyConfigs[provider].keys = f.view.apiKeyConfigs[provider].keys.map((key) => ({
+    ...key, pool_mode: key.pool_mode === "pool" ? "off" : key.pool_mode,
+  }));
+  card = render();
+  assert.equal(findNode(card, provider + "-pool-herdr"), undefined);
+  assert.ok(containsText(findNode(card, provider + "-pool-hint"), "Herdr paused for Pool"));
+  assert.equal(findNode(card, provider + "-pool-hint").items.length, 1, "paused status appears once");
+  assert.equal(containsText(card, "new Pool keys stay paused"), true);
+
+  // Older binaries retain the per-key mode selector without any new Herdr switches.
+  f.view.apiKeyConfigs[provider] = {
+    keys: [{ id: "old-separate", allow_herdr: true, manual_only: true }],
+    supports_pool_modes: true,
+  };
+  card = render();
+  assert.ok(findNode(card, "api-key-pool-" + provider + "-old-separate-separate"));
+  assert.equal(findNode(card, provider + "-pool-herdr"), undefined);
+  assert.equal(findNode(card, "api-key-separate-herdr-" + provider + "-old-separate"), undefined);
+  assert.equal(findNode(card, provider + "-pool-bulk"), undefined);
+
+  // OpenRouter and registered OpenAI-compatible providers use the same supported controls.
+  const custom = "custom-acme-12345678";
+  f.view.extraAPIKeyProviders.push({ id: custom, label: "Acme" });
+  for (const sharedProvider of ["openrouter", custom]) {
+    f.view.ensureAPIKeyForm(sharedProvider, "shared", sharedProvider);
+    f.view.apiKeyConfigs[sharedProvider] = {
+      keys: [
+        { id: "pool-key", pool_mode: "pool", allow_herdr: true },
+        { id: "separate-key", pool_mode: "separate", allow_herdr: true, separate_herdr_enabled: true },
+      ],
+      supports_pool_modes: true,
+      pool_herdr_enabled: true,
+    };
+    const sharedCard = f.view.renderAPIKeyCard({}, (id) => element(id), sharedProvider, "shared");
+    assert.ok(findNode(sharedCard, sharedProvider + "-pool-herdr"));
+    assert.ok(findNode(sharedCard, "api-key-separate-herdr-" + sharedProvider + "-separate-key"));
+  }
 });
 
 test("Google add menu saves the chosen mode with the key, Enter defaults to pool", async () => {
