@@ -1,8 +1,8 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, exec, home, hc, run, shared, spaces, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
+import { agents, terminals, panes, focused, hc, run, shared, spaces, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
 import { machineTerminals, selectedMachine } from "./machine-scope.js";
-import { eligibleActivity } from "./activity.js";
+import { readPoolSessions } from "./activity.js";
 
 const rank = { blocked: 4, done: 3, working: 2, idle: 1 };
 const urgency = status => rank[status] ?? 0;
@@ -32,7 +32,6 @@ function sessionLabel(session) {
 }
 
 function openActivityMonitor(address, activity, agentName, machine) {
-  if (!eligibleActivity({ activity })) return;
   const terminal = terminals().find(item => item.address === address);
   if (!terminal || terminal.state !== "live") return;
   const bareId = address.slice(address.indexOf("/") + 1);
@@ -147,14 +146,15 @@ export class AgentList {
     this.poolBusy.add(machine);
     cx.spawn(async cx => {
       try {
-        const reply = machine
-          ? await exec("sh", ["-c", 'if [ -x "$HOME/.local/bin/herdr-pool" ]; then exec "$HOME/.local/bin/herdr-pool" "$@"; fi; exec herdr-pool "$@"', "herdr-pool", ...args], { on: machine, timeout: 5000 })
-          : await exec(`${home()}/.local/bin/herdr-pool`, args, { timeout: 5000 });
+        const reply = await readPoolSessions(machine, args, 5000);
         if (reply.code !== 0 || reply.stdout === this.poolDetails.get(machine)?.raw) return;
-        const sessions = JSON.parse(reply.stdout);
-        const labels = new Map(Object.entries(sessions).map(([id, session]) => [id, sessionLabel(session)]));
-        const activity = new Map(Object.entries(sessions).filter(([, session]) => eligibleActivity(session))
-          .map(([id, session]) => [id, { ...session.activity, model: session.model_label || session.model }]));
+        const labels = new Map(), activity = new Map();
+        for (const [id, session] of Object.entries(JSON.parse(reply.stdout))) {
+          labels.set(id, sessionLabel(session));
+          if (session.activity?.run_id && session.activity.started_at) {
+            activity.set(id, { ...session.activity, model: session.model_label || session.model });
+          }
+        }
         this.poolDetails.set(machine, { raw: reply.stdout, labels, activity });
         if (selectedMachine(spaces()) === machine) cx.notify();
       } catch {
@@ -319,8 +319,7 @@ export class AgentList {
     const monitor = activity && (() => openActivityMonitor(k.address, activity, title, machine));
     return h_flex().id(`helper-${parent}-${k.address}`).h(metadata ? 38 : 26).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-      .when(Boolean(metadata), el => el.tooltip(`${title} · ${metadata}`))
-      .when(Boolean(monitor), el => el.tooltip(`${title} · ${metadata} · Right-click to monitor pool activity`))
+      .when(Boolean(metadata || monitor), el => el.tooltip([title, metadata, monitor && "Right-click to monitor pool activity"].filter(Boolean).join(" · ")))
       .when(Boolean(monitor), el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); monitor(); }))
       .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
       .children(lines.map(line => div().self_start().mt(-4).w(9).h(metadata ? 23 : 17).mr(4).flex_none()
@@ -383,10 +382,8 @@ export class AgentList {
     // A fixed cell centered in the rail: the rail is wider where window buttons sit above it.
     if (rail) return ordered.map(({ agent: a }, i) => {
       const activity = activityFor(a.address);
-      const terminal = all.find(item => item.address === a.address);
       const bareId = a.address.slice(a.address.indexOf("/") + 1);
-      const monitor = eligibleActivity({ activity }) && terminal?.state === "live" &&
-        (() => openActivityMonitor(a.address, activity, a.space_name || a.tab_name || a.program?.name || bareId, machine));
+      const monitor = activity && (() => openActivityMonitor(a.address, activity, a.space_name || a.tab_name || a.program?.name || bareId, machine));
       return h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
         .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
         .tooltip([a.space_name, metadata(a.address) ?? a.tab_name, monitor && "Right-click to monitor pool activity"].filter(Boolean).join(" · "))

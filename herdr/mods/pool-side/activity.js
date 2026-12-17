@@ -2,7 +2,11 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, exec, home, terminals, theme, window } from "herdr";
 
-export const eligibleActivity = session => Boolean(session?.activity && typeof session.activity === "object");
+export function readPoolSessions(machine, args, timeout) {
+  if (!machine) return exec(`${home()}/.local/bin/herdr-pool`, args, { timeout });
+  const command = 'if [ -x "$HOME/.local/bin/herdr-pool" ]; then exec "$HOME/.local/bin/herdr-pool" "$@"; fi; exec herdr-pool "$@"';
+  return exec("sh", ["-c", command, "herdr-pool", ...args], { on: machine, timeout });
+}
 
 export function activityArgs(session, after) {
   const activity = session.activity ?? session;
@@ -248,13 +252,9 @@ export default class PoolActivity {
           if (this.retryRequested) { this.retryRequested = false; delay = 0; this.error = null; }
           if (!window()?.visible) continue;
           if (!this.validIdentity()) return this.end(cx);
-          let reply;
           try {
             const args = activityArgs(this.session, this.revision);
-            const machine = this.session.machine;
-            reply = machine
-              ? await exec("sh", ["-c", 'if [ -x "$HOME/.local/bin/herdr-pool" ]; then exec "$HOME/.local/bin/herdr-pool" "$@"; fi; exec herdr-pool "$@"', "herdr-pool", ...args], { on: machine, timeout: 8000 })
-              : await exec(`${home()}/.local/bin/herdr-pool`, args, { timeout: 8000 });
+            const reply = await readPoolSessions(this.session.machine, args, 8000);
             if (this.closed || this.state === "ended") return;
             if (!window()?.visible) {
               this.snapshot = this.snapshot ? { ...this.snapshot, active: [] } : null;

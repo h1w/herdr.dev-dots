@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 
 const root = new URL("../herdr/mods/pool-side/", import.meta.url);
-const [agentsSource, machineSource] = await Promise.all(["agents.js", "machine-scope.js"].map(file => readFile(new URL(file, root), "utf8")));
+const [agentsSource, machineSource, activitySource] = await Promise.all(["agents.js", "machine-scope.js", "activity.js"].map(file => readFile(new URL(file, root), "utf8")));
 const context = vm.createContext({ localStorage: { getItem: () => null, setItem() {} } });
 const opened = [];
 const commands = [];
@@ -27,6 +27,7 @@ const api = {
   run: (command, args) => commands.push({ command, args }), shared: () => null, spaces: () => [],
   setAgentOrder() {}, window: () => ({ visible: true }), layoutOptions: () => ({}),
   openOverlay: spec => opened.push(spec),
+  closeOverlay() {}, theme: () => ({}),
 };
 const shim = exports => new vm.SyntheticModule(Object.keys(exports), function () {
   for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
@@ -35,10 +36,10 @@ const machines = new vm.SourceTextModule(machineSource, { context });
 const module = new vm.SourceTextModule(agentsSource, { context });
 const dependencies = {
   "gpui-kit": shim({ div: element, image: () => element(), svg: () => element() }),
-  "gpui-base": shim({ h_flex: element }),
+  "gpui-base": shim({ h_flex: element, v_flex: element }),
   herdr: shim(api),
   "./machine-scope.js": machines,
-  "./activity.js": shim({ eligibleActivity: session => Boolean(session?.activity) }),
+  "./activity.js": new vm.SourceTextModule(activitySource, { context }),
 };
 await machines.link(name => dependencies[name]);
 await machines.evaluate();

@@ -39,12 +39,9 @@ const mod = new vm.SourceTextModule(source, { context });
 await mod.link((name) => name === "gpui-kit" ? shim({ View: class {}, div: element, svg: () => element() }) :
   name === "gpui-base" ? shim({ h_flex: element, v_flex: element }) : shim(api));
 await mod.evaluate();
-const { activityArgs, activityStatus, countdown, eligibleActivity, eventText, default: PoolActivity } = mod.namespace;
+const { activityArgs, activityStatus, countdown, eventText, default: PoolActivity } = mod.namespace;
 
-test("only sidebar sessions with activity are eligible, and command identity is machine-safe", () => {
-  assert.equal(eligibleActivity({ activity: { run_id: "run" } }), true);
-  assert.equal(eligibleActivity({}), false);
-  assert.equal(eligibleActivity({ activity: null }), false);
+test("activity reads are tied to the exact sidebar launch and optional revision", () => {
   assert.deepEqual(JSON.parse(JSON.stringify(activityArgs({
     activity: { run_id: "run-7", started_at: "2026-12-17T10:00:00Z" },
     id: "work519", created_ms: 1234,

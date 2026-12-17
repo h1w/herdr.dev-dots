@@ -1634,6 +1634,7 @@ test("the sidebar shows only the selected machine's Spaces and agents", async ()
 
 test("the sidebar shows Pool launch details for orchestrators and nested workers", async () => {
   const agentSource = await readFile(new URL("../herdr/mods/pool-side/agents.js", import.meta.url), "utf8");
+  const activitySource = await readFile(new URL("../herdr/mods/pool-side/activity.js", import.meta.url), "utf8");
   let machine = "vps";
   const calls = [];
   const jobs = [];
@@ -1649,7 +1650,7 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
     agents: () => [parent],
     terminals: () => [parent, worker, plain, { ...parent, address: "t1" }],
     panes: () => [], focused: () => null, shared() {}, hc() {}, run() {}, setAgentOrder() {},
-    openOverlay() {},
+    openOverlay() {}, closeOverlay() {}, theme: () => ({}),
     spaces: () => [{ active: true, machine }], window: () => ({ visible: true }),
     layoutOptions: () => ({}), home: () => LOCAL_HOME,
     exec: async (cmd, args, { on }) => {
@@ -1666,10 +1667,10 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
   }, { context });
   const deps = {
     "gpui-kit": shim({ div: element, svg: element, image: element }),
-    "gpui-base": shim({ h_flex: element }),
+    "gpui-base": shim({ h_flex: element, v_flex: element }),
     herdr: shim(api),
     "./machine-scope.js": new vm.SourceTextModule(sidebarSource, { context }),
-    "./activity.js": shim({ eligibleActivity: (session) => Boolean(session?.activity) }),
+    "./activity.js": new vm.SourceTextModule(activitySource, { context }),
   };
   const mod = new vm.SourceTextModule(agentSource, { context });
   await mod.link(name => deps[name]);
@@ -1689,16 +1690,20 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
   assert.doesNotMatch(rowText(rows[3]), /OPENCODE|CODEX/);
 
   // An existing worker picks up the pool label on the next sidebar refresh.
-  workerSession = { harness: "opencode", profile: "developer", account: "gai-pool", model: "google/gemini-3.6-flash" };
+  assert.equal(list.poolDetails.get(machine).activity.size, 0);
+  const activity = { run_id: "test-run", started_at: "2026-12-17T10:00:00Z", provider: "Google AI Studio" };
+  workerSession = { harness: "opencode", profile: "developer", account: "gai-pool", model: "google/gemini-3.6-flash", activity };
   list.refreshPoolDetails(cx);
   await jobs.at(-1);
   const updated = list.rows({}, false, "vps", [parent], [parent], [agentSpace], false);
+  assert.equal(list.poolDetails.get(machine).activity.get("t2").model, workerSession.model);
   assert.match(rowText(updated[2]), /worker OPENCODE · developer \(gai-pool\) · google\/gemini-3\.6-flash/);
 
   workerSession = { ...workerSession, account: "Example pool", model: "custom-example-1234abcd/acme/flash", model_label: "acme/flash" };
   list.refreshPoolDetails(cx);
   await jobs.at(-1);
   const custom = list.rows({}, false, "vps", [parent], [parent], [agentSpace], false);
+  assert.equal(list.poolDetails.get(machine).activity.get("t2").model, workerSession.model_label);
   assert.match(rowText(custom[2]), /developer \(Example pool\) · acme\/flash/);
   assert.doesNotMatch(rowText(custom[2]), /custom-example-1234abcd/);
 
