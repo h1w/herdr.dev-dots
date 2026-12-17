@@ -47,6 +47,7 @@ func TestPruneAndListLeasesKeepsLockedLeaseRegardlessOfPID(t *testing.T) {
 
 func TestPruneAndListLeasesRemovesUnlockedLeaseEvenWhenPIDIsAlive(t *testing.T) {
 	p := testLeasePaths(t)
+	t.Setenv("HERDR_POOL_ORCHESTRATOR", "1")
 	lease, err := writeLease(p, LeaseEntry{RunID: "stale", PID: os.Getpid(), AccountID: "acct"})
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +61,33 @@ func TestPruneAndListLeasesRemovesUnlockedLeaseEvenWhenPIDIsAlive(t *testing.T) 
 	}
 	if _, err := os.Stat(p.LeasePath("stale")); !os.IsNotExist(err) {
 		t.Fatalf("stale lease still exists: %v", err)
+	}
+}
+
+func TestLeasePruneDuringResume(t *testing.T) {
+	p := testLeasePaths(t)
+	entry := LeaseEntry{RunID: "resumed", PID: os.Getpid(), AccountID: "acct"}
+	for range 20 {
+		old, err := writeLease(p, entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old.Close() // Simulate exit without unlinking the lease.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			pruneAndListLeases(p)
+		}()
+		current, err := writeLease(p, entry)
+		<-done
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := countLeasesByAccount(pruneAndListLeases(p))
+		current.Close()
+		if got[entry.AccountID] != 1 {
+			t.Fatalf("newly published lease lost during pruning: %v", got)
+		}
 	}
 }
 

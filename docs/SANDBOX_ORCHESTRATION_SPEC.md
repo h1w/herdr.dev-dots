@@ -76,7 +76,7 @@
 ├── vaults/                           # Existing 0700 isolated OAuth vaults (NEVER mounted whole into sandboxes!)
 │   ├── agy-1/.gemini/antigravity-cli/antigravity-oauth-token
 │   └── codex-1/.codex/auth.json
-├── leases/                           # Active agent execution leases (PID-tracked, auto-pruned)
+├── leases/                           # Active account leases (locked for each run, auto-pruned)
 │   └── <run-id>.json
 ├── .asset-index.json                 # Cache fingerprints and candidate store IDs
 ├── orchestrator-state/              # Persistent homes per Space and harness
@@ -180,12 +180,13 @@ An account is eligible for selection under a given `(spacePolicy, harness, exclu
 4. Live snapshot from `usage-streamer` has `status == "ok"` and `limits.primary != nil`
 5. Neither present bucket is exhausted: `five_hour.remaining_percent > min_quota_pct` AND `weekly.remaining_percent > min_quota_pct` (if a bucket is absent, treat as `100`).
 
-### 3.4 Active Lease Tracking (Preventing Parallel Stampede)
-Each running `herdr-pool run` writes `~/.local/share/herdr-pool/leases/<run-id>.json`:
+### 3.4 Active account leases
+Each agent launch publishes a file under `~/.local/share/herdr-pool/leases/<run-id>.json`.
 ```json
 {
   "run_id": "run-20261207-143012-a1b2",
   "pid": 48291,
+  "lease_lock": true,
   "account_id": "agy-1",
   "harness": "agy",
   "profile": "agy/backend",
@@ -193,8 +194,9 @@ Each running `herdr-pool run` writes `~/.local/share/herdr-pool/leases/<run-id>.
   "started_at": "2026-12-07T14:30:12Z"
 }
 ```
-- Before reading lease counts, `herdr-pool` prunes stale leases whose PID is no longer alive (`syscall.Kill(pid, 0) == ESRCH`).
-- On `herdr-pool run` exit (normal or signal), the lease file is removed immediately.
+- The launcher holds an exclusive `flock` on the lease from publication until exit. A reader opens the file separately to check the lock. This works even when an orchestrator's private PID namespace hides the launcher's host PID.
+- Normal exit removes the lease. A crash releases the lock, so the next reader can prune the file even if another process has reused the PID.
+- Older records lack `lease_lock`. Host commands still check their PIDs. Sandboxed orchestrators leave these records intact.
 - `activeLeases(account_id)` = count of live lease files referencing `account_id`.
 
 ### 3.5 Sorting Algorithm (`smallest_first` vs `largest_first`)
@@ -418,7 +420,9 @@ An autonomous ZCode worker runs the native interactive UI in a transparent
 PTY. Pool waits for bracketed paste, the selected model and MCP startup.
 An optional MCP server can delay the task for up to 20 seconds. The initial
 paste and Enter are separate so OpenTUI can clear the draft between turns.
-Follow-ups use the same running CLI. Non-interactive launches retain
+If the CLI never starts a turn within 30 seconds after Enter, Pool reports
+`blocked` and keeps the terminal open for inspection. It never resends a
+task automatically. Follow-ups use the same running CLI. Non-interactive launches retain
 ZCode's one-shot `--prompt` mode.
 
 Pool translates new turn events from the worker's private `zcode/cli/log`
@@ -619,7 +623,7 @@ Ship a dedicated skill file in this repository (e.g., `skills/herdr-pool-orchest
 |---|---|---|---|
 | 1 | **Herdr worktrees invisible or broken git inside `bwrap`** | Herdr puts worktrees in `~/.herdr/worktrees/<repo>/<branch>` (hidden by `--tmpfs $HOME`), and `.git` inside a worktree points back to `<main-repo>/.git`. | `herdr-pool run` resolves `git --git-common-dir` + reads `worktrees.directory` from `~/.config/herdr-app/settings.json` and auto-binds both `<main-repo>` and `<worktrees-dir>/<repo-name>` `rw`. |
 | 2 | **`EBUSY` on OAuth refresh or `--edit-profile` config save** | `rename(tmp, target)` over a single-file Linux bind-mount returns `EBUSY`. | Never single-file bind writable files (`auth.json`, `antigravity-oauth-token`, `settings.json`, `config.toml`). Copy into writable `<session>/state/` and sync back under `flock` on change/exit. Mount directories (`config/`, `skills/`) directly `rw` in `--edit-profile` and `ro` in agent mode. |
-| 3 | **Parallel `--account auto` stampede** | `usage-streamer` polls every 10–60s; 3 simultaneous spawns all see 100% on account #1. | PID-tracked lease files in `~/.local/share/herdr-pool/leases/` checked and created atomically under `flock`. Free accounts always preferred over leased ones. |
+| 3 | **Concurrent `--account auto` launches** | Several workers can see identical quota snapshots. | Pool serializes account selection and publishes a locked lease for each launch. Free accounts have priority. |
 | 4 | **SQLite locks & daemon collisions between parallel agents** | `agy` (`conversation_summaries.db`, `daemon/`) and `codex` (`state_5.sqlite`, `logs_2.sqlite`, `app-server-daemon/`) lock files in their config dirs. | Every launch gets a unique `<session>/state/` directory mounted as its writable CLI state dir; `codex` always runs with `--no-daemon`. |
 | 5 | **Host binaries & MCP servers living under `$HOME`** | `agy` lives at `~/.local/bin/agy`; dev tools (`go`, `cargo`, `nvm`, `uv`, `mise`) and custom MCP servers often live in `~`. | Explicitly `--ro-bind-try` `agy` binary + standard user toolchain dirs + configurable `extra_ro_paths` (global, space, and profile levels). |
 | 6 | **Two Spaces share a directory** | Their account rules and history can differ. | Use the Herdr Space ID on each machine. Only adopt the legacy folder policy on explicit request. |
@@ -641,7 +645,7 @@ Execute in order; each phase should leave the repo compiling and passing unit te
   - `harnesses.go` (harness spec registry interface — see [ADDING_NEW_HARNESS.md](./ADDING_NEW_HARNESS.md))
   - `profiles.go` (`profile list/add/set/remove/path`, directory scaffolding)
   - `spaces.go` (`space list/get/set/reset`, canonical git-repo resolution, `config get/set`)
-  - `leases.go` (PID lease create/prune/count)
+  - `leases.go` (account lease publication, pruning and counting)
   - `picker.go` (`available`, updated `pick` with `smallest_first` / `largest_first`, Codex `plan_type`, AGY pure-quota, leases, exclusions)
 - [ ] Unit tests for sorting strategies (`smallest_first` vs `largest_first` for both AGY and Codex), lease tie-breaking, Space inheritance & canonical repo key resolution.
 

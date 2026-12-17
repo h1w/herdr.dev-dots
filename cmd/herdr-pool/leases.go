@@ -33,9 +33,6 @@ func (p Paths) LeasePath(runID string) string {
 }
 
 func pruneAndListLeases(p Paths) []LeaseEntry {
-	if _, err := os.Stat(p.LeasesDir); err != nil {
-		return []LeaseEntry{}
-	}
 	lock, err := lockLeaseDirectory(p)
 	if err != nil {
 		return []LeaseEntry{}
@@ -48,7 +45,7 @@ func pruneAndListLeases(p Paths) []LeaseEntry {
 	}
 	out := make([]LeaseEntry, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		full := filepath.Join(p.LeasesDir, e.Name())
@@ -78,8 +75,7 @@ func pruneAndListLeases(p Paths) []LeaseEntry {
 			_ = os.Remove(full)
 			continue
 		}
-		le := disk.LeaseEntry
-		out = append(out, le)
+		out = append(out, disk.LeaseEntry)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].StartedAt < out[j].StartedAt
@@ -105,11 +101,7 @@ func legacyLeaseActive(pid int) bool {
 		// private namespace; legacy records have no lock to disambiguate them.
 		return true
 	}
-	err := syscall.Kill(pid, 0)
-	if err == nil || errors.Is(err, syscall.EPERM) {
-		return true
-	}
-	return !errors.Is(err, syscall.ESRCH)
+	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
 }
 
 func countLeasesByAccount(leases []LeaseEntry) map[string]int {
@@ -149,9 +141,6 @@ func writeLease(p Paths, le LeaseEntry) (*os.File, error) {
 		_ = os.Remove(tmp.Name())
 		return nil, err
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		return cleanup(err)
-	}
 	if _, err := tmp.Write(disk); err != nil {
 		return cleanup(err)
 	}
@@ -168,9 +157,6 @@ func removeLease(p Paths, runID string) {
 	if runID == "" {
 		return
 	}
-	if _, err := os.Stat(p.LeasesDir); err != nil {
-		return
-	}
 	lock, err := lockLeaseDirectory(p)
 	if err != nil {
 		return
@@ -179,9 +165,11 @@ func removeLease(p Paths, runID string) {
 	_ = os.Remove(p.LeasePath(runID))
 }
 
+// Serialize publication and pruning so a reader cannot unlink a new lease
+// at the same path. Only writeLease creates a missing leases directory.
 func lockLeaseDirectory(p Paths) (*os.File, error) {
-	if err := os.MkdirAll(p.LeasesDir, 0o700); err != nil {
-		return nil, err
+	if p.LeasesDir == "" {
+		return nil, os.ErrNotExist
 	}
 	lock, err := os.OpenFile(filepath.Join(p.LeasesDir, ".leases.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
