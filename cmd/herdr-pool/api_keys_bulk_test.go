@@ -51,9 +51,15 @@ func TestAPIKeysSetAllProviderModes(t *testing.T) {
 	providers := []apiKeyProvider{openRouterKeys, googleStudioKeys, {ID: "fixture-api", Label: "Fixture API", Prefix: "api-fixture-api", OpenCode: true}}
 	const secret = "private-api-key-fixture-123456"
 	for i, provider := range providers {
+		primary := APIKeyEntry{
+			ID: provider.Prefix + "-1", Label: "normal", Note: "leave note", QuotaProject: "alias-preserve",
+			APIKey: secret, ProxyID: "keep-proxy", Enabled: true, CreatedAt: "2025-01-02T03:04:05Z",
+			AllowHerdr: i != 0, ManualOnly: i == 0, EnabledModels: []string{"model-a"},
+			DisabledEfforts: map[string][]string{"model-a": {"high"}},
+		}
 		cfg := APIKeyConfig{
 			Keys: []APIKeyEntry{
-				{ID: provider.Prefix + "-1", Label: "normal", Note: "leave note", QuotaProject: "alias-preserve", APIKey: secret, ProxyID: "keep-proxy", Enabled: true, CreatedAt: "2025-01-02T03:04:05Z", AllowHerdr: i != 0, ManualOnly: i == 0, EnabledModels: []string{"model-a"}, DisabledEfforts: map[string][]string{"model-a": {"high"}}},
+				primary,
 				{ID: provider.Prefix + "-2", Label: "disabled", APIKey: "", Enabled: false, AllowHerdr: false, ManualOnly: true},
 			},
 			OverrideKeys:    []APIKeyEntry{{ID: provider.Prefix + "-override", APIKey: "override-secret-fixture", Enabled: true}},
@@ -79,7 +85,11 @@ func TestAPIKeysSetAllProviderModes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			raw, err := call(provider, "set-all", "--pool-mode="+mode)
+			bulkArgs := []string{provider, "set-all", "--pool-mode=" + mode}
+			if provider == "openrouter" && mode == "pool" {
+				bulkArgs = []string{provider, "set-all", "--pool-mode", mode}
+			}
+			raw, err := call(bulkArgs...)
 			if err != nil {
 				t.Fatalf("%s set-all %s: %v: %s", provider, mode, err, raw)
 			}
@@ -103,20 +113,25 @@ func TestAPIKeysSetAllProviderModes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if after.Keys[0].APIKey != cfgBefore.Keys[0].APIKey || after.Keys[0].Label != cfgBefore.Keys[0].Label || after.Keys[0].Note != cfgBefore.Keys[0].Note || after.Keys[0].QuotaProject != cfgBefore.Keys[0].QuotaProject || after.Keys[0].ProxyID != cfgBefore.Keys[0].ProxyID || after.Keys[0].Enabled != cfgBefore.Keys[0].Enabled || after.Keys[0].CreatedAt != cfgBefore.Keys[0].CreatedAt || !reflect.DeepEqual(after.Keys[0].EnabledModels, cfgBefore.Keys[0].EnabledModels) || !reflect.DeepEqual(after.Keys[0].DisabledEfforts, cfgBefore.Keys[0].DisabledEfforts) || after.Keys[1].APIKey != cfgBefore.Keys[1].APIKey || after.Keys[1].Enabled != cfgBefore.Keys[1].Enabled || after.OverrideEnabled != cfgBefore.OverrideEnabled || !reflect.DeepEqual(after.OverrideKeys, cfgBefore.OverrideKeys) || after.ShareModels == nil || *after.ShareModels || after.NextID != cfgBefore.NextID {
-				t.Fatalf("%s set-all changed unrelated state: before=%+v after=%+v", provider, cfgBefore, after)
+			want := cfgBefore
+			for i := range want.Keys {
+				want.Keys[i].AllowHerdr = mode != "off"
+				want.Keys[i].ManualOnly = mode == "separate"
+			}
+			if !reflect.DeepEqual(after, want) {
+				t.Fatalf("%s set-all changed config outside pool mode", provider)
 			}
 			path := filepath.Join(configDir, provider+".json")
-			beforeNoop, err := os.ReadFile(path)
+			beforeNoop, err := os.Stat(path)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if _, err := call(provider, "set-all", "--pool-mode="+mode); err != nil {
 				t.Fatalf("%s noop set-all %s: %v", provider, mode, err)
 			}
-			afterNoop, err := os.ReadFile(path)
-			if err != nil || !bytes.Equal(beforeNoop, afterNoop) {
-				t.Fatalf("%s noop set-all rewrote config: %v", provider, err)
+			afterNoop, err := os.Stat(path)
+			if err != nil || !os.SameFile(beforeNoop, afterNoop) {
+				t.Fatalf("%s noop set-all replaced config file: %v", provider, err)
 			}
 		}
 	}
@@ -137,11 +152,14 @@ func TestAPIKeysSetAllProviderModes(t *testing.T) {
 		{"openrouter", "set-all", "--pool-mode=Pool"},
 		{"openrouter", "set-all", "--pool-mode=typo"},
 		{"openrouter", "set-all", "--pool-mode=pool", "--override"},
+		{"openrouter", "set-all", "--pool-mode=untrusted-option-text"},
 		{"openrouter", "set-all", "--pool-mode=pool", "extra"},
 		{"openrouter", "set-all", "--pool-mode=pool", "--pool-mode=off"},
 	} {
 		if raw, err := call(args...); err == nil {
-			t.Fatalf("accepted invalid bulk mode command %v: %s", args, raw)
+			t.Fatalf("accepted invalid bulk mode command %v", args)
+		} else if args[0] == "openrouter" && (!strings.Contains(string(raw), "usage: herdr-pool api-keys <provider> set-all --pool-mode=pool|separate|off") || strings.Contains(string(raw), "untrusted-option-text")) {
+			t.Fatalf("invalid option did not produce safe usage: %s", raw)
 		}
 	}
 	openrouterAfterErrors, err := os.ReadFile(openrouterPath)
@@ -149,18 +167,13 @@ func TestAPIKeysSetAllProviderModes(t *testing.T) {
 		t.Fatalf("invalid commands changed OpenRouter config: %v", err)
 	}
 	if got, err := loadAPIKeyConfig(p, typesafeKeys, ""); err != nil || !reflect.DeepEqual(got, ts) {
-		t.Fatalf("unsupported provider was modified: %+v, %v", got, err)
+		t.Fatalf("unsupported provider was modified: %v", err)
 	}
-	if strings.Contains(string(mustCall(t, call, "openrouter", "set-all", "--pool-mode=off")), secret) {
+	result, err := call("openrouter", "set-all", "--pool-mode=off")
+	if err != nil {
+		t.Fatalf("set-all response: %v", err)
+	}
+	if strings.Contains(string(result), secret) {
 		t.Fatal("response disclosed the raw key")
 	}
-}
-
-func mustCall(t *testing.T, call func(...string) ([]byte, error), args ...string) []byte {
-	t.Helper()
-	raw, err := call(args...)
-	if err != nil {
-		t.Fatalf("command %v: %v: %s", args, err, raw)
-	}
-	return raw
 }

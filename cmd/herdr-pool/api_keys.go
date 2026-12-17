@@ -352,16 +352,23 @@ func cmdAPIKeys(p Paths, args []string) {
 		cmdRefreshRegisteredProviderCatalog(p, provider, rest)
 		return
 	}
-	if action == "set-all" {
-		cmdAPIKeysSetAll(p, provider, rest)
-		return
+	bulkMode := action == "set-all"
+	if bulkMode {
+		if !provider.OpenCode {
+			fatal("usage: herdr-pool api-keys <provider> set-all --pool-mode=pool|separate|off (OpenCode providers only)")
+		}
+		var err error
+		rest, err = validateBulkPoolModeArgs(rest)
+		if err != nil {
+			fatal("usage: herdr-pool api-keys <provider> set-all --pool-mode=pool|separate|off")
+		}
 	}
 	switch action {
 	case "ls":
 		action = "list"
 	case "rm", "delete":
 		action = "remove"
-	case "list", "add", "set", "remove", "override", "reveal":
+	case "list", "add", "set", "set-all", "remove", "override", "reveal":
 	case "share-models":
 		if !provider.OpenCode {
 			fatal("%s has no OpenCode model selection to share", provider.Label)
@@ -399,9 +406,9 @@ func cmdAPIKeys(p Paths, args []string) {
 	if action == "add" || action == "set" {
 		fs.StringVar(&label, "label", "", "display label")
 		fs.StringVar(&proxy, "proxy", "", "proxy ID or 'none'")
-		if provider.OpenCode {
-			registerPoolMode(fs, &poolMode)
-		}
+	}
+	if (action == "add" || action == "set" || action == "set-all") && provider.OpenCode {
+		registerPoolMode(fs, &poolMode)
 	}
 	if action == "set" && (provider.OpenCode || provider.ID == typesafeKeys.ID) {
 		fs.Func("note", "personal Accounts note (empty to clear)", func(value string) error {
@@ -488,6 +495,7 @@ func cmdAPIKeys(p Paths, args []string) {
 		if override {
 			keys = &cfg.OverrideKeys
 		}
+		changed := false
 		switch action {
 		case "add":
 			if slices.ContainsFunc(*keys, func(k APIKeyEntry) bool { return k.APIKey == raw }) {
@@ -552,6 +560,14 @@ func cmdAPIKeys(p Paths, args []string) {
 					return fmt.Errorf("invalid --enabled: %w", err)
 				}
 			}
+		case "set-all":
+			for i := range cfg.Keys {
+				key := &cfg.Keys[i]
+				if key.AllowHerdr != (poolMode != "off") || key.ManualOnly != (poolMode == "separate") {
+					key.applyKeySettings(nil, poolMode)
+					changed = true
+				}
+			}
 		case "override":
 			cfg.OverrideEnabled, err = strconv.ParseBool(enabled)
 			if err != nil {
@@ -564,7 +580,11 @@ func cmdAPIKeys(p Paths, args []string) {
 			}
 			cfg.ShareModels = boolPtr(share)
 		}
-		if action != "list" || (provider.ID == typesafeKeys.ID && legacy != "") {
+		shouldSave := action != "list" || (provider.ID == typesafeKeys.ID && legacy != "")
+		if bulkMode {
+			shouldSave = changed
+		}
+		if shouldSave {
 			if err := saveAPIKeyConfig(p, provider, cfg); err != nil {
 				return err
 			}
@@ -589,69 +609,22 @@ func cmdAPIKeys(p Paths, args []string) {
 	printJSON(view)
 }
 
-func cmdAPIKeysSetAll(p Paths, provider apiKeyProvider, args []string) {
-	if !provider.OpenCode {
-		fatal("%s does not support shared OpenCode pool modes", provider.Label)
-	}
-	fs := flag.NewFlagSet("api-keys "+provider.ID+" set-all", flag.ExitOnError)
-	fs.SetOutput(io.Discard)
+func validateBulkPoolModeArgs(args []string) ([]string, error) {
 	var mode string
-	modeSet := false
-	fs.Func("pool-mode", "Herdr access for all shared keys: pool, separate or off", func(value string) error {
-		if modeSet {
-			return errors.New("--pool-mode may be specified only once")
-		}
-		switch value {
-		case "pool", "separate", "off":
-			mode, modeSet = value, true
-			return nil
-		default:
-			return errors.New("expected pool, separate or off")
-		}
-	})
-	if err := fs.Parse(args); err != nil {
-		fatal("invalid set-all options: %v", err)
+	switch {
+	case len(args) == 1 && strings.HasPrefix(args[0], "--pool-mode="):
+		mode = strings.TrimPrefix(args[0], "--pool-mode=")
+	case len(args) == 2 && args[0] == "--pool-mode":
+		mode = args[1]
+	default:
+		return nil, errors.New("invalid options")
 	}
-	if fs.NArg() != 0 || !modeSet {
-		fatal("usage: herdr-pool api-keys <provider> set-all --pool-mode=pool|separate|off")
+	switch mode {
+	case "pool", "separate", "off":
+		return []string{"--pool-mode=" + mode}, nil
+	default:
+		return nil, errors.New("invalid mode")
 	}
-
-	var view APIKeyConfigView
-	if err := p.withLock(func() error {
-		reg, err := loadRegistry(p)
-		if err != nil {
-			return err
-		}
-		cfg, err := loadAPIKeyConfig(p, provider, "")
-		if err != nil {
-			return err
-		}
-		wantAllow, wantManual := mode != "off", mode == "separate"
-		changed := false
-		for i := range cfg.Keys {
-			key := &cfg.Keys[i]
-			if key.AllowHerdr != wantAllow || key.ManualOnly != wantManual {
-				key.applyKeySettings(nil, mode)
-				changed = true
-			}
-		}
-		if changed {
-			if err := saveAPIKeyConfig(p, provider, cfg); err != nil {
-				return err
-			}
-		}
-		view.Keys = apiKeyAccountViews(cfg.Keys, reg.Proxies)
-		view.SupportsPoolModes = provider.OpenCode
-		view.SupportsBulkPoolModes = provider.OpenCode
-		view.OverrideKeys = apiKeyAccountViews(cfg.OverrideKeys, reg.Proxies)
-		view.OverrideEnabled = cfg.OverrideEnabled
-		view.ShareModels = boolPtr(boolDefaultTrue(cfg.ShareModels))
-		view.Path = filepath.Join(p.ConfigDir, provider.ID+".json")
-		return nil
-	}); err != nil {
-		fatal("%v", err)
-	}
-	printJSON(view)
 }
 
 func registeredAPIKeyProvider(p Paths, id string) (apiKeyProvider, error) {
