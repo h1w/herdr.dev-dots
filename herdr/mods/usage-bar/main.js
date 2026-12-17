@@ -8277,8 +8277,8 @@ export default class UsageBar extends View {
                 }, item.tooltip, item.key !== "all");
             })
           )
-          .child(div().flex_1().min_w(0))
           .when(Boolean(poolHerdrControl), (el) => el.child(poolHerdrControl))
+          .child(div().flex_1().min_w(0))
           .when(Boolean(hint), (el) => el.child(hint))
       : null;
 
