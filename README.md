@@ -100,8 +100,10 @@ API key pool modes still enforce their global limits.
 An open orchestrator reads the current Space settings when it checks
 capacity and launches a worker. You can change allowed accounts, providers
 and profiles without restarting it. Existing workers keep their launch
-profile, provider and model. A running OpenCode pool picks up changes to
-eligible keys for that provider and model before each request or retry.
+profile, provider and model. A running OpenCode pool checks eligible keys
+for that provider and model before each request or retry. Removing a key
+lets its current request finish. A gateway that loses its saved account
+settings refuses new attempts until it can read the settings again.
 
 On upgrade, choose **Adopt folder rules** to copy existing rules for the
 exact original folder into a Space with no policy overrides. This is a
@@ -463,6 +465,7 @@ The account list refreshes on activity and about every three seconds while
 idle. An older gateway can only rotate among the keys it started with.
 If the monitor reports that limitation, resume or relaunch that worker once
 to pick up new keys.
+
 **Attempts** groups each attempt into one row and shows the previous key
 on a retry. **All events** shows each transition, newest first. Hover over
 a row for the full account name and details.
