@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -64,7 +65,7 @@ func TestAPIActivityWatchFailover(t *testing.T) {
 	if initial.InitialTimeoutMS != apiInitialResponseTimeout.Milliseconds() || initial.ConnectTimeoutMS != apiConnectTimeout.Milliseconds() {
 		t.Fatalf("gateway deadlines = %d/%d ms", initial.ConnectTimeoutMS, initial.InitialTimeoutMS)
 	}
-	if initial.State != "live" || initial.Revision != 0 || len(initial.Accounts) != 3 || initial.Accounts[0].Label != "Research" || len(initial.Active) != 0 {
+	if initial.State != "live" || !initial.LiveMembership || initial.Revision != 0 || len(initial.Accounts) != 3 || initial.Accounts[0].Label != "Research" || len(initial.Active) != 0 {
 		t.Fatalf("initial = %+v", initial)
 	}
 	q.After = &initial.Revision
@@ -149,7 +150,7 @@ func TestAPIActivityIsolationAndResume(t *testing.T) {
 	if row.Activity == nil || !row.Activity.Pinned || row.Activity.Legacy || row.Activity.Provider != "Fixture" || row.Account != route.allowed[0] {
 		t.Fatalf("pinned key row = %+v", row)
 	}
-	if got := sessionActivity(p, q); got.State != "live" || len(got.Accounts) != 1 {
+	if got := sessionActivity(p, q); got.State != "live" || !got.LiveMembership || len(got.Accounts) != 1 {
 		t.Fatalf("pinned activity = %+v", got)
 	}
 	for _, change := range []func(*activityQuery){
@@ -275,8 +276,37 @@ func TestAPIActivitySharedCooldownAndLegacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := newActivityMonitor(route).snapshot(nil, nil)
-	if rows := current.Accounts; len(rows) != 2 || rows[0].Reason != "No longer eligible" || rows[0].UntilMS != 0 {
-		t.Errorf("monitor widened or ignored the grant: %+v", rows)
+	if rows := current.Accounts; len(rows) != 1 || rows[0].ID != "or-2" || rows[0].Reason == "No longer eligible" {
+		t.Errorf("current eligibility should shrink the displayed pool without unavailable rows: %+v", rows)
+	}
+}
+
+func TestAPIActivityRemovalKeepsInFlightAndHistory(t *testing.T) {
+	route, _, cfg := compatibleFixture(t, "openrouter", "")
+	p, meta, q := activityFixture(t, route)
+	a := newActivityMonitor(route)
+	stop, err := a.listen(p.SessionDir(q.RunID), meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	a.record(apiEvent{Request: 1, Attempt: 1, Account: route.allowed[0], Kind: "attempt"})
+	// Remove the active key after its request began. Membership should shrink,
+	// while the in-flight request and its recorded attempt remain visible.
+	for i := range cfg.Keys {
+		if cfg.Keys[i].ID == route.allowed[0] {
+			cfg.Keys[i].AllowHerdr = false
+		}
+	}
+	if err := saveAPIKeyConfig(p, route.provider, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := sessionActivity(p, q)
+	if len(got.Accounts) != len(route.allowed)-1 || slices.ContainsFunc(got.Accounts, func(row activityAccount) bool { return row.ID == route.allowed[0] }) {
+		t.Fatalf("removed key still counted in current membership: %+v", got.Accounts)
+	}
+	if len(got.Active) != 1 || got.Active[0].Account != route.allowed[0] || len(got.Events) != 1 || got.Events[0].Account != route.allowed[0] {
+		t.Fatalf("removal erased truthful in-flight/history: active=%+v events=%+v", got.Active, got.Events)
 	}
 }
 

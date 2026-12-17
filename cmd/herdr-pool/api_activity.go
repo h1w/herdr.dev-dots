@@ -43,6 +43,11 @@ type activitySnapshot struct {
 	SharedPause *activityPause    `json:"shared_pause,omitempty"`
 	ClientRetry *activityRetry    `json:"client_retry,omitempty"`
 
+	// This gateway recomputes pool membership for each snapshot. Its absence
+	// identifies a live socket owned by a pre-membership gateway.
+	LiveMembership bool `json:"live_membership,omitempty"`
+	SpaceExcluded  int  `json:"space_excluded,omitempty"`
+
 	// Report the serving process's own deadlines. A newer CLI reading an
 	// older live socket must not substitute its own retry policy.
 	ConnectTimeoutMS int64 `json:"connect_timeout_ms,omitempty"`
@@ -75,6 +80,7 @@ func newActivityMonitor(route apiRoute) *activityMonitor {
 		route: route, active: make(map[uint64]apiEvent),
 		summary: activitySnapshot{
 			State: "live", Events: make([]apiEvent, 0, activityHistory),
+			LiveMembership:   true,
 			ConnectTimeoutMS: apiConnectTimeout.Milliseconds(),
 			InitialTimeoutMS: apiInitialResponseTimeout.Milliseconds(),
 		},
@@ -150,8 +156,8 @@ func (a *activityMonitor) snapshot(after *uint64, done <-chan struct{}) activity
 	return s
 }
 
-// Use the original grant intersected with current policy, as the next request
-// will. Reading the shared limits must never reserve a key or rotate the pool.
+// Refresh current membership and cooldowns without reserving a key or rotating
+// the pool. Routing exclusions and pins are enforced by credentials().
 func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 	s.NowMS = now.UnixMilli()
 	s.SharedPause = nil
@@ -179,8 +185,15 @@ func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 			s.SharedPause = &activityPause{Status: block.Status, UntilMS: block.Until.UnixMilli()}
 		}
 	}
-	s.Accounts = make([]activityAccount, 0, len(route.allowed))
-	for _, id := range route.allowed {
+	// A successful credential refresh is the current eligible membership. Keep
+	// the launch grant only when refresh itself fails, and mark every such row
+	// unavailable rather than implying it remains ready.
+	accountIDs := ids
+	if err != nil {
+		accountIDs = route.allowed
+	}
+	s.Accounts = make([]activityAccount, 0, len(accountIDs))
+	for _, id := range accountIDs {
 		cred, ok := creds[id]
 		row := activityAccount{ID: id, Label: firstSidebarValue(historyPlainText(cred.label, 128), id)}
 		switch {
