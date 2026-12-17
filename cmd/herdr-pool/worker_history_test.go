@@ -116,6 +116,7 @@ func TestWorkerHistoryResumeReasonsAndLock(t *testing.T) {
 		if h == "zcode" {
 			m.NativeSessionID = "sess_123e4567-e89b-12d3-a456-426614174000"
 			m.NativeSessionVerified = true
+			m.Model, m.Effort, m.JevSelected = "GLM-5.3-Flash", "high", true
 		}
 		if h == "opencode" {
 			m.NativeSessionID = ""
@@ -137,7 +138,7 @@ func TestWorkerHistoryResumeReasonsAndLock(t *testing.T) {
 		t.Fatalf("codex should resume: %+v", codex)
 	}
 	zcode := makeWorkerHistoryEntry(p.SessionDir("run-zcode"), byID["run-zcode"], historyTestInspector)
-	if !zcode.CanResume {
+	if !zcode.CanResume || zcode.Effort != "high" || zcode.Model != "GLM-5.3-Flash" || !zcode.JevSelected {
 		t.Fatalf("verified ZCode session should resume: %+v", zcode)
 	}
 	for id, reason := range map[string]string{"run-opencode": "native session ID"} {

@@ -250,7 +250,7 @@ type ptyObserver interface {
 // runCommandWithOSC7501StartupFilter runs cmd inside a transparent PTY that suppresses
 // startup OSC 7501 `state=idle` reports until the child emits `state=working` (or done/blocked/error),
 // while emitting an immediate initial `state=working` so `hc wait` never wakes up early on boot.
-func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer ptyObserver, onTick func()) (int, error) {
+func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer ptyObserver) (int, error) {
 	ptmx, pts, err := openPTY()
 	if err != nil {
 		return 1, err
@@ -324,13 +324,6 @@ func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer 
 				_ = cmd.Process.Signal(syscall.SIGTERM)
 			}
 			observed <- err
-		}()
-	}
-
-	// Periodic sync callback (OAuth / profile files)
-	if onTick != nil {
-		go func() {
-			onTick()
 		}()
 	}
 

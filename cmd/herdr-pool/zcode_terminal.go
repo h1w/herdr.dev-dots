@@ -122,51 +122,33 @@ func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
 		if err := submitZcodePrompt(input, "/resume "+z.session, stop); err != nil {
 			return fmt.Errorf("request ZCode resume: %w", err)
 		}
-		poll := time.NewTicker(120 * time.Millisecond)
-		defer poll.Stop()
-		restored := false
-		for !restored {
-			select {
-			case <-stop:
-				return nil
-			case <-startup.C:
-				return errors.New("ZCode did not restore the saved session. No follow-up was submitted")
-			case <-poll.C:
-				if err := z.readEvents(func(e zcodeTurnEvent) {
-					if e.Event == "session.resumed" && e.SessionID == z.session {
-						restored = true
-					}
-				}); err != nil {
-					return err
-				}
-			}
-		}
-		select {
-		case <-stop:
-			return nil
-		case <-time.After(400 * time.Millisecond):
-		}
-	}
-	if z.task != "" {
-		if err := submitZcodePrompt(input, z.task, stop); err != nil {
-			return fmt.Errorf("submit task to ZCode: %w", err)
-		}
-	} else {
-		z.report("idle")
 	}
 	ticker := time.NewTicker(120 * time.Millisecond)
 	defer ticker.Stop()
+	// The native composer appears while MCP connections are still starting.
+	// On resume it is the restored session's catalog that matters.
+	waitSince := time.Now()
+	restored, catalogReady, submitted := z.session == "", false, false
 	var active string
 	var finished time.Time
 	handle := func(e zcodeTurnEvent) {
-		if !zcodeSessionIDPattern.MatchString(e.SessionID) || e.TurnID == "" || len(e.TurnID) > 256 {
+		if !zcodeSessionIDPattern.MatchString(e.SessionID) || z.session != "" && z.session != e.SessionID {
 			return
 		}
-		if z.session != "" && z.session != e.SessionID {
+		switch e.Event {
+		case "session.resumed":
+			if !restored {
+				restored, waitSince = true, time.Now()
+			}
+		case "mcp.startup.completed", "mcp.startup.failed":
+			catalogReady = true
+		}
+		if !restored || e.TurnID == "" || len(e.TurnID) > 256 {
 			return
 		}
 		switch e.Event {
 		case "turn.started":
+			submitted = true
 			z.session, active = e.SessionID, e.TurnID
 			finished = time.Time{}
 			z.report("working")
@@ -189,6 +171,30 @@ func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
 		}
 		if err := z.readEvents(handle); err != nil {
 			return err
+		}
+		if !restored {
+			select {
+			case <-startup.C:
+				return errors.New("ZCode did not restore the saved session. No follow-up was submitted")
+			default:
+				continue
+			}
+		}
+		if !submitted {
+			// A stalled optional server must not hold an otherwise usable
+			// terminal forever. The TUI reports individual connection failures.
+			if !catalogReady && time.Since(waitSince) < 20*time.Second {
+				continue
+			}
+			if z.session != "" && time.Since(waitSince) < 400*time.Millisecond {
+				continue
+			}
+			submitted = true
+			if z.task == "" {
+				z.report("idle")
+			} else if err := submitZcodePrompt(input, z.task, stop); err != nil {
+				return fmt.Errorf("submit task to ZCode: %w", err)
+			}
 		}
 		// The turn record can precede both the final render and the last
 		// model I/O write. Allow the renderer to flush before waking Core.
@@ -285,7 +291,7 @@ func (c *zcodeLogCursor) read(path string, size int64, handle func(zcodeTurnEven
 		line := data[:i]
 		data = data[i+1:]
 		c.offset += int64(i + 1)
-		if !c.discard && (bytes.Contains(line, []byte("\"turn.")) || bytes.Contains(line, []byte("\"session.resumed\""))) {
+		if !c.discard && (bytes.Contains(line, []byte("\"turn.")) || bytes.Contains(line, []byte("\"session.resumed\"")) || bytes.Contains(line, []byte("\"mcp.startup."))) {
 			var event zcodeTurnEvent
 			if json.Unmarshal(line, &event) == nil {
 				handle(event)

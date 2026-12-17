@@ -105,6 +105,8 @@ hc run --bg --no-notify --name worker-reopen --cwd "$HERDR_POOL_SPACE" -- \
 | `opencode` | `opencode` | OpenCode Go / Zen API key or BYOK `auth.json` | `--standalone --auto` + `OPENCODE_PERMISSION={"*":"allow"}` |
 | `kimi` | `kimi` | Kimi Code OAuth Device Flow or `sk-kimi-...` | `--auto` (file-backed OAuth forced inside `bwrap`) |
 
+Interactive ZCode workers open the official TUI. Pool submits the initial task after startup and reports turn status to Core. Use the same plain-text `hc send` workflow for follow-ups. When the work is accepted and saved, use `hc keys <worker> ctrl+c` twice within two seconds to close the idle TUI and verify the exit.
+
 Standard role profiles (when present): `<h>/developer` (full-stack coding, testing, debugging, UI/RE) and `<h>/reviewer` (cross-model code review and security audit).
 
 ---

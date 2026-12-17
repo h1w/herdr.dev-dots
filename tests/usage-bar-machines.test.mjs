@@ -956,6 +956,7 @@ test("saved Space folder overrides fresh orchestrator args and worker history sc
     requests.push(Array.from(args));
     return args.includes("--session-id") ? { task: "saved task" } : {
       sessions: [{ run_id: "old-run", harness: "codex", profile: "codex/developer", title: "Older run",
+        model: "test-model", effort: "high", jev_selected: true,
         started_at: "2026-12-17T10:00:00Z", active: false, can_resume: true }],
       total: 1, profiles: ["codex/developer"], unassigned_total: 1,
     };
@@ -967,6 +968,7 @@ test("saved Space folder overrides fresh orchestrator args and worker history sc
   assert.equal(requests[0][2], "/saved/project", "legacy scan uses the effective Space folder");
   assert.ok(requests[0].includes("--unassigned"));
   tree = history.view.render(history.cx);
+  assert.ok(containsText(tree, "test-model · high · JEV"));
   eventFor(tree, "worker-history-details-old-run", "on_click")(null, history.cx);
   await history.tasks.at(-1);
   assert.equal(requests[1][2], "/saved/project", "details keep the history folder context");

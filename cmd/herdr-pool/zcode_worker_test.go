@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -8,6 +9,31 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestZcodeSavedSelectionMustMatchBeforeResume(t *testing.T) {
+	const id = "sess_123e4567-e89b-12d3-a456-426614174000"
+	for _, tt := range []struct {
+		saved string
+		ok    bool
+	}{
+		{`["zai-api","GLM-5.3-Flash","high"]`, true},
+		{`["zai-api","GLM-5.4","high"]`, false},
+		{`["zai-api","GLM-5.3-Flash","max"]`, false},
+		{`["bigmodel-api","GLM-5.3-Flash","high"]`, false},
+		{`[]`, false},
+		{`malformed`, false},
+	} {
+		run := func(_ context.Context, args ...string) ([]byte, error) {
+			if args[len(args)-1] != id {
+				t.Fatal("wrong session")
+			}
+			return []byte(tt.saved), nil
+		}
+		if err := verifyZcodeSavedSelection(run, id, "zai-api", "GLM-5.3-Flash", "high"); (err == nil) != tt.ok {
+			t.Fatalf("unexpected result for %q: %v", tt.saved, err)
+		}
+	}
+}
 
 func TestValidateZcodeResumeIdentityRequiresExactSavedAccountModelEffort(t *testing.T) {
 	source := SessionMeta{
@@ -159,6 +185,39 @@ func TestVerifyZcodeModelIOTailsLargeLogsAndRejectsStaleMatchingRecord(t *testin
 	appendTestZcodeModelIO(t, path, sessionID, "turn-2", "zai-api", "GLM-5.3-Flash", "high")
 	if err := verifyZcodeModelIO(state, sessionID, "turn-1", "GLM-5.3-Flash", "low"); err == nil {
 		t.Fatal("an earlier matching record hid the latest turn's mismatched effort")
+	}
+}
+
+func TestZcodeVerificationSkipsOlderDamageAndTitlesButRejectsStaleMainTurn(t *testing.T) {
+	state := t.TempDir()
+	const id = "sess_123e4567-e89b-12d3-a456-426614174000"
+	const model = "GLM-5.3-Flash"
+	path := filepath.Join(state, "zcode", "cli", "rollout", "model-io-"+id+".jsonl")
+	writeTestZcodeModelIO(t, state, id, "turn-old", model, "low")
+	appendLine := func(text string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString(text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verify := func(turn string) error { return verifyZcodeModelIO(state, id, turn, model, "low") }
+	appendLine("damaged\n")
+	if verify("") == nil {
+		t.Fatal("resumed across a damaged final record")
+	}
+	appendTestZcodeModelIO(t, path, id, "turn-new", "zai-api", model, "low")
+	appendLine("{\"type\":\"model_io\",\"querySource\":\"session_title\"}\n{")
+	if err := verify("turn-new"); err != nil {
+		t.Fatal(err)
+	}
+	appendLine(fmt.Sprintf("\"type\":\"model_io\",\"querySource\":\"main_turn\",\"sessionId\":%q,\"turnId\":\"turn-new\",\"model\":{\"providerId\":\"zai-api\",\"modelId\":%q},\"request\":{\"body\":{\"model\":\"GLM-5.4\",\"output_config\":{\"effort\":\"low\"}}}}\n", id, model))
+	if verify("turn-new") == nil {
+		t.Fatal("accepted a different model in the request body")
 	}
 }
 

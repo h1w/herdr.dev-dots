@@ -17,19 +17,21 @@ const workerHistoryMaxLimit = 200
 const workerHistoryTextLimit = 24000
 
 type workerHistoryEntry struct {
-	RunID     string `json:"run_id"`
-	SpaceKey  string `json:"space_key"`
-	SpaceID   string `json:"space_id,omitempty"`
-	Harness   string `json:"harness"`
-	Profile   string `json:"profile"`
-	Model     string `json:"model,omitempty"`
-	Title     string `json:"title"`
-	StartedAt string `json:"started_at"`
-	Active    bool   `json:"active"`
-	Worktree  string `json:"worktree"`
-	Branch    string `json:"branch,omitempty"`
-	CanResume bool   `json:"can_resume"`
-	Reason    string `json:"reason,omitempty"`
+	RunID       string `json:"run_id"`
+	SpaceKey    string `json:"space_key"`
+	SpaceID     string `json:"space_id,omitempty"`
+	Harness     string `json:"harness"`
+	Profile     string `json:"profile"`
+	Model       string `json:"model,omitempty"`
+	Effort      string `json:"effort,omitempty"`
+	JevSelected bool   `json:"jev_selected,omitempty"`
+	Title       string `json:"title"`
+	StartedAt   string `json:"started_at"`
+	Active      bool   `json:"active"`
+	Worktree    string `json:"worktree"`
+	Branch      string `json:"branch,omitempty"`
+	CanResume   bool   `json:"can_resume"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 type workerHistoryCatalog struct {
@@ -186,7 +188,12 @@ func validHistoryMeta(dirName string, meta SessionMeta) bool {
 }
 
 func makeWorkerHistoryEntry(dir string, meta SessionMeta, inspect func(SessionMeta) (status, branch string)) workerHistoryEntry {
-	entry := workerHistoryEntry{RunID: meta.RunID, SpaceKey: meta.SpaceKey, SpaceID: meta.SpaceID, Harness: meta.Harness, Profile: meta.Profile, Model: meta.Model, Title: historyPlainText(meta.Task, 160), StartedAt: meta.StartedAt}
+	entry := workerHistoryEntry{
+		RunID: meta.RunID, SpaceKey: meta.SpaceKey, SpaceID: meta.SpaceID,
+		Harness: meta.Harness, Profile: meta.Profile, Model: meta.Model,
+		Effort: meta.Effort, JevSelected: meta.JevSelected,
+		Title: historyPlainText(meta.Task, 160), StartedAt: meta.StartedAt,
+	}
 	entry.Active = workerHistoryActive(dir)
 	entry.Worktree, entry.Branch = inspect(meta)
 	stateInfo, stateErr := os.Lstat(filepath.Join(dir, "state"))
