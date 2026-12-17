@@ -55,7 +55,7 @@ func lockWorkerSession(dir string) (*os.File, error) {
 	return lock, nil
 }
 
-func loadWorkerForContinuation(p Paths, id, cwd, space string) (SessionMeta, error) {
+func loadWorkerForContinuation(p Paths, id, cwd, space string, requestedSpaceIDs ...string) (SessionMeta, error) {
 	if !validRunID(id) {
 		return SessionMeta{}, fmt.Errorf("invalid worker run ID %q", id)
 	}
@@ -66,7 +66,15 @@ func loadWorkerForContinuation(p Paths, id, cwd, space string) (SessionMeta, err
 	if meta.RunID != id || meta.Orchestrator || meta.EditProfile || meta.SpaceKey == "" || meta.Cwd == "" {
 		return SessionMeta{}, fmt.Errorf("%q is not a worker session", id)
 	}
-	if (cwd != "" && canonicalPath(cwd) != meta.Cwd) || (space != "" && canonicalPath(space) != meta.SpaceKey) {
+	requestedSpaceID := ""
+	if len(requestedSpaceIDs) > 0 {
+		requestedSpaceID = strings.TrimSpace(requestedSpaceIDs[0])
+	}
+	sameID := requestedSpaceID != "" && meta.SpaceID == requestedSpaceID
+	if requestedSpaceID != "" && meta.SpaceID != "" && meta.SpaceID != requestedSpaceID {
+		return SessionMeta{}, fmt.Errorf("continue %q in its original Herdr Space", id)
+	}
+	if (cwd != "" && canonicalPath(cwd) != meta.Cwd) || (space != "" && canonicalPath(space) != meta.SpaceKey && !sameID) {
 		return SessionMeta{}, fmt.Errorf("continue %q in its original Space and working directory (%s)", id, meta.Cwd)
 	}
 	for _, lease := range pruneAndListLeases(p) {
@@ -98,6 +106,13 @@ func loadWorkerForContinuation(p Paths, id, cwd, space string) (SessionMeta, err
 		}
 	}
 	return meta, nil
+}
+
+func sameWorkerSpace(a, b SessionMeta) bool {
+	if a.SpaceID != "" || b.SpaceID != "" {
+		return a.SpaceID != "" && a.SpaceID == b.SpaceID
+	}
+	return canonicalPath(a.SpaceKey) == canonicalPath(b.SpaceKey)
 }
 
 func cmdSessions(p Paths, args []string) {
@@ -222,7 +237,7 @@ func buildHandoffPacket(sessDir string, meta SessionMeta, maxChars int) HandoffP
 			break
 		}
 		parent, err := loadSessionMeta(filepath.Join(filepath.Dir(sessDir), run.ParentRunID))
-		if err != nil || parent.Orchestrator || parent.RunID != run.ParentRunID || parent.SpaceKey != meta.SpaceKey || parent.Cwd != meta.Cwd {
+		if err != nil || parent.Orchestrator || parent.RunID != run.ParentRunID || !sameWorkerSpace(parent, meta) || parent.Cwd != meta.Cwd {
 			break
 		}
 		run = parent

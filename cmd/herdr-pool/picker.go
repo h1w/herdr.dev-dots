@@ -1588,6 +1588,7 @@ func cmdAvailable(p Paths, args []string) {
 	fs := flag.NewFlagSet("available", flag.ExitOnError)
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
 	spaceFlag := fs.String("space", "", "explicit space folder path")
+	spaceIDFlag := fs.String("space-id", "", "Herdr Space ID; use its ID-scoped policy")
 	harnessFlag := fs.String("harness", "", "optional harness filter ("+supportedHarnessIDs()+")")
 	roleFlag := fs.String("role", "", "optional role name filter (e.g. developer, reviewer)")
 	modelFlag := fs.String("model", "", "optional model ID filter (with --full)")
@@ -1604,11 +1605,11 @@ func cmdAvailable(p Paths, args []string) {
 	roleFilter := strings.TrimSpace(*roleFlag)
 	modelFilter := strings.TrimSpace(*modelFlag)
 
-	ws, err := resolveRoutingWorkspace(*cwdFlag, *spaceFlag)
+	reg, err := loadRegistry(p)
 	if err != nil {
 		fatal("%v", err)
 	}
-	reg, err := loadRegistry(p)
+	ws, err := resolveSpaceWorkspace(p, reg, *cwdFlag, *spaceFlag, *spaceIDFlag, true, false)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -1711,6 +1712,7 @@ func cmdPick(p Paths, args []string) {
 	fs := flag.NewFlagSet("pick", flag.ExitOnError)
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
 	spaceFlag := fs.String("space", "", "explicit space folder path")
+	spaceIDFlag := fs.String("space-id", "", "Herdr Space ID; use its ID-scoped policy")
 	roleFlag := fs.String("role", "", "role name to match allowed <harness>/<role> profiles (e.g. developer, reviewer)")
 	modelFlag := fs.String("model", "", "model ID to route across allowed harnesses/accounts")
 	effortFlag := fs.String("effort", "", "optional reasoning effort level to enforce when routing")
@@ -1733,11 +1735,11 @@ func cmdPick(p Paths, args []string) {
 		}
 	}
 
-	ws, err := resolveRoutingWorkspace(*cwdFlag, *spaceFlag)
+	reg, err := loadRegistry(p)
 	if err != nil {
 		fatal("%v", err)
 	}
-	reg, err := loadRegistry(p)
+	ws, err := resolveSpaceWorkspace(p, reg, *cwdFlag, *spaceFlag, *spaceIDFlag, true, false)
 	if err != nil {
 		fatal("%v", err)
 	}

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -91,6 +92,122 @@ func TestContinuationReadsWorkerMetadataAndRejectsAnotherWorktree(t *testing.T) 
 	if second, err := lockWorkerSession(dir); err == nil {
 		second.Close()
 		t.Fatal("two writers can resume the same session")
+	}
+}
+
+func TestOrchestratorContextRecoversSpaceIDFromMatchingRunMetadata(t *testing.T) {
+	p, _ := testOrchestratorPaths(t)
+	space, activeFolder, savedFolder := t.TempDir(), t.TempDir(), t.TempDir()
+	const runID = "run-parent-1"
+	if err := saveSessionMeta(p.SessionDir(runID), SessionMeta{
+		RunID: runID, Orchestrator: true, SpaceID: "space-stable-1", SpaceKey: space,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HERDR_POOL_ORCHESTRATOR", "1")
+	t.Setenv("HERDR_POOL_RUN_ID", runID)
+	t.Setenv("HERDR_POOL_SPACE", space)
+	t.Setenv("HERDR_POOL_SPACE_ID", "")
+
+	id, inheritedSpace, keep := spaceCommandContext(p, "", "")
+	if id != "space-stable-1" || canonicalPath(inheritedSpace) != canonicalPath(space) || !keep {
+		t.Fatalf("legacy parent context = (%q, %q, %v), want matching stable ID and Space folder", id, inheritedSpace, keep)
+	}
+
+	reg := defaultRegistry()
+	ws, err := resolveSpaceWorkspace(p, reg, activeFolder, "", "", true, true)
+	if err != nil || ws.Cwd != activeFolder || ws.SpaceKey != canonicalPath(space) || ws.SpaceID != "space-stable-1" {
+		t.Fatalf("without a saved folder preserve active cwd and separate Space identity: %+v (%v)", ws, err)
+	}
+	t.Setenv("HERDR_POOL_ORCHESTRATOR", "")
+	t.Setenv("HERDR_POOL_RUN_ID", "")
+	t.Setenv("HERDR_POOL_SPACE", "")
+	reg.Spaces[spaceIDPolicyKey("space-stable-1")] = SpacePolicy{Folder: savedFolder}
+	ws, err = resolveSpaceWorkspace(p, reg, activeFolder, space, "space-stable-1", true, true)
+	if err != nil || ws.Cwd != canonicalPath(savedFolder) || ws.SpaceKey != canonicalPath(savedFolder) {
+		t.Fatalf("saved folder should apply only at orchestrator startup: %+v (%v)", ws, err)
+	}
+
+	// An explicit ID is not replaced when it disagrees with recovered metadata.
+	id, inheritedSpace, keep = spaceCommandContext(p, "", "different-space")
+	if id != "different-space" || inheritedSpace != "" || keep {
+		t.Fatalf("explicit ID mismatch should remain explicit and leave inherited context: (%q, %q, %v)", id, inheritedSpace, keep)
+	}
+}
+
+func TestLegacyWorkerCanBeAdoptedWithoutRelaxingPathChecks(t *testing.T) {
+	p, _ := testOrchestratorPaths(t)
+	cwd, space := t.TempDir(), t.TempDir()
+	meta := SessionMeta{RunID: "run-legacy-worker", Harness: "codex", Cwd: cwd, SpaceKey: space}
+	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadWorkerForContinuation(p, meta.RunID, cwd, space, "adopted-space")
+	if err != nil || got.SpaceID != "" {
+		t.Fatalf("adopt a no-ID worker only in its original paths: %+v (%v)", got, err)
+	}
+	for _, args := range [][3]string{{cwd, t.TempDir(), "adopted-space"}, {t.TempDir(), space, "adopted-space"}} {
+		if _, err := loadWorkerForContinuation(p, meta.RunID, args[0], args[1], args[2]); err == nil {
+			t.Fatalf("accepted legacy worker outside exact saved paths: %v", args)
+		}
+	}
+	meta.SpaceID = "another-space"
+	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadWorkerForContinuation(p, meta.RunID, cwd, space, "adopted-space"); err == nil {
+		t.Fatal("accepted a worker assigned to a different Space ID")
+	}
+}
+
+func TestSpaceIDPolicyRoutesJEVPickerModelsAndGPUWithoutPathFallback(t *testing.T) {
+	reg, status, _, snaps := googlePickerFixture()
+	folder := canonicalPath(t.TempDir())
+	profiles := status.Profiles
+	pathPolicy := defaultSpacePolicy("legacy path")
+	pathPolicy.UseDefaultAccounts = false
+	pathPolicy.AllowedAccounts = []string{"agy-1"}
+	pathPolicy.GPUAccess = boolPtr(false)
+	reg.Spaces[folder] = pathPolicy
+
+	idPolicy := defaultSpacePolicy("stable ID")
+	idPolicy.GPUAccess = boolPtr(true)
+	idPolicy.JevAutoSelect = "true"
+	idPolicy.UseDefaultProfiles = false
+	idPolicy.AllowedProfiles = []string{"opencode/developer"}
+	idPolicy.UseDefaultAccounts = false
+	idPolicy.AllowedAccounts = []string{"gai-1", "gai-2"}
+	idPolicy.ModelNotes = map[string]string{normalizeModelNoteKey("opencode", googlePro): "Prefer the stable ID Space note"}
+	reg.Spaces[spaceIDPolicyKey("space-stable")] = idPolicy
+
+	ws := WorkspaceResolution{SpaceKey: folder, SpaceID: "space-stable", explicitSpace: true}
+	policy := resolveWorkspacePolicy(reg, profiles, ws)
+	if policy.SpaceKey != folder || policy.SpaceID != "space-stable" || !policy.GPUAccess || !policy.JevAutoSelect ||
+		!slices.Contains(policy.AllowedProfiles, "opencode/developer") || !slices.Equal(policy.AllowedAccounts, []string{"gai-1", "gai-2"}) ||
+		policy.EffectiveModelNotes[normalizeModelNoteKey("opencode", googlePro)] != "Prefer the stable ID Space note" || policy.InheritedFrom != "" {
+		t.Fatalf("ID policy must resolve as an exact route independent of same-path legacy policy: %+v", policy)
+	}
+
+	// Available/JEV catalog construction and picker ranking both consume the
+	// same resolved policy, so an ID restriction must agree in both paths.
+	catalog := buildOrchestratorCatalog(reg, status, snaps, policy, "", "", nil, nil)
+	if _, ok := catalog.ModelsByHarness["agy"]; ok {
+		t.Fatalf("JEV catalog leaked the path policy's account: %+v", catalog.ModelsByHarness)
+	}
+	models := catalog.ModelsByHarness["opencode"]
+	if len(models) == 0 {
+		t.Fatalf("ID-allowed OpenCode profile/models missing from catalog: %+v", catalog)
+	}
+	ranked, exhausted, reset := rankCandidatesForModelWithEffort(reg, status, snaps, policy, "opencode", "", googleFlash, "medium", nil, map[string]int{"gai-1": 1})
+	if len(ranked) != 2 || ranked[0].AccountID == "agy-1" || ranked[1].AccountID == "agy-1" {
+		t.Fatalf("picker model routing escaped ID account restriction: ranked=%+v exhausted=%+v reset=%q allowed=%v", ranked, exhausted, reset, policy.AllowedAccounts)
+	}
+	activeByAccount := map[string]int{}
+	for _, candidate := range ranked {
+		activeByAccount[candidate.AccountID] = candidate.ActiveLeases
+	}
+	if activeByAccount["gai-1"] != 1 || activeByAccount["gai-2"] != 0 {
+		t.Fatalf("ID-scoped selection lost global lease counts: %+v", activeByAccount)
 	}
 }
 

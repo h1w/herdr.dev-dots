@@ -156,15 +156,16 @@ type AccountStatus struct {
 }
 
 type PoolStatus struct {
-	Harnesses     []HarnessMeta                  `json:"harnesses"`
-	Defaults      GlobalDefaults                 `json:"defaults"`
-	Containers    []ContainerStatus              `json:"containers"`
-	Accounts      []AccountStatus                `json:"accounts"`
-	Proxies       []ProxyEntry                   `json:"proxies"`
-	Profiles      []ProfileInfo                  `json:"profiles"`
-	Orchestrators []ProfileInfo                  `json:"orchestrators"`
-	Spaces        map[string]ResolvedSpacePolicy `json:"spaces"`
-	ActiveLeases  []LeaseEntry                   `json:"active_leases"`
+	Harnesses       []HarnessMeta                  `json:"harnesses"`
+	Defaults        GlobalDefaults                 `json:"defaults"`
+	Containers      []ContainerStatus              `json:"containers"`
+	Accounts        []AccountStatus                `json:"accounts"`
+	Proxies         []ProxyEntry                   `json:"proxies"`
+	Profiles        []ProfileInfo                  `json:"profiles"`
+	Orchestrators   []ProfileInfo                  `json:"orchestrators"`
+	Spaces          map[string]ResolvedSpacePolicy `json:"spaces"`
+	SpaceIDPolicies bool                           `json:"space_id_policies"`
+	ActiveLeases    []LeaseEntry                   `json:"active_leases"`
 }
 
 type Paths struct {
@@ -623,21 +624,26 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 		orchestrators = []ProfileInfo{}
 	}
 	resolvedSpaces := make(map[string]ResolvedSpacePolicy, len(reg.Spaces))
-	for k := range reg.Spaces {
-		resolvedSpaces[k] = resolveSpacePolicy(reg, profiles, k)
+	for k, sp := range reg.Spaces {
+		if spaceID, ok := parseSpaceIDPolicyKey(k); ok {
+			resolvedSpaces[k] = resolveSpacePolicyEntry(reg, profiles, k, canonicalPath(sp.Folder), spaceID, false)
+		} else {
+			resolvedSpaces[k] = resolveSpacePolicy(reg, profiles, k)
+		}
 	}
 	activeLeases := pruneAndListLeases(p)
 
 	return PoolStatus{
-		Harnesses:     allHarnessMetas(),
-		Defaults:      sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
-		Containers:    containers,
-		Accounts:      accounts,
-		Proxies:       proxies,
-		Profiles:      profiles,
-		Orchestrators: orchestrators,
-		Spaces:        resolvedSpaces,
-		ActiveLeases:  activeLeases,
+		Harnesses:       allHarnessMetas(),
+		Defaults:        sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
+		Containers:      containers,
+		Accounts:        accounts,
+		Proxies:         proxies,
+		Profiles:        profiles,
+		Orchestrators:   orchestrators,
+		Spaces:          resolvedSpaces,
+		SpaceIDPolicies: true,
+		ActiveLeases:    activeLeases,
 	}
 }
 

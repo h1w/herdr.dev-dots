@@ -861,9 +861,8 @@ func cmdRun(p Paths, args []string) {
 	orchestratorStr := strings.TrimSpace(*orchestratorFlag)
 	isOrchestrator := orchestratorStr != ""
 	spaceID := strings.TrimSpace(*spaceIDFlag)
-	if !isOrchestrator && spaceID == "" && os.Getenv("HERDR_POOL_ORCHESTRATOR") == "1" &&
-		(*spaceFlag == "" || canonicalPath(*spaceFlag) == canonicalPath(os.Getenv("HERDR_POOL_SPACE"))) {
-		spaceID = strings.TrimSpace(os.Getenv("HERDR_POOL_SPACE_ID"))
+	if !isOrchestrator {
+		spaceID, _, _ = spaceCommandContext(p, *spaceFlag, spaceID)
 	}
 	profileStr := strings.TrimSpace(*profileFlag)
 	roleStr := strings.TrimSpace(*roleFlag)
@@ -917,7 +916,7 @@ func cmdRun(p Paths, args []string) {
 		if expectedSpace == "" && os.Getenv("HERDR_POOL_ORCHESTRATOR") == "1" {
 			expectedSpace = os.Getenv("HERDR_POOL_SPACE")
 		}
-		source, err = loadWorkerForContinuation(p, sourceID, *cwdFlag, expectedSpace)
+		source, err = loadWorkerForContinuation(p, sourceID, *cwdFlag, expectedSpace, spaceID)
 		if err != nil {
 			fatal("load previous worker %q: %v", sourceID, err)
 		}
@@ -999,7 +998,18 @@ func cmdRun(p Paths, args []string) {
 		fatal("bwrap (bubblewrap) not found in PATH: %v", err)
 	}
 
-	ws, err := resolveRoutingWorkspace(*cwdFlag, *spaceFlag)
+	var ws WorkspaceResolution
+	var err error
+	if sourceID != "" {
+		ws, err = resolveWorkspace(*cwdFlag, *spaceFlag)
+		ws.SpaceID = spaceID
+	} else {
+		launchReg, loadErr := loadRegistry(p)
+		if loadErr != nil {
+			fatal("%v", loadErr)
+		}
+		ws, err = resolveSpaceWorkspace(p, launchReg, *cwdFlag, *spaceFlag, spaceID, true, isOrchestrator)
+	}
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -1036,7 +1046,7 @@ func cmdRun(p Paths, args []string) {
 		exclude[source.AccountID] = true
 		for meta, i := source, 0; validRunID(meta.ParentRunID) && i < 32; i++ {
 			prev, err := loadSessionMeta(p.SessionDir(meta.ParentRunID))
-			if err != nil || prev.RunID != meta.ParentRunID || prev.SpaceKey != source.SpaceKey || prev.Cwd != source.Cwd {
+			if err != nil || prev.RunID != meta.ParentRunID || !sameWorkerSpace(prev, source) || prev.Cwd != source.Cwd {
 				break
 			}
 			exclude[prev.AccountID] = true
@@ -1498,7 +1508,8 @@ func cmdRun(p Paths, args []string) {
 			removeLease(p, runID)
 			fatal("open previous workspace: %v", err)
 		}
-		ws, err = resolveRoutingWorkspace(source.Cwd, source.SpaceKey)
+		ws, err = resolveWorkspace(source.Cwd, source.SpaceKey)
+		ws.SpaceID = spaceID
 		if err != nil || ws.Cwd != source.Cwd || ws.SpaceKey != source.SpaceKey {
 			removeLease(p, runID)
 			fatal("cannot reopen the original workspace for %q", sourceID)
