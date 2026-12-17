@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -170,6 +171,80 @@ func TestZcodeInteractiveReopenWaitsWithoutSendingPrompt(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "saved excerpt") || !strings.Contains(output.String(), "state=idle:app=zcode") {
 		t.Fatalf("reopen did not show excerpt and idle state: %q", output.String())
+	}
+}
+
+func TestZcodeInteractiveReopenSendsInitialTaskOnceOnSavedSession(t *testing.T) {
+	state := t.TempDir()
+	const sessionID = "sess_123e4567-e89b-12d3-a456-426614174000"
+	writeTestZcodeModelIO(t, state, sessionID, "turn-old", "GLM-5.3-Flash", "low")
+	var output bytes.Buffer
+	calls := 0
+	err := runZcodeInteractiveLoop("resume task", sessionID, "saved excerpt", state, "GLM-5.3-Flash", "low",
+		strings.NewReader("\x04"), &output, &bytes.Buffer{}, func(task, gotSessionID string) ([]byte, error) {
+			calls++
+			if task != "resume task" || gotSessionID != sessionID {
+				t.Fatalf("first resume call = (%q, %q)", task, gotSessionID)
+			}
+			writeTestZcodeModelIO(t, state, sessionID, "turn-next", "GLM-5.3-Flash", "low")
+			return json.Marshal(zcodeTurnResult{SessionID: sessionID, TurnID: "turn-next", Response: "answer"})
+		}, func(id string) error {
+			if id != sessionID {
+				t.Fatalf("saved session ID = %q", id)
+			}
+			return nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || !strings.Contains(output.String(), "answer") || !strings.Contains(output.String(), "state=working:app=zcode") {
+		t.Fatalf("resume task calls=%d output=%q", calls, output.String())
+	}
+}
+
+func TestClassifyZcodeCLIErrorReturnsOnlySafeBillingAndRateLimitGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name, stderr, want string
+	}{
+		{
+			"bracketed billing code",
+			"request failed: [1113] body=private details x-api-key: sk-secret HTTP/1.1 429 Too Many Requests",
+			"Personal Coding Plan",
+		},
+		{"structured code field", `response {"code":"1113","message":"private body"}`, "Personal Coding Plan"},
+		{"quoted code field", `provider failure code: '1113' header=secret`, "Personal Coding Plan"},
+		{"HTTP rate limit", "HTTP/1.1 429 Too Many Requests\nRetry-After: 30\nkey=secret", "rate limit"},
+		{"structured status", `response {"status":429,"message":"too many requests"}`, "rate limit"},
+		{"plain status field", "statusCode: 429 body=private", "rate limit"},
+		{"unrelated numbers", "prompt mentioned [1113], retry count=429, token=secret", "request failed"},
+		{"unrelated billing tag", "API catalog: [1113] is a model identifier", "request failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyZcodeCLIError([]byte(tc.stderr)).Error()
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("classification = %q, want %q", got, tc.want)
+			}
+			for _, secret := range []string{"private details", "private body", "sk-secret", "secret", "Retry-After", "429 Too Many Requests"} {
+				if strings.Contains(got, secret) {
+					t.Fatalf("classification leaked %q: %q", secret, got)
+				}
+			}
+		})
+	}
+}
+
+func TestRunZcodeJSONCommandClassifiesFakeCLIErrorWithoutLeakingStderr(t *testing.T) {
+	stderr := "request failed: [1113] x-api-key: sk-private body=provider details"
+	cmd := exec.Command("sh", "-c", "printf '%s' \"$FAKE_ZCODE_STDERR\" >&2; exit 1")
+	cmd.Env = []string{"FAKE_ZCODE_STDERR=" + stderr}
+	_, err := runZcodeJSONCommand(cmd)
+	if err == nil || !strings.Contains(err.Error(), "Personal Coding Plan") {
+		t.Fatalf("classified fake CLI error = %v", err)
+	}
+	for _, secret := range []string{"sk-private", "provider details", "x-api-key", "body="} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("fake CLI error leaked %q: %v", secret, err)
+		}
 	}
 }
 

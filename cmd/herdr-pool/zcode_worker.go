@@ -27,6 +27,12 @@ const (
 
 var zcodeSessionIDPattern = regexp.MustCompile(`^sess_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
+var (
+	zcodeBilling1113Code = regexp.MustCompile(`(?i)['"]?\bcode\b['"]?\s*[:=]\s*['"]?1113(?:['"]|\b)`)
+	zcodeBilling1113Tag  = regexp.MustCompile(`(?i)(?:\b(?:error|billing|failed|rejected)\b[^\r\n]{0,80}\[\s*1113\s*\]|\[\s*1113\s*\][^\r\n]{0,80}\b(?:error|billing|failed|rejected)\b)`)
+	zcodeHTTP429Status   = regexp.MustCompile(`(?i)(?:HTTP/\d(?:\.\d)?\s+429\b|\bHTTP\s+429\b|\bstatus\s+code\s*[:=]?\s*429\b|['"]?\bstatus(?:Code|_code)?\b['"]?\s*[:=]\s*['"]?429\b)`)
+)
+
 type zcodeTurnResult struct {
 	SessionID string `json:"sessionId"`
 	TurnID    string `json:"turnId"`
@@ -321,15 +327,50 @@ func (b *zcodeLimitedBuffer) Write(p []byte) (int, error) {
 
 func runZcodeJSONCommand(cmd *exec.Cmd) ([]byte, error) {
 	stdout := &zcodeLimitedBuffer{limit: zcodeOutputLimit}
-	stderr := &zcodeLimitedBuffer{limit: 64 << 10}
+	stderr := &zcodeErrorBuffer{headLimit: 32 << 10, tailLimit: 32 << 10}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ZCode turn failed: %w", err)
+		return nil, classifyZcodeCLIError(stderr.bytes())
 	}
-	if stdout.exceeded || stderr.exceeded {
+	if stdout.exceeded {
 		return nil, errors.New("ZCode JSON output exceeded the limit")
 	}
 	return stdout.buf.Bytes(), nil
+}
+
+type zcodeErrorBuffer struct {
+	head      []byte
+	tail      []byte
+	headLimit int
+	tailLimit int
+}
+
+func (b *zcodeErrorBuffer) Write(p []byte) (int, error) {
+	if remaining := b.headLimit - len(b.head); remaining > 0 {
+		n := min(remaining, len(p))
+		b.head = append(b.head, p[:n]...)
+	}
+	b.tail = append(b.tail, p...)
+	if len(b.tail) > b.tailLimit {
+		b.tail = append(b.tail[:0], b.tail[len(b.tail)-b.tailLimit:]...)
+	}
+	return len(p), nil
+}
+
+func (b *zcodeErrorBuffer) bytes() []byte {
+	result := append([]byte(nil), b.head...)
+	result = append(result, '\n')
+	return append(result, b.tail...)
+}
+
+func classifyZcodeCLIError(stderr []byte) error {
+	if zcodeBilling1113Code.Match(stderr) || zcodeBilling1113Tag.Match(stderr) {
+		return errors.New("ZCode billing/key type error (1113): check that this key belongs to a Personal Coding Plan, not a Standard plan; this is not normal quota exhaustion")
+	}
+	if zcodeHTTP429Status.Match(stderr) {
+		return errors.New("ZCode request rate limited (HTTP 429); retry after the provider's limit resets")
+	}
+	return errors.New("ZCode request failed")
 }
 
 func buildZcodeJSONTurnArgs(bin, task, sessionID string) []string {
@@ -357,7 +398,21 @@ func runZcodeInteractiveLoop(initialTask, nativeSession, savedExcerpt string, st
 		if savedExcerpt != "" {
 			fmt.Fprintln(output, sanitizeZcodeResponse(savedExcerpt, 4000))
 		}
-		writeZcodeOSC(output, "idle")
+		if initialTask != "" {
+			if len(initialTask) > zcodeTaskLimit {
+				return errors.New("ZCode initial task exceeds the input limit")
+			}
+			writeZcodeOSC(output, "working")
+			var err error
+			nativeSession, err = runZcodeTurn(initialTask, nativeSession, stateDir, model, effort, output, errorOutput, call, saveSession)
+			if err != nil {
+				writeZcodeOSC(output, "error")
+				return err
+			}
+			writeZcodeOSC(output, "idle")
+		} else {
+			writeZcodeOSC(output, "idle")
+		}
 	} else {
 		if strings.TrimSpace(initialTask) == "" {
 			return errors.New("a ZCode worker requires an initial task")
