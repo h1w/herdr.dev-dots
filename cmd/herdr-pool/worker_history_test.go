@@ -60,6 +60,46 @@ func TestCollectWorkerHistoryScopesSortsAndKeepsProfiles(t *testing.T) {
 	}
 }
 
+func TestWorkerHistoryFollowsSpaceIDAcrossFolderChanges(t *testing.T) {
+	root := t.TempDir()
+	oldFolder, currentFolder := filepath.Join(root, "old-space"), filepath.Join(root, "current-space")
+	for _, folder := range []string{oldFolder, currentFolder} {
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := Paths{SessionsDir: filepath.Join(root, "sessions")}
+	write := func(id, spaceKey, spaceID string) {
+		t.Helper()
+		meta := SessionMeta{RunID: id, StartedAt: time.Now().UTC().Format(time.RFC3339), Profile: "codex/developer", Harness: "codex",
+			SpaceKey: spaceKey, SpaceID: spaceID, Cwd: currentFolder, Task: id}
+		if err := saveSessionMeta(p.SessionDir(id), meta); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(p.SessionDir(id), "state"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("same-id-old-folder", oldFolder, "space-stable")
+	write("different-id-old-folder", oldFolder, "space-other")
+	write("unassigned-current-folder", currentFolder, "")
+
+	byID := collectWorkerHistory(p, canonicalPath(currentFolder), "space-stable", "", "")
+	if len(byID.Sessions) != 1 || byID.Sessions[0].RunID != "same-id-old-folder" {
+		t.Fatalf("ID history should survive folder changes and exclude other IDs: %+v", byID.Sessions)
+	}
+	if _, _, err := loadWorkerHistoryDetailsMeta(p, "same-id-old-folder", canonicalPath(currentFolder), "space-stable"); err != nil {
+		t.Fatalf("ID history details should accept a prior folder for the same ID: %v", err)
+	}
+	if _, _, err := loadWorkerHistoryDetailsMeta(p, "different-id-old-folder", canonicalPath(currentFolder), "space-stable"); err == nil {
+		t.Fatal("history details crossed Space IDs")
+	}
+	byPath := collectWorkerHistory(p, canonicalPath(currentFolder), "", "", "")
+	if len(byPath.Sessions) != 1 || byPath.Sessions[0].RunID != "unassigned-current-folder" {
+		t.Fatalf("path-only history must remain exact-path and unassigned: %+v", byPath.Sessions)
+	}
+}
+
 func TestWorkerHistoryResumeReasonsAndLock(t *testing.T) {
 	root := t.TempDir()
 	space := filepath.Join(root, "space")

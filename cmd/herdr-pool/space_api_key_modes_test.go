@@ -202,6 +202,108 @@ func TestSpaceAPIKeyModeCommandPersistenceAndValidation(t *testing.T) {
 	}
 }
 
+func TestSpaceIDPolicyUsesEffectiveFolderWithoutChangingPathPolicies(t *testing.T) {
+	t.Setenv("HERDR_POOL_CONFIG_DIR", t.TempDir())
+	t.Setenv("HERDR_POOL_DATA_DIR", t.TempDir())
+	t.Setenv("HERDR_POOL_TEST_API_KEYS_HELPER", "1")
+	run := func(args ...string) ([]byte, error) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAPIKeysCommandHelper$", "--", "space"}, args...)...)
+		return cmd.CombinedOutput()
+	}
+	decode := func(out []byte) map[string]any {
+		t.Helper()
+		var result map[string]any
+		if err := json.Unmarshal(out, &result); err != nil {
+			t.Fatalf("decode Pool result: %v: %s", err, out)
+		}
+		return result
+	}
+
+	fallback := t.TempDir()
+	effective := t.TempDir()
+	if out, err := run("set", fallback, "--use-default-profiles=false", "--allowed-profiles=codex/developer"); err != nil {
+		t.Fatalf("seed exact path policy: %v: %s", err, out)
+	}
+	out, err := run("set", fallback, "--space-id=space-a", "--folder="+effective,
+		"--use-default-profiles=false", "--allowed-profiles=codex/reviewer")
+	if err != nil {
+		t.Fatalf("set ID-scoped policy and folder: %v: %s", err, out)
+	}
+	set := decode(out)
+	workspace := set["workspace"].(map[string]any)
+	policy := set["policy"].(map[string]any)
+	if workspace["space_key"] != effective || workspace["space_id"] != "space-a" || policy["space_key"] != effective || policy["space_id"] != "space-a" || policy["folder"] != effective {
+		t.Fatalf("ID policy paths must stay real and disclose the folder override: workspace=%v policy=%v", workspace, policy)
+	}
+
+	out, err = run("get", fallback, "--space-id=space-a")
+	if err != nil {
+		t.Fatalf("get ID policy with fallback folder: %v: %s", err, out)
+	}
+	got := decode(out)["policy"].(map[string]any)
+	raw := got["raw_policy"].(map[string]any)
+	if got["space_key"] != effective || got["space_id"] != "space-a" || raw["folder"] != effective || raw["allowed_profiles"].([]any)[0] != "codex/reviewer" {
+		t.Fatalf("get must resolve the ID policy, not the legacy path policy: %v", got)
+	}
+
+	out, err = run("get", fallback)
+	if err != nil {
+		t.Fatalf("get path policy without ID: %v: %s", err, out)
+	}
+	pathPolicy := decode(out)["policy"].(map[string]any)
+	pathRaw := pathPolicy["raw_policy"].(map[string]any)
+	if pathPolicy["space_key"] != fallback || pathPolicy["space_id"] != nil || pathRaw["allowed_profiles"].([]any)[0] != "codex/developer" {
+		t.Fatalf("no-ID CLI policy must remain exact-path scoped: %v", pathPolicy)
+	}
+
+	out, err = run("get", fallback, "--space-id=space-b")
+	if err != nil {
+		t.Fatalf("get unconfigured ID policy: %v: %s", err, out)
+	}
+	if decode(out)["policy"].(map[string]any)["legacy_policy_available"] != true {
+		t.Fatalf("exact legacy policy should be offered explicitly for adoption: %s", out)
+	}
+	if out, err = run("set", fallback, "--space-id=space-b", "--adopt-folder-policy"); err != nil {
+		t.Fatalf("explicit adoption: %v: %s", err, out)
+	}
+	if out, err = run("set", fallback, "--space-id=space-b", "--adopt-folder-policy"); err == nil {
+		t.Fatalf("second adoption must refuse to overwrite existing ID policy: %s", out)
+	}
+	adopted := decode(mustRunSpace(t, run, "get", fallback, "--space-id=space-b"))["policy"].(map[string]any)
+	if adopted["raw_policy"].(map[string]any)["allowed_profiles"].([]any)[0] != "codex/developer" {
+		t.Fatalf("adopted policy did not retain the exact legacy restriction: %v", adopted)
+	}
+	other := decode(mustRunSpace(t, run, "get", fallback, "--space-id=space-c"))["policy"].(map[string]any)
+	if other["raw_policy"].(map[string]any)["allowed_profiles"] != nil {
+		t.Fatalf("another ID must not inherit adopted or legacy policy: %v", other)
+	}
+
+	out, err = run("set", fallback, "--space-id=space-a", "--folder=")
+	if err != nil {
+		t.Fatalf("clear only the folder override: %v: %s", err, out)
+	}
+	cleared := decode(out)
+	clearedWorkspace := cleared["workspace"].(map[string]any)
+	clearedPolicy := cleared["policy"].(map[string]any)
+	clearedRaw := clearedPolicy["raw_policy"].(map[string]any)
+	if clearedWorkspace["space_key"] != fallback || clearedPolicy["folder"] != nil || clearedRaw["allowed_profiles"].([]any)[0] != "codex/reviewer" {
+		t.Fatalf("clearing folder must preserve policy and restore fallback path: workspace=%v policy=%v", clearedWorkspace, clearedPolicy)
+	}
+	if out, err = run("reset", fallback, "--space-id=space-a"); err != nil {
+		t.Fatalf("reset ID policy: %v: %s", err, out)
+	}
+}
+
+func mustRunSpace(t *testing.T, run func(...string) ([]byte, error), args ...string) []byte {
+	t.Helper()
+	out, err := run(args...)
+	if err != nil {
+		t.Fatalf("space command %v: %v: %s", args, err, out)
+	}
+	return out
+}
+
 func equalStringMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false

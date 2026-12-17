@@ -907,6 +907,7 @@ func cmdSelect(p Paths, args []string) {
 	fs := flag.NewFlagSet("select", flag.ExitOnError)
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
 	spaceFlag := fs.String("space", "", "explicit space folder path")
+	spaceIDFlag := fs.String("space-id", "", "Herdr Space ID; use its ID-scoped policy")
 	taskFlag := fs.String("task", "", "task description for agent selection")
 	harnessFlag := fs.String("harness", "", "optional harness filter ("+supportedHarnessIDs()+")")
 	roleFlag := fs.String("role", "", "optional role filter")
@@ -925,11 +926,11 @@ func cmdSelect(p Paths, args []string) {
 		}
 	}
 
-	ws, err := resolveRoutingWorkspace(*cwdFlag, *spaceFlag)
+	reg, err := loadRegistry(p)
 	if err != nil {
 		fatal("%v", err)
 	}
-	reg, err := loadRegistry(p)
+	ws, err := resolveSpaceWorkspace(p, reg, *cwdFlag, *spaceFlag, *spaceIDFlag, true, false)
 	if err != nil {
 		fatal("%v", err)
 	}
