@@ -1008,7 +1008,7 @@ func cmdRun(p Paths, args []string) {
 		if loadErr != nil {
 			fatal("%v", loadErr)
 		}
-		ws, err = resolveSpaceWorkspace(p, launchReg, *cwdFlag, *spaceFlag, spaceID, true, isOrchestrator)
+		ws, err = resolveSpaceWorkspace(p, launchReg, *cwdFlag, *spaceFlag, spaceID, isOrchestrator)
 	}
 	if err != nil {
 		fatal("%v", err)

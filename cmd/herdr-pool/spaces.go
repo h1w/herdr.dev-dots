@@ -847,7 +847,8 @@ func spaceLegacyPolicyAvailable(reg Registry, spaceID, fallback string) bool {
 	return ok && spacePolicyHasOverrides(legacy)
 }
 
-func resolveSpaceWorkspace(p Paths, reg Registry, cwd, fallback, spaceID string, applySavedFolder, orchestrator bool) (WorkspaceResolution, error) {
+func resolveSpaceWorkspace(p Paths, reg Registry, cwd, fallback, spaceID string, orchestrator bool) (WorkspaceResolution, error) {
+	hasExplicitFallback := strings.TrimSpace(fallback) != ""
 	if fallback == "" && os.Getenv("HERDR_POOL_ORCHESTRATOR") == "1" {
 		fallback = strings.TrimSpace(os.Getenv("HERDR_POOL_SPACE"))
 	}
@@ -855,7 +856,8 @@ func resolveSpaceWorkspace(p Paths, reg Registry, cwd, fallback, spaceID string,
 	if fallback == "" && spaceID != "" {
 		fallback = cwd
 	}
-	if spaceID != "" && applySavedFolder && !keepContextFolder {
+	applySavedFolder := orchestrator || (!hasExplicitFallback && !keepContextFolder)
+	if spaceID != "" && applySavedFolder {
 		var hasSavedFolder bool
 		fallback, hasSavedFolder = effectiveSpaceFolder(reg, spaceID, fallback)
 		if hasSavedFolder && orchestrator {
@@ -881,11 +883,8 @@ func resolveSpaceWorkspace(p Paths, reg Registry, cwd, fallback, spaceID string,
 
 func resolveWorkspacePolicy(reg Registry, profiles []ProfileInfo, ws WorkspaceResolution) ResolvedSpacePolicy {
 	if id := strings.TrimSpace(ws.SpaceID); id != "" {
-		spaceKey, _ := effectiveSpaceFolder(reg, id, ws.SpaceKey)
-		resolved := resolveSpacePolicyEntry(reg, profiles, spaceIDPolicyKey(id), spaceKey, id, false)
-		_, idConfigured := reg.Spaces[spaceIDPolicyKey(id)]
-		_, legacyExists := reg.Spaces[canonicalPath(ws.SpaceKey)]
-		resolved.LegacyPolicyAvailable = !idConfigured && legacyExists && spacePolicyHasOverrides(reg.Spaces[canonicalPath(ws.SpaceKey)])
+		resolved := resolveSpacePolicyEntry(reg, profiles, spaceIDPolicyKey(id), ws.SpaceKey, id, false)
+		resolved.LegacyPolicyAvailable = spaceLegacyPolicyAvailable(reg, id, ws.SpaceKey)
 		return resolved
 	}
 	// Match the settings UI for selected Spaces. A nested Space with no
