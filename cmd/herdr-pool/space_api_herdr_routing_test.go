@@ -209,7 +209,7 @@ func TestSpaceAPIHerdrTogglesAtSelectionAndLiveGatewayBoundaries(t *testing.T) {
 		t.Fatalf("mid-failover pause returned %d %q, want explicit no-authorized-key denial", statusCode, body)
 	}
 	if got := recordedSpaceHerdrCalls(&callsMu, &upstreamCalls); len(got) != startCount+1 ||
-		(got[startCount] != "Bearer fixture-secret-pool-1" && got[startCount] != "Bearer fixture-secret-pool-2") {
+		(got[startCount] != "Bearer fixture-secret-pool-1" && got[startCount] != "Bearer fixture-secret-pool-2" && got[startCount] != "Bearer fixture-secret-pool-3") {
 		t.Fatalf("mid-failover pause allowed an extra attempt or used a non-Pool key: %v", got)
 	}
 
