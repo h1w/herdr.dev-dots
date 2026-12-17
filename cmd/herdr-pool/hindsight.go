@@ -68,6 +68,14 @@ func removeHindsightServers(groups []map[string]any) bool {
 	return removed
 }
 
+func mcpServerDisabled(server map[string]any) bool {
+	if enabled, ok := server["enabled"].(bool); ok && !enabled {
+		return true
+	}
+	disabled, _ := server["disabled"].(bool)
+	return disabled
+}
+
 // rewriteHindsightMCPURL upgrades a Hindsight root multi-bank MCP URL (e.g. http://127.0.0.1:8888/mcp/)
 // into a project-scoped single-bank MCP URL (http://127.0.0.1:8888/mcp/<bankID>/), and maps loopback
 // to pasta's host gateway (169.254.1.2) when running in isolated network mode.
@@ -233,6 +241,9 @@ func rewriteHindsightServers(groups []map[string]any, bankID, netMode string) (b
 	for _, servers := range groups {
 		for name, entry := range servers {
 			server, _ := entry.(map[string]any)
+			if mcpServerDisabled(server) {
+				continue
+			}
 			named := strings.EqualFold(name, "hindsight")
 			for _, field := range []string{"url", "serverUrl", "httpUrl"} {
 				raw, _ := server[field].(string)

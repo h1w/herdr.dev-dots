@@ -32,6 +32,42 @@ func TestPoolVerificationScratchDisablesHindsight(t *testing.T) {
 	}
 }
 
+func TestRewriteHindsightServersSkipsDisabledEntries(t *testing.T) {
+	servers := []map[string]any{{
+		"hindsight":      map[string]any{"url": "http://memory.test/mcp/", "enabled": false},
+		"disabled-alias": map[string]any{"url": "http://127.0.0.1:8888/mcp/", "disabled": true},
+	}}
+	base, changed := rewriteHindsightServers(servers, "project-0123456789abcdef01234567", NetModeHost)
+	if base != "" || changed {
+		t.Fatalf("disabled-only profile discovered Hindsight: base=%q changed=%v", base, changed)
+	}
+	if got := servers[0]["hindsight"].(map[string]any)["url"]; got != "http://memory.test/mcp/" {
+		t.Errorf("disabled Hindsight URL was rewritten: %v", got)
+	}
+	if got := servers[0]["disabled-alias"].(map[string]any)["url"]; got != "http://127.0.0.1:8888/mcp/" {
+		t.Errorf("disabled alias URL was rewritten: %v", got)
+	}
+
+	active := map[string]any{"url": "https://active.test/mcp/stale/"}
+	mixed := []map[string]any{{
+		"legacy-memory": map[string]any{"url": "http://127.0.0.1:8888/mcp/stale/", "disabled": true},
+		"hindsight":     active,
+	}}
+	base, changed = rewriteHindsightServers(mixed, "project-0123456789abcdef01234567", NetModeHost)
+	if base != "https://active.test" || !changed {
+		t.Fatalf("mixed profile discovery = base %q changed %v", base, changed)
+	}
+	if got := active["url"]; got != "https://active.test/mcp/project-0123456789abcdef01234567/" {
+		t.Errorf("enabled Hindsight URL was not scoped: %v", got)
+	}
+	if got := mixed[0]["legacy-memory"].(map[string]any)["disabled"]; got != true {
+		t.Errorf("disabled entry state changed: disabled=%v", got)
+	}
+	if got := mixed[0]["legacy-memory"].(map[string]any)["url"]; got != "http://127.0.0.1:8888/mcp/stale/" {
+		t.Errorf("disabled entry URL was rewritten: %v", got)
+	}
+}
+
 func TestStageMCPConfigRemovesHindsightWhenDisabled(t *testing.T) {
 	for _, tc := range []struct {
 		harness string
