@@ -44,25 +44,3 @@ func apiExhaustionMessage(message, reason string, status int, until time.Time) s
 	}
 	return text
 }
-
-func apiKeyFailureReason(status int) string {
-	switch status {
-	case http.StatusUnauthorized:
-		return "Provider authentication denied the request"
-	case http.StatusPaymentRequired:
-		return "Provider billing denied the request"
-	case http.StatusForbidden:
-		return "Provider policy denied the request"
-	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
-		return "Provider timed out"
-	case http.StatusBadGateway:
-		return "Provider connection failed"
-	case http.StatusServiceUnavailable:
-		return "Provider unavailable"
-	default:
-		if status >= 500 && status <= 599 {
-			return "Provider server failed"
-		}
-		return "Provider returned an error"
-	}
-}

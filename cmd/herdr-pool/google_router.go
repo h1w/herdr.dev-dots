@@ -180,7 +180,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 				googleError(w, 503, "API cooldown state unavailable")
 				return
 			}
-			reason := apiKeyFailureReason(status)
+			reason := apiStatusReason(status)
 			activity.emit("error", key.ID, status, reason, blocked.Until)
 			triedIDs[key.ID] = true
 			continue
@@ -217,7 +217,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 				googleError(w, 503, "API cooldown state unavailable")
 				return
 			}
-			reason := apiKeyFailureReason(status)
+			reason := apiStatusReason(status)
 			activity.emit("error", key.ID, status, reason, blocked.Until)
 			triedIDs[key.ID] = true
 			continue

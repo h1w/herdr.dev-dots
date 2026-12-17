@@ -68,14 +68,6 @@ func (a *apiActivity) emit(kind, account string, status int, reason string, unti
 	g.route.activity(e)
 }
 
-func (a *apiActivity) transportFailure(r *http.Request, account string) {
-	if r.Context().Err() != nil {
-		a.emit("canceled", account, 0, "Request canceled", time.Time{})
-		return
-	}
-	a.emit("error", account, http.StatusBadGateway, "Provider connection failed", time.Time{})
-}
-
 func (a *apiActivity) stream(w http.ResponseWriter, r *http.Request, resp *http.Response, account string, knownFailure func() bool) {
 	frameFailure := false
 	if a.gateway.route.activity != nil && a.gateway.route.provider.ID != googleStudioKeys.ID &&
@@ -240,13 +232,22 @@ func apiStatusReason(status int) string {
 	switch status {
 	case 401:
 		return "Provider authentication failed"
+	case 402:
+		return "Provider billing denied the request"
 	case 403:
 		return "Provider policy denied the request"
+	case 408, 504:
+		return "Provider timed out"
 	case 429:
 		return "Provider rate limited the request"
+	case 502:
+		return "Provider connection failed"
 	case 503:
-		return "Provider unavailable"
+		return "Provider temporarily unavailable"
 	default:
+		if status >= 500 && status <= 599 {
+			return "Provider server failed"
+		}
 		return "Provider returned an error"
 	}
 }

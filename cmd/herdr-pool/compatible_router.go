@@ -178,7 +178,7 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 				compatibleError(w, 503, "API cooldown state unavailable")
 				return
 			}
-			reason := apiKeyFailureReason(status)
+			reason := apiStatusReason(status)
 			activity.emit("error", id, status, reason, block.Until)
 			recordFailure(block, reason)
 			tried[id] = true
@@ -223,7 +223,7 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 					compatibleError(w, 503, "API cooldown state unavailable")
 					return
 				}
-				reason := apiKeyFailureReason(status)
+				reason := apiStatusReason(status)
 				activity.emit("error", id, status, reason, block.Until)
 				recordFailure(block, reason)
 				tried[id] = true

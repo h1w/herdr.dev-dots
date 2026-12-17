@@ -299,7 +299,10 @@ func TestAPIActivityClassifiesProviderAndTransportFailures(t *testing.T) {
 	}{
 		{name: "provider unavailable", status: 503, reason: "temporarily unavailable"},
 		{name: "authentication", status: 401, reason: "authentication failed"},
+		{name: "billing", status: 402, reason: "billing"},
 		{name: "policy", status: 403, reason: "policy denied"},
+		{name: "request timeout", status: 408, reason: "timed out"},
+		{name: "gateway timeout", status: 504, reason: "timed out"},
 		{name: "transport", status: 0, reason: "connection failed", transportErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -313,11 +316,24 @@ func TestAPIActivityClassifiesProviderAndTransportFailures(t *testing.T) {
 				return fixtureReply(test.status, "secret-bearing provider response"), nil
 			})}}
 			w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
-			if len(events) != 2 || events[0].Kind != "attempt" || events[1].Kind != "error" || events[1].Status != map[bool]int{true: 502, false: test.status}[test.transportErr] || !strings.Contains(events[1].Reason, test.reason) {
+			status := test.status
+			if test.transportErr {
+				status = 502
+			}
+			if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || len(events) != 5 ||
+				events[4].Kind != "blocked" || events[4].Status != status || events[4].UntilMS <= 0 {
 				t.Fatalf("unexpected response %d and events %+v", w.Code, events)
 			}
+			for i, id := range route.allowed {
+				start, failure := events[2*i], events[2*i+1]
+				if start.Kind != "attempt" || start.Account != id || start.Attempt != i+1 ||
+					failure.Kind != "error" || failure.Account != id || failure.Attempt != i+1 ||
+					failure.Status != status || !strings.Contains(failure.Reason, test.reason) || failure.UntilMS <= 0 {
+					t.Fatalf("wrong failure on attempt %d: %+v", i+1, events)
+				}
+			}
 			raw, _ := json.Marshal(events)
-			if strings.Contains(string(raw), "secret-bearing") {
+			if strings.Contains(string(raw), "secret-bearing") || strings.Contains(w.Body.String(), "secret-bearing") {
 				t.Fatalf("failure data leaked: %s", raw)
 			}
 		})
@@ -339,7 +355,9 @@ func TestAPIActivityLocalCooldownHasNoAccountOrAttempt(t *testing.T) {
 		return nil, nil
 	})}}
 	w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
-	if w.Code != 429 || len(events) != 1 || events[0].Kind != "blocked" || events[0].Attempt != 0 || events[0].Account != "" || events[0].UntilMS <= 0 || !strings.Contains(events[0].Reason, "429") {
+	if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || len(events) != 1 ||
+		events[0].Kind != "blocked" || events[0].Status != 429 || events[0].Attempt != 0 ||
+		events[0].Account != "" || events[0].UntilMS <= 0 || !strings.Contains(events[0].Reason, "429") {
 		t.Fatalf("unexpected local cooldown: response %d events %+v", w.Code, events)
 	}
 }

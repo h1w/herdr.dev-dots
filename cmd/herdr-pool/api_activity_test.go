@@ -342,8 +342,10 @@ func TestAPIActivityGoogleUnavailableScope(t *testing.T) {
 		return nil, nil
 	})}}
 	for i := 0; i < 2; i++ {
-		if got := callGoogleGateway(&g, googleTestPath, g.token).Code; got != 503 {
-			t.Fatalf("local block = %d", got)
+		got := callGoogleGateway(&g, googleTestPath, g.token)
+		if got.Code != 400 || got.Header().Get("X-Should-Retry") != "false" || got.Header().Get("Retry-After") != "" ||
+			!strings.Contains(got.Body.String(), "503") {
+			t.Fatalf("local block = %d, %s", got.Code, got.Body)
 		}
 	}
 	paused := a.snapshot(nil, nil)
