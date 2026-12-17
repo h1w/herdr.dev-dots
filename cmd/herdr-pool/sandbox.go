@@ -1648,6 +1648,7 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	// Scope even offline runs so their staged files never refer to another project.
+	hindsightDisabled := hindsightDisabledForRun(ws.Cwd)
 	var hindsightBankID, hindsightProject string
 	effectiveSystemPrompt := profInfo.SystemPrompt
 	if isOrchestrator {
@@ -1655,7 +1656,7 @@ func cmdRun(p Paths, args []string) {
 	} else {
 		effectiveSystemPrompt = workerLaunchPrompt(profInfo.Name, effectiveSystemPrompt)
 	}
-	if !*editProfileFlag {
+	if !*editProfileFlag && !hindsightDisabled {
 		hsBaseHTTP, err := profileHindsightBaseURL(harness, profInfo.Path)
 		if err != nil {
 			fatal("read %s MCP config: %v", harness, err)
@@ -1758,6 +1759,7 @@ func cmdRun(p Paths, args []string) {
 		BinPath:               binPath,
 		TrustedPaths:          []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
 		HindsightBankID:       hindsightBankID,
+		DisableHindsight:      hindsightDisabled,
 		NetworkMode:           netMode,
 	})
 	if err != nil {

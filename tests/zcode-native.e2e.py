@@ -183,6 +183,7 @@ def verify(pool, binary, root, server):
     env = {
         "HOME": str(home), "PATH": os.environ["PATH"], "TERM": "xterm-256color",
         "HERDR_POOL_DATA_DIR": str(data), "HERDR_POOL_CONFIG_DIR": str(config),
+        "HERDR_POOL_DISABLE_HINDSIGHT": "1",
     }
 
     def invoke(*args, ok=True):

@@ -58,6 +58,7 @@ func TestHindsightFollowsProjectAcrossSpacesAndWorktrees(t *testing.T) {
 }
 
 func TestHindsightCommand(t *testing.T) {
+	t.Setenv(disableHindsightEnv, "1")
 	project, space := t.TempDir(), t.TempDir()
 	project = canonicalPath(project)
 	bankFile := filepath.Join(project, ".herdr-hindsight-bank")
@@ -100,6 +101,13 @@ func TestHindsightCommand(t *testing.T) {
 	if len(requests) != 2 || requests[0] != "GET "+endpoint+"/config" || requests[1] != "PUT "+endpoint {
 		t.Errorf("unexpected bank requests: %v", requests)
 	}
+	boundProject := t.TempDir()
+	if raw, err := runHindsightCLI("bind", "--cwd", boundProject, "--bank-id", wantID); err != nil {
+		t.Fatalf("bind with run opt-out: %v: %s", err, raw)
+	}
+	if got, err := readHindsightBankFile(filepath.Join(boundProject, ".herdr-hindsight-bank")); err != nil || got != wantID {
+		t.Errorf("explicit bind was suppressed: bank = %q, err = %v", got, err)
+	}
 }
 
 func TestHindsightCheckFailureNeverReconfiguresBank(t *testing.T) {
@@ -139,14 +147,18 @@ func TestHindsightLaunch(t *testing.T) {
 		}
 	}
 	write(filepath.Join(home, "bwrap"), "#!/bin/sh\nprintf '%s\\0' \"$@\"\n")
-	run := func(id, cwd string, flags ...string) (string, error) {
+	runWithEnv := func(id, cwd string, envExtra []string, flags ...string) (string, error) {
 		args := []string{"-test.run=^TestHindsightLaunch$", "--", "--account", "codex-1",
 			"--space", space, "--session-id", id, "--cwd", cwd}
 		cmd := exec.Command(os.Args[0], append(args, flags...)...)
 		cmd.Env = []string{"HOME=" + home, "PATH=" + home, "HERDR_TEST_HINDSIGHT_LAUNCH=1",
 			"HERDR_POOL_CONFIG_DIR=" + p.ConfigDir, "HERDR_POOL_DATA_DIR=" + p.DataDir, "HERDR_HINDSIGHT_BANK=stale"}
+		cmd.Env = append(cmd.Env, envExtra...)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
+	}
+	run := func(id, cwd string, flags ...string) (string, error) {
+		return runWithEnv(id, cwd, nil, flags...)
 	}
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -172,11 +184,15 @@ func TestHindsightLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	workerPath := filepath.Join(worker, "config.toml")
-	config := "[mcp_servers.hindsight]\nurl = '" + server.URL + "/mcp/stale/'\n[projects.'/existing']\ntrust_level = 'untrusted'\n"
+	config := "[mcp_servers.hindsight]\nurl = '" + server.URL + "/mcp/stale/'\n[mcp_servers.docs]\nurl = 'https://docs.test/mcp/'\n[projects.'/existing']\ntrust_level = 'untrusted'\n"
 	write(configPath, config)
 	write(workerPath, config)
 	for i, id := range []string{"offline-worker", "degraded", "online"} {
-		cwd := canonicalPath(t.TempDir())
+		cwd := filepath.Join(t.TempDir(), []string{"space", "work", "project"}[i])
+		if err := os.MkdirAll(cwd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cwd = canonicalPath(cwd)
 		state := orchestratorStateRoot(p, "unchanged", space, "codex")
 		flags := []string{"--orchestrator", "codex", "--space-id", "unchanged"}
 		if id == "offline-worker" {
@@ -217,6 +233,44 @@ func TestHindsightLaunch(t *testing.T) {
 			if err := writeModelConfig(filepath.Join(state, "codex/config.toml"), cfg); err != nil {
 				t.Fatal(err)
 			}
+		}
+	}
+	for _, tc := range []struct {
+		id      string
+		cwd     string
+		disable bool
+	}{
+		{id: "disabled-env", cwd: canonicalPath(t.TempDir()), disable: true},
+		{id: "disabled-scratch", cwd: filepath.Join(t.TempDir(), "override", "herdr-pool", ".verify-cache.fixture", "tmp", "space")},
+	} {
+		if err := os.MkdirAll(tc.cwd, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		env := []string(nil)
+		if tc.disable {
+			env = []string{disableHindsightEnv + "=1"}
+		}
+		out, err := runWithEnv(tc.id, tc.cwd, env, "--orchestrator", "codex", "--space-id", tc.id, "--task", "Check disabled Hindsight")
+		if err != nil {
+			t.Fatalf("disabled launch %s: %v: %s", tc.id, err, out)
+		}
+		if got := int(requests.Load()); got != 2 {
+			t.Errorf("disabled launch %s made a Hindsight request, total = %d", tc.id, got)
+		}
+		if _, err := os.Stat(filepath.Join(tc.cwd, ".herdr-hindsight-bank")); !os.IsNotExist(err) {
+			t.Errorf("disabled launch %s created bank marker: %v", tc.id, err)
+		}
+		if strings.Contains(out, "Hindsight Memory Bank:") || strings.Contains(out, "HERDR_HINDSIGHT_BANK\x00") || strings.Contains(out, "stale") {
+			t.Errorf("disabled launch %s inherited Hindsight prompt or environment: %q", tc.id, out)
+		}
+		meta, err := loadSessionMeta(p.SessionDir(tc.id))
+		if err != nil || meta.HindsightBank != "" || meta.HindsightDir != "" {
+			t.Errorf("disabled launch %s metadata retained Hindsight: %+v (%v)", tc.id, meta, err)
+		}
+		cfg := readOrchestratorConfig(orchestratorStateRoot(p, tc.id, space, "codex"), "codex")
+		servers, _ := cfg["mcp_servers"].(map[string]any)
+		if _, ok := servers["hindsight"]; ok || stringValue(servers, "docs.url") != "https://docs.test/mcp/" {
+			t.Errorf("disabled launch %s staged wrong MCP servers: %v", tc.id, servers)
 		}
 	}
 	write(workerPath, "[mcp_servers.hindsight\n")

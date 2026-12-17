@@ -17,6 +17,57 @@ import (
 
 const defaultHindsightBaseURL = "http://127.0.0.1:8888"
 
+const disableHindsightEnv = "HERDR_POOL_DISABLE_HINDSIGHT"
+
+// Pool's own hidden verification directories are disposable launch targets,
+// even when their HOME, Pool data/config roots, or TMPDIR are redirected.
+func isPoolVerificationScratchPath(path string) bool {
+	if path == "" {
+		return false
+	}
+	path, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return false
+	}
+	for dir := path; ; dir = filepath.Dir(dir) {
+		base := filepath.Base(dir)
+		parent := filepath.Dir(dir)
+		if parent != dir && filepath.Base(parent) == "herdr-pool" &&
+			(strings.HasPrefix(base, ".verify-cache.") || strings.HasPrefix(base, ".zcode-qa.")) {
+			return true
+		}
+		if parent == dir {
+			break
+		}
+	}
+	return false
+}
+
+func hindsightDisabledForRun(cwd string) bool {
+	return os.Getenv(disableHindsightEnv) == "1" || isPoolVerificationScratchPath(cwd)
+}
+
+func removeHindsightServers(groups []map[string]any) bool {
+	removed := false
+	for _, servers := range groups {
+		for name, entry := range servers {
+			server, _ := entry.(map[string]any)
+			isHindsight := strings.EqualFold(name, "hindsight")
+			for _, field := range []string{"url", "serverUrl", "httpUrl"} {
+				raw, _ := server[field].(string)
+				if _, _, matched := rewriteHindsightMCPURL(raw, "probe", NetModeHost, false); matched {
+					isHindsight = true
+				}
+			}
+			if isHindsight {
+				delete(servers, name)
+				removed = true
+			}
+		}
+	}
+	return removed
+}
+
 // rewriteHindsightMCPURL upgrades a Hindsight root multi-bank MCP URL (e.g. http://127.0.0.1:8888/mcp/)
 // into a project-scoped single-bank MCP URL (http://127.0.0.1:8888/mcp/<bankID>/), and maps loopback
 // to pasta's host gateway (169.254.1.2) when running in isolated network mode.
@@ -212,10 +263,10 @@ func profileHindsightBaseURL(harness, profileDir string) (string, error) {
 	return base, nil
 }
 
-// A missing server or a failed write must never start a worker with a
-// different bank from the one advertised in its prompt and environment.
+// Enabled launches require their staged server to match the bank advertised
+// in the prompt and environment. Disabled launches remove Hindsight outright.
 func (ctx SandboxBuildCtx) stageMCPConfig(harness, path string) error {
-	if ctx.EditProfile || (ctx.HindsightBankID == "" && harness != "codex") {
+	if ctx.EditProfile || (!ctx.DisableHindsight && ctx.HindsightBankID == "" && harness != "codex") {
 		return nil
 	}
 	config, err := readModelConfig(path)
@@ -223,9 +274,12 @@ func (ctx SandboxBuildCtx) stageMCPConfig(harness, path string) error {
 		return fmt.Errorf("read staged %s MCP config: %w", harness, err)
 	}
 	changed := false
-	if ctx.HindsightBankID != "" {
+	groups := mcpServerGroups(config, harness)
+	if ctx.DisableHindsight {
+		changed = removeHindsightServers(groups)
+	} else if ctx.HindsightBankID != "" {
 		var base string
-		base, changed = rewriteHindsightServers(mcpServerGroups(config, harness), ctx.HindsightBankID, ctx.NetworkMode)
+		base, changed = rewriteHindsightServers(groups, ctx.HindsightBankID, ctx.NetworkMode)
 		if base == "" {
 			return fmt.Errorf("Hindsight MCP missing from staged %s config", harness)
 		}

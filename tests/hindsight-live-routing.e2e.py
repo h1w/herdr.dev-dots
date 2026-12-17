@@ -92,7 +92,7 @@ def main(pool, router, check_opencode=False):
                 ],
             }]}))
             env = dict(os.environ, HOME=tmp, HERDR_POOL_CONFIG_DIR=str(config),
-                       HERDR_POOL_DATA_DIR=str(Path(tmp, "data")))
+                       HERDR_POOL_DATA_DIR=str(Path(tmp, "data")), HERDR_POOL_DISABLE_HINDSIGHT="1")
             for name in ("OPENROUTER_API_KEY", "OPENCODE_ROUTER_MODELS", "HERDR_POOL_SPACE",
                          "HERDR_POOL_SPACE_ID", "HERDR_POOL_SESSION_ID", "HC_TERMINAL_ID"):
                 env.pop(name, None)
