@@ -41,6 +41,11 @@ type activitySnapshot struct {
 	Events      []apiEvent        `json:"events"`
 	Accounts    []activityAccount `json:"accounts"`
 	SharedPause *activityPause    `json:"shared_pause,omitempty"`
+
+	// Report the serving process's own deadlines. A newer CLI reading an
+	// older live socket must not substitute its own retry policy.
+	ConnectTimeoutMS int64 `json:"connect_timeout_ms,omitempty"`
+	InitialTimeoutMS int64 `json:"initial_timeout_ms,omitempty"`
 }
 
 type activityPause struct {
@@ -67,7 +72,11 @@ type activityUsage struct {
 func newActivityMonitor(route apiRoute) *activityMonitor {
 	return &activityMonitor{
 		route: route, active: make(map[uint64]apiEvent),
-		summary: activitySnapshot{State: "live", Events: make([]apiEvent, 0, activityHistory)},
+		summary: activitySnapshot{
+			State: "live", Events: make([]apiEvent, 0, activityHistory),
+			ConnectTimeoutMS: apiConnectTimeout.Milliseconds(),
+			InitialTimeoutMS: apiInitialResponseTimeout.Milliseconds(),
+		},
 	}
 }
 

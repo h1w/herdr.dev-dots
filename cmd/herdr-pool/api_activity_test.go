@@ -61,6 +61,9 @@ func TestAPIActivityWatchFailover(t *testing.T) {
 		t.Fatalf("sidebar projection = %+v", row)
 	}
 	initial := sessionActivity(p, q)
+	if initial.InitialTimeoutMS != apiInitialResponseTimeout.Milliseconds() || initial.ConnectTimeoutMS != apiConnectTimeout.Milliseconds() {
+		t.Fatalf("gateway deadlines = %d/%d ms", initial.ConnectTimeoutMS, initial.InitialTimeoutMS)
+	}
 	if initial.State != "live" || initial.Revision != 0 || len(initial.Accounts) != 3 || initial.Accounts[0].Label != "Research" || len(initial.Active) != 0 {
 		t.Fatalf("initial = %+v", initial)
 	}
@@ -255,7 +258,7 @@ func TestAPIActivitySharedCooldownAndLegacy(t *testing.T) {
 		t.Fatalf("missing legacy signal: %+v", row)
 	}
 	got := sessionActivity(p, q)
-	if got.State != "legacy" || len(got.Active) != 0 || len(got.Events) != 0 || len(got.Accounts) != 2 ||
+	if got.State != "legacy" || got.InitialTimeoutMS != 0 || len(got.Active) != 0 || len(got.Events) != 0 || len(got.Accounts) != 2 ||
 		got.SharedPause == nil || got.SharedPause.Status != 503 || got.SharedPause.UntilMS != block.Until.UnixMilli() {
 		t.Fatalf("misleading legacy activity = %+v", got)
 	}

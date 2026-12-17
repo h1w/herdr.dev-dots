@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,9 @@ func requireInitialResponseTimeout(t *testing.T, err error) {
 }
 
 func TestInitialResponseTimeoutIsUniform(t *testing.T) {
+	if apiConnectTimeout != 15*time.Second || apiInitialResponseTimeout != time.Minute {
+		t.Fatalf("unexpected connection/response limits %s/%s", apiConnectTimeout, apiInitialResponseTimeout)
+	}
 	for _, route := range []apiRoute{
 		{allowed: []string{"a", "b"}},
 		{allowed: []string{"a"}},
@@ -86,6 +90,36 @@ func TestInitialResponseTimeoutIsUniform(t *testing.T) {
 		if got := initialResponseGateway(route, 25*time.Millisecond).initialResponseTimeout(); got != 25*time.Millisecond {
 			t.Fatalf("%+v injected timeout = %s", route, got)
 		}
+	}
+}
+
+func TestAPIConnectionLimitEndsOnGotConn(t *testing.T) {
+	for _, reused := range []bool{false, true} {
+		ctx, cancel := context.WithCancelCause(context.Background())
+		ctx, stop := apiConnectTrace(ctx, cancel, 100*time.Millisecond)
+		httptrace.ContextClientTrace(ctx).GotConn(httptrace.GotConnInfo{Reused: reused})
+		select {
+		case <-ctx.Done():
+			t.Errorf("connection timer cut off generation (reused %v): %v", reused, context.Cause(ctx))
+		case <-time.After(150 * time.Millisecond):
+		}
+		stop()
+		cancel(context.Canceled)
+	}
+}
+
+func TestAPIConnectionLimitBoundsMissingConnection(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(context.Canceled)
+	ctx, stop := apiConnectTrace(ctx, cancel, 30*time.Millisecond)
+	defer stop()
+	select {
+	case <-ctx.Done():
+		if !apiInitialResponseTimedOut(ctx) {
+			t.Fatalf("connection failure: %v", context.Cause(ctx))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("connection never timed out")
 	}
 }
 

@@ -186,6 +186,11 @@ func (g *apiGateway) request(r *http.Request, target string, body []byte, cred a
 	// starts is what keeps an ongoing stream alive.
 	ctx, cancel := context.WithCancelCause(parent)
 	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
+	if timeout > apiConnectTimeout {
+		var stopConnect func()
+		ctx, stopConnect = apiConnectTrace(ctx, cancel, apiConnectTimeout)
+		defer stopConnect()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		timer.Stop()

@@ -5,16 +5,17 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http/httptrace"
 	"sync"
 	"time"
 )
 
 const (
-	// apiInitialResponseTimeout bounds connect, proxy TLS, headers, the first
-	// body byte and a stalled error body for every gateway attempt. Fifteen
-	// seconds keeps a silent key from holding the request when another key can
-	// serve it, and still bounds a pinned or single-account attempt.
-	apiInitialResponseTimeout = 15 * time.Second
+	// Connection setup (including proxies and TLS) should fail fast, but
+	// providers can take tens of seconds to start a large generation. The
+	// first-response limit includes setup. Neither timer delays a real error.
+	apiConnectTimeout         = 15 * time.Second
+	apiInitialResponseTimeout = time.Minute
 	// A 429 already establishes the quota failure. Give the optional
 	// structured Google quota details a much shorter budget to arrive.
 	apiQuotaDetailTimeout = 500 * time.Millisecond
@@ -34,6 +35,17 @@ func (g *apiGateway) initialResponseTimeout() time.Duration {
 
 func apiInitialResponseTimedOut(ctx context.Context) bool {
 	return errors.Is(context.Cause(ctx), context.DeadlineExceeded)
+}
+
+// GotConn includes the proxy handshake and TLS, and also fires for a reused
+// connection. Keep the overall attempt timer independent so connection setup
+// never adds another full response window.
+func apiConnectTrace(ctx context.Context, cancel context.CancelCauseFunc, limit time.Duration) (context.Context, func()) {
+	timer := time.AfterFunc(limit, func() { cancel(context.DeadlineExceeded) })
+	stop := func() { timer.Stop() }
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { stop() },
+	}), stop
 }
 
 // apiInitialResponseBody passes an upstream body through unchanged while
