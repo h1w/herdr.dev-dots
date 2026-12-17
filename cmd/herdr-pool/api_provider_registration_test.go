@@ -73,7 +73,7 @@ func TestAPIKeysCustomProviderCommands(t *testing.T) {
 	if !strings.HasPrefix(result.Provider.ID, "custom-") || result.Provider.Label != "My Example" || result.Provider.BaseURL != "https://api.example.test/v1" || result.Config.Added == nil || result.Config.Added.KeyMasked == secret {
 		t.Fatalf("unexpected provider result: %+v", result)
 	}
-	if !result.Config.SupportsPoolModes || !result.Config.Added.AllowHerdr || result.Config.Added.ManualOnly || !result.Config.Added.Enabled {
+	if !result.Config.SupportsPoolModes || !result.Config.SupportsBulkPoolModes || !result.Config.Added.AllowHerdr || result.Config.Added.ManualOnly || !result.Config.Added.Enabled {
 		t.Fatal("first registered key did not default to Pool")
 	}
 	if result.Config.ShareModels == nil || !*result.Config.ShareModels {
