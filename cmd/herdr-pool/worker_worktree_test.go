@@ -179,6 +179,42 @@ func TestWorkerWorktreeRejectsWrongExistingCheckoutAndBranchInUse(t *testing.T) 
 	}
 }
 
+func TestWorkerWorktreeRejectsReplacementRepoSharingProjectBank(t *testing.T) {
+	repo, tree, ws := workerWorktreeFixture(t, "feature/work", "worker")
+	const bank = "project-0123456789abcdef01234567"
+	marker := filepath.Join(ws.gitCommonDir, "herdr-hindsight-bank")
+	if err := os.WriteFile(marker, []byte(bank), 0600); err != nil {
+		t.Fatal(err)
+	}
+	meta := SessionMeta{Cwd: tree, SpaceKey: repo, HindsightDir: repo, HindsightBank: bank}
+	meta.WorkerWorktreeRepo, meta.WorkerWorktreeBranch, meta.WorkerWorktreeIdentity = captureWorkerWorktree(ws)
+	runGit(t, repo, "worktree", "remove", tree)
+	if status, _ := workerWorktreeStatus(meta); status != "restorable" {
+		t.Fatalf("original repository status = %q", status)
+	}
+	if err := os.Rename(repo, repo+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(repo, 0755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repo, "init", "-q")
+	runGit(t, repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--allow-empty", "-qm", "replacement")
+	runGit(t, repo, "branch", "feature/work")
+	if err := os.WriteFile(marker, []byte(bank), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if status, _ := workerWorktreeStatus(meta); status != "missing" {
+		t.Fatalf("second checkout sharing project bank status = %q", status)
+	}
+	if err := ensureWorkerWorktree(meta); err == nil {
+		t.Fatal("restored a worktree from another checkout sharing a project bank")
+	}
+	if _, err := os.Lstat(tree); !os.IsNotExist(err) {
+		t.Fatalf("unexpected worktree left behind: %v", err)
+	}
+}
+
 func TestWorkerGitIgnoresAmbientGitRepositoryVariables(t *testing.T) {
 	repo, _, ws := workerWorktreeFixture(t, "feature", "worker")
 	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "wrong-git-dir"))

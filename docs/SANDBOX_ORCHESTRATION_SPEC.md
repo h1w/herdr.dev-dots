@@ -361,9 +361,11 @@ the requested page. `--session-id <run-id>` reads task and transcript
 excerpts on demand. A worker lock identifies a live session even across PID
 namespaces. A history query never creates a checkout or takes a worker lease.
 
-The orchestrator passes its Space ID through `hc run` explicitly. Runs without
-an ID use the Space folder. Older runs can be opened from a matching folder,
-then acquire the ID on resume. Each worker keeps an independent native store.
+The orchestrator passes its Space ID through `hc run` explicitly. Identified
+Spaces list only exact matches. The separate **Older runs** view uses
+`--unassigned` for both listing and details. It shows workers from this folder
+saved without an ID. A resumed worker acquires the selected ID. CLI history
+without an ID defaults to unassigned runs in the selected folder. Each worker keeps an independent native store.
 The picker uses `run --resume --session-id <run-id> --account auto --no-prompt`
 with both Space flags to open the existing store on the original eligible
 account. An active session, missing state, an unavailable account or a
@@ -373,7 +375,7 @@ session ID. For ZCode use handoff.
 After routing and policy checks, resume and handoff can recreate a missing
 linked worktree from a retained local branch under the configured Herdr
 worktree directory. New runs record the main checkout and branch. Pool checks
-the project bank marker or, when absent, the saved Git directory identity.
+the saved Git directory identity and any recorded project bank marker.
 For older runs Pool requires a matching bank marker, known main checkout and
 an exact branch name derived from the relative worktree path. Recovery skips
 occupied paths and branches in use. Start the terminal in a surviving folder
@@ -470,7 +472,7 @@ herdr-pool run --profile <harness/name> \
 herdr-pool sessions [--active]
 
 # Browse or inspect saved workers in one Space.
-herdr-pool history --space <folder> [--space-id <id>] [--profile <harness/name>] \
+herdr-pool history --space <folder> [--space-id <id>] [--unassigned] [--profile <harness/name>] \
   [--harness <name>] [--limit N] [--offset N] [--session-id <run-id>]
 
 # Builds structured handoff context (original task, recent transcript/artifacts, git status/diff).

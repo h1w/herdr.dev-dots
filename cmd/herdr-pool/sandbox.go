@@ -758,7 +758,7 @@ func validateJevRunPolicy(policy ResolvedSpacePolicy, req JevRunPolicyCheck) err
 	if req.EditProfile {
 		if req.InOrchestratorEnv || strings.TrimSpace(req.Task) != "" {
 			return fmt.Errorf(
-				"JEV auto-selection is ENFORCED for Space %s: --edit-profile cannot be used for delegated tasks or from an orchestrator. Use `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`",
+				"JEV auto-selection is ENFORCED for Space %s: --edit-profile cannot be used for delegated tasks or from an orchestrator. Use `"+jevWorkerLaunchExample+"`",
 				req.SpaceKey,
 			)
 		}
@@ -791,20 +791,20 @@ func validateJevRunPolicy(policy ResolvedSpacePolicy, req JevRunPolicyCheck) err
 	}
 	if req.ManualOverride {
 		return fmt.Errorf(
-			"JEV auto-selection is ENFORCED for Space %s: `--manual` bypass is physically disabled while JEV is enabled globally or on this Space. Launch workers strictly with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"` (or turn JEV off in Herdr Pool settings)",
+			"JEV auto-selection is ENFORCED for Space %s: `--manual` bypass is physically disabled while JEV is enabled globally or on this Space. Launch workers strictly with `"+jevWorkerLaunchExample+"` (or turn JEV off in Herdr Pool settings)",
 			req.SpaceKey,
 		)
 	}
 	if !req.UseAutoJev {
 		return fmt.Errorf(
-			"JEV auto-selection is ENFORCED for Space %s: manual --profile/--role/template launches are physically blocked while JEV is enabled. Launch workers strictly with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`",
+			"JEV auto-selection is ENFORCED for Space %s: manual --profile/--role/template launches are physically blocked while JEV is enabled. Launch workers strictly with `"+jevWorkerLaunchExample+"`",
 			req.SpaceKey,
 		)
 	}
 	if strings.TrimSpace(req.Profile) != "" || strings.TrimSpace(req.Role) != "" || strings.TrimSpace(req.Harness) != "" ||
 		strings.TrimSpace(req.Model) != "" || strings.TrimSpace(req.Effort) != "" {
 		return fmt.Errorf(
-			"JEV auto-selection is ENFORCED for Space %s: do not pass --profile, --role, --harness, --model, or --effort. JEV selects profile, harness, model, and effort automatically from --task and model notes. Re-run with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`",
+			"JEV auto-selection is ENFORCED for Space %s: do not pass --profile, --role, --harness, --model, or --effort. JEV selects profile, harness, model, and effort automatically from --task and model notes. Re-run with `"+jevWorkerLaunchExample+"`",
 			req.SpaceKey,
 		)
 	}

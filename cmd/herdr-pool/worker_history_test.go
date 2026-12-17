@@ -29,7 +29,8 @@ func TestCollectWorkerHistoryScopesSortsAndKeepsProfiles(t *testing.T) {
 		}
 	}
 	stamp := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC).Format(time.RFC3339)
-	save("legacy", stamp, "codex/developer", "", SessionMeta{})
+	save("legacy", stamp, "codex/old", "", SessionMeta{})
+	save("developer", stamp, "codex/developer", "space-a", SessionMeta{})
 	save("same-space", stamp, "codex/reviewer", "space-a", SessionMeta{})
 	save("wrong-space-id", stamp, "codex/secret", "space-b", SessionMeta{})
 	save("orchestrator", stamp, "orchestrator/codex", "space-a", SessionMeta{Orchestrator: true})
@@ -37,22 +38,25 @@ func TestCollectWorkerHistoryScopesSortsAndKeepsProfiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := collectWorkerHistory(p, canonicalPath(space), "space-a", "codex/developer", "")
-	if len(got.Sessions) != 1 || got.Sessions[0].RunID != "legacy" {
-		t.Fatalf("profile filter or legacy SpaceID compatibility failed: %+v", got)
+	if len(got.Sessions) != 1 || got.Sessions[0].RunID != "developer" || got.UnassignedTotal != 1 {
+		t.Fatalf("profile filter or unassigned count failed: %+v", got)
 	}
 	if len(got.Profiles) != 2 || got.Profiles[0] != "codex/developer" || got.Profiles[1] != "codex/reviewer" {
 		t.Fatalf("profile filter narrowed available profiles: %v", got.Profiles)
 	}
 	got = collectWorkerHistory(p, canonicalPath(space), "space-a", "", "")
-	if len(got.Sessions) != 2 || got.Sessions[0].RunID != "legacy" || got.Sessions[1].RunID != "same-space" {
+	if len(got.Sessions) != 2 || got.Sessions[0].RunID != "developer" || got.Sessions[1].RunID != "same-space" {
 		t.Fatalf("unexpected scoped sessions: %+v", got.Sessions)
 	}
 	if len(got.Profiles) != 2 || got.Profiles[0] != "codex/developer" || got.Profiles[1] != "codex/reviewer" {
 		t.Fatalf("profiles = %v", got.Profiles)
 	}
-	pathOnly := collectWorkerHistory(p, canonicalPath(space), "", "codex/reviewer", "")
-	if len(pathOnly.Sessions) != 0 {
+	pathOnly := collectWorkerHistory(p, canonicalPath(space), "", "", "")
+	if len(pathOnly.Sessions) != 1 || pathOnly.Sessions[0].RunID != "legacy" {
 		t.Fatalf("SpaceID-less listing included ID-scoped entries: %+v", pathOnly.Sessions)
+	}
+	if _, _, err := loadWorkerHistoryDetailsMeta(p, "legacy", canonicalPath(space), "space-a"); err == nil {
+		t.Fatal("an unassigned transcript was available through a Space ID")
 	}
 }
 
@@ -189,10 +193,10 @@ func TestWorkerHistoryEligibilityAndScope(t *testing.T) {
 	}
 	meta.Profile = "codex/developer"
 	meta.Harness = "codex"
-	if !historyMetaInScope("run-a", meta, canonicalPath("/space"), "space-a") {
-		t.Fatal("legacy path scoped record was rejected for an identified Space")
+	if !historyMetaInFolder("run-a", meta, canonicalPath("/space")) {
+		t.Fatal("legacy path scoped record was rejected in its own folder")
 	}
-	if historyMetaInScope("run-a", meta, canonicalPath("/elsewhere"), "space-a") {
+	if historyMetaInFolder("run-a", meta, canonicalPath("/elsewhere")) {
 		t.Fatal("different canonical SpaceKey was accepted")
 	}
 }
@@ -226,7 +230,7 @@ func historyTestInspector(meta SessionMeta) (string, string) {
 func TestWorkerHistoryDetailsPreserveMultilineRussianText(t *testing.T) {
 	task := "Исправить каталог\nи сохранить историю"
 	summary := "Проверено чтение\nСессия восстановлена"
-	gotTask, gotSummary := formatWorkerHistoryDetails(task, summary)
+	gotTask, gotSummary := historyDetailText(task, 100), historyDetailText(summary, 100)
 	if gotTask != task || gotSummary != summary {
 		t.Fatalf("details changed line formatting: task=%q summary=%q", gotTask, gotSummary)
 	}

@@ -1544,6 +1544,8 @@ func redactRankedAccountsForFull(in []RankedAccount) []RankedAccount {
 	return out
 }
 
+const jevWorkerLaunchExample = `herdr-pool run --auto --account auto --autonomous --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd <path> --task "..."`
+
 func buildPublicAvailablePayload(catalog OrchestratorCatalog) any {
 	if !catalog.JevAutoSelect {
 		return catalog
@@ -1574,7 +1576,7 @@ func buildPublicAvailablePayload(catalog OrchestratorCatalog) any {
 		"has_capacity":        len(harnesses) > 0,
 		"available_harnesses": harnesses,
 		"available_roles":     roles,
-		"message":             `JEV auto-selection is ENFORCED for this Space. Do NOT choose profile, role, harness, model, effort, or account manually (manual overrides are physically blocked). Launch workers strictly with: "herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"" (JEV selects the optimal profile, harness, model, effort, and account automatically).`,
+		"message":             "JEV auto-selection is ENFORCED for this Space. Leave profile, role, harness, model, effort and account selection to JEV. Launch workers with " + jevWorkerLaunchExample,
 	}
 	if catalog.EarliestResetTime != "" {
 		out["earliest_reset_time"] = catalog.EarliestResetTime
@@ -1745,7 +1747,7 @@ func cmdPick(p Paths, args []string) {
 	}
 	policy := resolveWorkspacePolicy(reg, st.Profiles, ws)
 	if policy.JevAutoSelect && strings.TrimSpace(os.Getenv("HERDR_POOL_ORCHESTRATOR")) == "1" {
-		fatal("JEV auto-selection is ENFORCED for Space %s: manual account/model picking via `herdr-pool pick` is blocked for orchestrators. Launch workers with `herdr-pool run --auto --account auto --autonomous --cwd <path> --task \"...\"`.", ws.SpaceKey)
+		fatal("JEV auto-selection is ENFORCED for Space %s: manual account/model picking via `herdr-pool pick` is blocked for orchestrators. Launch workers with `"+jevWorkerLaunchExample+"`.", ws.SpaceKey)
 	}
 	if *stratFlag != "" {
 		s, err := normalizeStrategy(*stratFlag, false)

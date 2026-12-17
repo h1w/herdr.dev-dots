@@ -16,13 +16,13 @@ func captureWorkerWorktree(ws WorkspaceResolution) (repo, branch, identity strin
 	if !ws.IsGit || !ws.IsWorktree || ws.MainRepo == "" || ws.WorktreesDir == "" {
 		return "", "", ""
 	}
-	if _, ok := managedWorktreeRelative(ws.WorktreesDir, ws.Cwd); !ok || pathHasSymlink(ws.WorktreesDir, ws.Cwd) {
+	if _, ok := managedWorktreeRelative(ws.WorktreesDir, ws.Cwd); !ok || hasSymlinkComponent(ws.Cwd) {
 		return "", "", ""
 	}
 	top, topErr := workerGit(ws.Cwd, "rev-parse", "--show-toplevel")
 	branch, branchErr := localBranchAtHead(ws.Cwd)
 	common, commonErr := workerGit(ws.Cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	identity, identityErr := gitRepositoryIdentity(ws.MainRepo)
+	identity, identityErr := gitDirectoryIdentity(ws.gitCommonDir)
 	if topErr != nil || branchErr != nil || commonErr != nil || identityErr != nil || canonicalPath(top) != canonicalPath(ws.Cwd) || canonicalPath(common) != canonicalPath(ws.gitCommonDir) || !validLocalBranch(ws.MainRepo, branch) {
 		return "", "", ""
 	}
@@ -40,12 +40,7 @@ func localBranchAtHead(repo string) (string, error) {
 	return strings.TrimPrefix(ref, "refs/heads/"), nil
 }
 
-func gitRepositoryIdentity(repo string) (string, error) {
-	common, err := workerGit(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return "", err
-	}
-	common = canonicalPath(common)
+func gitDirectoryIdentity(common string) (string, error) {
 	fi, err := os.Stat(common)
 	if err != nil {
 		return "", err
@@ -98,21 +93,7 @@ func managedWorktreeRelative(root, path string) (string, bool) {
 	return rel, true
 }
 
-// pathHasSymlink checks existing components and never resolves through a
-// symlink. Missing components are safe to create later, after validation.
-func pathHasSymlink(root, path string) bool {
-	root, path = filepath.Clean(root), filepath.Clean(path)
-	if root != path {
-		if _, ok := managedWorktreeRelative(root, path); !ok {
-			return true
-		}
-	}
-	if hasSymlinkComponent(root) || hasSymlinkComponent(path) {
-		return true
-	}
-	return false
-}
-
+// Reject symlinks in existing components before considering missing paths.
 func hasSymlinkComponent(path string) bool {
 	cur := string(filepath.Separator)
 	for _, part := range strings.Split(strings.TrimPrefix(filepath.Clean(path), cur), string(filepath.Separator)) {
@@ -135,85 +116,81 @@ func hasSymlinkComponent(path string) bool {
 }
 
 type workerWorktreeRestore struct {
-	repo   string
-	branch string
-	path   string
-	root   string
+	repo    string
+	branch  string
+	path    string
+	root    string
+	present bool
 }
 
+// Use the same read-only checks when listing a page and immediately before
+// launch. A plain directory is eligible only while it still exists.
 func workerWorktreeRestorePlan(meta SessionMeta) (workerWorktreeRestore, bool) {
-	if meta.Cwd == "" || !filepath.IsAbs(meta.Cwd) {
+	path := meta.Cwd
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || hasSymlinkComponent(path) {
 		return workerWorktreeRestore{}, false
 	}
-	fi, statErr := os.Lstat(meta.Cwd)
+	fi, statErr := os.Lstat(path)
 	exists := statErr == nil
-	if statErr != nil && !os.IsNotExist(statErr) {
+	if exists && !fi.IsDir() || statErr != nil && !os.IsNotExist(statErr) {
 		return workerWorktreeRestore{}, false
 	}
-	repo, branch := strings.TrimSpace(meta.WorkerWorktreeRepo), strings.TrimSpace(meta.WorkerWorktreeBranch)
+	repo, branch := meta.WorkerWorktreeRepo, meta.WorkerWorktreeBranch
 	if (repo == "") != (branch == "") {
 		return workerWorktreeRestore{}, false
 	}
-	var ws WorkspaceResolution
-	if repo == "" {
-		// Legacy sessions are eligible only when their original Hindsight
-		// directory is the main checkout and its marker still matches.
-		if !projectBankIDPattern.MatchString(meta.HindsightBank) || canonicalPath(meta.HindsightDir) == "" {
+	legacy := repo == ""
+	if legacy {
+		if exists && !legacyManagedPath(meta) {
+			return workerWorktreeRestore{path: path, present: true}, true
+		}
+		// Old runs only recorded the project marker and main checkout.
+		if meta.HindsightBank == "" {
 			return workerWorktreeRestore{}, false
 		}
-		var err error
-		ws, err = resolveWorkspace(meta.HindsightDir, meta.SpaceKey)
-		if err != nil || !ws.IsGit || ws.IsWorktree || canonicalPath(meta.HindsightDir) != canonicalPath(ws.MainRepo) {
-			return workerWorktreeRestore{}, false
-		}
-		repo = ws.MainRepo
-		branch = ""
-	} else {
-		if !filepath.IsAbs(repo) || filepath.Clean(repo) != repo || canonicalPath(repo) != repo {
-			return workerWorktreeRestore{}, false
-		}
-		var err error
-		ws, err = resolveWorkspace(repo, meta.SpaceKey)
-		if err != nil || !ws.IsGit || ws.IsWorktree || canonicalPath(ws.MainRepo) != repo {
-			return workerWorktreeRestore{}, false
-		}
+		repo = meta.HindsightDir
 	}
-	root := filepath.Clean(ws.WorktreesDir)
-	rel, managed := managedWorktreeRelative(root, meta.Cwd)
-	if !managed || pathHasSymlink(root, meta.Cwd) {
+	if !filepath.IsAbs(repo) || canonicalPath(repo) != repo {
 		return workerWorktreeRestore{}, false
 	}
-	if branch == "" {
-		branch = filepath.ToSlash(rel)
+	ws, err := resolveWorkspace(repo, meta.SpaceKey)
+	if err != nil || !ws.IsGit || ws.IsWorktree || ws.MainRepo != repo {
+		return workerWorktreeRestore{}, false
+	}
+	rel, managed := managedWorktreeRelative(ws.WorktreesDir, path)
+	if !managed {
+		return workerWorktreeRestore{}, false
 	}
 	if meta.HindsightBank != "" {
-		if !projectBankIDPattern.MatchString(meta.HindsightBank) {
-			return workerWorktreeRestore{}, false
-		}
 		marker, err := ws.readHindsightBank()
-		if err != nil || marker != meta.HindsightBank {
+		if err != nil || marker != meta.HindsightBank || !projectBankIDPattern.MatchString(marker) {
 			return workerWorktreeRestore{}, false
 		}
+	}
+	if legacy {
+		branch = filepath.ToSlash(rel)
 	} else {
-		identity, err := gitRepositoryIdentity(repo)
+		// Two checkouts can deliberately share a Hindsight bank. Also
+		// verify the original Git directory whenever we recorded it.
+		identity, err := gitDirectoryIdentity(ws.gitCommonDir)
 		if err != nil || identity != meta.WorkerWorktreeIdentity {
 			return workerWorktreeRestore{}, false
 		}
 	}
-	if !validLocalBranch(repo, branch) || workerBranchInUse(repo, branch, meta.Cwd, exists) {
+	if !validLocalBranch(repo, branch) || workerBranchInUse(repo, branch, path, exists) {
 		return workerWorktreeRestore{}, false
 	}
-	if exists {
-		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 || pathHasSymlink(root, meta.Cwd) {
-			return workerWorktreeRestore{}, false
-		}
-		actualWS, err := resolveWorkspace(meta.Cwd, "")
-		actualBranch, branchErr := localBranchAtHead(meta.Cwd)
-		if err != nil || !actualWS.IsWorktree || canonicalPath(actualWS.MainRepo) != repo || filepath.Clean(actualWS.Cwd) != filepath.Clean(meta.Cwd) || branchErr != nil || actualBranch != branch {
-			return workerWorktreeRestore{}, false
-		}
+	if exists && !workerCheckoutMatches(path, ws.gitCommonDir, branch) {
+		return workerWorktreeRestore{}, false
 	}
-	return workerWorktreeRestore{repo: repo, branch: branch, path: meta.Cwd, root: root}, true
+	return workerWorktreeRestore{repo: repo, branch: branch, path: path, root: ws.WorktreesDir, present: exists}, true
+}
+
+func workerCheckoutMatches(path, common, branch string) bool {
+	actual, err := localBranchAtHead(path)
+	return err == nil && actual == branch &&
+		workspaceGitPath(path, "--show-toplevel") == path &&
+		workspaceGitPath(path, "--git-common-dir") == common
 }
 
 func workerBranchInUse(repo, branch, target string, targetExists bool) bool {
@@ -237,25 +214,12 @@ func workerBranchInUse(repo, branch, target string, targetExists bool) bool {
 }
 
 func ensureWorkerWorktree(meta SessionMeta) error {
-	_, statErr := os.Lstat(meta.Cwd)
-	exists := statErr == nil
-	if statErr != nil && !os.IsNotExist(statErr) {
-		return statErr
-	}
 	plan, ok := workerWorktreeRestorePlan(meta)
-	if exists && ok {
-		return nil
-	}
-	if exists {
-		if strings.TrimSpace(meta.WorkerWorktreeRepo) == "" && strings.TrimSpace(meta.WorkerWorktreeBranch) == "" && !legacyManagedPath(meta) {
-			if plainExistingWorkerPathValid(meta.Cwd) {
-				return nil
-			}
-		}
-		return fmt.Errorf("worker worktree path exists but does not match its saved repository and branch: %s", meta.Cwd)
-	}
 	if !ok {
-		return fmt.Errorf("worker worktree %s is missing and cannot be safely restored", meta.Cwd)
+		return fmt.Errorf("cannot verify or safely restore the original worker directory %s", meta.Cwd)
+	}
+	if plan.present {
+		return nil
 	}
 	return applyWorkerWorktreeRestore(plan)
 }
@@ -274,23 +238,10 @@ func applyWorkerWorktreeRestore(plan workerWorktreeRestore) error {
 	if _, err := workerGit(plan.repo, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--no-guess-remote", plan.path, plan.branch); err != nil {
 		return fmt.Errorf("restore worker worktree: %w", err)
 	}
-	ws, err := resolveWorkspace(plan.path, "")
-	if err != nil || !ws.IsWorktree || canonicalPath(ws.MainRepo) != plan.repo || filepath.Clean(ws.Cwd) != filepath.Clean(plan.path) {
+	if !workerCheckoutMatches(plan.path, workspaceGitPath(plan.repo, "--git-common-dir"), plan.branch) {
 		return fmt.Errorf("restored worktree failed identity verification at %s", plan.path)
 	}
-	branch, err := localBranchAtHead(plan.path)
-	if err != nil || strings.TrimSpace(branch) != plan.branch {
-		return fmt.Errorf("restored worktree branch verification failed at %s", plan.path)
-	}
 	return nil
-}
-
-func plainExistingWorkerPathValid(path string) bool {
-	if !filepath.IsAbs(path) || hasSymlinkComponent(path) {
-		return false
-	}
-	fi, err := os.Lstat(path)
-	return err == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0
 }
 
 func mkdirParentsNoSymlinks(root, parent string) error {
@@ -307,7 +258,7 @@ func mkdirParentsNoSymlinks(root, parent string) error {
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return err
 	}
-	if pathHasSymlink(root, parent) {
+	if hasSymlinkComponent(parent) {
 		return fmt.Errorf("worktree path contains a symlink")
 	}
 	rel, _ := filepath.Rel(root, parent)
@@ -331,21 +282,13 @@ func mkdirParentsNoSymlinks(root, parent string) error {
 // workerWorktreeStatus is intentionally read-only for history/catalog callers.
 func workerWorktreeStatus(meta SessionMeta) (status, branch string) {
 	plan, ok := workerWorktreeRestorePlan(meta)
-	if ok {
-		if _, err := os.Lstat(meta.Cwd); err == nil {
-			return "present", plan.branch
-		}
-		return "restorable", plan.branch
+	if !ok {
+		return "missing", ""
 	}
-	if _, err := os.Lstat(meta.Cwd); err == nil {
-		if strings.TrimSpace(meta.WorkerWorktreeRepo) != "" || strings.TrimSpace(meta.WorkerWorktreeBranch) != "" || legacyManagedPath(meta) {
-			return "missing", ""
-		}
-		if plainExistingWorkerPathValid(meta.Cwd) {
-			return "present", ""
-		}
+	if plan.present {
+		return "present", plan.branch
 	}
-	return "missing", ""
+	return "restorable", plan.branch
 }
 
 func legacyManagedPath(meta SessionMeta) bool {

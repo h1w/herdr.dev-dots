@@ -1519,7 +1519,7 @@ Usage:
   herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <harness/name> | --role <name>) [--account auto|<id>] [--cwd <path>] [--space <path>] [--space-id <id>] [--edit-profile] [--resume] [--manual] [--task "..."]
   herdr-pool run --resume --session-id <run-id> [--space <path>] [--space-id <id>] [--exclude-account <id>] [--no-prompt | --task "..."]
   herdr-pool run (--auto | --profile <harness/name>) --handoff-from <run-id> [--task "..."]
-  herdr-pool history --space <path> [--space-id <id>] [--harness <name>] [--profile <harness/name>] [--limit N] [--offset N] [--session-id <run-id>]
+  herdr-pool history --space <path> [--space-id <id>] [--unassigned] [--harness <name>] [--profile <harness/name>] [--limit N] [--offset N] [--session-id <run-id>]
   herdr-pool sessions [--active]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates

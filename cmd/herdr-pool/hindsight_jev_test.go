@@ -279,6 +279,9 @@ func TestJevEnforcementAndAvailablePayload(t *testing.T) {
 	if pubJev["mode"] != "jev" || pubJev["has_capacity"] != true {
 		t.Fatalf("unexpected JEV available payload: %#v", pubJev)
 	}
+	if msg, _ := pubJev["message"].(string); !strings.Contains(msg, `--space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID"`) {
+		t.Fatalf("worker launch example drops Space identity: %q", msg)
+	}
 
 	// When JEV is OFF, public available payload returns full OrchestratorCatalog
 	cat.JevAutoSelect = false

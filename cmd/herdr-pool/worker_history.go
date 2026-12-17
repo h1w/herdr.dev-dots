@@ -31,14 +31,16 @@ type workerHistoryEntry struct {
 }
 
 type workerHistoryCatalog struct {
-	Sessions []workerHistoryEntry `json:"sessions"`
-	Total    int                  `json:"total"`
-	Profiles []string             `json:"profiles"`
+	Sessions        []workerHistoryEntry `json:"sessions"`
+	Total           int                  `json:"total"`
+	Profiles        []string             `json:"profiles"`
+	UnassignedTotal int                  `json:"unassigned_total"`
 }
 
 type workerHistorySelection struct {
-	Sessions []SessionMeta
-	Profiles []string
+	Sessions        []SessionMeta
+	Profiles        []string
+	UnassignedTotal int
 }
 
 func cmdWorkerHistory(p Paths, args []string, inspect func(SessionMeta) (status, branch string)) {
@@ -46,6 +48,7 @@ func cmdWorkerHistory(p Paths, args []string, inspect func(SessionMeta) (status,
 	fs.SetOutput(os.Stderr)
 	space := fs.String("space", "", "Space folder")
 	spaceID := fs.String("space-id", "", "Herdr Space ID")
+	unassigned := fs.Bool("unassigned", false, "show only workers saved without a Space ID in this folder")
 	profile := fs.String("profile", "", "full profile ID")
 	harness := fs.String("harness", "", "harness name")
 	limit := fs.Int("limit", workerHistoryDefaultLimit, "maximum sessions to list")
@@ -63,7 +66,7 @@ func cmdWorkerHistory(p Paths, args []string, inspect func(SessionMeta) (status,
 	if strings.TrimSpace(*space) == "" {
 		*space = os.Getenv("HERDR_POOL_SPACE")
 	}
-	if strings.TrimSpace(*spaceID) == "" {
+	if strings.TrimSpace(*spaceID) == "" && canonicalPath(*space) == canonicalPath(os.Getenv("HERDR_POOL_SPACE")) {
 		*spaceID = os.Getenv("HERDR_POOL_SPACE_ID")
 	}
 	spaceKey := canonicalPath(*space)
@@ -93,15 +96,24 @@ func cmdWorkerHistory(p Paths, args []string, inspect func(SessionMeta) (status,
 			fatal("unknown harness %q", *harness)
 		}
 	}
+	// A folder can belong to several Spaces. Old runs with no Space ID
+	// have their own view, including when inspecting a single transcript.
+	selectedID := strings.TrimSpace(*spaceID)
+	if *unassigned {
+		selectedID = ""
+	}
 	if *sessionID != "" {
-		printJSON(workerHistoryDetails(p, *sessionID, spaceKey, strings.TrimSpace(*spaceID)))
+		printJSON(workerHistoryDetails(p, *sessionID, spaceKey, selectedID))
 		return
 	}
-	selection := collectWorkerHistory(p, spaceKey, strings.TrimSpace(*spaceID), *profile, *harness)
+	selection := collectWorkerHistory(p, spaceKey, selectedID, *profile, *harness)
 	total := len(selection.Sessions)
 	start := min(*offset, total)
 	end := min(start+*limit, total)
 	result := workerHistoryCatalog{Sessions: []workerHistoryEntry{}, Total: total, Profiles: selection.Profiles}
+	if strings.TrimSpace(*spaceID) != "" {
+		result.UnassignedTotal = selection.UnassignedTotal
+	}
 	for _, meta := range selection.Sessions[start:end] {
 		result.Sessions = append(result.Sessions, makeWorkerHistoryEntry(p.SessionDir(meta.RunID), meta, inspect))
 	}
@@ -121,7 +133,13 @@ func collectWorkerHistory(p Paths, spaceKey, spaceID, profile, harness string) w
 		}
 		dir := filepath.Join(p.SessionsDir, entry.Name())
 		meta, err := loadSessionMeta(dir)
-		if err != nil || !historyMetaInScope(entry.Name(), meta, spaceKey, spaceID) {
+		if err != nil || !historyMetaInFolder(entry.Name(), meta, spaceKey) {
+			continue
+		}
+		if meta.SpaceID == "" {
+			result.UnassignedTotal++
+		}
+		if meta.SpaceID != spaceID {
 			continue
 		}
 		profiles[meta.Profile] = true
@@ -143,14 +161,8 @@ func collectWorkerHistory(p Paths, spaceKey, spaceID, profile, harness string) w
 	return result
 }
 
-func historyMetaInScope(dirName string, meta SessionMeta, spaceKey, spaceID string) bool {
-	if !validHistoryMeta(dirName, meta) || canonicalPath(meta.SpaceKey) != spaceKey {
-		return false
-	}
-	if spaceID == "" {
-		return meta.SpaceID == ""
-	}
-	return meta.SpaceID == "" || meta.SpaceID == spaceID
+func historyMetaInFolder(dirName string, meta SessionMeta, spaceKey string) bool {
+	return validHistoryMeta(dirName, meta) && canonicalPath(meta.SpaceKey) == spaceKey
 }
 
 func validHistoryMeta(dirName string, meta SessionMeta) bool {
@@ -174,7 +186,7 @@ func makeWorkerHistoryEntry(dir string, meta SessionMeta, inspect func(SessionMe
 	entry := workerHistoryEntry{RunID: meta.RunID, Harness: meta.Harness, Profile: meta.Profile, Model: meta.Model, Title: historyPlainText(meta.Task, 160), StartedAt: meta.StartedAt}
 	entry.Active = workerHistoryActive(dir)
 	entry.Worktree, entry.Branch = inspect(meta)
-	stateInfo, stateErr := os.Stat(filepath.Join(dir, "state"))
+	stateInfo, stateErr := os.Lstat(filepath.Join(dir, "state"))
 	statePresent := stateErr == nil && stateInfo.IsDir()
 	entry.CanResume, entry.Reason = historyResumeEligibility(meta, entry.Active, entry.Worktree, statePresent)
 	return entry
@@ -219,21 +231,14 @@ func workerHistoryDetails(p Paths, id, spaceKey, spaceID string) map[string]stri
 		fatal("session is not available in this Space")
 	}
 	task := historyDetailText(meta.Task, workerHistoryTextLimit)
+	budget := workerHistoryTextLimit - utf8.RuneCountInString(task)
+	state := filepath.Join(dir, "state")
 	summary := ""
-	if spec, _, ok := findHarnessSpec(meta.Harness); ok && spec.ExtractHandoffSummary != nil {
-		budget := workerHistoryTextLimit - utf8.RuneCountInString(task)
-		if budget > 0 {
-			summary, _ = spec.ExtractHandoffSummary(filepath.Join(dir, "state"), budget)
-		}
+	spec, _, _ := findHarnessSpec(meta.Harness)
+	if info, err := os.Lstat(state); err == nil && info.IsDir() && budget > 0 && spec.ExtractHandoffSummary != nil {
+		summary, _ = spec.ExtractHandoffSummary(state, budget)
 	}
-	task, summary = formatWorkerHistoryDetails(meta.Task, summary)
-	return map[string]string{"task": task, "summary": summary}
-}
-
-func formatWorkerHistoryDetails(task, summary string) (string, string) {
-	task = historyDetailText(task, workerHistoryTextLimit)
-	remaining := workerHistoryTextLimit - utf8.RuneCountInString(task)
-	return task, historyDetailText(summary, remaining)
+	return map[string]string{"task": task, "summary": historyDetailText(summary, budget)}
 }
 
 func loadWorkerHistoryDetailsMeta(p Paths, id, spaceKey, spaceID string) (string, SessionMeta, error) {
@@ -252,7 +257,7 @@ func loadWorkerHistoryDetailsMeta(p Paths, id, spaceKey, spaceID string) (string
 	if err != nil {
 		return "", SessionMeta{}, err
 	}
-	if !historyMetaInScope(filepath.Base(dir), meta, spaceKey, spaceID) {
+	if meta.SpaceID != spaceID || !historyMetaInFolder(filepath.Base(dir), meta, spaceKey) {
 		return "", SessionMeta{}, errors.New("session is outside requested Space")
 	}
 	return dir, meta, nil

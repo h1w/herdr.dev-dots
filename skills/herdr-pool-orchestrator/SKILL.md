@@ -83,7 +83,7 @@ hc run --bg --no-notify --name worker-api --cwd /path/to/worktree-1 -- \
 
 ### Reopening a saved worker
 
-- Run `herdr-pool history` in the orchestrator to find a worker in its Space. Filter by `--profile <harness>/<name>` or `--harness <name>`. Read the saved task and transcript excerpts with `herdr-pool history --session-id "$run_id"`. Older workers without a Space ID are visible by matching folder until resumed with an ID.
+- Run `herdr-pool history` in the orchestrator to find a worker in its Space. Filter by `--profile <harness>/<name>` or `--harness <name>`. Read the saved task and transcript excerpts with `herdr-pool history --session-id "$run_id"`. Use `herdr-pool history --unassigned` for workers saved in this folder without a Space ID. Include `--unassigned` on their details request. Reopening one links it to the selected Space.
 - Steer an active worker in its existing terminal. For a stopped worker, check capacity with `herdr-pool available --space "$HERDR_POOL_SPACE" --cwd "$worker_path"`. If the worktree was removed, Pool can restore a verified Herdr checkout from its retained branch. Start the terminal in a surviving directory and let Pool resolve the worker's saved path.
 - To reopen a chat without submitting work, use the original run ID. Pool checks the original account, model, and current Space policy. The user can also choose **⚡ → Worker history → Resume** in Herdr.
 
