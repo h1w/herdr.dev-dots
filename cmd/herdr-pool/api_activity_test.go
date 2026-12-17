@@ -23,7 +23,7 @@ func activityFixture(t *testing.T, route apiRoute) (Paths, SessionMeta, activity
 	meta := SessionMeta{
 		RunID: "run-monitor", TerminalID: "t42", StartedAt: now.Format(time.RFC3339),
 		Harness: "opencode", Profile: "opencode/developer", AccountID: route.allowed[0],
-		Model: route.model.ID, SpaceKey: route.ws.SpaceKey, NetworkMode: NetModeIsolated,
+		Model: route.model.ID, SpaceKey: route.ws.SpaceKey, SpaceID: route.ws.SpaceID, NetworkMode: NetModeIsolated,
 		APIActivityProvider: route.provider.ID, Task: "private task", Cwd: "/private/path",
 	}
 	if !route.pinned {

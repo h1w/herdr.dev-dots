@@ -2,68 +2,41 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 )
-
-func mutateLiveSpaceAllowedAccounts(p Paths, spaceID string, mutate func([]string) []string) error {
-	reg, err := loadRegistry(p)
-	if err != nil {
-		return err
-	}
-	key := spaceIDPolicyKey(spaceID)
-	policy, ok := reg.Spaces[key]
-	if !ok {
-		return fmt.Errorf("Space policy %q is missing", spaceID)
-	}
-	policy.AllowedAccounts = mutate(slices.Clone(policy.AllowedAccounts))
-	reg.Spaces[key] = policy
-	return saveRegistry(p, reg)
-}
 
 func TestLiveSpacePoolMembershipTracksGlobalAndLocalChanges(t *testing.T) {
 	const spaceID = "space-live-membership"
 	var (
-		cfg           APIKeyConfig
-		paths         Paths
-		forceRetry    atomic.Bool
-		localAddition atomic.Bool
-		keysMu        sync.Mutex
-		upstreamKeys  []string
+		folder string
+		cfg    APIKeyConfig
+		mu     sync.Mutex
+		calls  []string
 	)
-	keyIDs := map[string]string{}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/chat/completions" {
-			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
-		}
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		secret := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		keyID, ok := keyIDs[secret]
-		if !ok {
-			t.Errorf("unknown credential reached upstream")
+		i := slices.IndexFunc(cfg.Keys, func(k APIKeyEntry) bool { return k.APIKey == secret })
+		if i < 0 || i > 2 {
+			t.Error("unexpected credential reached upstream")
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		keysMu.Lock()
-		upstreamKeys = append(upstreamKeys, keyID)
-		keysMu.Unlock()
-		if forceRetry.Load() && keyID != "loop-03" {
-			if keyID == "loop-02" && localAddition.CompareAndSwap(false, true) {
-				if err := mutateLiveSpaceAllowedAccounts(paths, spaceID, func(ids []string) []string {
-					return append(ids, "loop-03")
-				}); err != nil {
-					t.Errorf("add key 3 to the Space during the upstream response: %v", err)
-					w.WriteHeader(http.StatusInternalServerError)
-					return
-				}
+		mu.Lock()
+		calls = append(calls, cfg.Keys[i].ID)
+		mu.Unlock()
+		if i == 1 {
+			// Choosing Pool in the Space dialog issues this exact edit.
+			if err := spaceHerdrSetErr(folder, spaceID, "--api-key-mode="+cfg.Keys[2].ID+"=pool"); err != nil {
+				t.Errorf("include new key during failover: %v", err)
 			}
+		}
+		if i < 2 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -72,38 +45,35 @@ func TestLiveSpacePoolMembershipTracksGlobalAndLocalChanges(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	route, cfg := failoverLoopbackFixture(t, upstream.URL, 2)
-	paths = route.paths
-	for _, key := range cfg.Keys {
-		keyIDs[key.APIKey] = key.ID
+	p, _, provider, folder := spaceHerdrFixture(t, "http://"+upstream.Listener.Addr().String())
+	cfg = mustLoadAPIKeys(t, p, provider)
+	upstream.Start()
+	first, second, third := cfg.Keys[0].ID, cfg.Keys[1].ID, cfg.Keys[2].ID
+	saveKeys := func(c APIKeyConfig) {
+		t.Helper()
+		if err := saveAPIKeyConfig(p, provider, c); err != nil {
+			t.Fatal(err)
+		}
 	}
-	reg, err := loadRegistry(route.paths)
+	before := cfg
+	before.Keys = slices.Delete(slices.Clone(cfg.Keys), 2, 3) // Keep the manual-only account.
+	saveKeys(before)
+	list := "--allowed-accounts=" + first + "," + second
+	spaceHerdrSet(t, folder, spaceID, "--use-default-accounts=false", list)
+	reg, err := loadRegistry(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.setOpenCodeAPIAccounts(route.provider, cfg)
-	policy := defaultSpacePolicy("live membership fixture")
-	policy.UseDefaultAccounts = false
-	policy.AllowedAccounts = []string{cfg.Keys[0].ID, cfg.Keys[1].ID}
-	reg.Spaces[spaceIDPolicyKey(spaceID)] = policy
-	if err := saveRegistry(route.paths, reg); err != nil {
-		t.Fatal(err)
+	startRoute := func(id string) apiRoute {
+		ws := WorkspaceResolution{SpaceKey: folder, SpaceID: id, explicitSpace: true}
+		return newAPIRoute(p, ws, reg, resolveWorkspacePolicy(reg, nil, ws), provider, first, false, nil, ModelInfoSnap{ID: spaceHerdrModel}, "")
 	}
-
-	ws := WorkspaceResolution{SpaceKey: route.ws.SpaceKey, SpaceID: spaceID, explicitSpace: true}
-	model := ModelInfoSnap{ID: route.provider.ID + "/" + sampleAPIModel}
-	route = newAPIRoute(route.paths, ws, reg, resolveWorkspacePolicy(reg, nil, ws), route.provider, cfg.Keys[0].ID, false, nil, model, "")
-	if !slices.Equal(route.allowed, []string{cfg.Keys[0].ID, cfg.Keys[1].ID}) {
-		t.Fatalf("initial route = %v, want the two explicitly allowed keys", route.allowed)
-	}
+	inherited := newActivityMonitor(startRoute("same-folder-inherited"))
+	route := startRoute(spaceID)
 	monitor := newActivityMonitor(route)
 	route.activity = monitor.record
-	p, meta, q := activityFixture(t, route)
-	meta.SpaceID = spaceID
-	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
-		t.Fatal(err)
-	}
-	stopActivity, err := monitor.listen(p.SessionDir(meta.RunID), meta)
+	sessionPaths, meta, q := activityFixture(t, route)
+	stopActivity, err := monitor.listen(sessionPaths.SessionDir(meta.RunID), meta)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,122 +84,49 @@ func TestLiveSpacePoolMembershipTracksGlobalAndLocalChanges(t *testing.T) {
 	}
 	defer stopGateway()
 
-	call := func() (int, string) {
+	check := func(s activitySnapshot, excluded int, want ...string) {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodPost, baseURL+"/chat/completions", strings.NewReader(sampleAPIRequest))
-		if err != nil {
-			t.Fatal(err)
+		var ids []string
+		for _, row := range s.Accounts {
+			ids = append(ids, row.ID)
 		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-		if err != nil {
-			t.Fatalf("gateway request: %v", err)
+		if s.State != "live" || !s.LiveMembership || s.SpaceExcluded != excluded || !slices.Equal(ids, want) {
+			t.Fatalf("membership %v (%d excluded, %s), want %v (%d excluded)", ids, s.SpaceExcluded, s.State, want, excluded)
 		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatalf("read gateway response: %v", err)
+		raw, err := json.Marshal(s)
+		if err != nil || strings.Contains(string(raw), "fixture-secret-") || strings.Contains(string(raw), token) {
+			t.Fatal("invalid or sensitive activity payload")
 		}
-		return resp.StatusCode, string(body)
 	}
-	activity := func() activitySnapshot {
-		t.Helper()
-		got := sessionActivity(p, q)
-		if got.State != "live" {
-			t.Fatalf("live socket state = %q", got.State)
-		}
-		return got
+	check(sessionActivity(sessionPaths, q), 0, first, second)
+	check(inherited.snapshot(nil, nil), 0, first, second)
+	saveKeys(cfg)
+	check(sessionActivity(sessionPaths, q), 1, first, second)
+	check(inherited.snapshot(nil, nil), 0, first, second, third)
+
+	// A single request gets two 503s, then succeeds on the newly listed key.
+	if code, body := spaceHerdrRequestResponse(t, baseURL, token); code != http.StatusOK || body != `{"ok":true}` {
+		t.Fatalf("same-request fallback = %d %q", code, body)
 	}
-	assertNoSecrets := func(snapshots ...activitySnapshot) {
-		t.Helper()
-		raw, err := json.Marshal(snapshots)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, secret := range []string{"test-loop-01", "test-loop-02", "synthetic-secret-gamma", token, "private task", "/private/path"} {
-			if strings.Contains(string(raw), secret) {
-				t.Errorf("activity leaked %q", secret)
-			}
-		}
+	if got := recordedSpaceHerdrCalls(&mu, &calls); !slices.Equal(got, []string{first, second, third}) {
+		t.Fatalf("unexpected upstream attempts: %v", got)
+	}
+	three := sessionActivity(sessionPaths, q)
+	check(three, 0, first, second, third)
+	if three.Requests != 1 || three.Attempts != 3 || three.Retries != 2 || len(three.Events) == 0 {
+		t.Fatalf("unexpected request/attempt/retry counts: %d/%d/%d", three.Requests, three.Attempts, three.Retries)
+	}
+	if last := three.Events[len(three.Events)-1]; last.Kind != "success" || last.Account != third {
+		t.Fatalf("last attempt = %+v", last)
 	}
 
-	initial := activity()
-	if len(initial.Accounts) != 2 {
-		t.Fatalf("initial idle activity has %d keys, want 2: %+v", len(initial.Accounts), initial.Accounts)
+	spaceHerdrSet(t, folder, spaceID, list)
+	check(sessionActivity(sessionPaths, q), 1, first, second)
+	check(inherited.snapshot(nil, nil), 0, first, second, third)
+	spaceHerdrRequest(t, baseURL, token)
+	if got := recordedSpaceHerdrCalls(&mu, &calls); slices.Contains(got[3:], third) {
+		t.Fatalf("removed key reused: %v", got)
 	}
-
-	third := APIKeyEntry{
-		ID: "loop-03", Label: "Fixture Gamma", APIKey: "synthetic-secret-gamma",
-		Enabled: true, AllowHerdr: true,
-		EnabledModels: []string{route.provider.ID + "/" + sampleAPIModel},
-	}
-	cfg.Keys = append(cfg.Keys, third)
-	keyIDs[third.APIKey] = third.ID
-	if err := saveAPIKeyConfig(route.paths, route.provider, cfg); err != nil {
-		t.Fatal(err)
-	}
-	globalAddition := activity()
-	if len(globalAddition.Accounts) != 2 || slices.ContainsFunc(globalAddition.Accounts, func(a activityAccount) bool { return a.ID == third.ID }) {
-		t.Fatalf("global addition bypassed the custom Space list: %+v", globalAddition.Accounts)
-	}
-
-	stillTwo := activity()
-	if len(stillTwo.Accounts) != 2 || stillTwo.Requests != 0 || stillTwo.Attempts != 0 {
-		t.Fatalf("idle activity after global addition = %+v", stillTwo)
-	}
-	assertNoSecrets(initial, globalAddition, stillTwo)
-
-	forceRetry.Store(true)
-	status, body := call()
-	if !localAddition.Load() {
-		t.Fatal("the second key did not update the Space list while returning its 503")
-	}
-	regAfterRetry, err := loadRegistry(route.paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Contains(regAfterRetry.Spaces[spaceIDPolicyKey(spaceID)].AllowedAccounts, "loop-03") {
-		t.Fatal("the synchronous fixture edit did not persist key 3 in the Space list")
-	}
-	if status != http.StatusOK || body != `{"ok":true}` {
-		t.Fatalf("same-request fallback after local inclusion = %d %q", status, body)
-	}
-	keysMu.Lock()
-	trafficKeys := slices.Clone(upstreamKeys)
-	keysMu.Unlock()
-	wantTraffic := []string{cfg.Keys[0].ID, cfg.Keys[1].ID, third.ID}
-	if !slices.Equal(trafficKeys, wantTraffic) {
-		t.Fatalf("upstream sequence = %v, want %v", trafficKeys, wantTraffic)
-	}
-	three := activity()
-	if len(three.Accounts) != 3 || !slices.ContainsFunc(three.Accounts, func(a activityAccount) bool { return a.ID == third.ID }) ||
-		three.Requests != 1 || three.Attempts != 3 {
-		t.Fatalf("idle activity after local inclusion = %+v", three)
-	}
-	if last := three.Events[len(three.Events)-1]; last.Kind != "success" || last.Account != third.ID {
-		t.Fatalf("same-request fallback event = %+v", last)
-	}
-
-	if err := mutateLiveSpaceAllowedAccounts(route.paths, spaceID, func(ids []string) []string {
-		return slices.DeleteFunc(ids, func(id string) bool { return id == third.ID })
-	}); err != nil {
-		t.Fatal(err)
-	}
-	two := activity()
-	if len(two.Accounts) != 2 || slices.ContainsFunc(two.Accounts, func(a activityAccount) bool { return a.ID == third.ID }) {
-		t.Fatalf("idle activity after local removal = %+v", two.Accounts)
-	}
-	_, _ = call()
-	keysMu.Lock()
-	finalTrafficKeys := slices.Clone(upstreamKeys)
-	keysMu.Unlock()
-	if len(finalTrafficKeys) < len(trafficKeys) {
-		t.Fatalf("upstream history shortened after removal: before=%v after=%v", trafficKeys, finalTrafficKeys)
-	}
-	for _, keyID := range finalTrafficKeys[len(trafficKeys):] {
-		if keyID == third.ID {
-			t.Fatalf("removed key was reused after removal: %v", finalTrafficKeys)
-		}
-	}
-	assertNoSecrets(three, two)
+	saveKeys(before)
+	check(inherited.snapshot(nil, nil), 0, first, second)
 }
