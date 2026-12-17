@@ -6,16 +6,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
-
-// Regression tests for the native ZCode TUI lifecycle observer added in
-// 3093fe2 (zcode_terminal.go). The official CLI is simulated with temporary
-// private JSONL lifecycle logs and fake terminal input/output; no PTY,
-// provider, or network is involved.
 
 const (
 	zcodeTestModel    = "GLM-5.3-Flash"
@@ -33,13 +29,17 @@ type zcodeTestEvents struct {
 	saved   chan string
 	worked  chan struct{}
 	idle    chan struct{}
+	blocked chan struct{}
+	failed  chan struct{}
 }
 
 func newZcodeTestEvents() *zcodeTestEvents {
 	return &zcodeTestEvents{
-		saved:  make(chan string, 8),
-		worked: make(chan struct{}, 8),
-		idle:   make(chan struct{}, 8),
+		saved:   make(chan string, 8),
+		worked:  make(chan struct{}, 8),
+		idle:    make(chan struct{}, 8),
+		blocked: make(chan struct{}, 8),
+		failed:  make(chan struct{}, 8),
 	}
 }
 
@@ -58,6 +58,10 @@ func (e *zcodeTestEvents) Write(p []byte) (int, error) {
 		e.worked <- struct{}{}
 	case "idle":
 		e.idle <- struct{}{}
+	case "blocked":
+		e.blocked <- struct{}{}
+	case "error":
+		e.failed <- struct{}{}
 	}
 	e.mu.Unlock()
 	return len(p), nil
@@ -94,15 +98,6 @@ func zcodeLogCount(log []string, prefix string) int {
 		}
 	}
 	return n
-}
-
-func zcodeLogIndex(log []string, entry string) int {
-	for i, candidate := range log {
-		if candidate == entry {
-			return i
-		}
-	}
-	return -1
 }
 
 // zcodeTestInput records what the observer wrote to the fake terminal, with
@@ -160,47 +155,24 @@ func appendZcodeTestBytes(t *testing.T, path string, data []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for len(data) > 0 {
-		n, err := f.Write(data)
-		if err != nil {
-			_ = f.Close()
-			t.Fatal(err)
-		}
-		data = data[n:]
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func awaitZcodeSignal(t *testing.T, ch <-chan struct{}, d time.Duration, what string) {
+func awaitZcode[T any](t *testing.T, ch <-chan T, what string) T {
 	t.Helper()
 	select {
-	case <-ch:
-	case <-time.After(d):
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
 		t.Fatalf("timed out waiting for %s", what)
-	}
-}
-
-func awaitZcodeSave(t *testing.T, ev *zcodeTestEvents, d time.Duration) string {
-	t.Helper()
-	select {
-	case id := <-ev.saved:
-		return id
-	case <-time.After(d):
-		t.Fatalf("timed out waiting for a ZCode session save")
-		return ""
-	}
-}
-
-func awaitZcodeDone(t *testing.T, done <-chan error, d time.Duration) error {
-	t.Helper()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(d):
-		t.Fatalf("ZCode monitor did not finish within %s", d)
-		return nil
+		var zero T
+		return zero
 	}
 }
 
@@ -208,9 +180,8 @@ func awaitZcodeInput(t *testing.T, inp *zcodeTestInput, d time.Duration, fragmen
 	t.Helper()
 	deadline := time.Now().Add(d)
 	for {
-		writes := inp.snapshot()
 		if strings.Contains(inp.text(), fragment) {
-			return writes
+			return inp.snapshot()
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("terminal input never contained %q within %s", fragment, d)
@@ -272,8 +243,16 @@ func startZcodeMonitorTest(t *testing.T, task, session, model, effort string, pr
 		stop:    make(chan struct{}),
 		done:    make(chan error, 1),
 	}
-	go func() { m.done <- z.monitor(m.inp, m.stop) }()
-	t.Cleanup(m.stopMonitor)
+	go func() {
+		defer close(m.done)
+		m.done <- z.runMonitor(m.inp, m.stop, zcodeTimeouts{
+			catalog: 1200 * time.Millisecond, turnStart: 800 * time.Millisecond, verify: 400 * time.Millisecond,
+		})
+	}()
+	t.Cleanup(func() {
+		m.stopMonitor()
+		awaitZcode(t, m.done, "monitor shutdown")
+	})
 	return m
 }
 
@@ -552,7 +531,7 @@ func TestSubmitZcodePromptWrapsPasteAndDelaysEnter(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- submitZcodePrompt(inp, "hello\nworld", stop) }()
 	writes := awaitZcodeInput(t, inp, 2*time.Second, "\r")
-	if err := awaitZcodeDone(t, done, time.Second); err != nil {
+	if err := awaitZcode(t, done, "completion"); err != nil {
 		t.Fatalf("submitZcodePrompt: %v", err)
 	}
 	if len(writes) != 2 {
@@ -574,7 +553,7 @@ func TestSubmitZcodePromptWrapsPasteAndDelaysEnter(t *testing.T) {
 	close(stop2)
 	done2 := make(chan error, 1)
 	go func() { done2 <- submitZcodePrompt(inp2, "abandoned", stop2) }()
-	if err := awaitZcodeDone(t, done2, time.Second); err != nil {
+	if err := awaitZcode(t, done2, "completion"); err != nil {
 		t.Fatalf("stopped submitZcodePrompt: %v", err)
 	}
 	if text := inp2.text(); strings.Contains(text, "\r") {
@@ -598,7 +577,7 @@ func TestZcodeTerminalMonitorTurnLifecycleAndFollowUp(t *testing.T) {
 	m.appendEvent("turn.started", zcodeTestSession, "")
 	m.appendEvent("turn.completed", zcodeTestSession, "turn-0") // no active turn yet
 	m.appendEvent("turn.started", zcodeTestSession, "turn-1")
-	awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "working")
+	awaitZcode(t, m.ev.worked, "working")
 	if saves := zcodeLogCount(m.ev.snapshot(), "save:"); saves != 0 {
 		t.Errorf("saved before a verifiable turn completed: %d saves", saves)
 	}
@@ -606,12 +585,12 @@ func TestZcodeTerminalMonitorTurnLifecycleAndFollowUp(t *testing.T) {
 	// A completion for another turn must not finish the active one.
 	m.appendEvent("turn.completed", zcodeTestSession, "turn-999")
 	m.appendEvent("turn.completed", zcodeTestSession, "turn-1")
-	if id := awaitZcodeSave(t, m.ev, 5*time.Second); id != zcodeTestSession {
+	if id := awaitZcode(t, m.ev.saved, "saved session"); id != zcodeTestSession {
 		t.Fatalf("saved session %q, want %q", id, zcodeTestSession)
 	}
-	awaitZcodeSignal(t, m.ev.idle, 5*time.Second, "idle")
+	awaitZcode(t, m.ev.idle, "idle")
 	log := m.ev.snapshot()
-	if wi, si, ii := zcodeLogIndex(log, "status:working"), zcodeLogIndex(log, "save:"+zcodeTestSession), zcodeLogIndex(log, "status:idle"); wi < 0 || si < 0 || ii < 0 || wi >= si || si >= ii {
+	if wi, si, ii := slices.Index(log, "status:working"), slices.Index(log, "save:"+zcodeTestSession), slices.Index(log, "status:idle"); wi < 0 || si < 0 || ii < 0 || wi >= si || si >= ii {
 		t.Errorf("expected working → save → idle order, got %v", log)
 	}
 
@@ -619,12 +598,12 @@ func TestZcodeTerminalMonitorTurnLifecycleAndFollowUp(t *testing.T) {
 	appendTestZcodeModelIO(t, filepath.Join(m.state, "zcode", "cli", "rollout", "model-io-"+zcodeTestSession+".jsonl"),
 		zcodeTestSession, "turn-2", "zai-api", zcodeTestModel, zcodeTestEffort)
 	m.appendEvent("turn.started", zcodeTestSession, "turn-2")
-	awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "second working")
+	awaitZcode(t, m.ev.worked, "second working")
 	m.appendEvent("turn.completed", zcodeTestSession, "turn-2")
-	if id := awaitZcodeSave(t, m.ev, 5*time.Second); id != zcodeTestSession {
+	if id := awaitZcode(t, m.ev.saved, "saved session"); id != zcodeTestSession {
 		t.Fatalf("follow-up saved session %q, want %q", id, zcodeTestSession)
 	}
-	awaitZcodeSignal(t, m.ev.idle, 5*time.Second, "second idle")
+	awaitZcode(t, m.ev.idle, "second idle")
 	log = m.ev.snapshot()
 	if n := zcodeLogCount(log, "save:"); n != 2 {
 		t.Errorf("expected two saves after the follow-up turn, got %d", n)
@@ -634,7 +613,7 @@ func TestZcodeTerminalMonitorTurnLifecycleAndFollowUp(t *testing.T) {
 	}
 
 	m.stopMonitor()
-	if err := awaitZcodeDone(t, m.done, 3*time.Second); err != nil {
+	if err := awaitZcode(t, m.done, "completion"); err != nil {
 		t.Errorf("monitor returned %v on stop, want nil", err)
 	}
 }
@@ -646,18 +625,9 @@ func TestZcodeTerminalMonitorResumesSavedSessionBeforeFollowUp(t *testing.T) {
 	if _, err := newZcodeTerminal(state, "follow up", zcodeTestSession, zcodeTestModel, zcodeTestEffort, ev, ev.saveSession); err == nil || !strings.Contains(err.Error(), "handoff") {
 		t.Fatalf("saved session without model I/O accepted (err=%v)", err)
 	}
-	writeTestZcodeModelIO(t, state, zcodeTestSession, "turn-9", zcodeTestModel, zcodeTestEffort)
-	z, err := newZcodeTerminal(state, "follow up", zcodeTestSession, zcodeTestModel, zcodeTestEffort, ev, ev.saveSession)
-	if err != nil {
-		t.Fatalf("newZcodeTerminal with a verifiable saved session: %v", err)
-	}
-	z.observeOutput([]byte("\x1b[?2004h"))
-	z.observeOutput([]byte("model: " + zcodeTestModel))
-	m := &zcodeMonitorTest{t: t, state: state, logPath: filepath.Join(state, "zcode", "cli", "log", "zcode-2026-12-17.jsonl"),
-		ev: ev, inp: &zcodeTestInput{}, stop: make(chan struct{}), done: make(chan error, 1)}
-	go func() { m.done <- z.monitor(m.inp, m.stop) }()
-	t.Cleanup(m.stopMonitor)
-
+	m := startZcodeMonitorTest(t, "follow up", zcodeTestSession, zcodeTestModel, zcodeTestEffort, func(state string) {
+		writeTestZcodeModelIO(t, state, zcodeTestSession, "turn-9", zcodeTestModel, zcodeTestEffort)
+	})
 	awaitZcodeInput(t, m.inp, 5*time.Second, "\x1b[200~/resume "+zcodeTestSession+"\x1b[201~")
 	awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
 	// Only the restored session's own catalog signal may end the wait.
@@ -683,21 +653,21 @@ func TestZcodeTerminalMonitorResumesSavedSessionBeforeFollowUp(t *testing.T) {
 	m.appendEvent("turn.started", zcodeTestSessionB, "turn-b1")
 	m.appendEvent("turn.completed", zcodeTestSessionB, "turn-b1")
 	m.appendEvent("turn.started", zcodeTestSession, "turn-10")
-	awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "working")
-	appendTestZcodeModelIO(t, filepath.Join(state, "zcode", "cli", "rollout", "model-io-"+zcodeTestSession+".jsonl"),
+	awaitZcode(t, m.ev.worked, "working")
+	appendTestZcodeModelIO(t, filepath.Join(m.state, "zcode", "cli", "rollout", "model-io-"+zcodeTestSession+".jsonl"),
 		zcodeTestSession, "turn-10", "zai-api", zcodeTestModel, zcodeTestEffort)
 	m.appendEvent("turn.completed", zcodeTestSession, "turn-10")
-	if id := awaitZcodeSave(t, m.ev, 5*time.Second); id != zcodeTestSession {
+	if id := awaitZcode(t, m.ev.saved, "saved session"); id != zcodeTestSession {
 		t.Fatalf("saved session %q, want %q", id, zcodeTestSession)
 	}
-	awaitZcodeSignal(t, m.ev.idle, 5*time.Second, "idle")
+	awaitZcode(t, m.ev.idle, "idle")
 	log := m.ev.snapshot()
 	if n := zcodeLogCount(log, "save:"); n != 1 {
 		t.Errorf("expected exactly one save, got %d: %v", n, log)
 	}
 
 	m.stopMonitor()
-	if err := awaitZcodeDone(t, m.done, 3*time.Second); err != nil {
+	if err := awaitZcode(t, m.done, "completion"); err != nil {
 		t.Errorf("monitor returned %v on stop, want nil", err)
 	}
 }
@@ -710,9 +680,31 @@ func TestZcodeTerminalMonitorTaskWaitsBoundedWithoutMCPSignal(t *testing.T) {
 	select {
 	case <-m.ev.idle:
 		t.Fatal("idle reported before the MCP startup fallback deadline")
-	case <-time.After(15 * time.Second):
+	case <-time.After(600 * time.Millisecond):
 	}
-	awaitZcodeSignal(t, m.ev.idle, 8*time.Second, "idle after the MCP fallback deadline")
+	awaitZcode(t, m.ev.idle, "idle after the MCP fallback deadline")
+}
+
+func TestZcodeTerminalUnacknowledgedTaskKeepsComposerOpen(t *testing.T) {
+	m := startZcodeMonitorTest(t, "one delivery", "", zcodeTestModel, zcodeTestEffort, nil)
+	m.appendEvent("mcp.startup.failed", zcodeTestSession, "")
+	awaitZcode(t, m.ev.blocked, "a task that did not start a turn")
+	if got := m.inp.text(); got != "\x1b[200~one delivery\x1b[201~\r" {
+		t.Fatalf("unexpected task delivery: %q", got)
+	}
+	m.appendEvent("turn.started", zcodeTestSession, "delayed")
+	awaitZcode(t, m.ev.worked, "delayed start")
+}
+
+func TestZcodeTerminalFailureBeforeTurnStart(t *testing.T) {
+	m := startZcodeMonitorTest(t, "one delivery", "", zcodeTestModel, zcodeTestEffort, nil)
+	m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
+	awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
+	m.appendEvent("turn.failed", zcodeTestSession, "creation-failure")
+	awaitZcode(t, m.ev.failed, "model creation error")
+	if log := m.ev.snapshot(); !slices.Equal(log, []string{"status:error"}) {
+		t.Fatalf("unexpected lifecycle after model creation failure: %v", log)
+	}
 }
 
 func TestZcodeTerminalMonitorRequiresVerifiedModelIOBeforeIdle(t *testing.T) {
@@ -723,9 +715,9 @@ func TestZcodeTerminalMonitorRequiresVerifiedModelIOBeforeIdle(t *testing.T) {
 		m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
 		awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
 		m.appendEvent("turn.started", zcodeTestSession, "turn-1")
-		awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "working")
+		awaitZcode(t, m.ev.worked, "working")
 		m.appendEvent("turn.completed", zcodeTestSession, "turn-1")
-		err := awaitZcodeDone(t, m.done, 8*time.Second)
+		err := awaitZcode(t, m.done, "completion")
 		if err == nil {
 			t.Fatal("monitor reported a turn whose model I/O effort mismatched")
 		}
@@ -745,9 +737,9 @@ func TestZcodeTerminalMonitorRequiresVerifiedModelIOBeforeIdle(t *testing.T) {
 		m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
 		awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
 		m.appendEvent("turn.started", zcodeTestSession, "turn-1")
-		awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "working")
+		awaitZcode(t, m.ev.worked, "working")
 		m.appendEvent("turn.completed", zcodeTestSession, "turn-1")
-		err := awaitZcodeDone(t, m.done, 8*time.Second)
+		err := awaitZcode(t, m.done, "completion")
 		if err == nil {
 			t.Fatal("monitor accepted a stale matching record behind a damaged one")
 		}
@@ -767,10 +759,10 @@ func TestZcodeTerminalMonitorSurfacesSaveFailure(t *testing.T) {
 	m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
 	awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
 	m.appendEvent("turn.started", zcodeTestSession, "turn-1")
-	awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "working")
+	awaitZcode(t, m.ev.worked, "working")
 	m.ev.setSaveErr()
 	m.appendEvent("turn.completed", zcodeTestSession, "turn-1")
-	err := awaitZcodeDone(t, m.done, 8*time.Second)
+	err := awaitZcode(t, m.done, "completion")
 	if err == nil || !strings.Contains(err.Error(), "save ZCode session") {
 		t.Fatalf("save failure not surfaced to the monitor: %v", err)
 	}
