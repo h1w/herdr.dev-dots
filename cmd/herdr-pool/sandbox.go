@@ -1999,18 +1999,26 @@ func cmdRun(p Paths, args []string) {
 		launchOpts.NativeSession = nativeSession
 	}
 
-	zcodePTYLoop := harness == "zcode" && interactiveTTY && (resumeSessionValid || os.Getenv("HC_TERMINAL_ID") != "") &&
-		!isOrchestrator && !*editProfileFlag && *autonomousFlag
-	if zcodePTYLoop && workerTask == "" && !(resumeSessionValid && *noPromptFlag) {
-		fatal("ZCode HC PTY workers require an initial --task")
-	}
-	cleanupPrivateEnv := func() {}
-	var cmd *exec.Cmd
-	if !zcodePTYLoop {
-		cmd, cleanupPrivateEnv, err = newCommand(context.Background(), spec.BuildLaunchArgs(launchOpts))
+	var observer ptyObserver
+	if harness == "zcode" && interactiveTTY && !isOrchestrator && !*editProfileFlag && *autonomousFlag {
+		// --prompt is one-shot. Leave ZCode in its own TUI and submit the
+		// initial task through that terminal once its composer is ready.
+		launchOpts.Task = ""
+		launchOpts.Resume = false // The TUI restores the full transcript with /resume <id>.
+		observer, err = newZcodeTerminal(filepath.Join(sessionDir, "state"), workerTask, nativeSessionID,
+			effectiveModel, effortQuery, os.Stdout, func(id string) error {
+				meta.NativeSessionID = id
+				meta.NativeSessionVerified = true
+				return saveSessionMeta(sessionDir, meta)
+			})
 		if err != nil {
-			fatal("%v", err)
+			removeLease(p, runID)
+			fatal("prepare ZCode terminal: %v", err)
 		}
+	}
+	cmd, cleanupPrivateEnv, err := newCommand(context.Background(), spec.BuildLaunchArgs(launchOpts))
+	if err != nil {
+		fatal("%v", err)
 	}
 	if resumeSessionValid || pinOpenCode {
 		if err := saveSessionMeta(sessionDir, meta); err != nil {
@@ -2021,10 +2029,24 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	exitCode := 0
-	if zcodePTYLoop {
+	oscApp := ""
+	if observer != nil {
+		oscApp = "zcode"
+	} else if interactiveTTY && !*editProfileFlag && workerTask != "" {
+		switch harness {
+		case "opencode":
+			oscApp = "opencode"
+		case "agy":
+			oscApp = "antigravity"
+		case "codex":
+			oscApp = "codex"
+		}
+	}
+
+	if oscApp != "" {
 		stopSync := make(chan struct{})
 		syncDone := make(chan struct{})
-		go func() {
+		code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, observer, func() {
 			defer close(syncDone)
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
@@ -2036,115 +2058,60 @@ func cmdRun(p Paths, args []string) {
 					syncSandboxFiles(p, layout.SyncFiles)
 				}
 			}
-		}()
-		callTurn := func(task, nativeID string) ([]byte, error) {
-			cmd, cleanup, err := newCommand(context.Background(), buildZcodeJSONTurnArgs(layout.LaunchBin, task, nativeID))
-			if err != nil {
-				return nil, err
-			}
-			defer cleanup()
-			return runZcodeJSONCommand(cmd)
-		}
-		saveNativeID := func(nativeID string) error {
-			meta.NativeSessionID = nativeID
-			meta.NativeSessionVerified = true
-			return saveSessionMeta(sessionDir, meta)
-		}
-		nativeID := ""
-		if resumeSessionValid {
-			nativeID = source.NativeSessionID
-		}
-		sessionState := filepath.Join(sessionDir, "state")
-		loopErr := runZcodeInteractivePTY(workerTask, nativeID, readZcodeExcerpt(sessionState), sessionState,
-			effectiveModel, effortQuery, callTurn, saveNativeID)
+		})
 		close(stopSync)
-		<-syncDone
-		if loopErr != nil {
-			fmt.Fprintf(os.Stderr, "herdr-pool: %v\n", loopErr)
-			exitCode = 1
-		}
-	} else {
-		oscApp := ""
-		if interactiveTTY && !*editProfileFlag && workerTask != "" {
-			switch harness {
-			case "opencode":
-				oscApp = "opencode"
-			case "agy":
-				oscApp = "antigravity"
-			case "codex":
-				oscApp = "codex"
-			}
-		}
-
-		if oscApp != "" {
-			stopSync := make(chan struct{})
-			syncDone := make(chan struct{})
-			code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, func() {
-				defer close(syncDone)
-				ticker := time.NewTicker(3 * time.Second)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-stopSync:
-						return
-					case <-ticker.C:
-						syncSandboxFiles(p, layout.SyncFiles)
-					}
-				}
-			})
-			close(stopSync)
-			if runErr != nil {
-				cleanupPrivateEnv()
-				fatal("start sandbox: %v", runErr)
-			}
-			<-syncDone
-			exitCode = code
+		if runErr != nil {
+			fmt.Fprintf(os.Stderr, "herdr-pool: %v\n", runErr)
+			code = 1
 		} else {
-			cmd.Stdin = os.Stdin
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-
-			if err := cmd.Start(); err != nil {
-				cleanupPrivateEnv()
-				fatal("start sandbox: %v", err)
-			}
-
-			// Forward termination and resize signals to sandbox child
-			sigCh := make(chan os.Signal, 4)
-			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-			stopSync := make(chan struct{})
-			syncDone := make(chan struct{})
-
-			go func() {
-				defer close(syncDone)
-				ticker := time.NewTicker(3 * time.Second)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-stopSync:
-						return
-					case sig := <-sigCh:
-						if cmd.Process != nil {
-							_ = cmd.Process.Signal(sig)
-						}
-					case <-ticker.C:
-						syncSandboxFiles(p, layout.SyncFiles)
-					}
-				}
-			}()
-
-			waitErr := cmd.Wait()
-			close(stopSync)
-			signal.Stop(sigCh)
 			<-syncDone
+		}
+		exitCode = code
+	} else {
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
 
-			if waitErr != nil {
-				var exitErr *exec.ExitError
-				if errors.As(waitErr, &exitErr) {
-					exitCode = exitErr.ExitCode()
-				} else {
-					exitCode = 1
+		if err := cmd.Start(); err != nil {
+			cleanupPrivateEnv()
+			fatal("start sandbox: %v", err)
+		}
+
+		// Forward termination and resize signals to sandbox child
+		sigCh := make(chan os.Signal, 4)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		stopSync := make(chan struct{})
+		syncDone := make(chan struct{})
+
+		go func() {
+			defer close(syncDone)
+			ticker := time.NewTicker(3 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopSync:
+					return
+				case sig := <-sigCh:
+					if cmd.Process != nil {
+						_ = cmd.Process.Signal(sig)
+					}
+				case <-ticker.C:
+					syncSandboxFiles(p, layout.SyncFiles)
 				}
+			}
+		}()
+
+		waitErr := cmd.Wait()
+		close(stopSync)
+		signal.Stop(sigCh)
+		<-syncDone
+
+		if waitErr != nil {
+			var exitErr *exec.ExitError
+			if errors.As(waitErr, &exitErr) {
+				exitCode = exitErr.ExitCode()
+			} else {
+				exitCode = 1
 			}
 		}
 	}

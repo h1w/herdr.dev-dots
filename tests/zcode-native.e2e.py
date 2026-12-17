@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 from contextlib import closing
@@ -56,7 +57,11 @@ class Plan(BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = json.dumps(payload["messages"])
         continued = "POOL_FIRST_719" in messages
-        self.server.calls.append((payload["model"], payload.get("output_config", {}).get("effort"), continued))
+        if payload.get("stream"):
+            self.server.calls.append((payload["model"], payload.get("output_config", {}).get("effort"), continued))
+        else:
+            # Interactive sessions can request a title outside the main turn.
+            self.server.background.append(payload["model"])
         reply = "POOL_RESUMED_334" if continued else "POOL_FIRST_719"
         message = {
             "id": f"msg_{len(self.server.calls)}", "type": "message", "role": "assistant",
@@ -87,16 +92,15 @@ def write(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj))
 
-
-
 def interactive(pool, env, work, args, turns):
     """Simulate Core's PTY and status events without accessing any Core socket."""
     master, slave = pty.openpty()
     try:
+        termios.tcsetwinsize(slave, (42, 162))
         with subprocess.Popen([pool, *args], env=dict(env, HC_TERMINAL_ID="fixture"),
                               cwd=work, stdin=slave, stdout=slave, stderr=slave) as proc:
             try:
-                for payload, marker in turns:
+                for index, (payload, marker) in enumerate(turns):
                     if payload:
                         os.write(master, payload)
                     deadline = time.monotonic() + 90
@@ -110,10 +114,21 @@ def interactive(pool, env, work, args, turns):
                         chunk = os.read(master, 16384)
                         assert chunk and len(output) < (1 << 20), output[-500:]
                         output += chunk
-                    assert marker in output, output[-500:]
-                    if not marker.startswith(b"Reopened"):
+                    if not index:
+                        assert b"\x1b[?1049h" in output and b"\x1b[?2004h" in output
+                        assert b"ZCode" in output and FLASH.encode() in output
+                    if marker:
+                        assert marker in output, output[-500:]
                         assert b"7501;state=working:app=zcode" in output
-                os.write(master, b"\x04")
+                # The native TUI clears a draft, then asks for Ctrl+C twice.
+                for _ in range(3):
+                    if proc.poll() is not None:
+                        break
+                    os.write(master, b"\x03")
+                    until = time.monotonic() + 0.4
+                    while time.monotonic() < until and proc.poll() is None:
+                        if select.select([master], [], [], 0.05)[0]:
+                            os.read(master, 65536)
                 assert proc.wait(timeout=20) == 0
             finally:
                 if proc.poll() is None:
@@ -248,13 +263,14 @@ def verify(pool, binary, root, server):
               "--space", str(other), "--space-id", "qa-a", "--cwd", str(work)]
     before = len(server.calls)
     interactive(pool, env, work, [*resume, "--no-prompt"],
-                [(None, b"Reopened ZCode session"), (b"Check context\r", b"POOL_RESUMED_334")])
+                [(None, None), (b"Check context\r", b"POOL_RESUMED_334")])
     assert len(server.calls) == before + 1
     interactive(pool, env, work, [*resume, "--task", "Check resume with task"], [(None, b"POOL_RESUMED_334")])
     assert len(server.calls) == before + 2
     assert json.loads(meta.read_text())["native_session_id"] == initial["native_session_id"]
     assert server.calls[-4:] == [(FLASH, "low", again) for again in [False, True, True, True]], server.calls
-    print("ZCode PTY, multiline input, Worker history and verified resume passed")
+    assert all(model == FLASH for model in server.background)
+    print("ZCode native TUI, multiline input, Worker history and verified resume passed")
 
 
 def main():
@@ -266,6 +282,7 @@ def main():
         raise SystemExit("Install the official ZCode CLI first")
     with tempfile.TemporaryDirectory(prefix="pool-zcode-") as directory, ThreadingHTTPServer(("127.0.0.1", 0), Plan) as server:
         server.calls = []
+        server.background = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             verify(pool, Path(zcode).resolve(strict=True), Path(directory).resolve(), server)

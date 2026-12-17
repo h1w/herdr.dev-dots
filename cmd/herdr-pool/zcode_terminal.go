@@ -1,0 +1,297 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// ZCode owns the terminal. Its CLI has no interactive initial-prompt flag and
+// does not publish OSC 7501, so only bridge input at startup and turn status.
+type zcodeTerminal struct {
+	state, task, session, model, effort string
+	status                              io.Writer
+	save                                func(string) error
+	logs                                map[string]*zcodeLogCursor
+
+	// Only the PTY reader accesses these fields. Closing ready hands control
+	// to monitor without making it depend on the language of the UI.
+	ready           chan struct{}
+	frame           []byte
+	paste, rendered bool
+}
+
+type zcodeLogCursor struct {
+	info    os.FileInfo
+	offset  int64
+	discard bool
+}
+
+type zcodeTurnEvent struct {
+	Event     string
+	SessionID string
+	TurnID    string
+}
+
+func newZcodeTerminal(state, task, session, model, effort string, status io.Writer, save func(string) error) (*zcodeTerminal, error) {
+	if model == "" || effort == "" {
+		return nil, errors.New("ZCode requires a selected model and reasoning level")
+	}
+	if session != "" {
+		if err := verifyZcodeModelIO(state, session, "", model, effort); err != nil {
+			return nil, fmt.Errorf("cannot verify the saved ZCode session, use handoff: %w", err)
+		}
+	}
+	task = strings.ReplaceAll(strings.ReplaceAll(task, "\r\n", "\n"), "\r", "\n")
+	if len(task) > 64<<10 || !utf8.ValidString(task) || strings.IndexFunc(task, func(r rune) bool {
+		return unicode.IsControl(r) && r != '\n' && r != '\t'
+	}) >= 0 {
+		return nil, errors.New("invalid or oversized ZCode terminal task")
+	}
+	z := &zcodeTerminal{
+		state: state, task: task, session: session, model: model, effort: effort,
+		ready: make(chan struct{}), logs: make(map[string]*zcodeLogCursor), status: status, save: save,
+	}
+	// Snapshot before launching the CLI. Never replay a previous turn on reopen.
+	if err := z.readEvents(nil); err != nil {
+		return nil, err
+	}
+	return z, nil
+}
+
+func (z *zcodeTerminal) observeOutput(p []byte) {
+	if z.rendered {
+		return
+	}
+	z.frame = append(z.frame, p...)
+	// OpenTUI enables bracketed paste on its loading screen. Wait for the
+	// model footer as well so input cannot be lost in the startup screen.
+	z.paste = z.paste || bytes.Contains(z.frame, []byte("\x1b[?2004h"))
+	if z.paste && bytes.Contains(z.frame, []byte(z.model)) {
+		z.rendered = true
+		z.frame = nil
+		close(z.ready)
+		return
+	}
+	if len(z.frame) > 256 {
+		z.frame = append(z.frame[:0], z.frame[len(z.frame)-256:]...)
+	}
+}
+
+func (z *zcodeTerminal) report(status string) {
+	fmt.Fprintf(z.status, "\x1b]7501;state=%s:app=zcode\x07", status)
+}
+
+// OpenTUI commits the paste asynchronously. Sending Enter in the same
+// batch can leave the draft in the next prompt, including a /resume command.
+func submitZcodePrompt(input io.Writer, text string, stop <-chan struct{}) error {
+	if _, err := io.WriteString(input, "\x1b[200~"+text+"\x1b[201~"); err != nil {
+		return err
+	}
+	select {
+	case <-stop:
+		return nil
+	case <-time.After(150 * time.Millisecond):
+		_, err := io.WriteString(input, "\r")
+		return err
+	}
+}
+
+func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
+	startup := time.NewTimer(60 * time.Second)
+	defer startup.Stop()
+	select {
+	case <-stop:
+		return nil
+	case <-startup.C:
+		return errors.New("ZCode did not show the selected model in its TUI. No task was submitted")
+	case <-z.ready:
+	}
+	if z.session != "" {
+		// CLI --resume selects a runtime, but only the TUI /resume command
+		// rebuilds the visible transcript. Start in the ordinary composer.
+		if err := submitZcodePrompt(input, "/resume "+z.session, stop); err != nil {
+			return fmt.Errorf("request ZCode resume: %w", err)
+		}
+		poll := time.NewTicker(120 * time.Millisecond)
+		defer poll.Stop()
+		restored := false
+		for !restored {
+			select {
+			case <-stop:
+				return nil
+			case <-startup.C:
+				return errors.New("ZCode did not restore the saved session. No follow-up was submitted")
+			case <-poll.C:
+				if err := z.readEvents(func(e zcodeTurnEvent) {
+					if e.Event == "session.resumed" && e.SessionID == z.session {
+						restored = true
+					}
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		select {
+		case <-stop:
+			return nil
+		case <-time.After(400 * time.Millisecond):
+		}
+	}
+	if z.task != "" {
+		if err := submitZcodePrompt(input, z.task, stop); err != nil {
+			return fmt.Errorf("submit task to ZCode: %w", err)
+		}
+	} else {
+		z.report("idle")
+	}
+	ticker := time.NewTicker(120 * time.Millisecond)
+	defer ticker.Stop()
+	var active string
+	var finished time.Time
+	handle := func(e zcodeTurnEvent) {
+		if !zcodeSessionIDPattern.MatchString(e.SessionID) || e.TurnID == "" || len(e.TurnID) > 256 {
+			return
+		}
+		if z.session != "" && z.session != e.SessionID {
+			return
+		}
+		switch e.Event {
+		case "turn.started":
+			z.session, active = e.SessionID, e.TurnID
+			finished = time.Time{}
+			z.report("working")
+		case "turn.completed":
+			if active == e.TurnID {
+				finished = time.Now()
+			}
+		case "turn.failed":
+			if active == e.TurnID {
+				active, finished = "", time.Time{}
+				z.report("error")
+			}
+		}
+	}
+	for {
+		select {
+		case <-stop:
+			return nil
+		case <-ticker.C:
+		}
+		if err := z.readEvents(handle); err != nil {
+			return err
+		}
+		// The turn record can precede both the final render and the last
+		// model I/O write. Allow the renderer to flush before waking Core.
+		if finished.IsZero() || time.Since(finished) < 180*time.Millisecond {
+			continue
+		}
+		if err := verifyZcodeModelIO(z.state, z.session, active, z.model, z.effort); err != nil {
+			if time.Since(finished) < 3*time.Second {
+				continue
+			}
+			return fmt.Errorf("cannot verify ZCode turn: %w", err)
+		}
+		if err := z.save(z.session); err != nil {
+			return fmt.Errorf("save ZCode session: %w", err)
+		}
+		active, finished = "", time.Time{}
+		z.report("idle")
+	}
+}
+
+// Read only newly appended lifecycle records in this run's private CLI log.
+// Follow daily rotation. A partial line is revisited after the next flush.
+func (z *zcodeTerminal) readEvents(handle func(zcodeTurnEvent)) error {
+	root := filepath.Join(z.state, "zcode", "cli", "log")
+	if err := requireNoSymlinkDirs(z.state, root); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "zcode-") || !strings.HasSuffix(name, ".jsonl") || !entry.Type().IsRegular() {
+			continue
+		}
+		info, err := entry.Info()
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		c := z.logs[name]
+		if c == nil || !os.SameFile(info, c.info) || info.Size() < c.offset {
+			c = &zcodeLogCursor{info: info}
+			z.logs[name] = c
+		}
+		if handle == nil {
+			c.offset = info.Size()
+			continue
+		}
+		if info.Size() == c.offset {
+			continue
+		}
+		if err := c.read(filepath.Join(root, name), info.Size(), handle); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *zcodeLogCursor) read(path string, size int64, handle func(zcodeTurnEvent)) error {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(c.info, info) {
+		return nil
+	}
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.NewSectionReader(f, c.offset, min(size-c.offset, limit)))
+	if err != nil {
+		return err
+	}
+	for len(data) > 0 {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			if len(data) >= limit {
+				c.discard = true
+				c.offset += int64(len(data))
+			}
+			break
+		}
+		line := data[:i]
+		data = data[i+1:]
+		c.offset += int64(i + 1)
+		if !c.discard && (bytes.Contains(line, []byte("\"turn.")) || bytes.Contains(line, []byte("\"session.resumed\""))) {
+			var event zcodeTurnEvent
+			if json.Unmarshal(line, &event) == nil {
+				handle(event)
+			}
+		}
+		c.discard = false
+	}
+	return nil
+}

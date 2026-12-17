@@ -63,10 +63,6 @@ func copyWinSize(srcFd, dstFd uintptr) {
 }
 
 func makeRawTerminal(fd uintptr) (func(), error) {
-	return setRawTerminalMode(fd, false)
-}
-
-func setRawTerminalMode(fd uintptr, lineOutput bool) (func(), error) {
 	var orig syscall.Termios
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TCGETS, uintptr(unsafe.Pointer(&orig))); errno != 0 {
 		return func() {}, errno
@@ -74,9 +70,6 @@ func setRawTerminalMode(fd uintptr, lineOutput bool) (func(), error) {
 	raw := orig
 	raw.Iflag &^= syscall.IGNBRK | syscall.BRKINT | syscall.PARMRK | syscall.ISTRIP | syscall.INLCR | syscall.IGNCR | syscall.ICRNL | syscall.IXON
 	raw.Oflag &^= syscall.OPOST
-	if lineOutput {
-		raw.Oflag |= syscall.OPOST | syscall.ONLCR
-	}
 	raw.Lflag &^= syscall.ECHO | syscall.ECHONL | syscall.ICANON | syscall.ISIG | syscall.IEXTEN
 	raw.Cflag &^= syscall.CSIZE | syscall.PARENB
 	raw.Cflag |= syscall.CS8
@@ -246,10 +239,18 @@ func parseOSC7501State(payload string) string {
 	return ""
 }
 
+// A native TUI without OSC 7501 support can provide a lifecycle observer.
+// Output remains byte-for-byte the child's own terminal. The PTY reader calls
+// observeOutput and a separate goroutine runs monitor until the child exits.
+type ptyObserver interface {
+	observeOutput([]byte)
+	monitor(input io.Writer, stop <-chan struct{}) error
+}
+
 // runCommandWithOSC7501StartupFilter runs cmd inside a transparent PTY that suppresses
 // startup OSC 7501 `state=idle` reports until the child emits `state=working` (or done/blocked/error),
 // while emitting an immediate initial `state=working` so `hc wait` never wakes up early on boot.
-func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, onTick func()) (int, error) {
+func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer ptyObserver, onTick func()) (int, error) {
 	ptmx, pts, err := openPTY()
 	if err != nil {
 		return 1, err
@@ -314,6 +315,18 @@ func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, onTick fu
 		}
 	}()
 
+	var observed chan error
+	if observer != nil {
+		observed = make(chan error, 1)
+		go func() {
+			err := observer.monitor(ptmx, stopCh)
+			if err != nil {
+				_ = cmd.Process.Signal(syscall.SIGTERM)
+			}
+			observed <- err
+		}()
+	}
+
 	// Periodic sync callback (OAuth / profile files)
 	if onTick != nil {
 		go func() {
@@ -346,7 +359,12 @@ func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, onTick fu
 		for {
 			n, rerr := ptmx.Read(buf)
 			if n > 0 {
-				_, _ = filter.Write(buf[:n])
+				if observer != nil {
+					_, _ = os.Stdout.Write(buf[:n])
+					observer.observeOutput(buf[:n])
+				} else {
+					_, _ = filter.Write(buf[:n])
+				}
 			}
 			if rerr != nil {
 				_ = filter.Flush()
@@ -362,6 +380,11 @@ func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, onTick fu
 
 	// Wait for output goroutine to drain remaining bytes from PTY
 	<-outDone
+	if observed != nil {
+		if err := <-observed; err != nil {
+			return 1, err
+		}
+	}
 
 	exitCode := 0
 	if waitErr != nil {
