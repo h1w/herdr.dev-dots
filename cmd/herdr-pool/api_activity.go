@@ -156,8 +156,8 @@ func (a *activityMonitor) snapshot(after *uint64, done <-chan struct{}) activity
 	return s
 }
 
-// Use the original grant intersected with current policy, as the next request
-// will. Reading the shared limits must never reserve a key or rotate the pool.
+// Refresh current membership and cooldowns without reserving a key or rotating
+// the pool. Routing exclusions and pins are enforced by credentials().
 func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 	s.NowMS = now.UnixMilli()
 	s.SharedPause = nil

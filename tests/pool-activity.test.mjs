@@ -112,8 +112,8 @@ test("latest terminal state follows oldest-to-newest snapshots including success
     { request: 1, kind: "error", status: 503, at_ms: 100 },
     { request: 2, kind: "success", at_ms: 200 },
   ], accounts, 300);
-  assert.match(afterSuccess.compact, /^Idle · last success/);
-  assert.equal(afterSuccess.tone, "good");
+  assert.equal(afterSuccess.compact, "No eligible keys");
+  assert.equal(afterSuccess.tone, "bad");
 
   const afterBlocked = activityStatus("live", [], [
     { request: 1, kind: "error", status: 503, at_ms: 100 },
@@ -242,9 +242,16 @@ test("live membership notices distinguish old pooled gateways, exclusions, pinne
   monitor.snapshot.live_membership = false;
   tree = monitor.render();
   rendered = text(tree);
-  assert.match(rendered, /New Pool keys require resuming or relaunching this worker/);
+  assert.match(rendered, /Fixed key list · relaunch worker to add keys/);
   assert.ok(findTooltip(tree, "fixed Pool key list"));
+  assert.match(text(tree.items.find(node => node?.key === "pool-activity-membership-warning")), /Fixed key list · relaunch worker to add keys/);
+  assert.match(text(tree.items.find(node => node?.key === "pool-activity-gateway-info")), /Initial timeout · 1m 00s total/);
   assert.match(rendered, /1 Pool key excluded by Space/, "membership warning and Space exclusion can be shown together");
+
+  monitor.error = "Could not refresh activity. Retrying shortly.";
+  rendered = text(monitor.render());
+  assert.doesNotMatch(rendered, /Pool key excluded by Space/, "stale exclusions are hidden while reconnecting");
+  monitor.error = null;
 
   monitor.session.pinned = true;
   rendered = text(monitor.render());
@@ -263,6 +270,23 @@ test("live membership notices distinguish old pooled gateways, exclusions, pinne
   rendered = text(monitor.render());
   assert.match(rendered, /No eligible accounts\./);
   assert.doesNotMatch(rendered, /Pool key excluded by Space/);
+});
+
+test("removed active IDs remain active without consuming current idle eligibility", () => {
+  const monitor = new PoolActivity();
+  monitor.state = "live";
+  monitor.session = { id: "worker", pinned: false };
+  monitor.model = "fixed-model";
+  monitor.snapshot = {
+    live_membership: true, accounts: [{ id: "current-a" }, { id: "current-b" }],
+    active: [{ request: 7, attempt: 1, kind: "attempt", account: "removed-key", at_ms: Date.now() }],
+    events: [],
+  };
+  const text = node => typeof node === "string" ? node : (node?.items ?? []).map(text).join(" ");
+  const rendered = text(monitor.render());
+  assert.match(rendered, /1 active · 2 eligible/);
+  assert.match(rendered, /#7 waiting/);
+  assert.match(rendered, /removed-key/);
 });
 
 test("closing during a pending poll ignores its late active response and retry never overlaps", async () => {

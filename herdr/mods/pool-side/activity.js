@@ -198,6 +198,9 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
     return { compact, detail: compact, tone: slow ? "warn" : onlyStreaming ? "good" : "muted" };
   }
   const latest = [...events].reverse().find(item => ["error", "blocked", "success", "canceled"].includes(item.kind));
+  if (!accounts.size && (!latest || latest.kind === "success" || latest.kind === "canceled")) {
+    return { compact: "No eligible keys", detail: "No keys are currently eligible for this Pool route.", tone: "bad" };
+  }
   // Another worker or the final successful request can use the last slot.
   // The account snapshot is fresher than the previous request's outcome.
   const rows = [...accounts.values()];
@@ -463,11 +466,7 @@ export default class PoolActivity {
     const showGatewayInfo = this.state === "live" && !this.error;
     const gateway = gatewayStatus(data, active, now);
     const membershipWarning = this.state === "live" && !this.session?.pinned && data.live_membership !== true;
-    const gatewayExtra = [membershipWarning && "New Pool keys require resuming or relaunching this worker", gateway.extra]
-      .filter(Boolean).join("   ");
-    const gatewayDetail = [gateway.detail, membershipWarning &&
-      "This running gateway has a fixed Pool key list. Resume or relaunch this worker to include newly eligible Pool keys."]
-      .filter(Boolean).join(" ");
+    const gatewayDetail = gateway.detail;
     const last = events.find(item => item.account);
     const activeLabels = [...activeByAccount.keys()].map(id => accountMap.get(id)?.label || id);
     const lastLabel = last ? accountMap.get(last.account)?.label || last.account : "None yet";
@@ -475,12 +474,13 @@ export default class PoolActivity {
     const signal = activityStatus(this.state, active, data.events || [], accountMap, now, data.shared_pause, this.error);
     const statusColor = t[signal.tone] ?? t.muted;
     const activeKeys = activeByAccount.size;
+    const activeEligibleKeys = [...activeByAccount.keys()].filter(id => accountMap.has(id)).length;
     const cooling = accounts.filter(account => !activeByAccount.has(account.id) && Number.isFinite(account.until_ms) && account.until_ms > now).length;
     const unavailable = accounts.filter(account => !activeByAccount.has(account.id) && !Number.isFinite(account.until_ms) && account.reason).length;
-    const idleEligible = Math.max(0, accounts.length - activeKeys - cooling - unavailable);
+    const idleEligible = Math.max(0, accounts.length - activeEligibleKeys - cooling - unavailable);
     const counts = [`${activeKeys} active`, `${idleEligible} eligible`, `${cooling} cooling`, unavailable && `${unavailable} unavailable`]
       .filter(Boolean).join(" · ");
-    const excluded = this.state === "live" && !this.session?.pinned && Number.isSafeInteger(data.space_excluded) && data.space_excluded > 0
+    const excluded = this.state === "live" && !this.error && !this.session?.pinned && Number.isSafeInteger(data.space_excluded) && data.space_excluded > 0
       ? `${data.space_excluded} Pool key${data.space_excluded === 1 ? "" : "s"} excluded by Space` : "";
     const priority = account => activeByAccount.has(account.id) ? 0
       : Number.isFinite(account.until_ms) && account.until_ms > now ? account.until_ms
@@ -528,10 +528,14 @@ export default class PoolActivity {
             v_flex().flex_1().gap(3).tooltip(help)
               .child(div().text_size(11).text_color(t.muted).child(label))
               .child(div().text_size(15).font_semibold().child(Number.isFinite(count) ? String(count) : "—")))))
-      .when(!legacy && showGatewayInfo, el => el.child(h_flex().h(27).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
+      .when(membershipWarning, el => el.child(h_flex().id("pool-activity-membership-warning").h(25).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
+        .text_size(11).text_color(t.warn)
+        .tooltip("This running gateway has a fixed Pool key list. Resume or relaunch this worker to include newly eligible Pool keys.")
+        .child("Fixed key list · relaunch worker to add keys")))
+      .when(!legacy && showGatewayInfo, el => el.child(h_flex().id("pool-activity-gateway-info").h(27).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
         .tooltip(gatewayDetail)
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(gateway.warn ? t.bad : t.muted).child(gateway.label))
-        .when(Boolean(gatewayExtra), row => row.child(div().max_w(300).truncate().text_size(11).text_color(membershipWarning ? t.warn : t.muted).child(gatewayExtra)))))
+        .when(Boolean(gateway.extra), row => row.child(div().max_w(300).truncate().text_size(11).text_color(t.muted).child(gateway.extra)))))
       .child(v_flex().flex_1().min_h(0).overflow_hidden().px(12).py(10).gap(6)
         .child(h_flex().h(22).px(8).flex_none().items_center().justify_between()
           .child(div().text_size(12).font_medium().child(`${legacy ? "Current pool for this Space" : "Accounts"} · ${accounts.length}`))
