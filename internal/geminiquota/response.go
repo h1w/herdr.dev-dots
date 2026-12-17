@@ -12,6 +12,12 @@ import (
 // TrackResponse observes the provider's final input-token count without
 // delaying the first byte or replaying a stream. Missing usage stays unknown.
 func (s Store) TrackResponse(resp *http.Response, key Key, model string) {
+	s.TrackResponseWithProviderError(resp, key, model, nil)
+}
+
+// TrackResponseWithProviderError reports recognized provider errors from SSE
+// while preserving response bytes and existing quota tracking behavior.
+func (s Store) TrackResponseWithProviderError(resp *http.Response, key Key, model string, onError func(int, []Violation)) {
 	stream := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	started := time.Now()
 	s.markAvailable(model, started)
@@ -19,22 +25,29 @@ func (s Store) TrackResponse(resp *http.Response, key Key, model string) {
 		// Once streaming has begun the response must remain usable even if
 		// the local volume becomes temporarily unwritable.
 		_ = s.AddTokens(key, model, started, n)
-	}, limited: func(raw []byte) {
+	}, providerError: func(status int, raw []byte) {
 		// Google may signal an error inside a successful HTTP stream. Keep
-		// the stream intact and block future requests, never replay this one.
+		// the stream intact and never replay this request.
 		now := time.Now()
-		_ = s.Observe(key, model, now, Parse429(now, nil, raw))
+		var violations []Violation
+		if status == 429 {
+			violations = Parse429(now, nil, raw)
+			_ = s.Observe(key, model, now, violations)
+		}
+		if onError != nil {
+			onError(status, violations)
+		}
 	}}
 }
 
 type usageBody struct {
 	io.ReadCloser
-	stream  bool
-	buf     []byte
-	skip    bool
-	tokens  int64
-	record  func(int64)
-	limited func([]byte)
+	stream        bool
+	buf           []byte
+	skip          bool
+	tokens        int64
+	record        func(int64)
+	providerError func(int, []byte)
 }
 
 func (b *usageBody) Read(p []byte) (int, error) {
@@ -79,8 +92,8 @@ func (b *usageBody) consume() {
 	}
 	var reply struct {
 		Error *struct {
-			Code   int
-			Status string
+			Code   int    `json:"code"`
+			Status string `json:"status"`
 		}
 		UsageMetadata struct{ PromptTokenCount int64 }
 		Usage         struct {
@@ -90,9 +103,9 @@ func (b *usageBody) consume() {
 	if json.Unmarshal(line, &reply) == nil {
 		// SSE frames can repeat the cumulative count.
 		b.tokens = max(b.tokens, reply.UsageMetadata.PromptTokenCount, reply.Usage.PromptTokens)
-		if b.limited != nil && reply.Error != nil && reply.Error.Code == 429 && reply.Error.Status == "RESOURCE_EXHAUSTED" {
-			b.limited(line)
-			b.limited = nil
+		if b.providerError != nil && reply.Error != nil && (reply.Error.Code == 429 && reply.Error.Status == "RESOURCE_EXHAUSTED" || reply.Error.Code == 503 && reply.Error.Status == "UNAVAILABLE") {
+			b.providerError(reply.Error.Code, line)
+			b.providerError = nil
 		}
 	}
 }

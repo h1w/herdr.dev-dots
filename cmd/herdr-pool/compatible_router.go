@@ -107,6 +107,7 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 		compatibleError(w, 403, "Only the selected model is allowed for this session")
 		return
 	}
+	activity := g.newActivityRequest()
 
 	target := strings.TrimRight(provider.BaseURL, "/") + strings.TrimPrefix(r.URL.Path, "/v1")
 	store := apipool.Store{DataDir: g.route.paths.DataDir}
@@ -115,6 +116,7 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 	for r.Context().Err() == nil {
 		ids, creds, err := g.route.credentials()
 		if err != nil || len(ids) == 0 {
+			activity.emit("blocked", "", 403, "No authorized API key for this model", time.Time{})
 			compatibleError(w, 403, "No authorized API key for this model")
 			return
 		}
@@ -124,6 +126,7 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 		}
 		id, blocked, err := store.Reserve(provider.ID, ids, model, time.Now())
 		if err != nil {
+			activity.emit("blocked", "", 503, "API cooldown state unavailable", time.Time{})
 			compatibleError(w, 503, "API cooldown state unavailable")
 			return
 		}
@@ -133,22 +136,30 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
+		activity.beginAttempt(id)
 		resp, err := g.request(r, target, body, creds[id])
 		if err != nil {
+			activity.transportFailure(r, id)
 			compatibleError(w, 502, "Provider connection failed")
 			return
 		}
 		switch resp.StatusCode {
 		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+			status := resp.StatusCode
 			_ = resp.Body.Close()
 			block, err := store.Observe(provider.ID, id, model, time.Now(), resp.StatusCode, resp.Header)
 			if err != nil {
+				activity.emit("error", id, 503, "Could not record API cooldown", time.Time{})
 				compatibleError(w, 503, "Could not record API cooldown")
 				return
 			}
+			activity.emit("error", id, status, block.Reason(), block.Until)
 			// Only an explicit, key-specific 429 before any output permits
 			// another attempt. Never replay a 503, network error or stream.
 			if block.Shared || resp.StatusCode != http.StatusTooManyRequests || g.route.pinned {
+				if status == http.StatusTooManyRequests {
+					activity.emit("blocked", "", status, block.Reason(), block.Until)
+				}
 				compatibleRetryAfter(w, block)
 				return
 			}
@@ -159,14 +170,26 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 		default:
 			defer resp.Body.Close()
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				activity.emit("error", id, resp.StatusCode, apiStatusReason(resp.StatusCode), time.Time{})
 				compatibleError(w, resp.StatusCode, "Provider returned "+http.StatusText(resp.StatusCode))
 				return
 			}
-			streamAPIResponse(w, resp)
+			activity.stream(w, r, resp, id, nil)
 			return
 		}
 	}
 	if r.Context().Err() == nil {
+		status := earliest.Status
+		if status == 0 {
+			status = http.StatusTooManyRequests
+		}
+		reason := earliest.Reason()
+		if reason == "" {
+			reason = "All eligible API keys are cooling down"
+		}
+		activity.emit("blocked", "", status, reason, earliest.Until)
 		compatibleRetryAfter(w, earliest)
+	} else {
+		activity.emit("canceled", "", 0, "Request canceled", time.Time{})
 	}
 }

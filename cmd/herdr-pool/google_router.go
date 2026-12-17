@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"herdr-pool/internal/geminiquota"
@@ -77,6 +78,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 		googleError(w, 413, "Could not read Gemini request (maximum 32 MiB)")
 		return
 	}
+	activity := g.newActivityRequest()
 	store := geminiquota.Store{DataDir: g.route.paths.DataDir}
 	var earliest geminiquota.Violation
 	var triedIDs, triedProjects = map[string]bool{}, map[string]bool{}
@@ -85,6 +87,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 		// refusal must never cause us to use a key revoked during the request.
 		ids, creds, err := g.route.credentials()
 		if err != nil || len(ids) == 0 {
+			activity.emit("blocked", "", 403, "No authorized Google AI Studio key for this model", time.Time{})
 			googleError(w, 403, "No authorized Google AI Studio key for this model")
 			return
 		}
@@ -99,6 +102,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 		}
 		key, block, err := store.Reserve(keys, model, time.Now())
 		if err != nil {
+			activity.emit("blocked", "", 503, "Google AI Studio quota state unavailable", time.Time{})
 			googleError(w, 503, "Google AI Studio quota state unavailable")
 			return
 		}
@@ -108,8 +112,10 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
+		activity.beginAttempt(key.ID)
 		resp, err := g.request(r, target, body, creds[key.ID])
 		if err != nil {
+			activity.transportFailure(r, key.ID)
 			googleError(w, 502, "Google AI Studio connection failed")
 			return
 		}
@@ -122,26 +128,25 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 				// workers and the sidecar will share this backoff.
 				v, err := store.ObserveUnavailable(key, model, now, resp.Header, raw)
 				if err != nil {
+					activity.emit("error", key.ID, 503, "Could not record Google AI Studio availability", time.Time{})
 					googleError(w, 503, "Could not record Google AI Studio availability")
 					return
 				}
+				activity.emit("error", key.ID, 503, v.Reason(), v.Until)
 				googleRetryAfter(w, model, v)
 				return
 			}
 			violations := geminiquota.Parse429(now, resp.Header, raw)
 			if err := store.Observe(key, model, now, violations); err != nil {
+				activity.emit("error", key.ID, 503, "Could not record Google AI Studio quota", time.Time{})
 				googleError(w, 503, "Could not record Google AI Studio quota")
 				return
 			}
-			var latest geminiquota.Violation
-			for _, v := range violations {
-				if v.Until.After(latest.Until) {
-					latest = v
-				}
-			}
+			latest := latestGoogleViolation(violations)
 			if earliest.Until.IsZero() || latest.Until.Before(earliest.Until) {
 				earliest = latest
 			}
+			activity.emit("error", key.ID, 429, latest.Reason(), latest.Until)
 			// A refused request can be retried once per distinct budget. No
 			// automatic replays on authentication, network or stream errors.
 			triedIDs[key.ID] = true
@@ -152,15 +157,41 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			activity.emit("error", key.ID, resp.StatusCode, apiStatusReason(resp.StatusCode), time.Time{})
 			googleError(w, resp.StatusCode, "Google AI Studio returned "+http.StatusText(resp.StatusCode))
 			return
 		}
-		store.TrackResponse(resp, key, model)
-		streamAPIResponse(w, resp)
+		var inStreamFailure atomic.Bool
+		store.TrackResponseWithProviderError(resp, key, model, func(status int, violations []geminiquota.Violation) {
+			inStreamFailure.Store(true)
+			if status == http.StatusTooManyRequests {
+				latest := latestGoogleViolation(violations)
+				activity.emit("error", key.ID, status, latest.Reason(), latest.Until)
+				return
+			}
+			activity.emit("error", key.ID, status, "Google AI Studio temporarily unavailable (503)", time.Time{})
+		})
+		activity.stream(w, r, resp, key.ID, inStreamFailure.Load)
 		return
 	}
 	if r.Context().Err() != nil {
+		activity.emit("canceled", "", 0, "Request canceled", time.Time{})
 		return
 	}
+	status := http.StatusTooManyRequests
+	if earliest.Window == "unavailable" {
+		status = http.StatusServiceUnavailable
+	}
+	activity.emit("blocked", "", status, earliest.Reason(), earliest.Until)
 	googleRetryAfter(w, model, earliest)
+}
+
+func latestGoogleViolation(violations []geminiquota.Violation) geminiquota.Violation {
+	var latest geminiquota.Violation
+	for _, v := range violations {
+		if v.Until.After(latest.Until) {
+			latest = v
+		}
+	}
+	return latest
 }

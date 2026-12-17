@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +28,7 @@ type apiRoute struct {
 	effort   string
 	pinned   bool
 	allowed  []string
+	activity func(apiEvent)
 }
 
 func allowsAPIModel(policy ResolvedSpacePolicy, account string, model ModelInfoSnap, effort string) bool {
@@ -56,8 +59,8 @@ func newAPIRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedS
 }
 
 type apiCredential struct {
-	secret, project string
-	proxy           *url.URL
+	secret, project, label string
+	proxy                  *url.URL
 }
 
 func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) {
@@ -108,7 +111,11 @@ func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) 
 			}
 		}
 		keys = append(keys, id)
-		creds[id] = apiCredential{secret: k.APIKey, project: k.QuotaProject, proxy: proxy}
+		label := k.Label
+		if label == k.APIKey || strings.Contains(label, k.APIKey) {
+			label = ""
+		}
+		creds[id] = apiCredential{secret: k.APIKey, project: k.QuotaProject, label: label, proxy: proxy}
 	}
 	return keys, creds, nil
 }
@@ -116,9 +123,10 @@ func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) 
 type apiProxyContextKey struct{}
 
 type apiGateway struct {
-	route  apiRoute
-	token  string
-	client *http.Client
+	route    apiRoute
+	token    string
+	client   *http.Client
+	requests atomic.Uint64
 }
 
 // No system-wide listener and no provider credentials inside the sandbox.
@@ -192,7 +200,7 @@ func (g *apiGateway) request(r *http.Request, target string, body []byte, cred a
 	return g.client.Do(req)
 }
 
-func streamAPIResponse(w http.ResponseWriter, resp *http.Response) {
+func streamAPIResponse(w http.ResponseWriter, resp *http.Response, onEnd func(error, bool)) {
 	w.Header().Set("Content-Type", resp.Header.Get("Content-Type"))
 	w.WriteHeader(resp.StatusCode)
 	buffer := make([]byte, 32<<10)
@@ -201,6 +209,7 @@ func streamAPIResponse(w http.ResponseWriter, resp *http.Response) {
 		n, err := resp.Body.Read(buffer)
 		if n > 0 {
 			if _, err := w.Write(buffer[:n]); err != nil {
+				onEnd(err, false)
 				return
 			}
 			_ = controller.Flush()
@@ -209,8 +218,10 @@ func streamAPIResponse(w http.ResponseWriter, resp *http.Response) {
 			if err != io.EOF {
 				// A normal handler return would add a successful chunk
 				// terminator to a truncated generation.
+				onEnd(err, true)
 				panic(http.ErrAbortHandler)
 			}
+			onEnd(nil, true)
 			return
 		}
 	}
