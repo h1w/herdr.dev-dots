@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -126,10 +127,20 @@ if [[ ${launch[0]} == /usr/bin/python3 && ${launch[1]} == -I && ${launch[2]} == 
 	exit 0
 fi
 
-# OpenCode session.create preflight.
-if [[ ${launch[0]} == /bin/true && ${launch[1]} == api && ${launch[2]} == --standalone && ${launch[3]} == session.create ]]; then
+# OpenCode session.create preflight. The resolved binary may be /bin/true or
+# its host symlink target, so identify this call by its command arguments.
+if [[ ${launch[1]} == api ]]; then
+	if [[ ${launch[2]} != --standalone || ${launch[3]} != session.create ]]; then
+		printf 'unexpected OpenCode API preflight\n' >&2
+		exit 97
+	fi
 	printf '%s\n' '{"data":{"id":"ses_activity_fixture","model":{"providerID":"fixture-activity","id":"vendor/model"}}}'
 	exit 0
+fi
+
+if [[ ${launch[1]} != run || ${launch[2]} != --standalone ]]; then
+	printf 'unexpected bwrap preflight command\n' >&2
+	exit 98
 fi
 
 printf 'ACTIVITY_READY socket_bind=%s state_bind=%s\n' "$socket_bind" "$state_bind"
@@ -150,6 +161,8 @@ IFS= read -r -t 10 release || :
 		"HC_TERMINAL_ID=" + terminal, "HERDR_TEST_ACTIVITY_SOCKET=" + socket,
 		"HERDR_TEST_SESSION_STATE=" + sessionState,
 	}
+	var childStderr bytes.Buffer
+	cmd.Stderr = &childStderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -169,6 +182,9 @@ IFS= read -r -t 10 release || :
 				t.Errorf("cmdRun child: %v", err)
 			}
 			waited = true
+		}
+		if t.Failed() && childStderr.Len() > 0 {
+			t.Logf("cmdRun child stderr: %s", strings.TrimSpace(childStderr.String()))
 		}
 	}()
 
