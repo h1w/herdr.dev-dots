@@ -9141,14 +9141,16 @@ export default class UsageBar extends View {
     const hasSpaceAPIKeyModes = hasConfiguredAPIKeyModes || Object.hasOwn(this.policy ?? {}, "effective_api_key_modes");
     // Pausing Herdr must not remove keys from the list when switching from
     // inherited to custom accounts. The global access check still applies.
-    const globalBaseAccountIDs = [...new Set(
+    let cachedGlobalBaseAccountIDs;
+    const globalBaseAccountIDs = () => cachedGlobalBaseAccountIDs ??= [...new Set(
       this.accounts.filter((account) => !account.pending &&
         (account.allow_herdr === true || account.herdr_paused === true)).map((account) => account.id)
     )];
-    const allowedAccSet = new Set(raw.use_default_accounts === false
+    let cachedAllowedAccSet;
+    const allowedAccSet = () => cachedAllowedAccSet ??= new Set(raw.use_default_accounts === false
       ? raw.allowed_accounts ?? []
       : hasSpaceAPIKeyModes
-        ? globalBaseAccountIDs
+        ? globalBaseAccountIDs()
         : this.policy?.allowed_accounts ?? []);
     const rawProfileProxies = raw.profile_proxies ?? {};
     const effectiveAPIKeyModes = this.policy?.effective_api_key_modes ?? {};
@@ -9172,18 +9174,22 @@ export default class UsageBar extends View {
       const label = accounts.find((acc) => acc.provider_label)?.provider_label ||
         this.apiKeyProviderLabel(provider) || provider;
       const counts = { all: accounts.length, pool: 0, separate: 0, off: 0 };
+      let globalPoolPaused = false;
+      let globalSeparatePausedCount = 0;
       for (const acc of accounts) {
         const mode = configuredAPIKeyModes[acc.id];
         if (Object.hasOwn(counts, mode)) counts[mode]++;
+        if (acc.herdr_paused === true) {
+          if (acc.manual_only === true) globalSeparatePausedCount++;
+          else globalPoolPaused = true;
+        }
       }
       const filter = this.spAPIKeyProviderFilters[provider] ?? "all";
-      const visible = !hasSpaceAPIKeyModes || filter === "all"
+      const expanded = this.spAPIKeyProviderExpanded[provider] === true;
+      const visible = !expanded || !hasSpaceAPIKeyModes || filter === "all"
         ? accounts
         : accounts.filter((acc) => configuredAPIKeyModes[acc.id] === filter);
-      const expanded = this.spAPIKeyProviderExpanded[provider] === true;
-      accountDisplayRows.push({ spaceAPIProvider: provider, label, counts, expanded,
-        globalPoolPaused: accounts.some((acc) => acc.herdr_paused === true && acc.manual_only !== true),
-        globalSeparatePaused: accounts.some((acc) => acc.herdr_paused === true && acc.manual_only === true) });
+      accountDisplayRows.push({ spaceAPIProvider: provider, label, counts, expanded, globalPoolPaused, globalSeparatePausedCount });
       if (expanded) accountDisplayRows.push(...visible);
     }
 
@@ -9314,7 +9320,7 @@ export default class UsageBar extends View {
     };
 
     const toggleAccountAllowed = (cx, accId) => {
-      const next = new Set(allowedAccSet);
+      const next = new Set(allowedAccSet());
       if (next.has(accId)) next.delete(accId);
       else next.add(accId);
       const val = next.size > 0 ? [...next].join(",") : "none";
@@ -9755,7 +9761,7 @@ export default class UsageBar extends View {
                           } else {
                             this.saveSpacePolicy(cx, [
                               "--use-default-accounts=false",
-                              `--allowed-accounts=${globalBaseAccountIDs.length ? globalBaseAccountIDs.join(",") : "none"}`,
+                              `--allowed-accounts=${globalBaseAccountIDs().length ? globalBaseAccountIDs().join(",") : "none"}`,
                             ]);
                           }
                         }
@@ -9772,7 +9778,7 @@ export default class UsageBar extends View {
                       .children(
                         accountDisplayRows.map((entry) => {
                           if (entry?.spaceAPIProvider) {
-                            const { spaceAPIProvider: provider, label, counts, expanded, globalPoolPaused, globalSeparatePaused } = entry;
+                            const { spaceAPIProvider: provider, label, counts, expanded, globalPoolPaused, globalSeparatePausedCount } = entry;
                             const filter = this.spAPIKeyProviderFilters[provider] ?? "all";
                             const filterItems = hasSpaceAPIKeyModes ? [
                               { key: "all", label: "All" },
@@ -9791,9 +9797,9 @@ export default class UsageBar extends View {
                               .when(globalPoolPaused, (row) => row.child(div().px(5).py(2).rounded(4).bg(t.raised)
                                 .text_size(9).text_color(t.muted).tooltip("Global Accounts settings pause Herdr access for Pool keys in this provider.")
                                 .child("Global Pool paused")))
-                              .when(globalSeparatePaused, (row) => row.child(div().px(5).py(2).rounded(4).bg(t.raised)
+                              .when(globalSeparatePausedCount > 0, (row) => row.child(div().px(5).py(2).rounded(4).bg(t.raised)
                                 .text_size(9).text_color(t.muted).tooltip("Global Accounts settings pause Herdr access for Separate keys in this provider.")
-                                .child("Global Separate paused")))
+                                .child(`Global Separate paused (${globalSeparatePausedCount})`)))
                               .when(hasConfiguredAPIKeyModes && counts.pool > 0, (row) => row.child(this.renderCheckbox(
                                 t, `sp-api-pool-herdr-${provider}`, poolHerdrEnabled, `Herdr for Pool (${counts.pool})`,
                                 "Space preference for Herdr to use Pool keys. Global Accounts pauses still restrict access; this setting does not grant access.",
@@ -9853,13 +9859,17 @@ export default class UsageBar extends View {
                           if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
                           if (modelDetails?.freeCount > 0) qParts.push(`${modelDetails.freeCount} free`);
                           if (snap?.plan_type && !apiKeyAccount) qParts.push(snap.plan_type);
-                          const globalAPIKeyMode = apiKeyAccount ? apiKeyPoolMode(acc) : null;
+                          const pausedModeCanBeInferred = hasConfiguredAPIKeyModes && acc.herdr_paused === true &&
+                            acc.pending !== true && !["pool", "separate", "off"].includes(acc.pool_mode);
+                          const globalAPIKeyMode = !apiKeyAccount ? null
+                            : pausedModeCanBeInferred ? (acc.manual_only === true ? "separate" : "pool")
+                            : apiKeyPoolMode(acc);
                           const globallyOff = globalAPIKeyMode === "off";
                           const globallySeparate = globalAPIKeyMode === "separate";
                           const paused = acc.herdr_paused === true;
                           const localAPIKeyMode = rawAPIKeyModes[acc.id];
                           const configuredAPIKeyMode = configuredAPIKeyModes[acc.id] ?? effectiveAPIKeyModes[acc.id];
-                          const inCustomList = raw.use_default_accounts !== true && allowedAccSet.has(acc.id);
+                          const inCustomList = raw.use_default_accounts !== true && allowedAccSet().has(acc.id);
                           const customListExcluded = hasSpaceAPIKeyModes && raw.use_default_accounts === false && !inCustomList;
                           const apiQuotaLines = acc.provider === GOOGLE_STUDIO
                             ? googleQuotaLines(acc) : modernKey ? modelCooldownLines(acc) : [];
@@ -9885,7 +9895,7 @@ export default class UsageBar extends View {
                                   el.child(this.renderCheckbox(
                                     t,
                                     `sp-chk-acc-${acc.id}`,
-                                    allowedAccSet.has(acc.id),
+                                    allowedAccSet().has(acc.id),
                                     acc.label,
                                     `Base account list membership only. ${detail || ""}`,
                                     this.spBusy || globallyOff,
