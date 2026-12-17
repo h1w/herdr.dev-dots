@@ -5,7 +5,7 @@
 
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
+import { spaces, machines, panes, run, openOverlay, exec, hc, home, shared, setShared, watchFolder, window, checking, layoutOptions } from "herdr";
 import { machineSpaces, selectedMachine } from "./machine-scope.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
@@ -15,15 +15,10 @@ export function place(s, ps) {
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 
-// Keep the gear and its badge on the same --space path as the launcher.
-// Only Spaces without a folder derive their policy from the selected pane.
+// Policy belongs to the Space ID. The folder is only a fallback for Pool and
+// must never be inferred from a live pane (which can change after `cd`).
 function policyFolder(space) {
-  if (space.folder) return space.folder;
-  const tabs = space.tabs ?? [];
-  const selected = tabs.find((tab) => tab.active);
-  const candidates = panes().filter((p) => p.cwd &&
-    (selected ? p.tab === selected.id : tabs.some((tab) => tab.id === p.tab)));
-  return (candidates.find((p) => p.focused) ?? candidates[0])?.cwd || "";
+  return space.folder || (space.machine ? "." : home());
 }
 
 function spaceLocations(sp, ps) {
@@ -544,7 +539,8 @@ export class SpaceList {
     const letters = lettersOn();
     const overrides = shared(`herdrPool.spaceOverrides:${JSON.stringify(w.machine ?? null)}`) ?? {};
     const folder = policyFolder(w);
-    const hasOverride = Boolean(folder && overrides[folder.replace(/\/+$/, "") || "/"]);
+    const hasOverride = Boolean(overrides[`id:${w.id}`] ||
+      (!w.id && folder && overrides[folder.replace(/\/+$/, "") || "/"]));
 
     const openSpacePolicy = (_e, cx) => {
       cx.stop_propagation();
