@@ -192,6 +192,32 @@ test("monitor binds polling to its captured machine and closes its overlay", asy
   assert.deepEqual(calls.at(-1), { close: "overlay-7" });
 });
 
+test("idle activity accepts membership changes without a new request revision", async (t) => {
+  const monitor = new PoolActivity();
+  monitor.session = { run_id: "run-7", started_at: "start", id: "work519", created_ms: 1234, machine: "vps" };
+  const original = execImpl;
+  t.after(() => { execImpl = original; });
+  const sizes = [2, 3, 0, 1];
+  const observed = [];
+  execImpl = async () => {
+    const n = sizes.shift();
+    const reply = n === undefined ? { state: "ended" } : {
+      state: "live", live_membership: true, revision: 0, active: [], events: [],
+      accounts: Array.from({ length: n }, (_, i) => ({ id: "key-" + i })),
+    };
+    return { code: 0, stdout: JSON.stringify(reply) };
+  };
+  const cx = {
+    spawn: callback => callback(cx),
+    notify() {
+      if (monitor.state === "live") observed.push(monitor.snapshot.accounts.length);
+    },
+  };
+  monitor.start(cx);
+  await monitor.reader;
+  assert.deepEqual(observed, [2, 3, 0, 1]);
+});
+
 test("the OpenCode retry notice and the gateway deadline are independent of Pool retry counts", () => {
   const monitor = new PoolActivity();
   monitor.state = "live";
@@ -235,7 +261,7 @@ test("live membership notices distinguish old pooled gateways, exclusions, pinne
   let tree = monitor.render();
   let rendered = text(tree);
   assert.match(rendered, /1 Pool key excluded by Space/);
-  assert.doesNotMatch(rendered, /New Pool keys require resuming/);
+  assert.doesNotMatch(rendered, /Fixed key list/);
   const accountHeader = findTooltip(tree, "Space → Allowed Accounts · choose Pool to include a key.");
   assert.ok(accountHeader, "the excluded count explains where to change Space policy");
 
@@ -256,14 +282,13 @@ test("live membership notices distinguish old pooled gateways, exclusions, pinne
 
   monitor.session.pinned = true;
   rendered = text(monitor.render());
-  assert.doesNotMatch(rendered, /New Pool keys require resuming|Pool key excluded by Space/);
+  assert.doesNotMatch(rendered, /Fixed key list|Pool key excluded by Space/);
 
   monitor.session.pinned = false;
   monitor.state = "legacy";
   monitor.snapshot.space_excluded = 2;
   rendered = text(monitor.render());
-  assert.doesNotMatch(rendered, /New Pool keys require resuming|Pool keys excluded by Space/);
-  assert.doesNotMatch(rendered, /Fixed key list/);
+  assert.doesNotMatch(rendered, /Fixed key list|Pool keys excluded by Space/);
 
   monitor.state = "live";
   monitor.snapshot.live_membership = true;
