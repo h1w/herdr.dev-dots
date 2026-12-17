@@ -29,9 +29,9 @@ class Plan(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def send_body(self, body, content_type="application/json"):
+    def send_body(self, body, content_type="application/json", status=200):
         data = body.encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -59,6 +59,12 @@ class Plan(BaseHTTPRequestHandler):
         continued = "POOL_FIRST_719" in messages
         if payload.get("stream"):
             self.server.calls.append((payload["model"], payload.get("output_config", {}).get("effort"), continued))
+            if self.server.fail_once:
+                self.server.fail_once = False
+                self.send_body(json.dumps({"type": "error", "error": {
+                    "code": "1113", "type": "invalid_request_error", "message": "POOL_TEST_FAILURE",
+                }}), status=400)
+                return
         else:
             # Interactive sessions can request a title outside the main turn.
             self.server.background.append(payload["model"])
@@ -93,11 +99,11 @@ def write(path, obj):
     path.write_text(json.dumps(obj))
 
 
-def interactive(pool, env, work, args, turns):
+def interactive(pool, env, work, args, turns, size=(42, 162)):
     """Simulate Core's PTY and status events without accessing any Core socket."""
     master, slave = pty.openpty()
     try:
-        termios.tcsetwinsize(slave, (42, 162))
+        termios.tcsetwinsize(slave, size)
         with subprocess.Popen([pool, *args], env=dict(env, HC_TERMINAL_ID="fixture"),
                               cwd=work, stdin=slave, stdout=slave, stderr=slave) as proc:
             try:
@@ -109,7 +115,8 @@ def interactive(pool, env, work, args, turns):
                         os.write(master, b"\r")
                     deadline = time.monotonic() + 90
                     output = bytearray()
-                    while b"\x1b]7501;state=idle:app=zcode\x07" not in output:
+                    state = b"error" if marker == b"POOL_TEST_FAILURE" else b"idle"
+                    while b"\x1b]7501;state=" + state + b":app=zcode\x07" not in output:
                         if time.monotonic() > deadline:
                             raise AssertionError(("ZCode turn timed out", output[-500:]))
                         if not select.select([master], [], [], 1)[0]:
@@ -340,6 +347,13 @@ def verify(pool, binary, root, server):
     assert len(server.calls) == before
     print("ZCode native TUI, multiline input, Worker history and verified resume passed")
 
+    # Keep the native composer usable after a failed provider call.
+    server.fail_once = True
+    interactive(pool, env, work, [*first_turn[:-1], "Check failed request"],
+                [(None, b"POOL_TEST_FAILURE"), (b"Retry", b"POOL_FIRST_719")], size=(24, 80))
+    assert server.calls[before:] == [(FLASH, "low", False)] * 2, server.calls[before:]
+    print("ZCode error status and retry in the same 80-column terminal passed")
+
 
 def main():
     if len(sys.argv) not in (2, 3):
@@ -351,6 +365,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pool-zcode-") as directory, ThreadingHTTPServer(("127.0.0.1", 0), Plan) as server:
         server.calls = []
         server.background = []
+        server.fail_once = False
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             verify(pool, Path(zcode).resolve(strict=True), Path(directory).resolve(), server)
