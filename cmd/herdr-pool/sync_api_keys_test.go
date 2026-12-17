@@ -72,16 +72,16 @@ func TestSyncAPIKeysListClassifiesOnlyPureAPIKeysAndSkipsLegacyMigration(t *test
 	}
 
 	const (
-		secretOR      = "sk-or-v1-secret-openrouter-0001"
-		secretOROver  = "sk-or-v1-secret-override-0002"
-		secretGAI     = "AIzaSySecretGoogleKey0003"
-		secretCustom  = "sk-acme-secret-key-0004"
-		secretLegacy  = "ts-legacy-unmigrated-0005"
-		secretZcode   = "zcode-secret-api-key-0006"
-		secretOC      = "oc-secret-api-key-0007"
-		secretKimi    = "sk-kimi-secret-api-key-0008"
-		secretJevOC   = "oc-jev-direct-secret-0009"
-		oauthToken    = "oauth-access-token-never-export"
+		secretOR     = "sk-or-v1-secret-openrouter-0001"
+		secretOROver = "sk-or-v1-secret-override-0002"
+		secretGAI    = "AIzaSySecretGoogleKey0003"
+		secretCustom = "sk-acme-secret-key-0004"
+		secretLegacy = "ts-legacy-unmigrated-0005"
+		secretZcode  = "zcode-secret-api-key-0006"
+		secretOC     = "oc-secret-api-key-0007"
+		secretKimi   = "sk-kimi-secret-api-key-0008"
+		secretJevOC  = "oc-jev-direct-secret-0009"
+		oauthToken   = "oauth-access-token-never-export"
 	)
 
 	reg := defaultRegistry()
@@ -230,14 +230,14 @@ func TestSyncAPIKeysExportImportAndRefusals(t *testing.T) {
 	}
 
 	const (
-		secretOR      = "sk-or-v1-sync-0001"
-		secretOROver  = "sk-or-v1-override-0002"
-		secretCustom  = "sk-acme-sync-0003"
-		secretZcode   = "zcode-sync-0004"
-		secretOC      = "oc-sync-0005"
-		secretKimi    = "sk-kimi-sync-0006"
-		secretJevOC   = "oc-jev-sync-0007"
-		existingDst   = "sk-or-v1-existing-dst-9999"
+		secretOR     = "sk-or-v1-sync-0001"
+		secretOROver = "sk-or-v1-override-0002"
+		secretCustom = "sk-acme-sync-0003"
+		secretZcode  = "zcode-sync-0004"
+		secretOC     = "oc-sync-0005"
+		secretKimi   = "sk-kimi-sync-0006"
+		secretJevOC  = "oc-jev-sync-0007"
+		existingDst  = "sk-or-v1-existing-dst-9999"
 	)
 
 	// Seed source
@@ -421,6 +421,137 @@ func TestSyncAPIKeysExportImportAndRefusals(t *testing.T) {
 	} {
 		if out, err := runSyncAPIKeysHelper(t, dstCfg, dstData, badPayload, "sync-api-keys", "import", "--stdin"); err == nil {
 			t.Fatalf("expected bad import %s to fail, got: %s", badPayload, out)
+		}
+	}
+}
+
+func TestSyncAPIKeysHerdrPausedSyncSignalAndImportGuard(t *testing.T) {
+	cfgDir, dataDir := t.TempDir(), t.TempDir()
+	p := testSyncPaths(cfgDir, dataDir)
+	if err := saveAPIProviders(cfgDir, []hindroute.APIProvider{{
+		ID: "custom-acme-12345678", Label: "Acme", BaseURL: "https://api.acme.test/v1",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRegistry(p, defaultRegistry()); err != nil {
+		t.Fatal(err)
+	}
+	provider, err := registeredAPIKeyProvider(p, "custom-acme-12345678")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "sk-or-v1-sync-paused-1234"
+	if err := saveAPIKeyConfig(p, openRouterKeys, APIKeyConfig{
+		PoolHerdrEnabled: boolPtr(false),
+		Keys: []APIKeyEntry{
+			{ID: "or-paused", APIKey: secret, PoolMode: "pool"},
+			{ID: "or-off", APIKey: "sk-or-v1-sync-off-1234"},
+			{ID: "or-enabled", APIKey: "sk-or-v1-sync-enabled-1234", AllowHerdr: true, ManualOnly: true, PoolMode: "separate", SeparateHerdrEnabled: boolPtr(true)},
+		},
+		OverrideKeys: []APIKeyEntry{{ID: "or-override", APIKey: "sk-or-v1-sync-override-1234", PoolMode: "pool"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAPIKeyConfig(p, provider, APIKeyConfig{
+		PoolHerdrEnabled: boolPtr(false),
+		Keys:             []APIKeyEntry{{ID: "api-custom-acme-12345678-1", APIKey: "sk-acme-paused-1234", PoolMode: "separate", ManualOnly: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := runSyncAPIKeysHelper(t, cfgDir, dataDir, "", "sync-api-keys", "list")
+	if err != nil {
+		t.Fatalf("list failed: %v: %s", err, raw)
+	}
+	var response struct {
+		Supports bool              `json:"supports_herdr_switches"`
+		Items    []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	if !response.Supports {
+		t.Fatalf("list omitted supports_herdr_switches: %s", raw)
+	}
+	byID := map[string]map[string]any{}
+	for _, encoded := range response.Items {
+		var item map[string]any
+		if err := json.Unmarshal(encoded, &item); err != nil {
+			t.Fatal(err)
+		}
+		byID[item["id"].(string)] = item
+	}
+	if byID["or-paused"]["herdr_paused"] != true {
+		t.Fatalf("paused pool key missing pause signal: %v", byID["or-paused"])
+	}
+	if byID["api-custom-acme-12345678-1"]["herdr_paused"] != true {
+		t.Fatalf("paused custom Separate key missing pause signal: %v", byID["api-custom-acme-12345678-1"])
+	}
+	if byID["or-enabled"]["allow_herdr"] != true {
+		t.Fatalf("enabled key missing effective allow_herdr: %v", byID["or-enabled"])
+	}
+	for _, id := range []string{"or-off", "or-override"} {
+		if _, ok := byID[id]["herdr_paused"]; ok {
+			t.Fatalf("%s should not expose herdr_paused: %v", id, byID[id])
+		}
+	}
+
+	exported, err := exportSyncAPIKey(p, "provider", openRouterKeys.ID, "or-paused", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(exported)
+	if err != nil || !bytes.Contains(encoded, []byte(`"herdr_paused":true`)) {
+		t.Fatalf("paused export omitted signal: %s (%v)", encoded, err)
+	}
+	exported, err = exportSyncAPIKey(p, "provider", openRouterKeys.ID, "or-off", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err = json.Marshal(exported)
+	if err != nil || bytes.Contains(encoded, []byte("herdr_paused")) {
+		t.Fatalf("Off export included pause signal: %s (%v)", encoded, err)
+	}
+
+	pausedPayload := `{"kind":"provider","provider":"openrouter","id":"or-slot","api_key":"sk-or-v1-import-paused-1234","herdr_paused":true}`
+	if err := saveAPIKeyConfig(p, openRouterKeys, APIKeyConfig{Keys: []APIKeyEntry{{ID: "or-slot", PoolMode: "pool", AllowHerdr: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = runSyncAPIKeysHelper(t, cfgDir, dataDir, pausedPayload, "sync-api-keys", "import", "--stdin")
+	if err == nil || !strings.Contains(string(raw), "pause the destination slot first") {
+		t.Fatalf("active destination should refuse paused import with guidance: err=%v output=%s", err, raw)
+	}
+	cfg, err := loadAPIKeyConfig(p, openRouterKeys, "")
+	if err != nil || cfg.Keys[0].APIKey != "" {
+		t.Fatalf("refused import modified destination: cfg=%+v err=%v", cfg, err)
+	}
+	if err := saveAPIKeyConfig(p, openRouterKeys, APIKeyConfig{Keys: []APIKeyEntry{{ID: "or-slot", PoolMode: "off"}}}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = runSyncAPIKeysHelper(t, cfgDir, dataDir, pausedPayload, "sync-api-keys", "import", "--stdin")
+	if err != nil {
+		t.Fatalf("Off destination should accept paused payload: %v: %s", err, raw)
+	}
+	cfg, err = loadAPIKeyConfig(p, openRouterKeys, "")
+	if err != nil || cfg.Keys[0].APIKey != "sk-or-v1-import-paused-1234" {
+		t.Fatalf("Off destination import not saved: cfg=%+v err=%v", cfg, err)
+	}
+}
+
+func TestSyncAPIKeysRejectsHerdrPausedOutsideSharedOpenCodeProvider(t *testing.T) {
+	cfgDir := t.TempDir()
+	if err := saveAPIProviders(cfgDir, []hindroute.APIProvider{{
+		ID: "custom-acme-12345678", Label: "Acme", BaseURL: "https://api.acme.test/v1",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		`{"kind":"account","harness":"opencode","id":"oc-1","api_key":"oc-secret-key-1234","herdr_paused":true}`,
+		`{"kind":"jev_opencode","id":"jev-opencode-key","api_key":"oc-secret-key-1234","herdr_paused":false}`,
+		`{"kind":"provider","provider":"typesafe","id":"ts-1","api_key":"ts-secret-key-1234","herdr_paused":true}`,
+		`{"kind":"provider","provider":"openrouter","id":"or-1","override":true,"api_key":"sk-or-v1-secret-key-1234","herdr_paused":false}`,
+	} {
+		if _, err := decodeSyncAPIKeyPayload(cfgDir, []byte(raw)); err == nil {
+			t.Fatalf("accepted invalid herdr_paused payload %s", raw)
 		}
 	}
 }

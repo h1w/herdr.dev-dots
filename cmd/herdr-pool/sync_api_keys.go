@@ -31,16 +31,19 @@ type syncAPIKeyItem struct {
 	Pending         bool   `json:"pending"`
 	IsOAuth         bool   `json:"is_oauth,omitempty"`
 	NeedsContainers bool   `json:"needs_containers,omitempty"`
+	AllowHerdr      bool   `json:"allow_herdr,omitempty"`
+	HerdrPaused     bool   `json:"herdr_paused,omitempty"`
 }
 
 type syncAPIKeyPayload struct {
-	Kind     string `json:"kind"`
-	Provider string `json:"provider,omitempty"`
-	Harness  string `json:"harness,omitempty"`
-	ID       string `json:"id"`
-	Override bool   `json:"override,omitempty"`
-	APIKey   string `json:"api_key"`
-	BaseURL  string `json:"base_url,omitempty"`
+	Kind        string `json:"kind"`
+	Provider    string `json:"provider,omitempty"`
+	Harness     string `json:"harness,omitempty"`
+	ID          string `json:"id"`
+	Override    bool   `json:"override,omitempty"`
+	APIKey      string `json:"api_key"`
+	BaseURL     string `json:"base_url,omitempty"`
+	HerdrPaused *bool  `json:"herdr_paused,omitempty"`
 }
 
 func isAPIKeySyncHarness(harness string) bool {
@@ -344,7 +347,7 @@ func listSyncAPIKeys(p Paths) ([]syncAPIKeyItem, error) {
 					label = strings.ToUpper(k.ID)
 				}
 				hasKey := strings.TrimSpace(k.APIKey) != ""
-				items = append(items, syncAPIKeyItem{
+				item := syncAPIKeyItem{
 					Kind:          "provider",
 					Provider:      provider.ID,
 					ProviderLabel: provider.Label,
@@ -353,7 +356,13 @@ func listSyncAPIKeys(p Paths) ([]syncAPIKeyItem, error) {
 					Override:      override,
 					HasKey:        hasKey,
 					Pending:       !hasKey,
-				})
+				}
+				if provider.OpenCode && !override {
+					item.AllowHerdr = k.AllowHerdr
+					mode := k.configuredPoolMode()
+					item.HerdrPaused = !k.AllowHerdr && (mode == "pool" || mode == "separate")
+				}
+				items = append(items, item)
 			}
 		}
 		appendKeys(cfg.Keys, false)
@@ -432,13 +441,18 @@ func exportSyncAPIKey(p Paths, kind, providerID, id string, override bool) (sync
 			if !validAPIKey(raw) {
 				return syncAPIKeyPayload{}, fmt.Errorf("%s API key %q is invalid", provider.Label, id)
 			}
-			return syncAPIKeyPayload{
+			payload := syncAPIKeyPayload{
 				Kind:     "provider",
 				Provider: provider.ID,
 				ID:       id,
 				Override: override,
 				APIKey:   raw,
-			}, nil
+			}
+			mode := k.configuredPoolMode()
+			if !override && provider.OpenCode && !k.AllowHerdr && (mode == "pool" || mode == "separate") {
+				payload.HerdrPaused = boolPtr(true)
+			}
+			return payload, nil
 		}
 		return syncAPIKeyPayload{}, fmt.Errorf("%s API key %q not found", provider.Label, id)
 
@@ -499,7 +513,7 @@ func exportSyncAPIKey(p Paths, kind, providerID, id string, override bool) (sync
 	}
 }
 
-func decodeSyncAPIKeyPayload(raw []byte) (syncAPIKeyPayload, error) {
+func decodeSyncAPIKeyPayload(configDir string, raw []byte) (syncAPIKeyPayload, error) {
 	var payload syncAPIKeyPayload
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
@@ -526,7 +540,19 @@ func decodeSyncAPIKeyPayload(raw []byte) (syncAPIKeyPayload, error) {
 		if payload.Override && !providerAllowsOverride(payload.Provider) {
 			return payload, fmt.Errorf("provider %q does not support override keys", payload.Provider)
 		}
+		if payload.HerdrPaused != nil {
+			provider, err := syncAPIKeyProvider(configDir, payload.Provider)
+			if err != nil {
+				return payload, err
+			}
+			if !provider.OpenCode || payload.Override {
+				return payload, errors.New("herdr_paused requires a shared OpenCode provider key")
+			}
+		}
 	case "account":
+		if payload.HerdrPaused != nil {
+			return payload, errors.New("herdr_paused is only valid for shared OpenCode provider keys")
+		}
 		if !isAPIKeySyncHarness(payload.Harness) {
 			return payload, fmt.Errorf("OAuth or unsupported harness %q cannot be imported as an API key", payload.Harness)
 		}
@@ -540,6 +566,9 @@ func decodeSyncAPIKeyPayload(raw []byte) (syncAPIKeyPayload, error) {
 			return payload, errors.New("invalid base_url for account payload")
 		}
 	case "jev_opencode":
+		if payload.HerdrPaused != nil {
+			return payload, errors.New("herdr_paused is only valid for shared OpenCode provider keys")
+		}
 		if payload.ID == "" {
 			payload.ID = jevOpencodeKeySyncID
 		}
@@ -584,6 +613,9 @@ func importSyncAPIKey(p Paths, payload syncAPIKeyPayload) (map[string]any, error
 					return nil
 				}
 				return fmt.Errorf("API key slot %q already has a key on destination; refusing to overwrite", payload.ID)
+			}
+			if payload.HerdrPaused != nil && *payload.HerdrPaused && provider.OpenCode && !payload.Override && (*keys)[idx].AllowHerdr {
+				return fmt.Errorf("API key slot %q allows Herdr on this destination; pause the destination slot first, then retry the import", payload.ID)
 			}
 			for _, other := range *keys {
 				if other.ID != payload.ID && strings.TrimSpace(other.APIKey) == payload.APIKey {
@@ -698,7 +730,7 @@ func cmdSyncAPIKeys(p Paths, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
-		printJSON(map[string]any{"items": items})
+		printJSON(map[string]any{"items": items, "supports_herdr_switches": true})
 
 	case "export":
 		fs := flag.NewFlagSet("sync-api-keys export", flag.ExitOnError)
@@ -738,7 +770,7 @@ func cmdSyncAPIKeys(p Paths, args []string) {
 		if err != nil {
 			fatal("read payload: %v", err)
 		}
-		payload, err := decodeSyncAPIKeyPayload(raw)
+		payload, err := decodeSyncAPIKeyPayload(p.ConfigDir, raw)
 		if err != nil {
 			fatal("%v", err)
 		}
