@@ -107,12 +107,20 @@ func submitZcodePrompt(input io.Writer, text string, stop <-chan struct{}) error
 }
 
 func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
-	startup := time.NewTimer(60 * time.Second)
-	defer startup.Stop()
+	return z.runMonitor(input, stop, zcodeTimeouts{
+		catalog: 20 * time.Second, turnStart: 30 * time.Second, verify: 3 * time.Second,
+	})
+}
+
+type zcodeTimeouts struct {
+	catalog, turnStart, verify time.Duration
+}
+
+func (z *zcodeTerminal) runMonitor(input io.Writer, stop <-chan struct{}, timeouts zcodeTimeouts) error {
 	select {
 	case <-stop:
 		return nil
-	case <-startup.C:
+	case <-time.After(60 * time.Second):
 		return errors.New("ZCode did not show the selected model in its TUI. No task was submitted")
 	case <-z.ready:
 	}
@@ -130,7 +138,7 @@ func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
 	waitSince := time.Now()
 	restored, catalogReady, submitted := z.session == "", false, false
 	var active string
-	var finished time.Time
+	var waitingForTurn, finished time.Time
 	handle := func(e zcodeTurnEvent) {
 		if !zcodeSessionIDPattern.MatchString(e.SessionID) || z.session != "" && z.session != e.SessionID {
 			return
@@ -149,6 +157,7 @@ func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
 		switch e.Event {
 		case "turn.started":
 			submitted = true
+			waitingForTurn = time.Time{}
 			z.session, active = e.SessionID, e.TurnID
 			finished = time.Time{}
 			z.report("working")
@@ -157,7 +166,9 @@ func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
 				finished = time.Now()
 			}
 		case "turn.failed":
-			if active == e.TurnID {
+			// Native model creation can fail before turn.started.
+			if active == e.TurnID || !waitingForTurn.IsZero() {
+				waitingForTurn = time.Time{}
 				active, finished = "", time.Time{}
 				z.report("error")
 			}
@@ -173,17 +184,15 @@ func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
 			return err
 		}
 		if !restored {
-			select {
-			case <-startup.C:
+			if time.Since(waitSince) >= 60*time.Second {
 				return errors.New("ZCode did not restore the saved session. No follow-up was submitted")
-			default:
-				continue
 			}
+			continue
 		}
 		if !submitted {
 			// A stalled optional server must not hold an otherwise usable
 			// terminal forever. The TUI reports individual connection failures.
-			if !catalogReady && time.Since(waitSince) < 20*time.Second {
+			if !catalogReady && time.Since(waitSince) < timeouts.catalog {
 				continue
 			}
 			if z.session != "" && time.Since(waitSince) < 400*time.Millisecond {
@@ -194,7 +203,15 @@ func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
 				z.report("idle")
 			} else if err := submitZcodePrompt(input, z.task, stop); err != nil {
 				return fmt.Errorf("submit task to ZCode: %w", err)
+			} else {
+				waitingForTurn = time.Now()
 			}
+		}
+		// If a dialog consumed the paste, wake Core for inspection. Keep
+		// the TUI open and never resend a task with uncertain delivery.
+		if !waitingForTurn.IsZero() && time.Since(waitingForTurn) >= timeouts.turnStart {
+			waitingForTurn = time.Time{}
+			z.report("blocked")
 		}
 		// The turn record can precede both the final render and the last
 		// model I/O write. Allow the renderer to flush before waking Core.
@@ -202,7 +219,7 @@ func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
 			continue
 		}
 		if err := verifyZcodeModelIO(z.state, z.session, active, z.model, z.effort); err != nil {
-			if time.Since(finished) < 3*time.Second {
+			if time.Since(finished) < timeouts.verify {
 				continue
 			}
 			return fmt.Errorf("cannot verify ZCode turn: %w", err)
