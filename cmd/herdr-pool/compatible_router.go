@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -37,15 +36,34 @@ func compatibleModelCooldowns(state apipool.Snapshot, readErr error, provider ap
 }
 
 func compatibleError(w http.ResponseWriter, code int, message string) {
+	w.Header().Set("X-Should-Retry", "false")
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": code, "message": message}})
 }
 
-func compatibleRetryAfter(w http.ResponseWriter, b apipool.Block) {
-	seconds := max(1, int((time.Until(b.Until)+time.Second-1)/time.Second))
-	w.Header().Set("Retry-After", strconv.Itoa(seconds))
-	compatibleError(w, b.Status, b.Reason()+", earliest reset "+geminiquota.ResetTime(b.Until))
+func compatibleExhausted(w http.ResponseWriter, message, reason string, cause apipool.Block) {
+	if message == "" {
+		message = apiPoolExhaustedMessage
+	}
+	if reason == "" {
+		reason = cause.Reason()
+	}
+	text := apiExhaustionMessage(message, reason, cause.Status, cause.Until)
+	detail := map[string]any{"code": http.StatusBadRequest, "message": text}
+	if cause.Status != 0 {
+		detail["upstream_status"] = cause.Status
+	}
+	if reason != "" {
+		detail["cause"] = reason
+	}
+	if !cause.Until.IsZero() {
+		detail["earliest_reset"] = geminiquota.ResetTime(cause.Until)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Should-Retry", "false")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": detail})
 }
 
 // Check the original JSON without rewriting large tool arguments, data URLs
@@ -112,7 +130,19 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 	target := strings.TrimRight(provider.BaseURL, "/") + strings.TrimPrefix(r.URL.Path, "/v1")
 	store := apipool.Store{DataDir: g.route.paths.DataDir}
 	tried := make(map[string]bool)
-	var earliest apipool.Block
+	var terminal apipool.Block
+	var terminalReason string
+	recordFailure := func(block apipool.Block, reason string) {
+		if block.Until.IsZero() {
+			if terminal.Status == 0 {
+				terminal, terminalReason = block, reason
+			}
+			return
+		}
+		if terminal.Until.IsZero() || block.Until.Before(terminal.Until) {
+			terminal, terminalReason = block, reason
+		}
+	}
 	for r.Context().Err() == nil {
 		ids, creds, err := g.route.credentials()
 		if err != nil || len(ids) == 0 {
@@ -131,20 +161,31 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if id == "" {
-			if earliest.Until.IsZero() || blocked.Until.Before(earliest.Until) {
-				earliest = blocked
-			}
+			recordFailure(blocked, blocked.Reason())
 			break
 		}
 		activity.beginAttempt(id)
 		resp, err := g.request(r, target, body, creds[id])
 		if err != nil {
-			activity.transportFailure(r, id)
-			compatibleError(w, 502, "Provider connection failed")
-			return
+			if r.Context().Err() != nil {
+				activity.emit("canceled", id, 0, "Request canceled", time.Time{})
+				return
+			}
+			status := apiTransportFailureStatus(err)
+			block, recordErr := store.ObserveKeyFailure(provider.ID, id, model, time.Now(), status, nil)
+			if recordErr != nil {
+				activity.emit("error", id, 503, "Could not record API cooldown", time.Time{})
+				compatibleError(w, 503, "API cooldown state unavailable")
+				return
+			}
+			reason := apiKeyFailureReason(status)
+			activity.emit("error", id, status, reason, block.Until)
+			recordFailure(block, reason)
+			tried[id] = true
+			continue
 		}
 		switch resp.StatusCode {
-		case http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		case http.StatusTooManyRequests:
 			status := resp.StatusCode
 			_ = resp.Body.Close()
 			block, err := store.Observe(provider.ID, id, model, time.Now(), resp.StatusCode, resp.Header)
@@ -154,41 +195,55 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			activity.emit("error", id, status, block.Reason(), block.Until)
-			// Only an explicit, key-specific 429 before any output permits
-			// another attempt. Never replay a 503, network error or stream.
-			if block.Shared || resp.StatusCode != http.StatusTooManyRequests || g.route.pinned {
-				if status == http.StatusTooManyRequests {
-					activity.emit("blocked", "", status, block.Reason(), block.Until)
+			// Shared provider limits cannot be relieved by choosing another key.
+			if block.Shared {
+				activity.emit("blocked", "", status, block.Reason(), block.Until)
+				terminal, terminalReason = block, block.Reason()
+				message := apiPoolExhaustedMessage
+				if g.route.pinned {
+					message = apiAccountUnavailableMessage
 				}
-				compatibleRetryAfter(w, block)
+				compatibleExhausted(w, message, terminalReason, terminal)
 				return
 			}
-			if earliest.Until.IsZero() || block.Until.Before(earliest.Until) {
-				earliest = block
-			}
+			recordFailure(block, block.Reason())
 			tried[id] = true
 		default:
-			defer resp.Body.Close()
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				activity.emit("error", id, resp.StatusCode, apiStatusReason(resp.StatusCode), time.Time{})
-				compatibleError(w, resp.StatusCode, "Provider returned "+http.StatusText(resp.StatusCode))
-				return
+				_ = resp.Body.Close()
+				status := resp.StatusCode
+				if !apipool.IsKeyFailure(status) {
+					activity.emit("error", id, status, apiStatusReason(status), time.Time{})
+					compatibleError(w, status, "Provider returned "+http.StatusText(status))
+					return
+				}
+				block, recordErr := store.ObserveKeyFailure(provider.ID, id, model, time.Now(), status, resp.Header)
+				if recordErr != nil {
+					activity.emit("error", id, 503, "Could not record API cooldown", time.Time{})
+					compatibleError(w, 503, "API cooldown state unavailable")
+					return
+				}
+				reason := apiKeyFailureReason(status)
+				activity.emit("error", id, status, reason, block.Until)
+				recordFailure(block, reason)
+				tried[id] = true
+				continue
 			}
+			defer resp.Body.Close()
 			activity.stream(w, r, resp, id, nil)
 			return
 		}
 	}
 	if r.Context().Err() == nil {
-		status := earliest.Status
-		if status == 0 {
-			status = http.StatusTooManyRequests
+		if terminal.Status == 0 {
+			terminal = apipool.Block{Status: http.StatusServiceUnavailable}
 		}
-		reason := earliest.Reason()
-		if reason == "" {
-			reason = "All eligible API keys are cooling down"
+		activity.emit("blocked", "", terminal.Status, terminalReason, terminal.Until)
+		message := apiPoolExhaustedMessage
+		if g.route.pinned {
+			message = apiAccountUnavailableMessage
 		}
-		activity.emit("blocked", "", status, reason, earliest.Until)
-		compatibleRetryAfter(w, earliest)
+		compatibleExhausted(w, message, terminalReason, terminal)
 	} else {
 		activity.emit("canceled", "", 0, "Request canceled", time.Time{})
 	}

@@ -15,6 +15,7 @@ import (
 	"testing/iotest"
 	"time"
 
+	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
@@ -318,7 +319,7 @@ func TestGoogleDefaultIndependentProjectsAndRevocationDuringFailover(t *testing.
 }
 
 func TestGoogleGatewayExhaustionAndNoReplay(t *testing.T) {
-	for _, code := range []int{429, 401, 403, 502, 0} {
+	for _, code := range []int{429, 302, 400, 401, 403, 408, 500, 502, 503, 504, 0} {
 		route, _, _ := newGoogleRouteFixture(t)
 		calls := 0
 		g := apiGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
@@ -333,44 +334,89 @@ func TestGoogleGatewayExhaustionAndNoReplay(t *testing.T) {
 			t.Fatal("untrusted response leaked")
 		}
 		if code == 429 {
-			if w.Code != 429 || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), "earliest reset") {
-				t.Fatalf("missing reset: %d %q", w.Code, w.Body.String())
+			if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" || !strings.Contains(w.Body.String(), "Earliest reset") {
+				t.Fatalf("missing terminal reset: %d %q", w.Code, w.Body.String())
 			}
 			w = callGoogleGateway(&g, googleTestPath, g.token)
-			if w.Code != 429 || calls != 2 {
+			if w.Code != 400 || calls != 2 {
 				t.Fatalf("all cooling: HTTP %d after %d calls", w.Code, calls)
 			}
-		} else if calls != 1 || (w.Code != code && !(code == 0 && w.Code == 502)) {
-			t.Fatalf("status %d: %d calls returned %d", code, calls, w.Code)
+		} else if apipool.IsKeyFailure(code) || code == 0 {
+			if calls != 3 || w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" {
+				t.Fatalf("status %d: %d calls returned %d", code, calls, w.Code)
+			}
+		} else if calls != 1 || w.Code != code || w.Header().Get("X-Should-Retry") != "false" {
+			t.Fatalf("non-failover status %d: %d calls returned %d", code, calls, w.Code)
 		}
 	}
 }
 
-func TestGoogle503BackoffIsSharedWithoutReplayingRequests(t *testing.T) {
-	route, reg, _ := newGoogleRouteFixture(t)
+func TestGoogle503FailuresArePerKeyAndExhaustWithoutRetryHints(t *testing.T) {
+	route, _, _ := newGoogleRouteFixture(t)
 	var sent []string
 	g := &apiGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
 		sent = append(sent, req.Header.Get("x-goog-api-key"))
 		return &http.Response{StatusCode: 503, Body: io.NopCloser(strings.NewReader("private-1"))}, nil
 	})}}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		w := callGoogleGateway(g, googleTestPath, g.token)
-		if w.Code != 503 || w.Header().Get("Retry-After") == "" || !strings.Contains(w.Body.String(), "UNAVAILABLE") ||
+		if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" ||
 			strings.Contains(w.Body.String(), "private-") || strings.Contains(w.Body.String(), "RESOURCE_EXHAUSTED") {
 			t.Fatalf("wrong error after attempt %d: %d %q", i, w.Code, w.Body.String())
 		}
-		if len(sent) != min(2, i+1) {
-			t.Fatalf("replayed 503 or ignored shared pause: %v", sent)
+	}
+	if !slices.Equal(sent, []string{"private-1", "private-3", "private-2"}) {
+		t.Fatal("expected one attempt per eligible key")
+	}
+	state, err := (apipool.Store{DataDir: route.paths.DataDir}).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"gai-1", "gai-2", "gai-3"} {
+		block := state.Blocked(googleStudioKeys.ID, id, "gemini-4-hydrogen", time.Now())
+		if block.Status != http.StatusServiceUnavailable || !strings.Contains(block.Reason(), "503") {
+			t.Fatalf("key %s missing temporary failure: %+v", id, block)
 		}
 	}
-	if !slices.Equal(sent, []string{"private-1", "private-3"}) {
-		t.Fatal("expected failures from two distinct projects")
-	}
-	st := assemblePoolStatus(route.paths, reg, nil, nil, nil)
-	for _, acc := range st.Accounts {
-		if acc.Provider == googleStudioKeys.ID && !strings.Contains(acc.ModelCooldowns[googleTestModel].Reason, "503") {
-			t.Fatal("picker cannot see shared service pause")
+}
+
+func TestGoogleExhaustionUsesStrongestPerAccountReset(t *testing.T) {
+	route, _, cfg := newGoogleRouteFixture(t)
+	now := time.Now()
+	apiStore := apipool.Store{DataDir: route.paths.DataDir}
+	quotaStore := geminiquota.Store{DataDir: route.paths.DataDir}
+	projectLimit := geminiquota.Violation{Window: "rpd", Limit: 20, Until: now.Add(time.Hour), ProjectWide: true, FreeTier: true}
+	calls := 0
+	g := apiGateway{route: route, token: "nonce", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.Header.Get("x-goog-api-key") != cfg.Keys[0].APIKey {
+			t.Fatalf("first attempt used unexpected key %q", req.Header.Get("x-goog-api-key"))
 		}
+		if _, err := apiStore.ObserveKeyFailure(googleStudioKeys.ID, cfg.Keys[2].ID, "gemini-4-hydrogen", now, http.StatusServiceUnavailable,
+			http.Header{"Retry-After": {"1800"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := quotaStore.Observe(geminiquota.Key{ID: cfg.Keys[0].ID, Project: "a"}, "gemini-4-hydrogen", now, []geminiquota.Violation{projectLimit}); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Retry-After": {"15"}}, Body: io.NopCloser(strings.NewReader("temporary failure"))}, nil
+	})}}
+	w := callGoogleGateway(&g, googleTestPath, g.token)
+	if calls != 1 || w.Code != http.StatusBadRequest || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" {
+		t.Fatalf("failover did not stop at the two stronger blocks: %d calls, HTTP %d", calls, w.Code)
+	}
+	var response struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	resetText := strings.TrimPrefix(response.Error.Message, "Pool exhausted. Cause: provider temporarily unavailable (503) (upstream status 503). Earliest reset ")
+	reset, err := time.Parse(time.RFC3339, resetText)
+	if err != nil || reset.Sub(now) < 29*time.Minute || reset.Sub(now) > 31*time.Minute {
+		t.Fatalf("terminal reset does not reflect the earliest account-ready time: %q", response.Error.Message)
 	}
 }
 
