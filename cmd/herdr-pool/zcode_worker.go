@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const zcodeLogTailLimit = 16 << 20
@@ -116,6 +118,37 @@ func validateZcodeResumeIdentity(source SessionMeta, selectedAccount, selectedMo
 	}
 	if source.Model == "" || source.Effort == "" || selectedModel != source.Model || selectedEffort != source.Effort {
 		return errors.New("ZCode resume requires the saved model and effort; use handoff")
+	}
+	return nil
+}
+
+// The native /resume command prefers the selection stored in SQLite over
+// provider_config.json. A picker change made after the last turn can make
+// those disagree. Check the exact session inside the sandbox before input.
+const zcodeSessionSelectionProbe = `import json, pathlib, sqlite3, sys
+db = pathlib.Path.home()/".zcode"/"cli"/"db"/"db.sqlite"
+conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=2)
+conn.execute("pragma trusted_schema=off")
+rows = conn.execute("""select substr(data,1,8192) from session_entry
+    where session_id=? and type='runtime/model_selection' limit 2""", (sys.argv[1],)).fetchall()
+if len(rows) != 1:
+    sys.exit(1)
+selection = json.loads(rows[0][0])["modelSelection"]
+print(json.dumps([selection["providerId"], selection["modelId"], selection["options"]["reasoningLevel"]]))`
+
+func verifyZcodeSavedSelection(run func(context.Context, ...string) ([]byte, error), session, provider, model, effort string) error {
+	if !zcodeSessionIDPattern.MatchString(session) || provider == "" || model == "" || effort == "" {
+		return errors.New("incomplete ZCode session selection")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	raw, err := run(ctx, "/usr/bin/python3", "-I", "-S", "-c", zcodeSessionSelectionProbe, session)
+	var saved []string
+	if err != nil || json.Unmarshal(raw, &saved) != nil || len(saved) != 3 {
+		return errors.New("cannot verify the saved ZCode selection with Python 3 and SQLite")
+	}
+	if saved[0] != provider || saved[1] != model || saved[2] != effort {
+		return errors.New("the ZCode session's saved provider, model or effort has changed since its last verified turn")
 	}
 	return nil
 }

@@ -103,7 +103,10 @@ def interactive(pool, env, work, args, turns):
             try:
                 for index, (payload, marker) in enumerate(turns):
                     if payload:
-                        os.write(master, payload)
+                        # Like hc send, commit a bracketed paste before Enter.
+                        os.write(master, b"\x1b[200~" + payload + b"\x1b[201~")
+                        time.sleep(0.2)
+                        os.write(master, b"\r")
                     deadline = time.monotonic() + 90
                     output = bytearray()
                     while b"\x1b]7501;state=idle:app=zcode\x07" not in output:
@@ -123,16 +126,40 @@ def interactive(pool, env, work, args, turns):
                     if marker:
                         assert marker in output, output[-500:]
                         assert b"7501;state=working:app=zcode" in output
-                # The native TUI clears a draft, then asks for Ctrl+C twice.
-                for _ in range(3):
-                    if proc.poll() is not None:
+                # Exit an idle native composer. Keep draining the PTY while
+                # the CLI waits for MCP processes and restores the terminal.
+                os.write(master, b"\x03")
+                time.sleep(0.25)
+                os.write(master, b"\x03")
+                deadline = time.monotonic() + 20
+                while proc.poll() is None and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.05)[0]:
+                        output += os.read(master, 65536)
+                assert proc.poll() == 0, (proc.returncode, output[-500:])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def rejected_resume(pool, env, work, args):
+    """A stale native selection must fail before launching the UI or sending input."""
+    master, slave = pty.openpty()
+    try:
+        with subprocess.Popen([pool, *args], env=dict(env, HC_TERMINAL_ID="fixture"),
+                              cwd=work, stdin=slave, stdout=slave, stderr=slave) as proc:
+            output = bytearray()
+            deadline = time.monotonic() + 20
+            try:
+                while True:
+                    if select.select([master], [], [], 0.1)[0]:
+                        output += os.read(master, 16384)
+                    elif proc.poll() is not None:
                         break
-                    os.write(master, b"\x03")
-                    until = time.monotonic() + 0.4
-                    while time.monotonic() < until and proc.poll() is None:
-                        if select.select([master], [], [], 0.05)[0]:
-                            os.read(master, 65536)
-                assert proc.wait(timeout=20) == 0
+                    assert b"\x1b[?1049h" not in output and time.monotonic() < deadline
+                assert proc.returncode != 0 and b"--handoff-from" in output, output[-500:]
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -248,7 +275,7 @@ def verify(pool, binary, root, server):
     print("ZCode native model, effort, context, Space identity, directory and JEV checks passed")
 
     first_turn = ["run", "--auto", "--account", "auto", "--autonomous", *scope, "--task", "Check terminal"]
-    paste = b"\x1b[200~Check a\nmultiline follow-up\x1b[201~\r"
+    paste = b"Check a\nmultiline follow-up"
     interactive(pool, env, work, first_turn, [(None, b"POOL_FIRST_719"), (paste, b"POOL_RESUMED_334")])
     history = json.loads(invoke("history", "--space", str(other), "--space-id", "qa-a"))
     stopped = [r for r in history["sessions"] if r.get("can_resume")]
@@ -267,7 +294,7 @@ def verify(pool, binary, root, server):
               "--space", str(other), "--space-id", "qa-a", "--cwd", str(work)]
     before = len(server.calls)
     interactive(pool, env, work, [*resume, "--no-prompt"],
-                [(None, None), (b"Check context\r", b"POOL_RESUMED_334")])
+                [(None, None), (b"Check context", b"POOL_RESUMED_334")])
     assert len(server.calls) == before + 1
     interactive(pool, env, work, [*resume, "--task", "Check resume with task"], [(None, b"POOL_RESUMED_334")])
     assert len(server.calls) == before + 2
@@ -299,6 +326,18 @@ def verify(pool, binary, root, server):
                     assert ready, "first turn started without the native MCP catalog"
                     starts += 1
     assert starts == 4
+    before = len(server.calls)
+    for model, effort in (("GLM-5.4", "max"), (FLASH, "high")):
+        # A picker change made after the last verified turn must not change
+        # the worker's bound model or reasoning level on reopen.
+        with closing(sqlite3.connect(cli / "db/db.sqlite")) as conn, conn:
+            selection = {"providerId": "zai-api", "modelId": model, "options": {"reasoningLevel": effort}}
+            result = conn.execute("UPDATE session_entry SET data=? WHERE type=? AND session_id=?",
+                                  (json.dumps({"modelSelection": selection}), "runtime/model_selection",
+                                   initial["native_session_id"]))
+            assert result.rowcount == 1
+        rejected_resume(pool, env, work, [*resume, "--task", "Must not reach the provider"])
+    assert len(server.calls) == before
     print("ZCode native TUI, multiline input, Worker history and verified resume passed")
 
 

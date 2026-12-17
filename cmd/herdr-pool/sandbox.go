@@ -2007,6 +2007,13 @@ func cmdRun(p Paths, args []string) {
 		// initial task through that terminal once its composer is ready.
 		launchOpts.Task = ""
 		launchOpts.Resume = false // The TUI restores the full transcript with /resume <id>.
+		if resumeSessionValid {
+			selection := readZcodeRuntimeModel(filepath.Join(sessionDir, "state"))
+			if err := verifyZcodeSavedSelection(runPreflight, nativeSessionID, selection.ProviderID, effectiveModel, effortQuery); err != nil {
+				removeLease(p, runID)
+				fatal("%v. Continue with --handoff-from %s", err, sourceID)
+			}
+		}
 		observer, err = newZcodeTerminal(filepath.Join(sessionDir, "state"), workerTask, nativeSessionID,
 			effectiveModel, effortQuery, os.Stdout, func(id string) error {
 				meta.NativeSessionID = id
@@ -2048,7 +2055,7 @@ func cmdRun(p Paths, args []string) {
 	if oscApp != "" {
 		stopSync := make(chan struct{})
 		syncDone := make(chan struct{})
-		code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, observer, func() {
+		go func() {
 			defer close(syncDone)
 			ticker := time.NewTicker(3 * time.Second)
 			defer ticker.Stop()
@@ -2060,13 +2067,13 @@ func cmdRun(p Paths, args []string) {
 					syncSandboxFiles(p, layout.SyncFiles)
 				}
 			}
-		})
+		}()
+		code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, observer)
 		close(stopSync)
+		<-syncDone
 		if runErr != nil {
 			fmt.Fprintf(os.Stderr, "herdr-pool: %v\n", runErr)
 			code = 1
-		} else {
-			<-syncDone
 		}
 		exitCode = code
 	} else {

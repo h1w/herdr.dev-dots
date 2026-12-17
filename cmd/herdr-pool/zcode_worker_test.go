@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -8,6 +9,31 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestZcodeSavedSelectionMustMatchBeforeResume(t *testing.T) {
+	const id = "sess_123e4567-e89b-12d3-a456-426614174000"
+	for _, tt := range []struct {
+		saved string
+		ok    bool
+	}{
+		{`["zai-api","GLM-5.3-Flash","high"]`, true},
+		{`["zai-api","GLM-5.4","high"]`, false},
+		{`["zai-api","GLM-5.3-Flash","max"]`, false},
+		{`["bigmodel-api","GLM-5.3-Flash","high"]`, false},
+		{`[]`, false},
+		{`malformed`, false},
+	} {
+		run := func(_ context.Context, args ...string) ([]byte, error) {
+			if args[len(args)-1] != id {
+				t.Fatal("wrong session")
+			}
+			return []byte(tt.saved), nil
+		}
+		if err := verifyZcodeSavedSelection(run, id, "zai-api", "GLM-5.3-Flash", "high"); (err == nil) != tt.ok {
+			t.Fatalf("unexpected result for %q: %v", tt.saved, err)
+		}
+	}
+}
 
 func TestValidateZcodeResumeIdentityRequiresExactSavedAccountModelEffort(t *testing.T) {
 	source := SessionMeta{

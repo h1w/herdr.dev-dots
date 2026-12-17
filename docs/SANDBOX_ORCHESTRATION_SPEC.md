@@ -425,7 +425,9 @@ Pool translates new turn events from the worker's private `zcode/cli/log`
 into Core status updates. Before marking a session resumable, it verifies
 the latest main turn in `zcode/cli/rollout/model-io-<session-id>.jsonl`
 against the session ID, turn ID, provider, model and effort. Reopen checks
-the original account and invokes the native `/resume <id>` command to load
+the original account and reads the session's persisted model selection in
+the sandbox with `/usr/bin/python3` and SQLite in read-only mode. A mismatch
+stops the launch before any input. The native `/resume <id>` command loads
 the saved transcript. Pool waits for confirmation of the exact ID before
 sending any follow-up. A history launch with `--no-prompt` waits for input
 without sending a model request. A missing verification marker,
