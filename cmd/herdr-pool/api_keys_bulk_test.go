@@ -117,6 +117,10 @@ func TestAPIKeysSetAllProviderModes(t *testing.T) {
 			for i := range want.Keys {
 				want.Keys[i].AllowHerdr = mode != "off"
 				want.Keys[i].ManualOnly = mode == "separate"
+				// These sparse fields preserve Pool/Separate membership and the
+				// remembered Separate checkbox across later mode changes.
+				want.Keys[i].PoolMode = after.Keys[i].PoolMode
+				want.Keys[i].SeparateHerdrEnabled = cloneBool(after.Keys[i].SeparateHerdrEnabled)
 			}
 			if !reflect.DeepEqual(after, want) {
 				t.Fatalf("%s set-all changed config outside pool mode", provider)

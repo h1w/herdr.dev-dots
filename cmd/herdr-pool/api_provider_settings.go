@@ -88,11 +88,16 @@ func cmdAddAPIProvider(p Paths, args []string) {
 		var added *APIKeyAccountsView
 		if key != "" {
 			cfg.add(keyProvider, false, key, "", "")
-			cfg.Keys[0].applyKeySettings(nil, poolMode)
+			if poolMode != "" {
+				transitionAPIKeyMode(&cfg.Keys[0], poolMode, cfg.poolHerdrEnabled(), nil)
+			}
 			if err := saveAPIKeyConfig(p, keyProvider, cfg); err != nil {
 				return err
 			}
-			added = &APIKeyAccountsView{APIKeyView: apiKeyView(cfg.Keys[0], nil)}
+			view := sharedAPIKeyAccountView(cfg.Keys[0], nil)
+			added = &view
+		} else if err := saveAPIKeyConfig(p, keyProvider, cfg); err != nil {
+			return err
 		}
 		providers = append(providers, provider)
 		if err := saveAPIProviders(p.ConfigDir, providers); err != nil {
@@ -107,8 +112,8 @@ func cmdAddAPIProvider(p Paths, args []string) {
 		}
 		result.Provider = provider
 		result.Config = APIKeyConfigView{
-			Keys: apiKeyAccountViews(cfg.Keys, nil), OverrideKeys: []APIKeyAccountsView{},
-			SupportsPoolModes: true, SupportsBulkPoolModes: true, ShareModels: boolPtr(true), Added: added, Path: keyPath,
+			Keys: sharedAPIKeyAccountViews(cfg.Keys, nil), OverrideKeys: []APIKeyAccountsView{},
+			SupportsPoolModes: true, SupportsBulkPoolModes: true, PoolHerdrEnabled: boolPtr(cfg.poolHerdrEnabled()), ShareModels: boolPtr(true), Added: added, Path: keyPath,
 		}
 		return nil
 	})

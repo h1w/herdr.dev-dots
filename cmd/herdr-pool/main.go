@@ -51,6 +51,7 @@ func harnessRank(id string) int {
 type Account struct {
 	QuotaProject    string              `json:"-"` // From the Google API key store only.
 	ManualOnly      bool                `json:"-"`
+	HerdrPaused     bool                `json:"-"`
 	Pending         bool                `json:"pending,omitempty"`
 	Provider        string              `json:"provider,omitempty"`
 	ID              string              `json:"id"`
@@ -135,6 +136,7 @@ type AccountStatus struct {
 	ShowUsage       bool                     `json:"show_usage"`
 	AllowHerdr      bool                     `json:"allow_herdr"`
 	ManualOnly      bool                     `json:"manual_only,omitempty"`
+	HerdrPaused     bool                     `json:"herdr_paused,omitempty"`
 	Active          bool                     `json:"active"`
 	VaultPath       string                   `json:"vault_path"`
 	Container       string                   `json:"container,omitempty"`
@@ -568,6 +570,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 			ShowUsage:       a.ShowUsage,
 			AllowHerdr:      a.AllowHerdr,
 			ManualOnly:      a.ManualOnly,
+			HerdrPaused:     a.HerdrPaused,
 			Active:          a.IsActive(),
 			VaultPath:       p.VaultPath(a.ID),
 			EnabledModels:   cleanModelIDList(a.EnabledModels),
@@ -946,7 +949,26 @@ func cmdSet(p Paths, args []string) {
 			if err != nil {
 				return fmt.Errorf("invalid --allow-herdr: %w", err)
 			}
-			account.AllowHerdr = v
+			if apiKey == nil {
+				account.AllowHerdr = v
+			} else {
+				mode := apiKey.configuredPoolMode()
+				if !v && mode == "pool" {
+					transitionAPIKeyMode(apiKey, "off", keyCfg.poolHerdrEnabled(), nil)
+				} else if v && mode == "pool" {
+					if !apiKey.AllowHerdr && !keyCfg.poolHerdrEnabled() {
+						return errors.New("Pool key remains paused by api-keys <provider> pool-herdr")
+					}
+					transitionAPIKeyMode(apiKey, "pool", keyCfg.poolHerdrEnabled(), nil)
+				} else if mode == "separate" {
+					transitionAPIKeyMode(apiKey, "separate", keyCfg.poolHerdrEnabled(), boolPtr(v))
+				} else if v && mode == "off" && apiKey.ManualOnly && apiKey.PoolMode == "" {
+					transitionAPIKeyMode(apiKey, "separate", keyCfg.poolHerdrEnabled(), boolPtr(true))
+				} else if v && mode == "off" {
+					transitionAPIKeyMode(apiKey, "pool", keyCfg.poolHerdrEnabled(), nil)
+				}
+				account.AllowHerdr = apiKey.AllowHerdr
+			}
 		}
 		if strings.TrimSpace(*labelStr) != "" {
 			account.Label = strings.TrimSpace(*labelStr)
