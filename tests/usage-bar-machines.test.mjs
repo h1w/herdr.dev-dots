@@ -164,8 +164,9 @@ async function fixture(props = {}) {
   const cx = {
     focus_handle: () => ({}),
     timer: { after() {} },
+    async sleep() {},
     notify() {},
-    spawn(fn) { tasks.push(fn(cx)); },
+    spawn(fn) { const task = fn(cx); tasks.push(task); return task; },
   };
   const view = new bar.namespace.default();
   view.init(props, cx);
@@ -2618,6 +2619,118 @@ test("Space API key modes are grouped, bounded by global modes, and inherit per 
   eventFor(tree, "sp-api-filter-custom-acme-off", "on_click")(null, f.cx);
   tree = render();
   assert.ok(findNode(tree, "sp-api-filter-empty-custom-acme"), "empty Space filters explain why no rows are shown");
+});
+
+test("Space Policy renders all accounts once and prepares model summaries off render", async () => {
+  const f = await fixture({ view: "space-policy" });
+  f.view.spLoading = false;
+  f.view.profiles = [];
+  f.view.proxies = [];
+  f.view.containers = [];
+  const accountSpecs = [
+    ["google-ai-studio", 32, 58], ["openrouter", 2, 932],
+    ["custom-164", 28, 164], ["custom-272", 8, 272], ["custom-tiny", 4, 2],
+  ];
+  let catalogReads = 0;
+  let catalogIterations = 0;
+  f.view.accounts = [];
+  const modes = {};
+  for (const [provider, count, modelCount] of accountSpecs) {
+    for (let accountIndex = 0; accountIndex < count; accountIndex++) {
+      const id = `${provider}-${accountIndex}`;
+      modes[id] = "pool";
+      const catalogData = Array.from({ length: modelCount }, (_, modelIndex) => ({
+        is_free: modelIndex === 0,
+        get id() { catalogReads++; return `${provider}/model-${modelIndex}`; },
+      }));
+      const catalog_models = new Proxy(catalogData, {
+        get(target, property, receiver) {
+          if (property === Symbol.iterator) {
+            catalogIterations++;
+            return target[Symbol.iterator].bind(target);
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      });
+      f.view.accounts.push({
+        id, label: id, provider, provider_label: provider, harness: "opencode", allow_herdr: true,
+        enabled_models: [`${provider}/model-0`], catalog_models,
+      });
+    }
+  }
+  f.view.accounts.push(...Array.from({ length: 8 }, (_, index) => ({
+    id: `ordinary-${index}`, label: `Ordinary ${index}`, harness: "codex", allow_herdr: true,
+    enabled_models: ["codex/model"], catalog_models: [{ id: "codex/model", is_free: true }],
+  })));
+  f.view.policy = {
+    effective_api_key_modes: modes,
+    effective_disabled_models: {},
+    raw_policy: { use_default_accounts: true, allowed_accounts: [], account_model_overrides: {} },
+  };
+  f.view.defaults = {};
+
+  const render = () => { f.built.length = 0; return f.view.render(f.cx); };
+  let tree = render();
+  const accountIDs = new Set(f.view.accounts.map((account) => `sp-acc-${account.id}`));
+  const renderedAccounts = () => new Set(f.built.filter((node) => accountIDs.has(node.key)).map((node) => node.key));
+  assert.equal(renderedAccounts().size, 82, "all 82 accounts are rendered exactly once");
+  assert.equal(findNode(tree, "sp-accounts-pager"), undefined, "Space Policy has no separate accounts pager");
+  assert.equal(catalogReads, 0, "collapsed account rows do not inspect model IDs");
+  assert.ok(hasText(findNode(tree, "sp-api-filter-google-ai-studio-all"), "All (32)"));
+  assert.ok(hasText(findNode(tree, "sp-api-filter-openrouter-pool"), "Pool (2)"));
+  assert.equal(catalogReads, 0, "first render does not pre-normalize any model catalog");
+  f.view.prepareSpacePolicyModelSummaries(f.cx);
+  await f.tasks.at(-1);
+  tree = render();
+  assert.ok(findNode(tree, "sp-acc-models-btn-custom-272-0").items.includes("Models 1/272"),
+    "background summaries preserve collapsed enabled and total counts");
+  assert.ok(containsText(findNode(tree, "sp-acc-ordinary-0"), "1 free"),
+    "background summaries preserve free model counts");
+  assert.equal(catalogIterations, 74, "background summaries normalize each large key catalog once");
+  const normalizedCatalogCount = catalogIterations;
+  const policyWrites = [];
+  f.view.saveSpacePolicy = (_cx, args) => policyWrites.push(Array.from(args));
+  eventFor(tree, "sp-api-key-mode-google-ai-studio-0-separate", "on_click")(null, f.cx);
+  tree = render();
+  assert.deepEqual(policyWrites, [["--api-key-mode=google-ai-studio-0=separate"]]);
+  assert.equal(renderedAccounts().size, 82, "changing a key mode does not duplicate account rows");
+  assert.equal(catalogIterations, normalizedCatalogCount, "changing a key mode does not normalize model catalogs again");
+  const target = "custom-272-0";
+  eventFor(tree, `sp-acc-models-btn-${target}`, "on_click")(null, f.cx);
+  tree = render();
+  assert.equal(new Set(f.built.filter((node) => node.key?.startsWith(`sp-acc-mod-${target}-`)).map((node) => node.key)).size, 32,
+    "expanded model detail renders only the current model page");
+  assert.ok(catalogReads > 0);
+  assert.equal(catalogIterations, normalizedCatalogCount, "expansion reuses background model details");
+  let allModelIDs;
+  f.view.setAccountAllModelsSpace = (_cx, acc, enabled, ids) => { allModelIDs = [acc.id, enabled, ids]; };
+  eventFor(tree, `sp-acc-mod-allon-${target}`, "on_click")(null, f.cx);
+  assert.equal(allModelIDs[0], target);
+  assert.equal(allModelIDs[1], true);
+  assert.equal(allModelIDs[2].length, 272, "bulk operations still cover the full catalog");
+  render();
+  assert.equal(catalogIterations, normalizedCatalogCount, "repeated renders reuse normalized catalogs");
+
+  const replacementCatalog = Array.from({ length: 4 }, (_, index) => ({ id: `custom-272/replacement-${index}` }));
+  f.view.accounts = f.view.accounts.map((account) => account.id === target
+    ? { ...account, catalog_models: replacementCatalog, enabled_models: replacementCatalog.map((model) => model.id) }
+    : account);
+  tree = render();
+  assert.ok(findNode(tree, `sp-acc-models-btn-${target}`).items.includes("Models 4/4"),
+    "replacing an account catalog invalidates expanded model statistics");
+  f.view.policy = { ...f.view.policy, effective_disabled_models: { [target]: ["custom-272/replacement-0"] } };
+  f.view.spModelDetailsCache = new Map();
+  f.view.spModelSummaryPending = true;
+  const readsBeforePolicyUpdate = catalogReads;
+  tree = render();
+  assert.ok(findNode(tree, `sp-acc-models-loading-${target}`),
+    "an expanded row waits for its prioritized background refresh instead of rescanning during render");
+  assert.equal(catalogReads, readsBeforePolicyUpdate);
+  f.view.prepareSpacePolicyModelSummaries(f.cx);
+  await f.tasks.at(-1);
+  tree = render();
+  assert.ok(findNode(tree, `sp-acc-models-btn-${target}`).items.includes("Models 3/4"),
+    "replacing policy data invalidates cached enabled counts");
 });
 
 test("clicking an active effective Space key mode does not pin or replace a local restriction", async () => {
