@@ -19,33 +19,36 @@ import (
 )
 
 type SessionMeta struct {
-	RunID           string `json:"run_id"`
-	ParentRunID     string `json:"parent_run_id,omitempty"`
-	NativeSessionID string `json:"native_session_id,omitempty"`
-	TerminalID      string `json:"terminal_id,omitempty"`
-	Harness         string `json:"harness"`
-	Profile         string `json:"profile"`
-	Orchestrator    bool   `json:"orchestrator,omitempty"`
-	AccountID       string `json:"account_id"`
-	GoogleRouter    bool   `json:"google_router,omitempty"`
-	APIPoolProvider string `json:"api_pool_provider,omitempty"` // Display only. AccountID retains the launch account.
-	Model           string `json:"model,omitempty"`
-	Effort          string `json:"effort,omitempty"`
-	JevSelected     bool   `json:"jev_selected,omitempty"`
-	JevProvider     string `json:"jev_provider,omitempty"`
-	JevModel        string `json:"jev_model,omitempty"`
-	HindsightBank   string `json:"hindsight_bank,omitempty"`
-	HindsightDir    string `json:"hindsight_dir,omitempty"`
-	SpaceKey        string `json:"space_key"`
-	SpaceID         string `json:"space_id,omitempty"`
-	Cwd             string `json:"cwd"`
-	Task            string `json:"task,omitempty"`
-	NetworkMode     string `json:"network_mode"`
-	SandboxProxy    string `json:"sandbox_proxy"`
-	EditProfile     bool   `json:"edit_profile,omitempty"`
-	StartedAt       string `json:"started_at"`
-	EndedAt         string `json:"ended_at,omitempty"`
-	ExitCode        *int   `json:"exit_code,omitempty"`
+	RunID                  string `json:"run_id"`
+	ParentRunID            string `json:"parent_run_id,omitempty"`
+	NativeSessionID        string `json:"native_session_id,omitempty"`
+	TerminalID             string `json:"terminal_id,omitempty"`
+	Harness                string `json:"harness"`
+	Profile                string `json:"profile"`
+	Orchestrator           bool   `json:"orchestrator,omitempty"`
+	AccountID              string `json:"account_id"`
+	GoogleRouter           bool   `json:"google_router,omitempty"`
+	APIPoolProvider        string `json:"api_pool_provider,omitempty"` // Display only. AccountID retains the launch account.
+	Model                  string `json:"model,omitempty"`
+	Effort                 string `json:"effort,omitempty"`
+	JevSelected            bool   `json:"jev_selected,omitempty"`
+	JevProvider            string `json:"jev_provider,omitempty"`
+	JevModel               string `json:"jev_model,omitempty"`
+	HindsightBank          string `json:"hindsight_bank,omitempty"`
+	HindsightDir           string `json:"hindsight_dir,omitempty"`
+	WorkerWorktreeRepo     string `json:"worker_worktree_repo,omitempty"`
+	WorkerWorktreeBranch   string `json:"worker_worktree_branch,omitempty"`
+	WorkerWorktreeIdentity string `json:"worker_worktree_identity,omitempty"`
+	SpaceKey               string `json:"space_key"`
+	SpaceID                string `json:"space_id,omitempty"`
+	Cwd                    string `json:"cwd"`
+	Task                   string `json:"task,omitempty"`
+	NetworkMode            string `json:"network_mode"`
+	SandboxProxy           string `json:"sandbox_proxy"`
+	EditProfile            bool   `json:"edit_profile,omitempty"`
+	StartedAt              string `json:"started_at"`
+	EndedAt                string `json:"ended_at,omitempty"`
+	ExitCode               *int   `json:"exit_code,omitempty"`
 }
 
 func (p Paths) SessionDir(runID string) string {
@@ -1576,32 +1579,39 @@ func cmdRun(p Paths, args []string) {
 	// interactive launches so their startup prompt is submitted exactly once.
 	opencodeWarm := opencodeWarmLaunch(pinOpenCode, interactiveTTY, isAPIKey, apiProvider, workerTask)
 	parentRunID, nativeSessionID := workerContinuationIDs(source, resumeSessionValid)
+	var workerWorktreeRepo, workerWorktreeBranch, workerWorktreeIdentity string
+	if !isOrchestrator && !*editProfileFlag {
+		workerWorktreeRepo, workerWorktreeBranch, workerWorktreeIdentity = captureWorkerWorktree(ws)
+	}
 	meta := SessionMeta{
-		ParentRunID:     parentRunID,
-		TerminalID:      os.Getenv("HC_TERMINAL_ID"),
-		NativeSessionID: nativeSessionID,
-		RunID:           runID,
-		Harness:         harness,
-		Profile:         profInfo.ID,
-		Orchestrator:    isOrchestrator,
-		AccountID:       chosenAcc.ID,
-		Model:           effectiveModel,
-		Effort:          effortQuery,
-		JevSelected:     jevSelected,
-		JevProvider:     jevProvider,
-		JevModel:        jevModel,
-		HindsightBank:   hindsightBankID,
-		HindsightDir:    hindsightProject,
-		SpaceKey:        ws.SpaceKey,
-		SpaceID:         strings.TrimSpace(*spaceIDFlag),
-		Cwd:             ws.Cwd,
-		Task:            originalTask,
-		GoogleRouter:    isAPIKey && apiProvider.ID == googleStudioKeys.ID && netMode != NetModeOffline,
-		APIPoolProvider: apiPoolProviderForLaunch(harness, isAPIKey, apiProvider, pinned, netMode),
-		NetworkMode:     netMode,
-		SandboxProxy:    sandboxProxy,
-		EditProfile:     *editProfileFlag,
-		StartedAt:       time.Now().UTC().Format(time.RFC3339),
+		ParentRunID:            parentRunID,
+		TerminalID:             os.Getenv("HC_TERMINAL_ID"),
+		NativeSessionID:        nativeSessionID,
+		RunID:                  runID,
+		Harness:                harness,
+		Profile:                profInfo.ID,
+		Orchestrator:           isOrchestrator,
+		AccountID:              chosenAcc.ID,
+		Model:                  effectiveModel,
+		Effort:                 effortQuery,
+		JevSelected:            jevSelected,
+		JevProvider:            jevProvider,
+		JevModel:               jevModel,
+		HindsightBank:          hindsightBankID,
+		HindsightDir:           hindsightProject,
+		WorkerWorktreeRepo:     workerWorktreeRepo,
+		WorkerWorktreeBranch:   workerWorktreeBranch,
+		WorkerWorktreeIdentity: workerWorktreeIdentity,
+		SpaceKey:               ws.SpaceKey,
+		SpaceID:                strings.TrimSpace(*spaceIDFlag),
+		Cwd:                    ws.Cwd,
+		Task:                   originalTask,
+		GoogleRouter:           isAPIKey && apiProvider.ID == googleStudioKeys.ID && netMode != NetModeOffline,
+		APIPoolProvider:        apiPoolProviderForLaunch(harness, isAPIKey, apiProvider, pinned, netMode),
+		NetworkMode:            netMode,
+		SandboxProxy:           sandboxProxy,
+		EditProfile:            *editProfileFlag,
+		StartedAt:              time.Now().UTC().Format(time.RFC3339),
 	}
 	// A refused resume must not overwrite the original account/model metadata.
 	if !pinOpenCode || !*resumeFlag {
