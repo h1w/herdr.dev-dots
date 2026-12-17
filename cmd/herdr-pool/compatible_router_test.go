@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -94,6 +95,75 @@ func compatibleCall(g *apiGateway, path, body string) *httptest.ResponseRecorder
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, req)
 	return w
+}
+
+func TestCompatibleRouteFailsClosedWhenPersistedRegistryIsUnavailable(t *testing.T) {
+	for name, invalid := range map[string][]byte{"missing": nil, "empty": {}, "null": []byte("null")} {
+		t.Run(name, func(t *testing.T) {
+			route, reg, cfg := compatibleFixture(t, "fixture", "")
+			if invalid == nil {
+				if err := os.Remove(route.paths.RegistryFile); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(route.paths.RegistryFile, invalid, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if ids, _, err := route.credentials(); err == nil || len(ids) != 0 {
+				t.Fatalf("unavailable persisted registry authorized %v or returned no error, err=%v", ids, err)
+			}
+
+			if err := saveRegistry(route.paths, reg); err != nil {
+				t.Fatal(err)
+			}
+			if ids, _, err := route.credentials(); err != nil || !slices.Equal(ids, []string{cfg.Keys[0].ID, cfg.Keys[1].ID}) {
+				t.Fatalf("restored custom policy authorized %v, err=%v", ids, err)
+			}
+
+			// An explicit valid switch to inherited/global settings can widen
+			// membership again; a missing file cannot impersonate that switch.
+			delete(reg.Spaces, route.ws.SpaceKey)
+			if err := saveRegistry(route.paths, reg); err != nil {
+				t.Fatal(err)
+			}
+			if ids, _, err := route.credentials(); err != nil || !slices.Equal(ids, []string{cfg.Keys[0].ID, cfg.Keys[1].ID, cfg.Keys[4].ID}) {
+				t.Fatalf("valid inherited policy authorized %v, err=%v", ids, err)
+			}
+		})
+	}
+}
+
+func TestCompatibleFirstUseRouteRemembersPersistedRegistry(t *testing.T) {
+	route, persistedReg, cfg := compatibleFixture(t, "fixture", "")
+	if err := os.Remove(route.paths.RegistryFile); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := loadRegistry(route.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Restore only provider proxy configuration needed by the synthetic keys;
+	// the source registry snapshot itself has no Space policy.
+	reg.Proxies = persistedReg.Proxies
+	ws := WorkspaceResolution{SpaceKey: t.TempDir(), explicitSpace: true}
+	policy := resolveWorkspacePolicy(reg, nil, ws)
+	firstUse := newAPIRoute(route.paths, ws, reg, policy, route.provider, cfg.Keys[0].ID, false, nil, route.model, "")
+	firstUseWant := []string{cfg.Keys[0].ID, cfg.Keys[4].ID}
+	if ids, _, err := firstUse.credentials(); err != nil || !slices.Equal(ids, firstUseWant) {
+		t.Fatalf("first-use defaults authorized %v, err=%v", ids, err)
+	}
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	persistedWant := []string{cfg.Keys[0].ID, cfg.Keys[1].ID, cfg.Keys[4].ID}
+	if ids, _, err := firstUse.credentials(); err != nil || !slices.Equal(ids, persistedWant) {
+		t.Fatalf("first persisted snapshot authorized %v, err=%v", ids, err)
+	}
+	if err := os.Remove(route.paths.RegistryFile); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _, err := firstUse.credentials(); err == nil || len(ids) != 0 {
+		t.Fatalf("route widened or returned no error after losing previously observed registry: %v, err=%v", ids, err)
+	}
 }
 
 func fixtureReply(status int, content string) *http.Response {

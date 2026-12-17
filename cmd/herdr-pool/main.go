@@ -72,6 +72,7 @@ func (a Account) IsActive() bool {
 }
 
 type Registry struct {
+	persisted           bool                         `json:"-"`
 	OpenCodeAPIAccounts []Account                    `json:"-"`
 	APIModelSelections  map[string]apiModelSelection `json:"-"`
 	APIKeyProviders     map[string]apiKeyProvider    `json:"-"`
@@ -313,12 +314,14 @@ func loadRegistry(p Paths) (Registry, error) {
 	if err != nil {
 		return reg, err
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return reg, nil
 	}
-	if err := json.Unmarshal(raw, &reg); err != nil {
+	if err := json.Unmarshal(trimmed, &reg); err != nil {
 		return reg, fmt.Errorf("parse %s: %w", p.RegistryFile, err)
 	}
+	reg.persisted = true
 	if reg.Version < 2 {
 		reg.Version = 2
 	}
