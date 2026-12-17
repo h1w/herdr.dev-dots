@@ -22,6 +22,7 @@ type SessionMeta struct {
 	RunID                  string `json:"run_id"`
 	ParentRunID            string `json:"parent_run_id,omitempty"`
 	NativeSessionID        string `json:"native_session_id,omitempty"`
+	NativeSessionVerified  bool   `json:"native_session_verified,omitempty"`
 	TerminalID             string `json:"terminal_id,omitempty"`
 	Harness                string `json:"harness"`
 	Profile                string `json:"profile"`
@@ -1063,6 +1064,9 @@ func cmdRun(p Paths, args []string) {
 	if resumeSessionValid && harness == "opencode" && source.NativeSessionID == "" {
 		fatal("this OpenCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
 	}
+	if resumeSessionValid && harness == "zcode" && (!source.NativeSessionVerified || !zcodeSessionIDPattern.MatchString(source.NativeSessionID)) {
+		fatal("this ZCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
+	}
 	jevReqCheck := JevRunPolicyCheck{
 		SpaceKey:           ws.SpaceKey,
 		IsOrchestrator:     isOrchestrator,
@@ -1458,6 +1462,11 @@ func cmdRun(p Paths, args []string) {
 		if resumeSessionValid && chosenAcc.ID != source.AccountID && (*noPromptFlag || !spec.SupportsCrossAccountResume) {
 			return fmt.Errorf("%s cannot safely resume on another account; use --handoff-from %s", harness, sourceID)
 		}
+		if resumeSessionValid && harness == "zcode" {
+			if err := validateZcodeResumeIdentity(source, chosenAcc.ID, modelQuery, effortQuery); err != nil {
+				return err
+			}
+		}
 		if sessionID == "" {
 			if err := os.Mkdir(sessionDir, 0o700); err != nil {
 				return fmt.Errorf("create session directory: %w", err)
@@ -1632,6 +1641,7 @@ func cmdRun(p Paths, args []string) {
 		ParentRunID:            parentRunID,
 		TerminalID:             os.Getenv("HC_TERMINAL_ID"),
 		NativeSessionID:        nativeSessionID,
+		NativeSessionVerified:  resumeSessionValid && source.NativeSessionVerified,
 		RunID:                  runID,
 		Harness:                harness,
 		Profile:                profInfo.ID,
@@ -1948,9 +1958,18 @@ func cmdRun(p Paths, args []string) {
 		launchOpts.NativeSession = nativeSession
 	}
 
-	cmd, cleanupPrivateEnv, err := newCommand(context.Background(), spec.BuildLaunchArgs(launchOpts))
-	if err != nil {
-		fatal("%v", err)
+	zcodePTYLoop := harness == "zcode" && interactiveTTY && os.Getenv("HC_TERMINAL_ID") != "" &&
+		!isOrchestrator && !*editProfileFlag && *autonomousFlag
+	if zcodePTYLoop && workerTask == "" && !(resumeSessionValid && *noPromptFlag) {
+		fatal("ZCode HC PTY workers require an initial --task")
+	}
+	cleanupPrivateEnv := func() {}
+	var cmd *exec.Cmd
+	if !zcodePTYLoop {
+		cmd, cleanupPrivateEnv, err = newCommand(context.Background(), spec.BuildLaunchArgs(launchOpts))
+		if err != nil {
+			fatal("%v", err)
+		}
 	}
 	if resumeSessionValid || pinOpenCode {
 		if err := saveSessionMeta(sessionDir, meta); err != nil {
@@ -1961,57 +1980,9 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	exitCode := 0
-	oscApp := ""
-	if interactiveTTY && !*editProfileFlag && workerTask != "" {
-		switch harness {
-		case "opencode":
-			oscApp = "opencode"
-		case "agy":
-			oscApp = "antigravity"
-		case "codex":
-			oscApp = "codex"
-		}
-	}
-
-	if oscApp != "" {
+	if zcodePTYLoop {
 		stopSync := make(chan struct{})
 		syncDone := make(chan struct{})
-		code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, func() {
-			defer close(syncDone)
-			ticker := time.NewTicker(3 * time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopSync:
-					return
-				case <-ticker.C:
-					syncSandboxFiles(p, layout.SyncFiles)
-				}
-			}
-		})
-		close(stopSync)
-		if runErr != nil {
-			cleanupPrivateEnv()
-			fatal("start sandbox: %v", runErr)
-		}
-		<-syncDone
-		exitCode = code
-	} else {
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-
-		if err := cmd.Start(); err != nil {
-			cleanupPrivateEnv()
-			fatal("start sandbox: %v", err)
-		}
-
-		// Forward termination and resize signals to sandbox child
-		sigCh := make(chan os.Signal, 4)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-		stopSync := make(chan struct{})
-		syncDone := make(chan struct{})
-
 		go func() {
 			defer close(syncDone)
 			ticker := time.NewTicker(3 * time.Second)
@@ -2020,27 +1991,118 @@ func cmdRun(p Paths, args []string) {
 				select {
 				case <-stopSync:
 					return
-				case sig := <-sigCh:
-					if cmd.Process != nil {
-						_ = cmd.Process.Signal(sig)
-					}
 				case <-ticker.C:
 					syncSandboxFiles(p, layout.SyncFiles)
 				}
 			}
 		}()
-
-		waitErr := cmd.Wait()
+		callTurn := func(task, nativeID string) ([]byte, error) {
+			cmd, cleanup, err := newCommand(context.Background(), buildZcodeJSONTurnArgs(layout.LaunchBin, task, nativeID))
+			if err != nil {
+				return nil, err
+			}
+			defer cleanup()
+			return runZcodeJSONCommand(cmd)
+		}
+		saveNativeID := func(nativeID string) error {
+			meta.NativeSessionID = nativeID
+			meta.NativeSessionVerified = true
+			return saveSessionMeta(sessionDir, meta)
+		}
+		nativeID := ""
+		if resumeSessionValid {
+			nativeID = source.NativeSessionID
+		}
+		loopErr := runZcodeInteractivePTY(workerTask, nativeID, readZcodeExcerpt(layout.StateDir), layout.StateDir,
+			effectiveModel, effortQuery, callTurn, saveNativeID)
 		close(stopSync)
-		signal.Stop(sigCh)
 		<-syncDone
+		if loopErr != nil {
+			fmt.Fprintf(os.Stderr, "herdr-pool: %v\n", loopErr)
+			exitCode = 1
+		}
+	} else {
+		oscApp := ""
+		if interactiveTTY && !*editProfileFlag && workerTask != "" {
+			switch harness {
+			case "opencode":
+				oscApp = "opencode"
+			case "agy":
+				oscApp = "antigravity"
+			case "codex":
+				oscApp = "codex"
+			}
+		}
 
-		if waitErr != nil {
-			var exitErr *exec.ExitError
-			if errors.As(waitErr, &exitErr) {
-				exitCode = exitErr.ExitCode()
-			} else {
-				exitCode = 1
+		if oscApp != "" {
+			stopSync := make(chan struct{})
+			syncDone := make(chan struct{})
+			code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, func() {
+				defer close(syncDone)
+				ticker := time.NewTicker(3 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopSync:
+						return
+					case <-ticker.C:
+						syncSandboxFiles(p, layout.SyncFiles)
+					}
+				}
+			})
+			close(stopSync)
+			if runErr != nil {
+				cleanupPrivateEnv()
+				fatal("start sandbox: %v", runErr)
+			}
+			<-syncDone
+			exitCode = code
+		} else {
+			cmd.Stdin = os.Stdin
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+
+			if err := cmd.Start(); err != nil {
+				cleanupPrivateEnv()
+				fatal("start sandbox: %v", err)
+			}
+
+			// Forward termination and resize signals to sandbox child
+			sigCh := make(chan os.Signal, 4)
+			signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+			stopSync := make(chan struct{})
+			syncDone := make(chan struct{})
+
+			go func() {
+				defer close(syncDone)
+				ticker := time.NewTicker(3 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopSync:
+						return
+					case sig := <-sigCh:
+						if cmd.Process != nil {
+							_ = cmd.Process.Signal(sig)
+						}
+					case <-ticker.C:
+						syncSandboxFiles(p, layout.SyncFiles)
+					}
+				}
+			}()
+
+			waitErr := cmd.Wait()
+			close(stopSync)
+			signal.Stop(sigCh)
+			<-syncDone
+
+			if waitErr != nil {
+				var exitErr *exec.ExitError
+				if errors.As(waitErr, &exitErr) {
+					exitCode = exitErr.ExitCode()
+				} else {
+					exitCode = 1
+				}
 			}
 		}
 	}

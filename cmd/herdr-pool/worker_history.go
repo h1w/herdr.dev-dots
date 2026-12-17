@@ -200,8 +200,8 @@ func historyResumeEligibility(meta SessionMeta, active bool, worktree string, st
 		return false, "session state is missing"
 	case worktree == "missing":
 		return false, "worktree is unavailable"
-	case meta.Harness == "zcode":
-		return false, "ZCode requires handoff"
+	case meta.Harness == "zcode" && (!meta.NativeSessionVerified || !zcodeSessionIDPattern.MatchString(meta.NativeSessionID)):
+		return false, "ZCode native session ID is unverified; use handoff"
 	case meta.Harness == "opencode" && meta.NativeSessionID == "":
 		return false, "native session ID is unavailable"
 	default:
