@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -98,12 +99,12 @@ func TestGPUDeviceSelection(t *testing.T) {
 func TestGPUDeviceArgsNVIDIAInitstate(t *testing.T) {
 	dev := t.TempDir()
 	sys := t.TempDir()
-	for _, name := range []string{"nvidia0", "nvidia-uvm"} {
+	for _, name := range []string{"nvidia-uvm", "nvidia0"} {
 		if err := os.WriteFile(filepath.Join(dev, name), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	want := []string{}
+	var want []string
 	for _, name := range []string{"nvidia", "nvidia_uvm"} {
 		path := filepath.Join(sys, "module", name, "initstate")
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -114,14 +115,27 @@ func TestGPUDeviceArgsNVIDIAInitstate(t *testing.T) {
 		}
 		want = append(want, "--ro-bind-try", path, path)
 	}
+	want = append([]string{
+		"--dev-bind-try", filepath.Join(dev, "nvidia-uvm"), filepath.Join(dev, "nvidia-uvm"),
+		"--dev-bind-try", filepath.Join(dev, "nvidia0"), filepath.Join(dev, "nvidia0"),
+	}, want...)
 	got := gpuDeviceArgsWithDeviceCheck(dev, sys, func(string) bool { return true })
-	if len(got) < 6 || !slices.Equal(got[len(got)-6:], want) {
-		t.Fatalf("NVIDIA initstate mounts missing or unexpected: %q", got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("GPU args: got %q, want %q", got, want)
 	}
-	for i := 0; i < len(got)-6; i++ {
-		if got[i] == "--ro-bind-try" {
-			t.Fatalf("unexpected broader read-only mount: %q", got)
-		}
+
+	// Missing optional state files are skipped, and symlinked files are rejected.
+	if err := os.Remove(filepath.Join(sys, "module", "nvidia_uvm", "initstate")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sys, "module", "nvidia_uvm", "target"), []byte("live\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target", filepath.Join(sys, "module", "nvidia_uvm", "initstate")); err != nil {
+		t.Fatal(err)
+	}
+	if got := gpuDeviceArgsWithDeviceCheck(dev, sys, func(string) bool { return true }); !slices.Equal(got, want[:9]) {
+		t.Fatalf("missing or symlinked initstate should be skipped: got %q, want %q", got, want[:9])
 	}
 }
 
@@ -147,9 +161,6 @@ func TestGPUDeviceArgsDoesNotMountNVIDIAInitstateWithoutNVIDIA(t *testing.T) {
 	if got := gpuDeviceArgsWithDeviceCheck(dev, sys, func(string) bool { return false }); len(got) != 0 {
 		t.Fatalf("NVIDIA initstate mounts must require a real NVIDIA device, got %q", got)
 	}
-	if err := os.MkdirAll(filepath.Join(dev, "dri"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(dev, "dri", "renderD128"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -158,5 +169,17 @@ func TestGPUDeviceArgsDoesNotMountNVIDIAInitstateWithoutNVIDIA(t *testing.T) {
 	})
 	if slices.Contains(got, "--ro-bind-try") || slices.Contains(got, filepath.Join(sys, "module", "nvidia", "initstate")) {
 		t.Fatalf("AMD render node must not enable NVIDIA initstate mounts: %q", got)
+	}
+}
+
+func TestBuildBwrapArgsGPUOffOmitsGPUMounts(t *testing.T) {
+	home := t.TempDir()
+	args := buildBwrapArgs(home, Paths{}, WorkspaceResolution{Cwd: home, SpaceKey: home},
+		NetModeOffline, &SandboxLayout{GPUAccess: false}, nil, nil, nil, []string{"/bin/true"})
+	joined := strings.Join(args, " ")
+	for _, gpuArg := range []string{"--dev-bind-try /dev/dri", "--dev-bind-try /dev/nvidia", "/etc/vulkan", "/etc/glvnd", "/etc/OpenCL/vendors", "/sys/module/nvidia"} {
+		if strings.Contains(joined, gpuArg) {
+			t.Fatalf("GPU-off sandbox contains %q: %v", gpuArg, args)
+		}
 	}
 }

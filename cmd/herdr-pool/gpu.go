@@ -105,9 +105,10 @@ func gpuDeviceArgsWithDeviceCheck(devRoot, sysRoot string, isDevice func(string)
 		}
 	}
 	if hasNVIDIA {
+		// Both module states are needed for NVIDIA's Vulkan, NVML, and CUDA initialization.
 		for _, name := range []string{"nvidia", "nvidia_uvm"} {
 			path := filepath.Join(sysRoot, "module", name, "initstate")
-			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 				args = append(args, "--ro-bind-try", path, path)
 			}
 		}
