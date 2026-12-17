@@ -64,3 +64,70 @@ func TestExtractZcodeHandoffSummaryFindsDevelopmentModelIODirectory(t *testing.T
 		t.Fatalf("development handoff summary = %q, err=%v", summary, err)
 	}
 }
+
+func TestExtractZcodeHandoffSummaryFiltersRemindersAndOverlappingSnapshots(t *testing.T) {
+	stateDir := t.TempDir()
+	rolloutDir := filepath.Join(stateDir, "zcode", "cli", "rollout")
+	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(rolloutDir, "model-io-sess_fixture.jsonl")
+	first := `{"type":"model_io","querySource":"main_turn","request":{"messagesKind":"full","messages":[{"role":"user","content":"<system-reminder>\nSECRET_PRIVATE_INSTRUCTIONS\n</system-reminder>"},{"role":"user","content":"Old prompt"}]},"response":{"text":"Old answer"}}`
+	second := `{"type":"model_io","querySource":"main_turn","request":{"messagesKind":"full","messages":[{"role":"user","content":"<system-reminder>\nSECRET_PRIVATE_INSTRUCTIONS_AND_TOOL_LIST\n</system-reminder>"},{"role":"user","content":"Old prompt"},{"role":"assistant","content":"Old answer"},{"role":"user","content":[{"type":"text","text":"Latest real request"},{"type":"thinking","text":"SECRET_THINKING"},{"type":"tool","text":"SECRET_TOOL_OUTPUT"}]}],"headers":{"Authorization":"SECRET_HEADER"},"body":"SECRET_BODY"},"response":{"text":"Latest answer"}}`
+	delta := `{"type":"model_io","querySource":"main_turn","request":{"messagesKind":"delta","messageOffset":4,"messages":[{"role":"assistant","content":"Latest answer"},{"role":"user","content":"Follow-up request"}]},"response":{"text":"Follow-up answer"}}`
+	if err := os.WriteFile(path, []byte(first+"\n"+second+"\n"+delta+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	completeSummary, err := extractZcodeHandoffSummary(stateDir, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, excluded := range []string{
+		"SECRET_PRIVATE", "SECRET_THINKING", "SECRET_TOOL_OUTPUT", "SECRET_HEADER", "SECRET_BODY",
+	} {
+		if strings.Contains(completeSummary, excluded) {
+			t.Errorf("summary leaked %q: %s", excluded, completeSummary)
+		}
+	}
+	for _, once := range []string{"User: Old prompt", "Assistant: Old answer"} {
+		if got := strings.Count(completeSummary, once); got != 1 {
+			t.Errorf("full snapshots duplicated %q %d times: %s", once, got, completeSummary)
+		}
+	}
+	if got := strings.Count(completeSummary, "Assistant: Latest answer"); got != 1 {
+		t.Errorf("delta overlap duplicated latest answer %d times: %s", got, completeSummary)
+	}
+
+	summary, err := extractZcodeHandoffSummary(stateDir, 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, included := range []string{"Latest real request", "Follow-up request", "Follow-up answer"} {
+		if !strings.Contains(summary, included) {
+			t.Errorf("summary omitted latest content %q: %s", included, summary)
+		}
+	}
+	if got := len([]rune(strings.TrimPrefix(summary, "### Recent ZCode session\n"))); got > 120 {
+		t.Errorf("summary content exceeds char budget: got %d runes", got)
+	}
+}
+
+func TestExtractZcodeHandoffSummaryIgnoresSymlinkedTranscript(t *testing.T) {
+	stateDir := t.TempDir()
+	rolloutDir := filepath.Join(stateDir, "zcode", "cli", "rollout")
+	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(stateDir, "outside.jsonl")
+	if err := os.WriteFile(target, []byte(`{"type":"model_io","request":{"messagesKind":"full","messages":[{"role":"user","content":"Must not read symlink target."}]}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(rolloutDir, "model-io-sess_link.jsonl")); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	summary, err := extractZcodeHandoffSummary(stateDir, 200)
+	if err != nil || summary != "" {
+		t.Fatalf("symlink transcript summary = %q, err=%v", summary, err)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -832,15 +833,24 @@ func extractZcodeHandoffSummary(sessionStateDir string, maxChars int) (string, e
 	var newestMod int64
 	for _, dir := range []string{"debug", "rollout"} {
 		modelIODir := filepath.Join(root, dir)
-		_ = filepath.Walk(modelIODir, func(path string, info os.FileInfo, err error) error {
-			if err != nil || info.IsDir() || !strings.HasPrefix(info.Name(), "model-io-") || !strings.HasSuffix(strings.ToLower(info.Name()), ".jsonl") {
-				return nil
+		entries, err := os.ReadDir(modelIODir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasPrefix(name, "model-io-") || !strings.HasSuffix(strings.ToLower(name), ".jsonl") {
+				continue
+			}
+			path := filepath.Join(modelIODir, name)
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
 			}
 			if mod := info.ModTime().UnixNano(); mod > newestMod {
 				newestMod, newestPath = mod, path
 			}
-			return nil
-		})
+		}
 	}
 	if newestPath == "" {
 		return "", nil
@@ -853,6 +863,7 @@ func extractZcodeHandoffSummary(sessionStateDir string, maxChars int) (string, e
 }
 
 const zcodeModelIORecordLimit = 8 << 20
+const zcodeModelIOScanLimit = 32 << 20
 
 func readZcodeModelIOTailSummary(path string, maxRecords, maxChars int) string {
 	file, err := os.Open(path)
@@ -860,11 +871,30 @@ func readZcodeModelIOTailSummary(path string, maxRecords, maxChars int) string {
 		return ""
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	start := info.Size() - zcodeModelIOScanLimit
+	if start < 0 {
+		start = 0
+	}
+	if _, err := file.Seek(start, io.SeekStart); err != nil {
+		return ""
+	}
 	if maxRecords <= 0 {
 		maxRecords = 20
 	}
 	var excerpts []string
-	reader := bufio.NewReaderSize(file, 64*1024)
+	reader := bufio.NewReaderSize(io.LimitReader(file, zcodeModelIOScanLimit), 64*1024)
+	if start > 0 {
+		for {
+			_, more, readErr := reader.ReadLine()
+			if readErr != nil || !more {
+				break
+			}
+		}
+	}
 	for {
 		var line []byte
 		oversized := false
@@ -897,18 +927,27 @@ func readZcodeModelIOTailSummary(path string, maxRecords, maxChars int) string {
 		}
 		request, _ := record["request"].(map[string]any)
 		messages, _ := request["messages"].([]any)
+		var recordExcerpts []string
+		// Only user/assistant text and response.text are handoff content. Request
+		// headers/bodies and non-text message parts (including tools and thinking)
+		// are deliberately excluded.
 		for _, rawMessage := range messages {
 			message, _ := rawMessage.(map[string]any)
 			role, _ := message["role"].(string)
 			if role != "user" && role != "assistant" {
 				continue
 			}
-			content := zcodeModelMessageText(message["content"])
-			appendZcodeHandoffExcerpt(&excerpts, role, content, maxRecords)
+			content := stripZcodeSystemReminders(zcodeModelMessageText(message["content"]))
+			appendZcodeHandoffExcerpt(&recordExcerpts, role, content, maxRecords)
 		}
 		response, _ := record["response"].(map[string]any)
 		responseText, _ := response["text"].(string)
-		appendZcodeHandoffExcerpt(&excerpts, "assistant", responseText, maxRecords)
+		appendZcodeHandoffExcerpt(&recordExcerpts, "assistant", responseText, maxRecords)
+		if request["messagesKind"] == "full" {
+			excerpts = recordExcerpts
+		} else {
+			mergeZcodeHandoffExcerpts(&excerpts, recordExcerpts, maxRecords)
+		}
 	}
 	return zcodeHandoffExcerptText(excerpts, maxChars)
 }
@@ -917,7 +956,7 @@ func zcodeHandoffExcerptText(excerpts []string, maxChars int) string {
 	if len(excerpts) == 0 {
 		return ""
 	}
-	return historyDetailText(strings.Join(excerpts, "\n"), maxChars)
+	return historyTailDetailText(strings.Join(excerpts, "\n"), maxChars)
 }
 
 func zcodeModelMessageText(content any) string {
@@ -928,27 +967,81 @@ func zcodeModelMessageText(content any) string {
 	var textParts []string
 	for _, rawPart := range parts {
 		part, _ := rawPart.(map[string]any)
-		if text, ok := part["text"].(string); ok && strings.TrimSpace(text) != "" {
-			textParts = append(textParts, strings.TrimSpace(text))
+		if part["type"] == "text" {
+			if text, ok := part["text"].(string); ok && strings.TrimSpace(text) != "" {
+				textParts = append(textParts, strings.TrimSpace(text))
+			}
 		}
 	}
 	return strings.Join(textParts, " ")
 }
 
 func appendZcodeHandoffExcerpt(excerpts *[]string, role, text string, maxRecords int) {
-	text = historyDetailText(text, 1200)
+	text = historyTailDetailText(text, 1200)
 	if text == "" {
 		return
 	}
-	entry := strings.ToUpper(role[:1]) + role[1:] + ": " + text
+	appendZcodeHandoffEntry(excerpts, strings.ToUpper(role[:1])+role[1:]+": "+text, maxRecords)
+}
+
+func appendZcodeHandoffEntry(excerpts *[]string, entry string, maxRecords int) {
+	if entry == "" {
+		return
+	}
 	if len(*excerpts) > 0 && (*excerpts)[len(*excerpts)-1] == entry {
 		return
 	}
-	if len(*excerpts) == maxRecords {
+	if maxRecords > 0 && len(*excerpts) >= maxRecords {
 		copy(*excerpts, (*excerpts)[1:])
 		(*excerpts) = (*excerpts)[:len(*excerpts)-1]
 	}
 	*excerpts = append(*excerpts, entry)
+}
+
+func stripZcodeSystemReminders(text string) string {
+	const startTag, endTag = "<system-reminder>", "</system-reminder>"
+	for {
+		start := strings.Index(text, startTag)
+		if start < 0 {
+			return strings.TrimSpace(text)
+		}
+		end := strings.Index(text[start+len(startTag):], endTag)
+		if end < 0 {
+			return strings.TrimSpace(text[:start])
+		}
+		end += start + len(startTag) + len(endTag)
+		text = text[:start] + text[end:]
+	}
+}
+
+func mergeZcodeHandoffExcerpts(existing *[]string, incoming []string, maxRecords int) {
+	maxOverlap := min(len(*existing), len(incoming))
+	overlap := 0
+	for candidate := maxOverlap; candidate > 0; candidate-- {
+		match := true
+		for i := 0; i < candidate; i++ {
+			if (*existing)[len(*existing)-candidate+i] != incoming[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			overlap = candidate
+			break
+		}
+	}
+	for _, entry := range incoming[overlap:] {
+		appendZcodeHandoffEntry(existing, entry, maxRecords)
+	}
+}
+
+func historyTailDetailText(value string, maxChars int) string {
+	value = strings.ToValidUTF8(value, "")
+	runes := []rune(value)
+	if maxChars > 0 && len(runes) > maxChars {
+		runes = runes[len(runes)-maxChars:]
+	}
+	return historyDetailText(string(runes), maxChars)
 }
 
 // --- OPENCODE (anomalyco/opencode — OpenCode Go / Zen / BYOK) ---
