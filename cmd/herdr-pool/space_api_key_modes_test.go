@@ -433,6 +433,31 @@ func TestSpaceLocalAPIHerdrFlagsPersistAndResolve(t *testing.T) {
 			t.Fatalf("invalid local Herdr flag %v succeeded: %s", args, out)
 		}
 	}
+	cleanID := "space-herdr-clean-inherit"
+	cleanSet := func(args ...string) {
+		t.Helper()
+		out, err := call(append([]string{"set", fallback, "--space-id=" + cleanID}, args...)...)
+		if err != nil {
+			t.Fatalf("clean Space set %v: %v: %s", args, err, out)
+		}
+	}
+	cleanSet("--api-key-mode=api-fixture-compatible-1=separate")
+	cleanSet("--api-pool-herdr=fixture-compatible=false")
+	cleanSet("--api-separate-herdr=api-fixture-compatible-1=false")
+	cleanSet("--api-pool-herdr=fixture-compatible=inherit", "--api-separate-herdr=api-fixture-compatible-1=inherit")
+	cleanSet("--api-key-mode=api-fixture-compatible-1=inherit")
+	cleanPolicy := get(cleanID)
+	if cleanPolicy.HasOverrides || len(cleanPolicy.RawPolicy.APIKeyModes) != 0 || len(cleanPolicy.RawPolicy.APIPoolHerdrEnabled) != 0 || len(cleanPolicy.RawPolicy.APISeparateHerdrEnabled) != 0 {
+		t.Fatalf("inherit should cleanly remove all local overrides: %+v", cleanPolicy)
+	}
+	cleanSet("--api-key-mode=api-fixture-compatible-1=separate")
+	cleanSet("--api-separate-herdr=api-fixture-compatible-1=false")
+	cleanSet("--api-key-mode=api-fixture-compatible-1=off")
+	cleanSet("--api-key-mode=api-fixture-compatible-1=separate")
+	cleanPolicy = get(cleanID)
+	if enabled, exists := cleanPolicy.RawPolicy.APISeparateHerdrEnabled["api-fixture-compatible-1"]; !exists || enabled || cleanPolicy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "off" {
+		t.Fatalf("explicit false Separate preference should survive deliberate mode changes: raw=%v effective=%v", cleanPolicy.RawPolicy.APISeparateHerdrEnabled, cleanPolicy.EffectiveAPIKeyModes)
+	}
 	out, err = call("reset", fallback, "--space-id="+spaceID)
 	if err != nil {
 		t.Fatalf("reset local Herdr policy: %v: %s", err, out)
