@@ -496,8 +496,9 @@ counts keep paused and cooling keys in their configured groups.
 These settings follow the [Space ID](#space-folders-and-policies), even
 when two Spaces use the same folder. Launch menus, JEV and the OpenCode
 gateway check the Space's permissions. Other Spaces, global Accounts and
-Hindsight are unchanged. A Space can only use keys allowed globally.
-If a global pause ends, any local pause still applies.
+Hindsight are unchanged. You can edit Space settings during a global
+pause. The key stays unavailable until global Accounts permits access,
+and any local pause still applies then.
 
 Spaces inherit the global mode by default. A global **Separate** key can
 only be **Separate** or **Off** in a Space. A global **Off** key stays off.
