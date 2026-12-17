@@ -94,6 +94,9 @@ export function createPoolMachine(machine, { exec, fetch, home }) {
 }
 
 export function apiKeyPoolMode(key) {
+  // Accounts exposes membership even while Herdr access is paused. Status
+  // and older clients only supply the effective access flags.
+  if (key?.pool_mode === "pool" || key?.pool_mode === "separate" || key?.pool_mode === "off") return key.pool_mode;
   if (key?.allow_herdr !== true) return "off";
   return key.manual_only === true ? "separate" : "pool";
 }
