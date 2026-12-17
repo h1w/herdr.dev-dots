@@ -93,6 +93,7 @@ async function fixture(props = {}) {
     status: (on) => ok(topology(on ? "VPS" : "Laptop")),
     remoteRequest: (url) => ({ code: 0, stderr: "", stdout: `${JSON.stringify(quota("VPS"))}\n200` }),
     stage: () => ({ code: 0, stderr: "", stdout: "/root/.local/share/herdr-pool-install/source.123abc/scripts/install-pool-headless.sh\n" }),
+    pickFolder: async () => null,
   };
   const api = {
     appHome: () => `${LOCAL_HOME}/.config/herdr-app`,
@@ -118,6 +119,7 @@ async function fixture(props = {}) {
     openOverlay: (overlay) => overlays.push(overlay),
     panes: () => livePanes,
     pickFiles() {},
+    pickFolder: async (options) => { calls.push({ pickFolder: options }); return stubs.pickFolder(options); },
     props: () => props,
     run: (command, args) => commands.push({ command, args }),
     setShared: (key, value) => refs.set(key, value),
@@ -341,9 +343,28 @@ test("Space policy refuses an old Pool response without a matching Space ID", as
   assert.equal(f.tasks.length, 1, "no unscoped write is started");
 });
 
+test("Space policy saves refresh legacy-folder adoption availability", async () => {
+  const f = await fixture({ view: "space-policy", space: { id: "space-42", name: "Project", folder: "/work/project" } });
+  f.view.workspace = { space_key: "/work/project", space_id: "space-42" };
+  f.view.legacyPolicyAvailable = true;
+  f.view.target.pool = async () => ({ policy: {}, legacy_policy_available: false,
+    workspace: { space_key: "/work/project", space_id: "space-42" } });
+  f.view.resetSpacePolicy(f.cx);
+  await f.tasks.at(-1);
+  assert.equal(f.view.legacyPolicyAvailable, false);
+  assert.equal(f.view.workspace.space_id, "space-42");
+
+  f.view.target.pool = async () => ({ policy: { legacy_policy_available: true },
+    workspace: { space_key: "/work/project", space_id: "space-42" } });
+  f.view.saveSpacePolicy(f.cx, ["--network-mode=offline"]);
+  await f.tasks.at(-1);
+  assert.equal(f.view.legacyPolicyAvailable, true);
+});
+
 test("launcher key modes follow Space ID when two Spaces share the same folder", async () => {
   const key = { id: "key-1", provider: "google-ai-studio", harness: "opencode", allow_herdr: true, enabled_models: ["m"] };
   const f = await fixture();
+  f.view.spaceIdPolicies = true;
   f.view.accounts = [key];
   f.view.updateLaunchModes({
     "id:space-a": { effective_api_key_modes: { "key-1": "off" } },
@@ -890,6 +911,113 @@ test("launchers follow the selected pane and keep orchestrator Space routing sep
   }
 });
 
+test("saved Space folder overrides fresh orchestrator args and worker history scans", async () => {
+  const launcher = await fixture();
+  launcher.view.spaceIdPolicies = true;
+  launcher.view.spaceStatus = { "id:local-space": { folder: "/saved/project" } };
+  launcher.setPaneCwd("/tmp/live-pane");
+  launcher.view.openOrchestratorInTab("codex");
+  const launch = launcher.commands.at(-1).args;
+  assert.equal(launch.folder, "/saved/project");
+  assert.equal(launch.argv[launch.argv.indexOf("--cwd") + 1], "/saved/project");
+  assert.equal(launch.argv[launch.argv.indexOf("--space") + 1], "/saved/project");
+
+  launcher.view.openOrchestratorLauncher();
+  const history = await fixture(launcher.overlays.at(-1).props);
+  assert.equal(history.view.spaceIdPolicies, true);
+  assert.equal(history.view.spaceStatus["id:local-space"].folder, "/saved/project");
+  const requests = [];
+  history.view.target.pool = async (args) => {
+    requests.push(Array.from(args));
+    return args.includes("--session-id") ? { task: "saved task" } : {
+      sessions: [{ run_id: "old-run", harness: "codex", profile: "codex/developer", title: "Older run",
+        started_at: "2026-12-17T10:00:00Z", active: false, can_resume: true }],
+      total: 1, profiles: ["codex/developer"], unassigned_total: 1,
+    };
+  };
+  history.view.workerHistoryUnassigned = true;
+  let tree = history.view.render(history.cx);
+  eventFor(tree, "worker-history-toggle", "on_click")(null, history.cx);
+  await history.tasks.at(-1);
+  assert.equal(requests[0][2], "/saved/project", "legacy scan uses the effective Space folder");
+  assert.ok(requests[0].includes("--unassigned"));
+  tree = history.view.render(history.cx);
+  eventFor(tree, "worker-history-details-old-run", "on_click")(null, history.cx);
+  await history.tasks.at(-1);
+  assert.equal(requests[1][2], "/saved/project", "details keep the history folder context");
+  assert.ok(requests[1].includes("--unassigned"));
+  tree = history.view.render(history.cx);
+  eventFor(tree, "worker-history-resume-old-run", "on_click")(null, history.cx);
+  const resume = history.commands.at(-1).args;
+  assert.equal(resume.folder, "/saved/project");
+  assert.equal(resume.argv[resume.argv.indexOf("--space") + 1], "/saved/project");
+});
+
+test("remote Space folder status refresh is machine-local and legacy backends keep path filtering", async () => {
+  const f = await fixture();
+  f.view.spaceIdPolicies = true;
+  f.view.spaceStatus = { "id:local-space": { folder: "/local/saved" } };
+  f.stubs.status = (on) => ok({ ...topology("VPS"), space_id_policies: true,
+    spaces: { "id:vps/space": { folder: "/remote/saved" } } });
+  f.select("vps");
+  f.view.followSelectedMachine(f.cx);
+  await f.tasks.at(-1);
+  f.setPaneCwd("/remote/live");
+  f.view.openOrchestratorInTab("codex");
+  const args = f.commands.at(-1).args.argv;
+  assert.equal(args[args.indexOf("--cwd") + 1], "/remote/saved");
+  assert.equal(args[args.indexOf("--space") + 1], "/remote/saved");
+
+  const old = await fixture({ view: "orchestrator-launcher", machine: "vps" });
+  old.select("vps");
+  const key = { id: "legacy-key", provider: "google-ai-studio", harness: "opencode", allow_herdr: true,
+    enabled_models: ["m"] };
+  old.view.applyPoolTopology({ spaces: { "/projects/repo": {
+    effective_api_key_modes: { "legacy-key": "off" },
+  } } }, [key], []);
+  assert.equal(old.view.spaceIdPolicies, false);
+  assert.deepEqual([...old.view.orchestratorAccounts("opencode")], [],
+    "an old remote status keeps its exact path restriction for an ID-bearing Space");
+});
+
+test("folder Browse uses the native picker locally and stays manual on remote machines", async () => {
+  const local = await fixture({ view: "space-policy", space: { id: "local-space", folder: "/projects/repo" } });
+  let pickerPrompt;
+  local.stubs.pickFolder = async (options) => { pickerPrompt = options.prompt; return "/picked/folder"; };
+  local.view.spFolderEditing = true;
+  local.view.spLoading = false;
+  local.view.workspace = { space_key: "/projects/repo", space_id: "local-space" };
+  local.view.policy = {};
+  let tree = local.view.render(local.cx);
+  assert.ok(findNode(tree, "sp-folder-input"));
+  assert.ok(findNode(tree, "sp-folder-save"));
+  assert.ok(findNode(tree, "sp-folder-cancel"));
+  assert.ok(findNode(tree, "sp-folder-browse"));
+  assert.ok(findTooltip(tree, "Use Space folder: /projects/repo"));
+  await eventFor(tree, "sp-folder-browse", "on_click")(null, local.cx);
+  assert.equal(pickerPrompt, "Select folder");
+  assert.equal(local.view.spFolderInput.value(), "/picked/folder");
+  let focused = false;
+  local.view.handle = { focus() { focused = true; } };
+  tree = local.view.render(local.cx);
+  eventFor(tree, "space-policy-dialog", "on_key_down")({ key: "escape" }, {
+    ...local.cx, stop_propagation() {},
+  });
+  assert.equal(local.view.spFolderEditing, false);
+  assert.equal(focused, true, "Escape cancels editing and returns focus to the dialog");
+
+  const remote = await fixture({ view: "space-policy", machine: "vps", space: { id: "vps/space", machine: "vps", folder: "/projects/repo" } });
+  remote.view.spFolderEditing = true;
+  remote.view.spLoading = false;
+  remote.view.workspace = { space_key: "/projects/repo", space_id: "vps/space" };
+  remote.view.policy = {};
+  const remoteTree = remote.view.render(remote.cx);
+  assert.equal(findNode(remoteTree, "sp-folder-browse"), undefined);
+  assert.ok(findNode(remoteTree, "sp-folder-input"));
+  await remote.view.browseSpaceFolder(remote.cx);
+  assert.equal(remote.calls.some((call) => call.pickFolder), false);
+});
+
 test("worker history loads only on demand and resumes a local session in its Space", async () => {
   const f = await fixture({ view: "orchestrator-launcher" });
   let historyCalls = 0;
@@ -1342,7 +1470,7 @@ test("both launch pickers respect Space key modes without changing the Accounts 
     },
     "/live": { effective_api_key_modes: { "gai-1": "pool", "or-1": "pool", "vendor-1": "pool" } },
   };
-  const st = { accounts, containers: [], spaces, orchestrators: [profile] };
+  const st = { accounts, containers: [], spaces, space_id_policies: true, orchestrators: [profile] };
   const bar = await fixture();
   bar.stubs.status = () => ok(st);
   await bar.view.doRefreshAll(bar.cx, false, true);
