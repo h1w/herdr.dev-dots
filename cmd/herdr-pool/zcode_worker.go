@@ -401,6 +401,7 @@ func buildZcodeJSONTurnArgs(bin, task, sessionID string) []string {
 func runZcodeInteractiveLoop(initialTask, nativeSession, savedExcerpt string, stateDir, model, effort string,
 	input io.Reader, output, errorOutput io.Writer,
 	call func(task, sessionID string) ([]byte, error), saveSession func(string) error) error {
+	fmt.Fprintf(output, "ZCode  ·  %s  ·  %s\n", sanitizeZcodeResponse(model, 160), sanitizeZcodeResponse(effort, 40))
 	if nativeSession != "" {
 		if !zcodeSessionIDPattern.MatchString(nativeSession) {
 			return errors.New("saved ZCode session ID is invalid; use handoff")
@@ -472,6 +473,7 @@ func runZcodeInteractivePTY(initialTask, nativeSession, savedExcerpt string, sta
 
 func runZcodeTurn(task, previousSession, stateDir, model, effort string, output, errorOutput io.Writer,
 	call func(task, sessionID string) ([]byte, error), saveSession func(string) error) (string, error) {
+	fmt.Fprintf(output, "\nTask  %s\n\nWorking…\n", sanitizeZcodeResponse(task, 1400))
 	raw, err := call(task, previousSession)
 	if err != nil {
 		fmt.Fprintf(errorOutput, "ZCode: %s\n", sanitizeZcodeResponse(err.Error(), 4096))
