@@ -1120,6 +1120,15 @@ export default class UsageBar extends View {
       this.spBusy = false;
       this.spLoading = true;
       this.spError = "";
+      this.spFolderEditing = false;
+      this.spFolderValue = "";
+      this.legacyPolicyAvailable = false;
+      this.spFolderInput = InputState.new({ placeholder: "/absolute/path/on/this/machine" });
+      this.spFolderInput.on("change", (_e, cx) => {
+        this.spFolderValue = this.spFolderInput.value();
+        cx.notify();
+      });
+      this.spFolderInput.on("submit", (_e, cx) => this.saveSpaceFolder(cx));
       this.spProfileProxyPickerId = null;
       this.spAPIKeyProviderFilters = Object.create(null);
       this.spExpandedAccountModelsId = null;
@@ -2142,7 +2151,9 @@ export default class UsageBar extends View {
   orchestratorAccounts(harness) {
     const space = activeSpace();
     const folder = space?.folder || activeSpaceFolder(space);
-    const modes = this.launchModes[folder.replace(/\/+$/, "") || "/"];
+    const modes = space?.id
+      ? this.launchModes[`id:${space.id}`]
+      : this.launchModes[folder.replace(/\/+$/, "") || "/"];
     const result = [];
     for (const account of this.accounts) {
       if (account.harness !== harness) continue;
@@ -3974,7 +3985,7 @@ export default class UsageBar extends View {
   saveSpaceModelNote(cx, mode = "save") {
     if (this.spBusy || !this.workspace?.space_key || !this.editingModelNoteTarget) return;
     const { harness, fid } = this.editingModelNoteTarget;
-    const key = this.workspace.space_key;
+    const key = this.spaceInfo?.folder || (this.target.machine ? "." : home());
     const note = (this.modelNoteInput?.value() ?? this.modelNoteValue ?? "").trim();
     this.spBusy = true;
     this.spError = "";
@@ -3983,6 +3994,7 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const args = ["space", "model-note", key, harness, fid];
+        if (this.spaceInfo?.id) args.push(`--space-id=${this.spaceInfo.id}`);
         if (mode === "inherit") {
           args.push("--inherit");
         } else if (mode === "clear" || !note) {
@@ -4015,13 +4027,20 @@ export default class UsageBar extends View {
   }
 
   loadSpacePolicy(cx) {
-    // The gear can belong to a different Space than the active terminal.
+    // The gear can belong to a different Space than the active terminal. Its
+    // stable Space ID selects policy; the folder is only a target-side fallback.
     const folder = this.spaceInfo?.folder || (this.target.machine ? "." : home());
     cx.spawn(async (cx) => {
       try {
-        const res = await this.target.pool(["space", "get", folder]);
+        const args = ["space", "get", folder];
+        if (this.spaceInfo?.id) args.push(`--space-id=${this.spaceInfo.id}`);
+        const res = await this.target.pool(args);
+        if (this.spaceInfo?.id && res.workspace?.space_id !== this.spaceInfo.id) {
+          throw new Error("This Pool version does not support Space ID policies. Update Pool before editing this Space.");
+        }
         this.workspace = res.workspace ?? { space_key: folder, cwd: folder };
         this.policy = res.policy ?? null;
+        this.legacyPolicyAvailable = Boolean(res.legacy_policy_available ?? res.policy?.legacy_policy_available);
         if (res.defaults) this.defaults = res.defaults;
         this.profiles = Array.isArray(res.profiles) ? res.profiles : [];
         this.accounts = Array.isArray(res.accounts) ? res.accounts : [];
@@ -4041,13 +4060,19 @@ export default class UsageBar extends View {
 
   saveSpacePolicy(cx, extraFlags) {
     if (this.spBusy || !this.workspace?.space_key) return;
+    if (this.spaceInfo?.id && this.workspace?.space_id !== this.spaceInfo.id) {
+      this.spError = "This Pool version does not support Space ID policies. Update Pool before editing this Space.";
+      cx.notify();
+      return;
+    }
     this.spProfileProxyPickerId = null;
     this.spBusy = true;
     this.spError = "";
     cx.notify();
 
-    const key = this.workspace.space_key;
+    const key = this.spaceInfo?.folder || (this.target.machine ? "." : home());
     const args = ["space", "set", key];
+    if (this.spaceInfo?.id) args.push(`--space-id=${this.spaceInfo.id}`);
     if (this.spaceInfo?.name) args.push(`--label=${this.spaceInfo.name}`);
     args.push(...extraFlags);
 
@@ -4069,6 +4094,11 @@ export default class UsageBar extends View {
 
   resetSpacePolicy(cx) {
     if (this.spBusy || !this.workspace?.space_key) return;
+    if (this.spaceInfo?.id && this.workspace?.space_id !== this.spaceInfo.id) {
+      this.spError = "This Pool version does not support Space ID policies. Update Pool before editing this Space.";
+      cx.notify();
+      return;
+    }
     this.spProfileProxyPickerId = null;
     this.spBusy = true;
     this.spError = "";
@@ -4076,9 +4106,65 @@ export default class UsageBar extends View {
 
     cx.spawn(async (cx) => {
       try {
-        const res = await this.target.pool(["space", "reset", this.workspace.space_key]);
+        const key = this.spaceInfo?.folder || (this.target.machine ? "." : home());
+        const args = ["space", "reset", key];
+        if (this.spaceInfo?.id) args.push(`--space-id=${this.spaceInfo.id}`);
+        const res = await this.target.pool(args);
         if (res.policy) this.policy = res.policy;
         if (res.defaults) this.defaults = res.defaults;
+        if (res.spaces) publishSpaceOverrides(res.spaces, this.target.machine);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.spError = String(err?.message || err);
+      } finally {
+        this.spBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  startEditSpaceFolder(cx) {
+    if (this.spBusy || !this.workspace?.space_id || this.workspace.space_id !== this.spaceInfo?.id) return;
+    this.spFolderEditing = true;
+    this.spFolderValue = this.policy?.folder || this.workspace.space_key || "";
+    this.spFolderInput?.set_value(this.spFolderValue);
+    cx.notify();
+    cx.timer.after(30, () => this.spFolderInput?.focus());
+  }
+
+  cancelEditSpaceFolder(cx) {
+    this.spFolderEditing = false;
+    this.spFolderValue = "";
+    cx.notify();
+  }
+
+  saveSpaceFolder(cx, { clear = false, adopt = false } = {}) {
+    if (this.spBusy || !this.workspace?.space_key || this.workspace?.space_id !== this.spaceInfo?.id) return;
+    const folder = (this.spFolderInput?.value() ?? this.spFolderValue ?? "").trim();
+    if (!clear && !adopt && !folder) {
+      this.spError = "Enter an absolute folder path, or choose Use Space folder.";
+      cx.notify();
+      return;
+    }
+    this.spBusy = true;
+    this.spError = "";
+    cx.notify();
+    const fallback = this.spaceInfo?.folder || (this.target.machine ? "." : home());
+    const args = ["space", "set", fallback, `--space-id=${this.spaceInfo.id}`];
+    if (clear) args.push("--folder=");
+    else if (!adopt) args.push(`--folder=${folder}`);
+    if (adopt) args.push("--adopt-folder-policy");
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.target.pool(args);
+        if (res.workspace?.space_id !== this.spaceInfo.id) {
+          throw new Error("Pool did not confirm this Space ID. The folder was not changed.");
+        }
+        this.workspace = res.workspace;
+        this.policy = res.policy ?? this.policy;
+        this.legacyPolicyAvailable = Boolean(res.legacy_policy_available ?? res.policy?.legacy_policy_available);
+        this.spFolderEditing = false;
+        this.spFolderValue = "";
         if (res.spaces) publishSpaceOverrides(res.spaces, this.target.machine);
         run("usage-bar.sync");
       } catch (err) {
@@ -9056,6 +9142,65 @@ export default class UsageBar extends View {
                 .w_full()
                 .gap(10)
                 .pb(4)
+                .child(
+                  v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .p(10)
+                    .gap(7)
+                    .rounded(7)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                      h_flex().w_full().items_center().justify_between().gap(8)
+                        .child(div().text_size(11.5).font_semibold().child("Space folder"))
+                        .when(!this.spFolderEditing, (el) => el.child(
+                          h_flex().id("sp-folder-edit").h(23).px(8).items_center().rounded(5)
+                            .border_1().border_color(t.border).bg(t.raised).text_size(10.5)
+                            .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+                            .on_click((_e, cx) => this.startEditSpaceFolder(cx)).child("Edit")
+                        ))
+                    )
+                    .when(!this.spFolderEditing, (el) => el.child(
+                      div().w_full().text_size(11).text_color(t.muted).truncate()
+                        .tooltip(this.workspace?.space_key || "")
+                        .child(this.workspace?.space_key || "Loading folder…")
+                    ))
+                    .when(this.spFolderEditing, (el) => el.child(
+                      v_flex().w_full().gap(6)
+                        .child(Input.new(this.spFolderInput).id("sp-folder-input").w_full().h(27).px(8)
+                          .rounded(5).border_1().border_color(t.input).bg(t.background).text_size(11))
+                        .child(h_flex().w_full().gap(6).items_center().flex_wrap()
+                          .child(
+                            h_flex().id("sp-folder-save").h(24).px(9).items_center().rounded(5)
+                              .bg(t.solid).text_color(t.solid_foreground).text_size(10.5).font_medium()
+                              .cursor_pointer().on_click((_e, cx) => this.saveSpaceFolder(cx)).child("Save")
+                          )
+                          .child(
+                            h_flex().id("sp-folder-cancel").h(24).px(9).items_center().rounded(5)
+                              .border_1().border_color(t.border).bg(t.raised).text_color(t.muted)
+                              .text_size(10.5).cursor_pointer().on_click((_e, cx) => this.cancelEditSpaceFolder(cx))
+                              .child("Cancel")
+                          )
+                          .child(
+                            h_flex().id("sp-folder-clear").h(24).px(9).items_center().rounded(5)
+                              .border_1().border_color(t.border).bg(t.raised).text_color(t.muted)
+                              .text_size(10.5).cursor_pointer().on_click((_e, cx) => this.saveSpaceFolder(cx, { clear: true }))
+                              .child("Use Space folder")
+                          )
+                          .when(this.legacyPolicyAvailable, (row) => row.child(
+                            h_flex().id("sp-folder-adopt").h(24).px(9).items_center().rounded(5)
+                              .border_1().border_color(t.border).bg(t.raised).text_color(t.accent)
+                              .text_size(10.5).cursor_pointer().on_click((_e, cx) => this.saveSpaceFolder(cx, { adopt: true }))
+                              .tooltip("Copy the existing exact-folder rules into this Space ID")
+                              .child("Adopt folder rules")
+                          ))
+                        )
+                    ))
+                    .child(div().w_full().text_size(10.5).text_color(t.dim)
+                      .child("Changes apply when you reopen the orchestrator. Policy settings stay with this Space."))
+                )
                 .child(
                   v_flex()
                     .w_full()

@@ -279,6 +279,83 @@ test("closed Settings proxy pickers do not construct account-by-proxy option row
   assert.equal(rowsBuilt(), 0);
 });
 
+test("Space policy reads, writes, resets and model notes stay scoped to the Space ID", async () => {
+  const f = await fixture({ view: "space-policy", space: { id: "space-42", name: "Project", folder: "/work/project" } });
+  const calls = [];
+  f.view.target.pool = async (args) => {
+    calls.push(args);
+    return { workspace: { space_key: "/work/project", space_id: "space-42" }, policy: {}, defaults: {} };
+  };
+  f.view.loadSpacePolicy(f.cx);
+  await f.tasks.at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), ["space", "get", "/work/project", "--space-id=space-42"]);
+
+  f.view.saveSpacePolicy(f.cx, ["--network-mode=offline"]);
+  await f.tasks.at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), ["space", "set", "/work/project", "--space-id=space-42", "--label=Project", "--network-mode=offline"]);
+
+  f.view.resetSpacePolicy(f.cx);
+  await f.tasks.at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[2])), ["space", "reset", "/work/project", "--space-id=space-42"]);
+
+  f.view.editingModelNoteTarget = { harness: "codex", fid: "model-x" };
+  f.view.modelNoteInput.set_value("Prefer code review");
+  f.view.saveSpaceModelNote(f.cx);
+  await f.tasks.at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[3])), ["space", "model-note", "/work/project", "codex", "model-x", "--space-id=space-42", "--note=Prefer code review"]);
+});
+
+test("Space folder editor saves, clears and adopts only within the confirmed Space ID", async () => {
+  const f = await fixture({ view: "space-policy", space: { id: "space-42", name: "Project", folder: "/work/project" } });
+  const calls = [];
+  f.view.workspace = { space_key: "/work/project", space_id: "space-42" };
+  f.view.policy = { legacy_policy_available: true };
+  f.view.target.pool = async (args) => {
+    calls.push(args);
+    return { workspace: { space_key: args.find((arg) => arg.startsWith("--folder="))?.slice(9) || "/work/project", space_id: "space-42" }, policy: {} };
+  };
+
+  f.view.startEditSpaceFolder(f.cx);
+  f.view.spFolderInput.set_value("/work/alternate");
+  f.view.saveSpaceFolder(f.cx);
+  await f.tasks.at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), ["space", "set", "/work/project", "--space-id=space-42", "--folder=/work/alternate"]);
+
+  f.view.saveSpaceFolder(f.cx, { clear: true });
+  await f.tasks.at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), ["space", "set", "/work/project", "--space-id=space-42", "--folder="]);
+
+  f.view.saveSpaceFolder(f.cx, { adopt: true });
+  await f.tasks.at(-1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[2])), ["space", "set", "/work/project", "--space-id=space-42", "--adopt-folder-policy"]);
+});
+
+test("Space policy refuses an old Pool response without a matching Space ID", async () => {
+  const f = await fixture({ view: "space-policy", space: { id: "space-42", name: "Project", folder: "/work/project" } });
+  f.view.target.pool = async () => ({ workspace: { space_key: "/work/project" }, policy: {} });
+  f.view.loadSpacePolicy(f.cx);
+  await f.tasks.at(-1);
+  assert.match(f.view.spError, /does not support Space ID policies/);
+  assert.equal(f.view.workspace, null);
+  f.view.saveSpacePolicy(f.cx, ["--network-mode=offline"]);
+  assert.equal(f.tasks.length, 1, "no unscoped write is started");
+});
+
+test("launcher key modes follow Space ID when two Spaces share the same folder", async () => {
+  const key = { id: "key-1", provider: "google-ai-studio", harness: "opencode", allow_herdr: true, enabled_models: ["m"] };
+  const f = await fixture();
+  f.view.accounts = [key];
+  f.view.updateLaunchModes({
+    "id:space-a": { effective_api_key_modes: { "key-1": "off" } },
+    "id:space-b": { effective_api_key_modes: { "key-1": "separate" } },
+    "/projects/shared": { effective_api_key_modes: { "key-1": "pool" } },
+  });
+  f.setSpace("space-a", "/projects/shared");
+  assert.deepEqual([...f.view.orchestratorAccounts("opencode")], []);
+  f.setSpace("space-b", "/projects/shared");
+  assert.equal(f.view.orchestratorAccounts("opencode")[0].manual_only, true);
+});
+
 test("Separate Google keys allow a pinned orchestrator and do not enable Auto", async () => {
   const key = { id: "gai-2", label: "Reserved", provider: "google-ai-studio", harness: "opencode",
     allow_herdr: true, manual_only: true, enabled_models: ["google/example"], catalog_models: [{ id: "google/example" }] };
@@ -1200,7 +1277,7 @@ test("active worker rows stay readable without a duplicate running reason or Res
   assert.equal(f.commands.length, 0);
 });
 
-test("the sidebar gear opens the launch Space policy for regular and linked checkouts", async () => {
+test("the sidebar gear opens policy with the stable Space folder and ID-scoped badge", async () => {
   const source = await readFile(new URL("../herdr/mods/pool-side/spaces.js", import.meta.url), "utf8");
   const context = vm.createContext({});
   const shim = (exports) => new vm.SyntheticModule(Object.keys(exports), function () {
@@ -1208,10 +1285,11 @@ test("the sidebar gear opens the launch Space policy for regular and linked chec
   }, { context });
   let overlay;
   const api = {
+    home: () => LOCAL_HOME,
     spaces: () => [], machines() {}, run() {}, exec() {}, hc() {}, watchFolder() {}, window() {}, setShared() {},
     panes: () => [{ tab: "old", cwd: "/old" }, { tab: "tab", cwd: "/other" }, { tab: "tab", cwd: "/live", focused: true }],
     openOverlay: (value) => { overlay = value; }, checking: () => true, layoutOptions: () => ({}),
-    shared: (key) => key === 'herdrPool.spaceOverrides:"vps"' ? { "/repo": true, "/old": true } : {},
+    shared: (key) => key === 'herdrPool.spaceOverrides:"vps"' ? { "id:s": true, "/repo": true, "/old": true } : {},
   };
   const deps = {
     "gpui-kit": shim({ div: element, svg: element }), "gpui-base": shim({ v_flex: element, h_flex: element }),
@@ -1222,7 +1300,7 @@ test("the sidebar gear opens the launch Space policy for regular and linked chec
   await mod.evaluate();
   const list = new mod.namespace.SpaceList({}, false);
   for (const [folder, tree, expected, custom] of [
-    ["/repo", false, "/repo", true], ["/linked", true, "/linked", false], ["", false, "/live", false],
+    ["/repo", false, "/repo", true], ["/linked", true, "/linked", true], ["", false, ".", true],
   ]) {
     const w = { id: "s", name: "Example", folder, machine: "vps", tabs: [{ id: "old" }, { id: "tab", active: true }] };
     const row = list.row({ w, i: 0, tree }, {}, "", -1, [w]);
@@ -1243,7 +1321,8 @@ test("the gear for an empty Space never edits another Space's active pane", asyn
     await f.tasks.at(-1);
     const call = f.calls.find((c) => c.args?.includes("space") && c.args.includes("get"));
     assert.equal(call.on, machine);
-    assert.equal(call.args.at(-1), folder);
+    assert.equal(call.args[call.args.indexOf("space") + 2], folder);
+    assert.equal(call.args.at(-1), "--space-id=inactive");
   }
 });
 
@@ -1256,7 +1335,7 @@ test("both launch pickers respect Space key modes without changing the Accounts 
   ];
   const profile = { id: "orchestrator/opencode", harness: "opencode", name: "orchestrator", orchestrator: true };
   const spaces = {
-    "/projects/repo": {
+    "id:local-space": {
       has_overrides: true,
       effective_api_key_modes: { "gai-1": "off", "or-1": "separate", "vendor-1": "pool" },
       effective_disabled_models: { "vendor-1": ["M"] },
@@ -1291,6 +1370,7 @@ test("both launch pickers respect Space key modes without changing the Accounts 
   assert.equal(settings.view.accounts[0].allow_herdr, true);
 
   // An incomplete modern map cannot authorize a missing key.
+  settings.setSpace("", "/projects/repo");
   settings.view.updateLaunchModes({ "/projects/repo": { effective_api_key_modes: { "or-1": "separate" } } });
   assert.deepEqual([...settings.view.orchestratorAccounts("opencode")].map((a) => a.id), ["or-1"]);
 
