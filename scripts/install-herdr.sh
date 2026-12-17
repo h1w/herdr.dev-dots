@@ -5,6 +5,25 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HERDR_HOME="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 BIN_DIR="${HOME}/.local/bin"
 
+check_and_reload_mods() {
+  local mod
+  for mod in usage-bar pool-side; do
+    herdr-app check "$HERDR_HOME/mods/$mod"
+  done
+  # A save in the checkout may be outside the window's watched directory.
+  # Notify the running window at the installed paths, leaving targets intact.
+  for mod in usage-bar pool-side; do
+    if [[ -L "$HERDR_HOME/mods/$mod" ]]; then
+      touch -h -- "$HERDR_HOME/mods/$mod"
+    fi
+  done
+}
+
+if [[ ${1:-} == --reload-mods ]]; then
+  check_and_reload_mods
+  exit 0
+fi
+
 mkdir -p "$BIN_DIR" "$HERDR_HOME/mods" "$HERDR_HOME/layouts"
 
 echo "Building herdr-pool -> $BIN_DIR/herdr-pool"
@@ -58,8 +77,7 @@ echo "  orchestrator skill -> $ORCH_SKILL_DIR (sandboxed orchestrators only; hos
 if command -v herdr-app >/dev/null 2>&1; then
   echo ""
   echo "Checking mods with herdr-app check..."
-  herdr-app check "$HERDR_HOME/mods/usage-bar"
-  herdr-app check "$HERDR_HOME/mods/pool-side"
+  check_and_reload_mods
 
   echo "Switching Herdr to layout 'main-usage'..."
   herdr-app do layout.switch '{"name":"main-usage"}' || true

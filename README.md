@@ -60,6 +60,10 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
 ./scripts/install-herdr.sh
 ```
 
+After editing the linked mods, run `./scripts/install-herdr.sh --reload-mods`
+to check both mods and notify the running window. This leaves your layout,
+running terminals and installed Pool binary in place.
+
 Or rebuild the container image manually:
 
 ```bash
