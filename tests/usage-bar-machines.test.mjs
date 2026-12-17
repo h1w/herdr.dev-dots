@@ -2314,7 +2314,7 @@ test("API-key card scopes collapse independently and skip hidden controls and ro
   const sharedHeader = findNode(shared, "api-key-card-toggle-openrouter-shared");
   assert.ok(sharedHeader);
   assert.ok(sharedHeader.styles.has("tab_index") && sharedHeader.styles.has("role"),
-    "the disclosure header is a real GPUI tab stop before it receives a keyboard handler");
+    "the disclosure header is a focusable GPUI button for native Enter/Space activation");
   assert.ok(hasText(shared, "OpenRouter (1)"));
   assert.ok(hasText(shared, "synthetic refresh error"), "errors stay visible while collapsed");
   assert.equal(findNode(shared, "api-key-openrouter-shared-shared-key"), undefined);
