@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"herdr-pool/internal/apipool"
@@ -35,6 +36,45 @@ func TestAPIFailoverStatusAndTransportClassification(t *testing.T) {
 	}
 	if got := apiTransportFailureStatus(errors.New("connection refused")); got != http.StatusBadGateway {
 		t.Errorf("connection status = %d, want 502", got)
+	}
+}
+
+func TestAPIClientCancellationNeverRetriesOrPausesAKey(t *testing.T) {
+	for _, provider := range []string{"fixture", "openrouter", "google-ai-studio"} {
+		t.Run(provider, func(t *testing.T) {
+			path, body := "/v1/chat/completions", sampleAPIRequest
+			var route apiRoute
+			if provider == googleStudioKeys.ID {
+				route, _, _ = newGoogleRouteFixture(t)
+				path, body = googleTestPath, "{}"
+			} else {
+				route, _, _ = compatibleFixture(t, provider, "")
+			}
+			monitor := newActivityMonitor(route)
+			route.activity = monitor.record
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			calls := 0
+			g := apiGateway{route: route, token: "fixture", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				cancel()
+				return nil, req.Context().Err()
+			})}}
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
+			req.Header.Set("Authorization", "Bearer "+g.token)
+			req.Header.Set("x-goog-api-key", g.token)
+			g.ServeHTTP(httptest.NewRecorder(), req)
+			got := monitor.snapshot(nil, nil)
+			if calls != 1 || got.Attempts != 1 || got.Retries != 0 || got.Errors != 0 || got.Blocked != 0 ||
+				len(got.Active) != 0 || len(got.Events) != 2 || got.Events[1].Kind != "canceled" {
+				t.Fatalf("client cancellation was treated as a key failure: %+v", got)
+			}
+			for _, account := range got.Accounts {
+				if account.UntilMS != 0 || account.Reason != "" {
+					t.Fatalf("client cancellation disabled a healthy key: %+v", account)
+				}
+			}
+		})
 	}
 }
 
