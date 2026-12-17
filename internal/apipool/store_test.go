@@ -77,6 +77,72 @@ func TestReserveReturnsEarliestBlockOnlyWhenAllBlocked(t *testing.T) {
 	}
 }
 
+func TestKeyFailureDoesNotPauseAnotherRoute(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	for _, status := range []int{401, 402, 403, 408, 500, 502, 503, 504, 529} {
+		id := fmt.Sprint(status)
+		fail, err := s.ObserveKeyFailure("p", id, "m", at, status, nil)
+		if err != nil || fail.Shared || fail.Status != status || !fail.Until.After(at) || !strings.Contains(fail.Reason(), id) {
+			t.Fatalf("failure status %d = %+v, %v", status, fail, err)
+		}
+		snap := mustLoad(t, s)
+		if got := snap.Blocked("p", id, "m", at); got != fail {
+			t.Fatalf("lost failure state %d: %+v", status, got)
+		}
+		if snap.Blocked("p", "", "m", at) != (Block{}) ||
+			snap.Blocked("p", id, "other", at) != (Block{}) ||
+			snap.Blocked("other", id, "m", at) != (Block{}) ||
+			snap.Blocked("p", id, "m", fail.Until) != (Block{}) {
+			t.Fatalf("leaked scope for status %d", status)
+		}
+		if key, _, err := s.Reserve("p", []string{id, "ok"}, "m", at); err != nil || key != "ok" {
+			t.Fatalf("selected %q after failure %d: %v", key, status, err)
+		}
+	}
+	for _, status := range []int{0, 200, 400, 409, 429, 600} {
+		if _, err := s.ObserveKeyFailure("p", "bad", "m", at, status, nil); err == nil {
+			t.Fatalf("accepted non-key failure %d", status)
+		}
+	}
+	if _, _, err := s.Reserve("p", []string{"ok"}, "m", at.Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if accounts := mustLoad(t, s).providers["p"].Accounts; len(accounts) != 1 || accounts["ok"] == nil {
+		t.Fatal("expired key failures were not pruned")
+	}
+}
+
+func TestKeyFailureAndQuotaKeepLongestDeadline(t *testing.T) {
+	s := testStore(t)
+	at := time.Now().UTC()
+	quota := mustObserve(t, s, "p", "k", "m", at, 429, http.Header{"Retry-After": {"90"}})
+	brief, err := s.ObserveKeyFailure("p", "k", "m", at, 504, nil)
+	if err != nil || brief != quota {
+		t.Fatalf("short failure replaced quota: %+v, %v", brief, err)
+	}
+	var wg sync.WaitGroup
+	for i := 1; i <= 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			headers := http.Header{"Retry-After": {fmt.Sprint(i * 10)}, "X-Private": {"never-on-disk"}}
+			if _, err := s.ObserveKeyFailure("p", "k", "m", at, 503, headers); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	want := at.Add(120 * time.Second)
+	if got := mustLoad(t, s).Blocked("p", "k", "m", at); got.Status != 503 || got.Shared || !got.Until.Equal(want) {
+		t.Fatalf("lost longer key cooldown: %+v", got)
+	}
+	raw, err := os.ReadFile(s.path())
+	if err != nil || strings.Contains(string(raw), "never-on-disk") {
+		t.Fatalf("expected sanitized state, err=%v", err)
+	}
+}
+
 func TestObserveHintsFallbackAndNoShortening(t *testing.T) {
 	s := testStore(t)
 	at := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
