@@ -47,6 +47,9 @@ func TestSharedAPIKeyModesAndProviderPoolRouting(t *testing.T) {
 	pooled := add(google, "fixture-google-pool-123456")
 	off := add(google, "fixture-google-off-123456")
 	orKey := add(openrouter, "fixture-openrouter-pool-123456")
+	if out, err := run("", google, "set", pooled.ID, "--separate-herdr=true"); err == nil {
+		t.Fatalf("accepted stale Separate preference while key is Pool: %s", out)
+	}
 	for _, tc := range []struct {
 		id   string
 		args []string
@@ -131,6 +134,19 @@ func TestSharedAPIKeyModesAndProviderPoolRouting(t *testing.T) {
 	}
 	if ids, _, err := auto.credentials(); err != nil || len(ids) != 0 {
 		t.Fatalf("running automatic route retained Pool key after pause: ids=%v err=%v", ids, err)
+	}
+	googleList, err := run("", google, "list")
+	if err != nil {
+		t.Fatalf("list Google config after pause: %v: %s", err, googleList)
+	}
+	var googleView APIKeyConfigView
+	if err := json.Unmarshal(googleList, &googleView); err != nil || len(googleView.Keys) != 3 {
+		t.Fatalf("decode Google config after pause: %v: %s", err, googleList)
+	}
+	for _, key := range googleView.Keys {
+		if !key.Enabled {
+			t.Errorf("pool pause changed independent key enabled/Hindsight state for %s", key.ID)
+		}
 	}
 	if out, err := run("", openrouter, "list"); err != nil {
 		t.Fatalf("list isolated OpenRouter config: %v: %s", err, out)
