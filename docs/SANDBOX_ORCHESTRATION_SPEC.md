@@ -412,7 +412,23 @@ The picker uses `run --resume --session-id <run-id> --account auto --no-prompt`
 with both Space flags to open the existing store on the original eligible
 account. An active session, missing state, an unavailable account or a
 disallowed model prevents reopening. OpenCode also needs its verified native
-session ID. For ZCode use handoff.
+session ID.
+
+For an autonomous ZCode worker in a Core terminal, Pool runs each turn
+through the CLI's JSON mode. A follow-up resumes the exact session ID
+recorded in `meta.json`. The adapter verifies the latest main turn in the
+bounded tail of `zcode/cli/rollout/model-io-<session-id>.jsonl` against
+the session ID, turn ID, provider, model and effort. Pool also checks the
+original account on reopen. A history launch with `--no-prompt` displays
+the saved excerpt and waits for input. A missing verification marker,
+unavailable model or different account requires handoff. Only conversation
+text is included in history and handoff excerpts.
+
+The Coding Plan templates in ZCode CLI 0.18.4 accept GLM-5.3-Flash, GLM-5.3
+and GLM-5.4. Pool canonicalizes case, restricts the native provider's enabled
+models and sets `defaultModelSelection.options.reasoningLevel`. Omitting
+the level can invalidate the selected model and cause a native fallback.
+The streamer and Pool share the capability mapping in `shared/zcodecatalog`.
 
 After routing and policy checks, resume and handoff can recreate a missing
 linked worktree from a retained local branch under the configured Herdr

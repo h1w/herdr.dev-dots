@@ -540,7 +540,7 @@ func (d *ZcodeDriver) StartAuth(_ context.Context) (AuthStartResult, error) {
 	return AuthStartResult{
 		URL:       defaultZcodeAPIKeyPage,
 		InputKind: "api_key",
-		Hint:      "Paste your Z.AI GLM Coding Plan API key (e.g. id.secret). For BigModel CN, paste JSON {\"api_key\":\"...\",\"base_url\":\"https://open.bigmodel.cn/api/anthropic\"}.",
+		Hint:      "Use API Keys → Personal Coding Plan for your Z.AI key. Standard keys may show quota yet fail with code 1113. For BigModel CN, paste JSON {\"api_key\":\"...\",\"base_url\":\"https://open.bigmodel.cn/api/anthropic\"}.",
 	}, nil
 }
 

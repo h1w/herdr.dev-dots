@@ -93,7 +93,7 @@ hc run --bg --no-notify --name worker-reopen --cwd "$HERDR_POOL_SPACE" -- \
   --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --no-prompt
 ```
 
-- When asked to continue work immediately, replace `--no-prompt` with `--task "<follow-up>"`. The usual quota recovery flow below remains available. For ZCode or an OpenCode worker without a verified native session ID, use handoff to continue work.
+- When asked to continue work immediately, replace `--no-prompt` with `--task "<follow-up>"`. The usual quota recovery flow below remains available. ZCode requires the original account, model, effort and a verified native session ID. Use handoff if those checks fail, or if an OpenCode worker lacks a verified session ID.
 
 ## 3. Supported Harnesses & Standard Roles
 
@@ -113,7 +113,7 @@ Standard role profiles (when present): `<h>/developer` (full-stack coding, testi
 
 When `hc wait` returns with an error or blocked worker, confirm the provider quota error with `hc read`. If the worker process is still open, stop it after its turn has stopped and wait for it to exit before relaunching. Do not remove the worktree.
 
-1. Find the worker's `run_id`, `cwd`, and `account_id` with `herdr-pool sessions`. Try native resume with a different eligible account first where supported. For ZCode workers, go directly to handoff because ZCode native resume restores its previous model. Pool reads the original Space, worktree, profile, and model from the run ID and checks the current policy:
+1. Find the worker's `run_id`, `cwd`, and `account_id` with `herdr-pool sessions`. Try native resume with a different eligible account first where supported. For a ZCode account change, use handoff. A provider billing error such as Z.AI 1113 requires checking the plan and key type. The quota meter alone cannot confirm inference access. Pool reads the original Space, worktree, profile, and model from the run ID and checks the current policy:
    ```sh
    hc run --bg --no-notify --name worker-resume --cwd "$HERDR_POOL_SPACE" -- \
      herdr-pool run --resume --session-id "$run_id" --account auto --autonomous \

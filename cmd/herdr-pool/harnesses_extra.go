@@ -934,6 +934,9 @@ func extractZcodeHandoffSummary(sessionStateDir string, maxChars int) (string, e
 	var newestMod int64
 	for _, dir := range []string{"debug", "rollout"} {
 		modelIODir := filepath.Join(root, dir)
+		if err := requireNoSymlinkDirs(sessionStateDir, modelIODir); err != nil {
+			continue
+		}
 		entries, err := os.ReadDir(modelIODir)
 		if err != nil {
 			continue

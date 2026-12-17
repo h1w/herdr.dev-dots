@@ -16,7 +16,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Supports interactive sign-in from Herdr:
     - **AGY:** opens Google OAuth URL → paste authorization code.
     - **Codex:** opens ChatGPT OAuth URL → paste `http://localhost:1455/auth/callback?...` redirect URL.
-    - **ZCode (Z.AI GLM):** paste GLM Coding Plan API key (or BigModel CN JSON).
+    - **ZCode (Z.AI GLM):** use a Personal Coding Plan API key or BigModel CN JSON.
     - **OpenCode:** paste OpenCode Go / Zen API key (or import multi-provider BYOK `auth.json`).
     - **Kimi Code:** OAuth 2.0 Device Flow (opens browser verification link with user code → click Complete sign-in, or paste `sk-kimi-...` API key).
 - **Herdr Mods & Layout** (`herdr/mods/usage-bar/`, `herdr/mods/pool-side/`, `herdr/layouts/main-usage.json`):
@@ -45,7 +45,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Built-in orchestrators keep native session history for AGY, Codex, ZCode, OpenCode, and Kimi under `~/.local/share/herdr-pool/orchestrator-state/`. Reopen the same harness in the same Herdr Space and use its native session picker or resume command. Each Space ID gets separate history, even if two Spaces use the same folder. Histories are not interchangeable between harnesses, and worker state stays per-run.
   - Workers keep their files in `~/.local/share/herdr-pool/sessions/<run-id>/state/`. On filesystems that support Linux extent sharing, Pool automatically deduplicates identical Codex plugin files, selected AGY assets, and versioned ZCode plugin, tool and skill files after the harness exits. Each run keeps independent files. Each harness can still download its own versions. Shared skills and local MCP servers are mounted read-only during normal runs.
   - Run `herdr-pool dedupe-cache` to preview matches in existing idle stores. Add `--apply` to share matching blocks and rebuild the index. The reported byte counts include previously shared blocks. Use filesystem free space to estimate savings, since ordinary `du` can count a shared block many times. See [cache scope and limits](docs/SANDBOX_ORCHESTRATION_SPEC.md#cache-storage).
-  - Open **⚡ → Worker history** in the current Space to filter by profile, read a saved task and transcript excerpts, or **Resume** a stopped worker without sending a prompt. Each run keeps its own writable history so parallel workers can use the same profile. Pool checks the original account, model and current policy before reopening. OpenCode needs a verified native session ID. ZCode requires handoff. Choose **Older runs** for workers saved in this folder without a Space ID. Reopening one links it to this Space.
+  - Open **⚡ → Worker history** in the current Space to filter by profile, read a saved task and transcript excerpts, or **Resume** a stopped worker without sending a prompt. Each run keeps its own writable history so parallel workers can use the same profile. Pool checks the original account, model and current policy before reopening. ZCode and OpenCode need a verified native session ID. If the session or account cannot be verified, use handoff. Choose **Older runs** for workers saved in this folder without a Space ID. Reopening one links it to this Space.
   - From a Pool orchestrator, use `herdr-pool history` to list workers and `herdr-pool history --session-id <run-id>` to inspect one. For older runs without an ID, add `--unassigned` to either history command. Outside the sandbox, pass `--space <folder> --space-id <id>`. Reopen with `herdr-pool run --resume --session-id <run-id> --no-prompt` and the same Space flags. To send a follow-up immediately, replace `--no-prompt` with `--task "..."`.
   - The same Space and harness also restore the model and reasoning preference saved by the native picker. The preferences follow the Space when an orchestrator changes accounts. ZCode restores a saved preference only when the current account and Space allow it. Profile settings and credentials are loaded afresh, and worker launches do not inherit an orchestrator's preferences.
   - The profile's `system_prompt` is loaded at launch. System orchestrators get the mandatory Pool worker-routing and worktree lifecycle instructions before the editable profile prompt. Developer and reviewer profiles include role-specific handoff instructions, including with a custom prompt. Relaunch the agent to pick up changed launch instructions.
@@ -116,12 +116,24 @@ and put its executable on the host's PATH. Pool supports the standalone
 Linux executable built from the [upstream sources](https://github.com/zai-org/ZCode).
 The desktop app and terminal have different entry points.
 
+For a personal Z.AI subscription, create the key under **Personal Coding
+Plan** on the [API Keys page](https://z.ai/manage-apikey/apikey-list).
+A key from the Standard tab may return a quota snapshot and still fail
+inference with error `1113`. Verify the key type and plan status before
+retrying. Use **Accounts → ZCODE → Re-auth** to update the existing account.
+
 With ZCode CLI 0.18.4, the Z.AI and BigModel Coding Plan templates offer
 `GLM-5.3-Flash`, `GLM-5.3` and `GLM-5.4`, each with `low`, `high` and `max`.
 The account API may list additional models. JEV uses only the native choices
 permitted by the account and Space. With only Flash enabled, a stale default
 of GLM-5.4 cannot select that model. A saved session tied to a disabled
 model may require a new conversation or a handoff.
+
+A ZCode worker launched by Core in an autonomous terminal accepts follow-up
+messages in the same chat. Pool verifies its session ID, model and reasoning
+level against the main turn record. Worker history can reopen a verified
+session on its original account. Use handoff for older, unverified sessions
+or to change accounts.
 
 To test a Pool build with the installed CLI, run
 `python3 tests/zcode-native.e2e.py /path/to/herdr-pool`. It uses a temporary

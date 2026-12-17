@@ -10,12 +10,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import pty
+import select
 import sqlite3
-from contextlib import closing
 import subprocess
 import sys
 import tempfile
 import threading
+import time
+from contextlib import closing
 
 
 FLASH = "GLM-5.3-Flash"
@@ -83,6 +86,41 @@ class Plan(BaseHTTPRequestHandler):
 def write(path, obj):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj))
+
+
+
+def interactive(pool, env, work, args, turns):
+    """Simulate Core's PTY and status events without accessing any Core socket."""
+    master, slave = pty.openpty()
+    try:
+        with subprocess.Popen([pool, *args], env=dict(env, HC_TERMINAL_ID="fixture"),
+                              cwd=work, stdin=slave, stdout=slave, stderr=slave) as proc:
+            try:
+                for payload, marker in turns:
+                    if payload:
+                        os.write(master, payload)
+                    deadline = time.monotonic() + 90
+                    output = bytearray()
+                    while b"\x1b]7501;state=idle:app=zcode\x07" not in output:
+                        if time.monotonic() > deadline:
+                            raise AssertionError(("ZCode turn timed out", output[-500:]))
+                        if not select.select([master], [], [], 1)[0]:
+                            assert proc.poll() is None, (proc.returncode, output[-500:])
+                            continue
+                        chunk = os.read(master, 16384)
+                        assert chunk and len(output) < (1 << 20), output[-500:]
+                        output += chunk
+                    assert marker in output, output[-500:]
+                    if not marker.startswith(b"Reopened"):
+                        assert b"7501;state=working:app=zcode" in output
+                os.write(master, b"\x04")
+                assert proc.wait(timeout=20) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    finally:
+        os.close(slave)
+        os.close(master)
 
 
 def verify(pool, binary, root, server):
@@ -185,6 +223,31 @@ def verify(pool, binary, root, server):
                                      *scope, "--task", "Check worker")
     assert server.calls == [(FLASH, "low", again) for again in [False, True, False, False, False]], server.calls
     print("ZCode native model, effort, context, Space identity, directory and JEV checks passed")
+
+    first_turn = ["run", "--auto", "--account", "auto", "--autonomous", *scope, "--task", "Check terminal"]
+    paste = b"\x1b[200~Check a\nmultiline follow-up\x1b[201~\r"
+    interactive(pool, env, work, first_turn, [(None, b"POOL_FIRST_719"), (paste, b"POOL_RESUMED_334")])
+    history = json.loads(invoke("history", "--space", str(other), "--space-id", "qa-a"))
+    stopped = [r for r in history["sessions"] if r.get("can_resume")]
+    assert len(stopped) == 1, history
+    run_id = stopped[0]["run_id"]
+    details = json.loads(invoke("history", "--space", str(other), "--space-id", "qa-a", "--session-id", run_id))
+    assert "POOL_RESUMED_334" in details["summary"]
+    assert "fixture-only" not in details["summary"] and "system-reminder" not in details["summary"]
+    invoke("history", "--space", str(work), "--space-id", "qa-b", "--session-id", run_id, ok=False)
+    meta = data / "sessions" / run_id / "meta.json"
+    initial = json.loads(meta.read_text())
+    assert initial["native_session_verified"] and initial["cwd"] == initial["space_key"] == str(work)
+    assert initial["model"] == FLASH and initial["effort"] == "low"
+    resume = ["run", "--resume", "--session-id", run_id, "--autonomous", "--account", "auto",
+              "--space", str(other), "--space-id", "qa-a", "--cwd", str(work)]
+    before = len(server.calls)
+    interactive(pool, env, work, [*resume, "--no-prompt"],
+                [(None, b"Reopened ZCode session"), (b"Check context\r", b"POOL_RESUMED_334")])
+    assert len(server.calls) == before + 1
+    assert json.loads(meta.read_text())["native_session_id"] == initial["native_session_id"]
+    assert server.calls[-3:] == [(FLASH, "low", again) for again in [False, True, True]], server.calls
+    print("ZCode PTY, multiline input, Worker history and verified resume passed")
 
 
 def main():

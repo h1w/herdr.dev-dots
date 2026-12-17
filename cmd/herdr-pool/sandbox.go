@@ -1082,8 +1082,16 @@ func cmdRun(p Paths, args []string) {
 	if resumeSessionValid && harness == "opencode" && source.NativeSessionID == "" {
 		fatal("this OpenCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
 	}
-	if resumeSessionValid && harness == "zcode" && (!source.NativeSessionVerified || !zcodeSessionIDPattern.MatchString(source.NativeSessionID)) {
-		fatal("this ZCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
+	interactiveTTY := isInteractiveTTY()
+	if resumeSessionValid && harness == "zcode" {
+		if !source.NativeSessionVerified || !zcodeSessionIDPattern.MatchString(source.NativeSessionID) {
+			fatal("this ZCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
+		}
+		// The native --continue option may select a different conversation.
+		// Only the interactive adapter resumes a worker by exact session ID.
+		if !interactiveTTY || !*autonomousFlag || len(extraArgs) != 0 {
+			fatal("reopen ZCode workers in an autonomous terminal without extra arguments, or use --handoff-from %s", sourceID)
+		}
 	}
 	jevReqCheck := JevRunPolicyCheck{
 		SpaceKey:           ws.SpaceKey,
@@ -1473,14 +1481,6 @@ func cmdRun(p Paths, args []string) {
 			if lerr != nil {
 				return lerr
 			}
-			if !isOrchestrator && *resumeFlag && harness == "zcode" {
-				// ZCode 0.18 resumes with the session's saved model, even
-				// when both runtime config files pin a different model.
-				if sourceID != "" {
-					return fmt.Errorf("ZCode restores its saved model on resume; continue in the same worktree with --handoff-from %s", sourceID)
-				}
-				return fmt.Errorf("ZCode worker resume is not available; use --handoff-from <run-id>")
-			}
 		}
 
 		if chosenAcc.ProxyID != "" {
@@ -1659,7 +1659,6 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	// Prepare session directory & metadata
-	interactiveTTY := isInteractiveTTY()
 	pinOpenCode := harness == "opencode" && !isOrchestrator && !*editProfileFlag && effectiveModel != ""
 	// Registered OpenAI-compatible providers publish their catalog after the
 	// TUI's first render. Warm the private server only for those pinned
@@ -1996,7 +1995,7 @@ func cmdRun(p Paths, args []string) {
 		launchOpts.NativeSession = nativeSession
 	}
 
-	zcodePTYLoop := harness == "zcode" && interactiveTTY && os.Getenv("HC_TERMINAL_ID") != "" &&
+	zcodePTYLoop := harness == "zcode" && interactiveTTY && (resumeSessionValid || os.Getenv("HC_TERMINAL_ID") != "") &&
 		!isOrchestrator && !*editProfileFlag && *autonomousFlag
 	if zcodePTYLoop && workerTask == "" && !(resumeSessionValid && *noPromptFlag) {
 		fatal("ZCode HC PTY workers require an initial --task")
@@ -2051,7 +2050,8 @@ func cmdRun(p Paths, args []string) {
 		if resumeSessionValid {
 			nativeID = source.NativeSessionID
 		}
-		loopErr := runZcodeInteractivePTY(workerTask, nativeID, readZcodeExcerpt(layout.StateDir), layout.StateDir,
+		sessionState := filepath.Join(sessionDir, "state")
+		loopErr := runZcodeInteractivePTY(workerTask, nativeID, readZcodeExcerpt(sessionState), sessionState,
 			effectiveModel, effortQuery, callTurn, saveNativeID)
 		close(stopSync)
 		<-syncDone
