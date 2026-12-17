@@ -71,6 +71,18 @@ function eventFor(tree, id, type) {
   return cb;
 }
 
+function expandAPIKeyCard(view, cx, provider, scope = "shared") {
+  const card = view.renderAPIKeyCard({}, (id) => element(id), provider, scope);
+  eventFor(card, `api-key-card-toggle-${provider}-${scope}`, "on_click")(null, cx);
+  return view.renderAPIKeyCard({}, (id) => element(id), provider, scope);
+}
+
+function expandSpaceAPIProvider(view, cx, provider) {
+  const tree = view.render(cx);
+  eventFor(tree, `sp-api-provider-toggle-${provider}`, "on_click")(null, cx);
+  return view.render(cx);
+}
+
 async function fixture(props = {}) {
   let active = [{ id: "local-space", active: true, machine: null, folder: "/projects/repo" }];
   let livePanes = [];
@@ -653,6 +665,7 @@ test("redrawing Accounts never reads raw catalogs for its API-key rows", async (
     enabled_models: ["openrouter/provider/model-3"], catalog_models: catalog };
   const { view, cx } = await fixture({ view: "settings", accounts: [account] });
   view.apiKeyConfigs.openrouter = { keys: [{ id: account.id, label: account.label, key_masked: "mock", enabled: true }] };
+  expandAPIKeyCard(view, cx, "openrouter");
   assert.ok(reads >= catalog.length, "catalog prepared during init");
   readingAllowed = false;
   const render = () => view.renderSettingsDialog(cx);
@@ -1777,6 +1790,7 @@ test("custom providers open the model editor from the shared key row", async () 
   assert.ok(findNode(editor, "settings-model-id-custom-api"));
   assert.ok(findNode(editor, "settings-model-add-custom-api"));
   assert.ok(findNode(editor, "settings-mod-refresh-custom-1"));
+  expandAPIKeyCard(f.view, f.cx, provider.id);
   const card = f.view.renderAPIKeyCard({}, (id) => element(id), provider.id, "shared");
   assert.ok(findNode(card, "custom-api-catalog-refresh"));
   assert.ok(findNode(card, "api-key-base-url-custom-api").items.includes(provider.base_url));
@@ -1901,6 +1915,7 @@ test("opening an empty custom model list fetches through that key and refreshes 
     commands.push(Array.from(args));
     return { code: 1, stderr: "catalog temporarily unavailable", stdout: "" };
   };
+  expandAPIKeyCard(f.view, f.cx, provider.id);
   const card = f.view.renderAPIKeyCard({}, (id) => element(id), provider.id, "shared");
   eventFor(card, "custom-api-catalog-refresh", "on_click")(null, f.cx);
   await f.tasks.at(-1);
@@ -1970,6 +1985,7 @@ test("Google AI Studio is discovered and refreshes the new key's model catalog",
   f.view.refreshAPIKeyConfigs(f.cx);
   await f.tasks.at(-1);
   assert.ok(f.view.apiKeyForms["google-ai-studio-shared"]);
+  expandAPIKeyCard(f.view, f.cx, google.id);
   assert.ok(findNode(f.view.renderAPIKeyCard({}, (id) => element(id), google.id, "shared"), "google-ai-studio-catalog-refresh"));
 
   f.view.hsPriority.readRuntime = async () => {};
@@ -2214,7 +2230,7 @@ test("Google AI Studio card places compact dot filters under input with concise 
   const renderCard = () => f.view.renderAPIKeyCard({}, (id) => element(id), google.id, "shared");
 
   // Unloaded state before initial api-keys list completes.
-  let card = renderCard();
+  let card = expandAPIKeyCard(f.view, f.cx, google.id);
   assert.ok(findNode(card, "google-ai-studio-empty"));
   assert.equal(findNode(card, "google-ai-studio-pool-filters"), undefined);
 
@@ -2277,6 +2293,72 @@ test("Google AI Studio card places compact dot filters under input with concise 
   assert.ok(findNode(card, "api-key-google-ai-studio-shared-gai-3"));
 });
 
+test("API-key card scopes collapse independently and skip hidden controls and rows", async () => {
+  const f = await fixture({ view: "settings" });
+  const provider = "openrouter";
+  f.view.apiKeyConfigs[provider] = {
+    keys: [{ id: "shared-key", label: "Shared", key_masked: "••42", pool_mode: "pool", enabled: true, allow_herdr: true }],
+    override_keys: [{ id: "service-key", label: "Service", key_masked: "••19", enabled: true }],
+    override_enabled: false,
+    share_models: true,
+    supports_pool_modes: true,
+    pool_herdr_enabled: true,
+  };
+  f.view.ensureAPIKeyForm(provider, "shared", "OpenRouter");
+  f.view.ensureAPIKeyForm(provider, "override", "OpenRouter");
+  f.view.apiKeyErrors[provider] = "synthetic refresh error";
+  const render = (scope) => f.view.renderAPIKeyCard({}, (id) => element(id), provider, scope,
+    scope === "override" ? { source: "runtime", keys: [{ label: "Selected", key_masked: "••42" }] } : null);
+  let shared = render("shared");
+  let override = render("override");
+  const sharedHeader = findNode(shared, "api-key-card-toggle-openrouter-shared");
+  assert.ok(sharedHeader);
+  assert.ok(sharedHeader.styles.has("tab_index") && sharedHeader.styles.has("role"),
+    "the disclosure header is a real GPUI tab stop before it receives a keyboard handler");
+  assert.ok(hasText(shared, "OpenRouter (1)"));
+  assert.ok(hasText(shared, "synthetic refresh error"), "errors stay visible while collapsed");
+  assert.equal(findNode(shared, "api-key-openrouter-shared-shared-key"), undefined);
+  assert.equal(findNode(shared, "openrouter-share-models"), undefined, "model controls are omitted while collapsed");
+  assert.equal(findNode(override, "api-key-openrouter-override-service-key"), undefined);
+  assert.equal(hasText(override, "Selected · ••42"), false,
+    "service-only selected key badges are omitted while collapsed");
+
+  eventFor(shared, "api-key-card-toggle-openrouter-shared", "on_click")(null, f.cx);
+  f.built.length = 0;
+  shared = render("shared");
+  assert.ok(findNode(shared, "api-key-openrouter-shared-shared-key"));
+  assert.ok(findNode(shared, "openrouter-share-models"));
+  assert.equal(f.built.filter((node) => node.key === "openrouter-pool-herdr").length, 1,
+    "the shared provider Pool checkbox is constructed once, even when expanded");
+  assert.equal(findNode(shared, "api-key-openrouter-override-service-key"), undefined,
+    "opening shared keys does not open service scope");
+  eventFor(override, "api-key-card-toggle-openrouter-override", "on_click")(null, f.cx);
+  override = render("override");
+  assert.equal(f.view.apiKeyCardExpanded["openrouter:shared"], true,
+    "expanding a second scope leaves the first scope open");
+  eventFor(shared, "api-key-card-toggle-openrouter-shared", "on_click")(null, f.cx);
+  assert.equal(f.view.apiKeyCardExpanded["openrouter:shared"], false, "the single GPUI click action folds the section");
+  assert.equal(f.view.apiKeyCardExpanded["openrouter:override"], true,
+    "folding the shared scope leaves the override scope open");
+  assert.ok(findNode(override, "api-key-openrouter-override-service-key"));
+  assert.ok(hasText(override, "Selected · ••42"), "expanded service scope restores its selected key details");
+  assert.equal(findNode(override, "api-key-herdr-openrouter-override-service-key"), undefined,
+    "service-only key scopes do not gain another Herdr control");
+
+  const empty = "custom-empty";
+  f.view.extraAPIKeyProviders = [{ id: empty, label: "Empty provider" }];
+  f.view.apiKeyConfigs[empty] = { keys: [], supports_pool_modes: true, pool_herdr_enabled: false };
+  f.view.ensureAPIKeyForm(empty, "shared", "Empty provider");
+  const emptyCard = f.view.renderAPIKeyCard({}, (id) => element(id), empty, "shared");
+  assert.ok(findNode(emptyCard, `api-key-expand-add-${empty}-shared`), "empty providers keep a one-click add affordance in the header");
+  assert.ok(hasText(emptyCard, "Herdr paused for Pool"), "paused hint stays visible without a Pool checkbox at zero members");
+  assert.equal(findNode(emptyCard, `${empty}-pool-herdr`), undefined);
+
+  const reopened = await fixture({ view: "settings" });
+  assert.equal(reopened.view.apiKeyCardExpanded["openrouter:shared"], undefined,
+    "reopening Settings resets all provider scopes to collapsed");
+});
+
 test("shared provider Pool controls keep filters, actions, and add choices provider scoped", async () => {
   const f = await fixture({ view: "settings" });
   const custom = "custom-acme-12345678";
@@ -2291,6 +2373,8 @@ test("shared provider Pool controls keep filters, actions, and add choices provi
     f.view.ensureAPIKeyForm(provider, "shared", provider);
   }
   const card = (provider) => f.view.renderAPIKeyCard({}, (id) => element(id), provider, "shared");
+  expandAPIKeyCard(f.view, f.cx, "openrouter");
+  expandAPIKeyCard(f.view, f.cx, custom);
   const render = () => element("provider-cards").children([card("openrouter"), card(custom)]);
   let tree = render();
   assert.ok(findNode(tree, "api-key-pool-openrouter-same-key-pool"));
@@ -2396,6 +2480,7 @@ test("Google pool mode clicks update atomically without router reload, respect b
   };
 
   const renderCard = () => f.view.renderAPIKeyCard({}, (id) => element(id), google.id, "shared");
+  expandAPIKeyCard(f.view, f.cx, google.id);
 
   // Single-click Pool -> Separate: atomic set with reloadRouter: false (no sidecar restart).
   eventFor(renderCard(), "api-key-pool-google-ai-studio-gai-1-separate", "on_click")(null, f.cx);
@@ -2542,6 +2627,7 @@ test("shared Herdr switches preserve configured modes, filters, and Hindsight", 
     return ok({});
   };
   const render = () => f.view.renderAPIKeyCard({}, (id) => element(id), provider, "shared");
+  expandAPIKeyCard(f.view, f.cx, provider);
   const originalUpdate = f.view.updateAPIKeys.bind(f.view);
   const updateOptions = [];
   f.view.updateAPIKeys = (cx, targetProvider, update, options) => {
@@ -2678,6 +2764,7 @@ test("shared Herdr switches preserve configured modes, filters, and Hindsight", 
       supports_pool_modes: true,
       pool_herdr_enabled: true,
     };
+    expandAPIKeyCard(f.view, f.cx, sharedProvider);
     const sharedCard = f.view.renderAPIKeyCard({}, (id) => element(id), sharedProvider, "shared");
     assert.ok(findNode(sharedCard, sharedProvider + "-pool-herdr"));
     assert.ok(findNode(sharedCard, "api-key-separate-herdr-" + sharedProvider + "-separate-key"));
@@ -2694,6 +2781,7 @@ test("Google add menu saves the chosen mode with the key, Enter defaults to pool
   const form = view.apiKeyForms[provider + "-shared"];
   const id = "google-ai-studio-shared-api-key";
   const render = () => view.renderAPIKeyCard({}, (id) => element(id), provider, "shared");
+  expandAPIKeyCard(view, cx, provider);
   const writes = [];
   stubs.status = (_, args) => {
     if (args[0] === "status") return ok({ accounts: [] });
@@ -2731,6 +2819,7 @@ test("API model sharing offers a global checkbox and an independent three-way Sp
     calls.push(Array.from(args));
     return ok({});
   };
+  expandAPIKeyCard(f.view, f.cx, "openrouter");
   const card = f.view.renderAPIKeyCard({}, (id) => element(id), "openrouter", "shared");
   await eventFor(card, "openrouter-share-models", "on_click")(null, f.cx);
   assert.deepEqual(calls, [["api-keys", "openrouter", "share-models", "--enabled=false"]]);
@@ -2741,13 +2830,14 @@ test("API model sharing offers a global checkbox and an independent three-way Sp
     raw_policy: { api_model_sharing: { "google-ai-studio": true } },
   };
   const segment = (id, name, active, onClick) => element(id).child(name).child(active).on_click(onClick);
-  const space = f.view.renderSpaceAPIModelSharing({}, segment);
+  const space = f.view.renderSpaceAPIModelSharing({}, segment, "openrouter");
   assert.deepEqual(findNode(space, "sp-api-model-sharing-openrouter-inherit").items, ["Inherit (shared)", true]);
-  assert.deepEqual(findNode(space, "sp-api-model-sharing-google-ai-studio-shared").items, ["Shared", true]);
+  const googleSharing = f.view.renderSpaceAPIModelSharing({}, segment, "google-ai-studio");
+  assert.deepEqual(findNode(googleSharing, "sp-api-model-sharing-google-ai-studio-shared").items, ["Shared", true]);
   const policyWrites = [];
   f.view.saveSpacePolicy = (_cx, args) => policyWrites.push(Array.from(args));
   eventFor(space, "sp-api-model-sharing-openrouter-separate", "on_click")(null, f.cx);
-  eventFor(space, "sp-api-model-sharing-google-ai-studio-inherit", "on_click")(null, f.cx);
+  eventFor(googleSharing, "sp-api-model-sharing-google-ai-studio-inherit", "on_click")(null, f.cx);
   assert.deepEqual(policyWrites, [["--api-model-sharing=openrouter=separate"], ["--api-model-sharing=google-ai-studio=inherit"]]);
 });
 
@@ -2759,7 +2849,7 @@ test("Space API model sharing includes discovered custom providers", async () =>
     raw_policy: { api_model_sharing: {} },
   };
   const segment = (id, name, active, onClick) => element(id).child(name).child(active).on_click(onClick);
-  const space = f.view.renderSpaceAPIModelSharing({}, segment);
+  const space = f.view.renderSpaceAPIModelSharing({}, segment, "custom-api");
   assert.ok(findNode(space, "sp-api-model-sharing-custom-api-inherit"));
   const writes = [];
   f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
@@ -2781,6 +2871,7 @@ test("Space API key modes are grouped, bounded by global modes, and inherit per 
   ];
   f.view.policy = {
     has_overrides: true,
+    configured_api_key_modes: { "gai-pool": "pool", "gai-separate": "separate", "gai-off": "off", "acme-key": "pool" },
     effective_api_key_modes: { "gai-pool": "pool", "gai-separate": "separate", "gai-off": "off", "acme-key": "pool" },
     allowed_accounts: ["gai-pool", "gai-off"],
     raw_policy: { use_default_accounts: false, allowed_accounts: ["gai-pool", "gai-separate", "gai-off", "hidden-key"], api_key_modes: { "gai-separate": "off", "hidden-key": "separate" } },
@@ -2793,11 +2884,12 @@ test("Space API key modes are grouped, bounded by global modes, and inherit per 
   f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
 
   const render = () => { f.built.length = 0; return f.view.render(f.cx); };
-  let tree = render();
+  let tree = expandSpaceAPIProvider(f.view, f.cx, "google-ai-studio");
+  tree = expandSpaceAPIProvider(f.view, f.cx, customProvider);
   assert.ok(findNode(tree, "sp-api-provider-google-ai-studio"));
   assert.ok(findNode(tree, "sp-api-provider-custom-acme"));
-  assert.ok(hasText(findNode(tree, "sp-api-provider-google-ai-studio"), "Google AI Studio"));
-  assert.ok(hasText(findNode(tree, "sp-api-provider-custom-acme"), "Acme AI"),
+  assert.ok(hasText(findNode(tree, "sp-api-provider-google-ai-studio"), "Google AI Studio (3)"));
+  assert.ok(hasText(findNode(tree, "sp-api-provider-custom-acme"), "Acme AI (1)"),
     "Space get provider labels work without Accounts provider discovery");
   assert.ok(hasText(findNode(tree, "sp-api-filter-google-ai-studio-all"), "All (3)"));
   assert.ok(hasText(findNode(tree, "sp-api-filter-google-ai-studio-pool"), "Pool (1)"));
@@ -2832,6 +2924,73 @@ test("Space API key modes are grouped, bounded by global modes, and inherit per 
   eventFor(tree, "sp-api-filter-custom-acme-off", "on_click")(null, f.cx);
   tree = render();
   assert.ok(findNode(tree, "sp-api-filter-empty-custom-acme"), "empty Space filters explain why no rows are shown");
+});
+
+test("Space API key Herdr preferences keep configured modes visible through global pauses", async () => {
+  const f = await fixture({ view: "space-policy" });
+  const provider = "google-ai-studio";
+  f.view.spLoading = false;
+  f.view.accounts = [
+    { id: "pool-key", label: "Pool key", provider, provider_label: "Google AI Studio", harness: "opencode",
+      pool_mode: "pool", allow_herdr: false, herdr_paused: true, manual_only: false },
+    { id: "separate-key", label: "Separate key", provider, provider_label: "Google AI Studio", harness: "opencode",
+      pool_mode: "separate", allow_herdr: false, herdr_paused: true, manual_only: true },
+    { id: "off-key", label: "Off key", provider, provider_label: "Google AI Studio", harness: "opencode",
+      pool_mode: "off", allow_herdr: false, manual_only: false },
+  ];
+  f.view.policy = {
+    configured_api_key_modes: { "pool-key": "pool", "separate-key": "separate", "off-key": "off" },
+    effective_api_key_modes: { "pool-key": "off", "separate-key": "off", "off-key": "off" },
+    raw_policy: { use_default_accounts: true, allowed_accounts: [], api_pool_herdr_enabled: {}, api_separate_herdr_enabled: { "separate-key": false } },
+  };
+  f.view.defaults = {};
+  f.view.profiles = [];
+  f.view.proxies = [];
+  f.view.containers = [];
+  const writes = [];
+  f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
+
+  let tree = f.view.render(f.cx);
+  const providerHeader = findNode(tree, `sp-api-provider-${provider}`);
+  assert.ok(hasText(providerHeader, "Google AI Studio (3)"));
+  assert.ok(hasText(providerHeader, "Herdr for Pool (1)"), "local preference is visible in the compact provider header");
+  assert.ok(hasText(providerHeader, "Global Pool paused"), "global pause remains visible even when local preference allows access");
+  assert.ok(hasText(providerHeader, "Global Separate paused"), "a Separate pause is named by its global mode");
+  assert.equal(findNode(tree, "sp-acc-pool-key"), undefined, "collapsed keys are not built");
+  eventFor(tree, `sp-api-provider-toggle-${provider}`, "on_click")(null, f.cx);
+  tree = f.view.render(f.cx);
+  assert.ok(hasText(findNode(tree, `sp-api-filter-${provider}-pool`), "Pool (1)"), "counts use configured modes before pauses");
+  assert.ok(findNode(tree, "sp-api-key-mode-pool-key-pool"), "configured Pool stays readable while effective access is paused");
+  assert.ok(hasText(findNode(tree, "sp-api-global-pool-key"), "Global Pool paused"));
+  assert.ok(hasText(findNode(tree, "sp-api-global-separate-key"), "Global Separate paused"),
+    "pause label follows global mode even when the Space mode matches it");
+  assert.equal(findNode(tree, "sp-api-separate-herdr-off-key"), undefined, "Off keys never get a local Herdr control");
+  assert.ok(hasText(findNode(tree, "sp-api-separate-herdr-separate-key"), "Herdr"),
+    "the Separate key gets the concise per-key Herdr label");
+  eventFor(tree, `sp-api-pool-herdr-${provider}`, "on_click")(null, f.cx);
+  eventFor(tree, "sp-api-separate-herdr-separate-key", "on_click")(null, f.cx);
+  assert.deepEqual(writes, [["--api-pool-herdr=google-ai-studio=false"], ["--api-separate-herdr=separate-key=true"]]);
+  assert.deepEqual([...f.view.orchestratorAccounts("opencode")], [], "local preference changes do not override global pauses");
+
+  const refreshedAccounts = f.view.accounts.map((account) => ({ ...account, herdr_paused: false }));
+  const refreshedPolicy = { ...f.view.policy, raw_policy: { ...f.view.policy.raw_policy,
+    api_pool_herdr_enabled: { [provider]: false }, api_separate_herdr_enabled: { "separate-key": true } } };
+  f.view.applySpacePolicyResponse({ accounts: refreshedAccounts, policy: refreshedPolicy });
+  assert.equal(f.view.accounts[0].herdr_paused, false, "policy refresh replaces the stale account snapshot");
+  assert.equal(f.view.spAPIKeyProviderExpanded[provider], true, "refreshes and saves preserve disclosure state");
+  tree = f.view.render(f.cx);
+  assert.ok(hasText(findNode(tree, `sp-api-provider-${provider}`), "Space Pool paused"),
+    "refreshed local pause state remains visible while expanded");
+
+  const secondSpace = await fixture({ view: "space-policy", space: { id: "other-space", name: "Other Space" } });
+  secondSpace.view.spLoading = false;
+  secondSpace.view.accounts = f.view.accounts;
+  secondSpace.view.policy = f.view.policy;
+  secondSpace.view.defaults = {};
+  secondSpace.view.profiles = [];
+  secondSpace.view.proxies = [];
+  secondSpace.view.containers = [];
+  assert.equal(secondSpace.view.spAPIKeyProviderExpanded[provider], undefined, "another Space starts collapsed independently");
 });
 
 test("Space Policy renders all accounts once and prepares model summaries off render", async () => {
@@ -2886,9 +3045,13 @@ test("Space Policy renders all accounts once and prepares model summaries off re
   let tree = render();
   const accountIDs = new Set(f.view.accounts.map((account) => `sp-acc-${account.id}`));
   const renderedAccounts = () => new Set(f.built.filter((node) => accountIDs.has(node.key)).map((node) => node.key));
-  assert.equal(renderedAccounts().size, 82, "all 82 accounts are rendered exactly once");
+  assert.equal(renderedAccounts().size, 8, "collapsed provider lists skip all 74 API key account rows");
+  assert.equal(findNode(tree, "sp-api-filter-google-ai-studio-all"), undefined,
+    "collapsed Space providers do not construct filter bars");
   assert.equal(findNode(tree, "sp-accounts-pager"), undefined, "Space Policy has no separate accounts pager");
   assert.equal(catalogReads, 0, "collapsed account rows do not inspect model IDs");
+  for (const [provider] of accountSpecs) tree = expandSpaceAPIProvider(f.view, f.cx, provider);
+  assert.equal(renderedAccounts().size, 82, "expanded provider lists render every account once");
   assert.ok(hasText(findNode(tree, "sp-api-filter-google-ai-studio-all"), "All (32)"));
   assert.ok(hasText(findNode(tree, "sp-api-filter-openrouter-pool"), "Pool (2)"));
   assert.equal(catalogReads, 0, "first render does not pre-normalize any model catalog");
@@ -2972,7 +3135,7 @@ test("clicking an active effective Space key mode does not pin or replace a loca
   f.view.containers = [];
   const writes = [];
   f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
-  const tree = f.view.render(f.cx);
+  const tree = expandSpaceAPIProvider(f.view, f.cx, "google-ai-studio");
 
   assert.equal(findNode(tree, "sp-api-key-mode-global-separate-separate").events.on_click, undefined,
     "an inherited global Separate value stays inherited when clicked");
@@ -3003,9 +3166,9 @@ test("a Space keeps paused members when switching to a custom account list, with
   };
   const writes = [];
   view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
-  const tree = view.render(cx);
-  assert.ok(hasText(findNode(tree, "sp-api-global-or-1"), "Pool paused"));
-  assert.ok(hasText(findNode(tree, "sp-api-global-or-2"), "Separate paused"));
+  const tree = expandSpaceAPIProvider(view, cx, "openrouter");
+  assert.ok(hasText(findNode(tree, "sp-api-global-or-1"), "Global Pool paused"));
+  assert.ok(hasText(findNode(tree, "sp-api-global-or-2"), "Global Separate paused"));
   assert.ok(hasText(findNode(tree, "sp-api-global-or-3"), "Global Off"));
   assert.equal(findNode(tree, "sp-api-key-mode-or-1-pool").events.on_click, undefined);
   assert.equal(findNode(tree, "sp-api-key-mode-or-2-separate").events.on_click, undefined);
@@ -3027,11 +3190,18 @@ test("older Space policy responses omit API key mode controls", async () => {
   f.view.proxies = [];
   f.view.containers = [];
   const tree = f.view.render(f.cx);
-  assert.ok(findNode(tree, "sp-acc-gai-legacy"));
-  assert.ok(findNode(tree, "sp-api-model-sharing-google-ai-studio-inherit"),
-    "older CLI responses retain provider-level API model sharing controls");
-  assert.equal(findNode(tree, "sp-api-provider-google-ai-studio"), undefined);
+  assert.ok(findNode(tree, "sp-api-provider-google-ai-studio"), "recognized legacy API keys are still grouped");
+  assert.equal(findNode(tree, "sp-acc-gai-legacy"), undefined, "legacy API key rows start collapsed too");
+  assert.equal(findNode(tree, "sp-api-model-sharing-google-ai-studio-inherit"), undefined,
+    "legacy model-sharing controls are omitted until the provider is expanded");
+  const expanded = expandSpaceAPIProvider(f.view, f.cx, "google-ai-studio");
+  assert.ok(findNode(expanded, "sp-acc-gai-legacy"));
+  assert.ok(findNode(expanded, "sp-api-model-sharing-google-ai-studio-inherit"),
+    "older CLI responses retain provider-level API model sharing controls on expansion");
+  assert.ok(findNode(expanded, "sp-chk-acc-gai-legacy"), "legacy account membership remains editable");
   assert.equal(findNode(tree, "sp-api-key-mode-gai-legacy-pool"), undefined);
+  assert.equal(findNode(expanded, "sp-api-pool-herdr-google-ai-studio"), undefined,
+    "older CLI responses never show local Herdr flags they cannot save");
 });
 
 test("switching defaults to a custom account list preserves locally Off keys for per-key inherit", async () => {
@@ -3054,7 +3224,7 @@ test("switching defaults to a custom account list preserves locally Off keys for
   const writes = [];
   f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
 
-  let tree = f.view.render(f.cx);
+  let tree = expandSpaceAPIProvider(f.view, f.cx, "google-ai-studio");
   assert.ok(hasText(findNode(tree, "sp-def-accs"), "Use global account list"));
   eventFor(tree, "sp-def-accs", "on_click")(null, f.cx);
   assert.deepEqual(writes[0], ["--use-default-accounts=false", "--allowed-accounts=gai-1,gai-2,gai-3"]);
@@ -3368,6 +3538,7 @@ test("Older Pool keeps Google access controls without promoting Separate keys on
   const separate = { ...pooled, manual_only: true };
   view.ensureAPIKeyForm(provider, "shared", "Google AI Studio");
   view.apiKeyConfigs[provider] = { keys: [off] };
+  expandAPIKeyCard(view, cx, provider);
   const card = view.renderAPIKeyCard({}, (id) => element(id), provider, "shared");
   assert.ok(findNode(card, "api-key-chk-google-ai-studio-shared-gai-1"));
   assert.equal(findNode(card, "google-ai-studio-pool-filters"), undefined);
