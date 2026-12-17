@@ -2510,10 +2510,22 @@ test("bulk shared pool mode confirms the provider-wide count and sends one stale
     "the off filter hides pool keys while the bulk scope remains provider-wide");
   eventFor(card, `${provider}-bulk-pool-off`, "on_click")(null, f.cx);
   card = render();
-  assert.ok(hasText(findNode(card, `${provider}-bulk-pool-confirm`), "Change 2 of 3 keys to Off?"));
+  assert.ok(hasText(findNode(card, `${provider}-bulk-pool-confirm`),
+    "Change 2 of 3 Google AI Studio keys to Off? Includes hidden keys."));
+  const bulkRow = findNode(card, `${provider}-pool-bulk`);
+  assert.ok(bulkRow.items.includes(findNode(card, `${provider}-bulk-pool-confirm`)),
+    "confirmation stays inline in the bulk controls row");
   const writesBeforeCancel = f.calls.filter((call) => call.args?.[2] === "set-all").length;
   eventFor(card, `${provider}-bulk-pool-cancel`, "on_click")(null, f.cx);
   assert.equal(f.calls.filter((call) => call.args?.[2] === "set-all").length, writesBeforeCancel);
+
+  eventFor(render(), `${provider}-bulk-pool-separate`, "on_click")(null, f.cx);
+  const updateAPIKeys = f.view.updateAPIKeys;
+  f.view.updateAPIKeys = () => {};
+  f.view.setAPIKeyPoolMode(f.cx, provider, keys[0], "off");
+  f.view.updateAPIKeys = updateAPIKeys;
+  assert.equal(f.view.apiKeyBulkPoolConfirm, null, "individual mode changes clear a pending bulk confirmation");
+  assert.ok(f.view.apiKeyBulkPoolNotice?.message.includes("A key's mode changed"));
 
   eventFor(render(), `${provider}-bulk-pool-separate`, "on_click")(null, f.cx);
   // A changed key set invalidates the inline confirmation instead of applying stale scope.
@@ -2522,10 +2534,16 @@ test("bulk shared pool mode confirms the provider-wide count and sends one stale
   eventFor(render(), `${provider}-bulk-pool-apply`, "on_click")(null, f.cx);
   assert.equal(f.calls.length, callsBeforeStaleApply);
   assert.equal(f.view.apiKeyBulkPoolConfirm, null);
+  assert.ok(containsText(findNode(render(), `${provider}-bulk-pool-notice`), "key list or modes changed"),
+    "stale confirmation shows visible feedback instead of silently disappearing");
 
-  // All keys are already Pool: no confirmation and no CLI write.
+  // All keys are already Pool: the selected mode is visibly marked and disabled.
   f.view.apiKeyConfigs[provider].keys = keys.map((key) => ({ ...key, allow_herdr: true, manual_only: false }));
-  eventFor(render(), `${provider}-bulk-pool-pool`, "on_click")(null, f.cx);
+  card = render();
+  assert.equal(findNode(card, `${provider}-bulk-pool-pool`).events.on_click, undefined);
+  assert.ok(containsText(findNode(card, `${provider}-bulk-pool-pool`), "✓"));
+  // A no-op remains impossible even if a stale native event is delivered.
+  f.view.requestBulkAPIKeyPoolMode(f.cx, provider, "pool");
   assert.equal(f.view.apiKeyBulkPoolConfirm, null);
   assert.equal(f.calls.filter((call) => call.args?.[2] === "set-all").length, writesBeforeCancel);
 
@@ -2534,7 +2552,8 @@ test("bulk shared pool mode confirms the provider-wide count and sends one stale
   f.view.apiKeyPoolFilters[provider] = "off";
   eventFor(render(), `${provider}-bulk-pool-pool`, "on_click")(null, f.cx);
   card = render();
-  assert.ok(hasText(findNode(card, `${provider}-bulk-pool-confirm`), "Change 2 of 3 keys to Pool?"));
+  assert.ok(hasText(findNode(card, `${provider}-bulk-pool-confirm`),
+    "Change 2 of 3 Google AI Studio keys to Pool? Includes hidden keys."));
   const applyBulk = eventFor(card, `${provider}-bulk-pool-apply`, "on_click");
   applyBulk(null, f.cx);
   applyBulk(null, f.cx); // A rapid duplicate event is ignored while the first write is busy.
@@ -2552,6 +2571,11 @@ test("bulk shared pool mode confirms the provider-wide count and sends one stale
   f.view.apiKeyConfigs[provider].supports_bulk_pool_modes = false;
   assert.equal(findNode(render(), `${provider}-pool-bulk`), undefined,
     "older CLI capability responses keep the existing per-key controls only");
+  f.view.apiKeyConfigs[provider].supports_bulk_pool_modes = true;
+  f.view.apiKeyConfigs[provider].keys = [initialKeys[0]];
+  assert.equal(findNode(render(), `${provider}-pool-bulk`), undefined, "one-key providers do not show bulk controls");
+  f.view.apiKeyConfigs[provider].keys = [];
+  assert.equal(findNode(render(), `${provider}-pool-bulk`), undefined, "empty providers do not show bulk controls");
 });
 
 test("Google add menu saves the chosen mode with the key, Enter defaults to pool", async () => {
