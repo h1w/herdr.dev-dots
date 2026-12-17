@@ -77,7 +77,15 @@ func loadWorkerForContinuation(p Paths, id, cwd, space string) (SessionMeta, err
 	// A different project can occupy the same path after a move. Check the
 	// existing marker before preparing a handoff or resuming native history.
 	if projectBankIDPattern.MatchString(meta.HindsightBank) {
-		ws, err := resolveWorkspace(meta.Cwd, meta.SpaceKey)
+		projectPath := meta.Cwd
+		if _, statErr := os.Lstat(projectPath); os.IsNotExist(statErr) {
+			if meta.WorkerWorktreeRepo != "" {
+				projectPath = meta.WorkerWorktreeRepo
+			} else if meta.HindsightDir != "" {
+				projectPath = meta.HindsightDir
+			}
+		}
+		ws, err := resolveWorkspace(projectPath, meta.SpaceKey)
 		if err != nil {
 			return SessionMeta{}, err
 		}

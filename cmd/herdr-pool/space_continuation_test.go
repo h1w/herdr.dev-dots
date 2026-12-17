@@ -176,7 +176,8 @@ sqlite3.connect(sys.argv[1]).executescript(sys.argv[2])`
 func TestPoolLaunchPolicyPrecedesCustomOrchestratorPrompt(t *testing.T) {
 	got := orchestratorLaunchPrompt("Custom team guidance")
 	if !strings.HasPrefix(got, orchestratorRoutingInstructions) ||
-		!strings.Contains(got, `--space "$HERDR_POOL_SPACE"`) ||
+		!strings.Contains(got, `--space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID"`) ||
+		!strings.Contains(got, "herdr-pool history") || !strings.Contains(got, "--no-prompt") ||
 		!strings.HasSuffix(got, "Custom team guidance") {
 		t.Fatalf("custom prompts must not replace the Pool routing policy: %s", got)
 	}

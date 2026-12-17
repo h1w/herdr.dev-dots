@@ -41,8 +41,10 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - At acceptance, the orchestrator preserves the worker's changes, artifacts, and review findings at the agreed destination. After the worker exits, the orchestrator removes its dedicated worktree with `git worktree remove` when it is clean and no longer needed. The branch and any worktree still needed for review or continuation are kept.
   - After a worker hits quota, the orchestrator can reuse its native session with `run --resume --session-id <run-id> --exclude-account <old-account>`. If native resume is unavailable, `run --auto --handoff-from <run-id>` gives an eligible replacement the original task, readable saved transcript excerpts, and current Git status in the same worktree. No commit is required. Install `sqlite3` if you want OpenCode SQLite transcript recovery on a manual install.
   - All Pool workers, including manual launches, pass an explicit model checked against their account and Space policy. AGY checks the native account catalog and stages a matching default. OpenCode verifies the model and effort against its native catalog and binds them to the session before sending the task. Use handoff for ZCode workers because ZCode native resume can restore a different model from its history.
-  - For hardware-accelerated GUI or compute, enable GPU access for new orchestrators and workers with `herdr-pool space set /path/to/space --gpu-access=true`, or set the local pool default with `herdr-pool config set --gpu-access=true`. An explicit Space `false` overrides the pool default. Existing processes keep their old mounts.
+  - For hardware-accelerated GUI or compute, enable GPU access for new orchestrators and workers with `herdr-pool space set /path/to/space --gpu-access=true`, or set the local pool default with `herdr-pool config set --gpu-access=true`. An explicit Space `false` overrides the pool default. Reopen existing harnesses to pick up the mounts. On hybrid machines, Vulkan can discover NVIDIA alongside the integrated GPU on the first query. Pool leaves the choice of GPU to the application.
   - Built-in orchestrators keep native session history for AGY, Codex, ZCode, OpenCode, and Kimi under `~/.local/share/herdr-pool/orchestrator-state/`. Reopen the same harness in the same Herdr Space and use its native session picker or resume command. Each Space ID gets separate history, even if two Spaces use the same folder. Histories are not interchangeable between harnesses, and worker state stays per-run.
+  - Open **⚡ → Worker history** in the current Space to filter by profile, read a saved task and transcript excerpts, or **Resume** a stopped worker without sending a prompt. Each run keeps its own writable history so parallel workers can use the same profile. Pool checks the original account, model and current policy before reopening. OpenCode needs a verified native session ID. ZCode requires handoff. Older workers without a Space ID appear by matching folder until reopened with an ID.
+  - From a Pool orchestrator, use `herdr-pool history` to list workers and `herdr-pool history --session-id <run-id>` to inspect one. Outside the sandbox, pass `--space <folder> --space-id <id>`. Reopen with `herdr-pool run --resume --session-id <run-id> --no-prompt` and the same Space flags. To send a follow-up immediately, replace `--no-prompt` with `--task "..."`.
   - The same Space and harness also restore the model and reasoning preference saved by the native picker. The preferences follow the Space when an orchestrator changes accounts. Profile settings and credentials are loaded afresh, and worker launches do not inherit an orchestrator's preferences.
   - The profile's `system_prompt` is loaded at launch. System orchestrators get the mandatory Pool worker-routing and worktree lifecycle instructions before the editable profile prompt. Developer and reviewer profiles include role-specific handoff instructions, including with a custom prompt. Relaunch the agent to pick up changed launch instructions.
   - From the CLI, `herdr-pool run --orchestrator <harness> --space-id <id> --resume` uses that Space's history. Without `--space-id`, CLI launches use the resolved Space path instead. Only one orchestrator of a given harness can use a Space's store at a time, so concurrent launches cannot overwrite each other's staged account credentials.
@@ -406,9 +408,12 @@ This command works offline. `herdr-pool hindsight ensure` also checks the
 server and creates the bank if missing. A damaged or unreadable ID file
 stops the launch so you can restore it. Pool scopes the staged MCP URL on
 each launch and leaves the shared profile unchanged. Relaunch running agents
-to load a changed binding. Worker resume and handoff still require the
-original working directory. For sessions with a project bank ID, Pool also
-checks that the directory still belongs to that project.
+to load a changed binding. Worker resume and handoff use the original
+working directory. If Pool can verify the repository and a retained local
+branch, it can recreate a removed Herdr worktree at the saved path. For
+older runs, the project bank must match and the branch must have the same
+name as the worktree path relative to the repository's worktree directory.
+Pool leaves occupied paths untouched. Only committed changes survive removal.
 
 **Reconnecting an existing project bank.** Before first use in a fresh
 clone, or when upgrading from a directory-based ID, verify the project bank

@@ -250,6 +250,11 @@ With GPU access enabled, new worker and orchestrator sandboxes mount
 DRM `renderD*` devices, available AMD KFD and standard NVIDIA GPU nodes with
 `--dev-bind-try`, plus scoped read-only DRM device metadata and system
 driver configuration. Card/KMS devices and unrelated device nodes stay hidden.
+With NVIDIA devices present, Pool also exposes the regular files
+`/sys/module/nvidia/initstate` and `/sys/module/nvidia_uvm/initstate`
+read-only when available. They let the driver initialize NVML, CUDA and
+NVIDIA Vulkan in the sandbox. Pool leaves device ordering and ICD selection
+to the host driver stack. Restart the harness to change its mounts.
 The host must already grant the user access to the relevant devices.
 GPU access is off by default and can be set for a Space or the local pool.
 Wayland/X11 display sockets are forwarded separately.
@@ -345,7 +350,36 @@ Every account has its own optional `proxy_url` (from `Accounts`). Every Space (o
 
 ---
 
-## 6. Failover & Cross-Harness Handoff (3-Tier Resilience)
+## 6. Worker history, failover and cross-harness handoff
+
+### Reopening a saved worker
+
+The launcher's **Worker history** queries `herdr-pool history --space <folder>
+--space-id <id>` on the selected machine. It reads existing session metadata,
+filters by Space and optionally harness or full profile ID, then inspects only
+the requested page. `--session-id <run-id>` reads task and transcript
+excerpts on demand. A worker lock identifies a live session even across PID
+namespaces. A history query never creates a checkout or takes a worker lease.
+
+The orchestrator passes its Space ID through `hc run` explicitly. Runs without
+an ID use the Space folder. Older runs can be opened from a matching folder,
+then acquire the ID on resume. Each worker keeps an independent native store.
+The picker uses `run --resume --session-id <run-id> --account auto --no-prompt`
+with both Space flags to open the existing store on the original eligible
+account. An active session, missing state, an unavailable account or a
+disallowed model prevents reopening. OpenCode also needs its verified native
+session ID. For ZCode use handoff.
+
+After routing and policy checks, resume and handoff can recreate a missing
+linked worktree from a retained local branch under the configured Herdr
+worktree directory. New runs record the main checkout and branch. Pool checks
+the project bank marker or, when absent, the saved Git directory identity.
+For older runs Pool requires a matching bank marker, known main checkout and
+an exact branch name derived from the relative worktree path. Recovery skips
+occupied paths and branches in use. Start the terminal in a surviving folder
+so Pool can reopen the original working directory.
+
+### Quota recovery
 
 When a running agent hits a quota/rate limit mid-task, **never kill mid-file-write** — trigger failover only when the agent stops on a quota error / idle turn or exits with limit error.
 
@@ -434,6 +468,10 @@ herdr-pool run --profile <harness/name> \
 
 # Lists active/recent sandbox sessions & leases.
 herdr-pool sessions [--active]
+
+# Browse or inspect saved workers in one Space.
+herdr-pool history --space <folder> [--space-id <id>] [--profile <harness/name>] \
+  [--harness <name>] [--limit N] [--offset N] [--session-id <run-id>]
 
 # Builds structured handoff context (original task, recent transcript/artifacts, git status/diff).
 herdr-pool handoff <run-id> [--format markdown|json] [--max-chars 8000]

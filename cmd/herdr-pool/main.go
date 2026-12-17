@@ -1516,9 +1516,10 @@ Usage:
   herdr-pool hindsight <bank|ensure> [--cwd <path>] [--space <path>] [--url <base-url>]
   herdr-pool hindsight bind --bank-id <project-bank-id> [--cwd <path>]
   herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
-  herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <harness/name> | --role <name>) [--account auto|<id>] [--cwd <path>] [--space <path>] [--edit-profile] [--resume] [--manual] [--task "..."]
-  herdr-pool run --resume --session-id <run-id> [--exclude-account <id>] [--task "..."]
+  herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <harness/name> | --role <name>) [--account auto|<id>] [--cwd <path>] [--space <path>] [--space-id <id>] [--edit-profile] [--resume] [--manual] [--task "..."]
+  herdr-pool run --resume --session-id <run-id> [--space <path>] [--space-id <id>] [--exclude-account <id>] [--no-prompt | --task "..."]
   herdr-pool run (--auto | --profile <harness/name>) --handoff-from <run-id> [--task "..."]
+  herdr-pool history --space <path> [--space-id <id>] [--harness <name>] [--profile <harness/name>] [--limit N] [--offset N] [--session-id <run-id>]
   herdr-pool sessions [--active]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
@@ -1580,6 +1581,8 @@ func main() {
 		cmdPick(p, os.Args[2:])
 	case "run":
 		cmdRun(p, os.Args[2:])
+	case "history":
+		cmdWorkerHistory(p, os.Args[2:], workerWorktreeStatus)
 	case "sessions":
 		cmdSessions(p, os.Args[2:])
 	case "handoff":
