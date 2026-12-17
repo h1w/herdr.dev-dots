@@ -113,6 +113,10 @@ func TestWorkerHistoryResumeReasonsAndLock(t *testing.T) {
 	}
 	for _, h := range []string{"codex", "agy", "zcode", "opencode"} {
 		m := makeMeta("run-"+h, h)
+		if h == "zcode" {
+			m.NativeSessionID = "sess_123e4567-e89b-12d3-a456-426614174000"
+			m.NativeSessionVerified = true
+		}
 		if h == "opencode" {
 			m.NativeSessionID = ""
 		}
@@ -132,11 +136,27 @@ func TestWorkerHistoryResumeReasonsAndLock(t *testing.T) {
 	if !codex.CanResume {
 		t.Fatalf("codex should resume: %+v", codex)
 	}
-	for id, reason := range map[string]string{"run-zcode": "ZCode", "run-opencode": "native session ID"} {
+	zcode := makeWorkerHistoryEntry(p.SessionDir("run-zcode"), byID["run-zcode"], historyTestInspector)
+	if !zcode.CanResume {
+		t.Fatalf("verified ZCode session should resume: %+v", zcode)
+	}
+	for id, reason := range map[string]string{"run-opencode": "native session ID"} {
 		entry := makeWorkerHistoryEntry(p.SessionDir(id), byID[id], historyTestInspector)
 		if entry.CanResume || !strings.Contains(entry.Reason, reason) {
 			t.Errorf("%s eligibility = %+v", id, entry)
 		}
+	}
+	unverified := makeMeta("run-zcode-unverified", "zcode")
+	unverified.NativeSessionID = "sess_123e4567-e89b-12d3-a456-426614174000"
+	if err := saveSessionMeta(p.SessionDir(unverified.RunID), unverified); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(p.SessionDir(unverified.RunID), "state"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	entry := makeWorkerHistoryEntry(p.SessionDir(unverified.RunID), unverified, historyTestInspector)
+	if entry.CanResume || !strings.Contains(entry.Reason, "unverified") {
+		t.Fatalf("unverified ZCode session eligibility = %+v", entry)
 	}
 	lock, err := lockWorkerSession(p.SessionDir("run-codex"))
 	if err != nil {
