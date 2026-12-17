@@ -221,19 +221,16 @@ key affects subsequent requests. Explicit account selection pins one key.
 Hindsight keeps its own key permissions and model priority. Antigravity OAuth
 accounts do not participate.
 
-An HTTP 429 before generation can move the same request to another available
-project once per project. Pool never replays a started stream. If every project
-is cooling down, Pool returns the earliest retry time. JEV skips blocked
-project/model pairs and drops a model when no eligible project can serve it.
-A project-wide quota affects all models on that project.
+A 429 before generation moves the request to another eligible project.
+A project alias prevents repeating a quota failure with another key on the
+same project. A project-wide quota affects all models on that project. JEV
+skips blocked accounts and drops a model when no eligible key can serve it.
 
-Google [counts HTTP errors against quota](https://aistudio.google.com/docs/billing).
-A 503 pauses the affected model on that project. A second project failing
-on the same model within three minutes without an intervening success
-triggers a pause across projects. The delay starts at five seconds and
-doubles up to two minutes. A longer Google retry hint is honored on the
-affected project. Pool reports shared pauses under `model_unavailable_until`
-separately from daily limits.
+A 503 from an OpenCode request pauses that key for the current model.
+The next eligible key can share its proxy. Pool also honors existing shared
+outage windows, including ones reported by the Hindsight router. A key
+subject to multiple limits must wait until the last of those limits clears.
+See [Automatic retries](#automatic-retries) for timeouts and terminal errors.
 
 - Run `herdr-pool api-keys google-ai-studio quotas` for JSON reports. The
   optional `--import-sessions` flag imports still-active Google 429 errors from
@@ -356,18 +353,23 @@ arrow beside the button lets you choose **Separate** or **Off** first.
 Existing keys keep their permissions. Use the counts above the list to
 filter keys by mode. A key in cooldown still counts toward its chosen mode.
 
-For providers with multiple keys, use **Set all N** in **Accounts** to
-choose **Pool**, **Separate**, or **Off**. Check how many keys will change
-and click **Apply**. The update includes keys hidden by the current filter
-and pending keys. It saves the provider once and leaves model choices,
-proxies, notes, Hindsight and Space restrictions in place. The equivalent
-CLI command is `herdr-pool api-keys google-ai-studio set-all --pool-mode=pool`.
+Use **Herdr for Pool** to pause or resume the whole pool at once. The
+checkbox covers filtered and pending members. New or returning Pool keys
+follow its current state. An empty pool remembers its setting. Each
+**Separate** key has its own **Herdr** checkbox. **Off** hides the checkbox.
 
-| Herdr mode | JEV, automatic launch and retries | Explicit account selection |
-|---|---|---|
-| Pool | Eligible | Allowed |
-| Separate | Excluded | Allowed |
-| Off | Excluded | Unavailable |
+| Mode | Herdr access | Automatic launches and retries | Explicit selection |
+|---|---|---|---|
+| Pool | Shared checkbox on | Eligible | Allowed |
+| Separate | Personal checkbox on | Excluded | Allowed |
+| Pool or Separate | Its checkbox off | Excluded | Unavailable |
+| Off | Disabled | Excluded | Unavailable |
+
+A key remembers its last Separate setting through Pool and Off. On its
+first move from a paused pool to Separate the checkbox starts unchecked.
+Other new Separate keys start enabled. Pausing a key preserves membership,
+models, proxy, notes, Space restrictions and Hindsight access. It takes
+effect before the next request or retry. A response in progress can finish.
 
 Choose **Separate** to reserve a key for yourself. In **Launch Team Lead
 Orchestrator → OpenCode**, select its account instead of **Launch Auto**.
@@ -389,19 +391,48 @@ key exclusively for Herdr. The Herdr switch leaves the Hindsight setting
 and observed cooldowns intact. TypeSafe is a JEV credential only.
 Service-only overrides have no Herdr mode.
 
-Use `--pool-mode=pool|separate|off` on `api-keys <provider> add` and
-`set`, or when adding the first key with `add-provider --stdin`.
-For example, `herdr-pool api-keys openrouter set or-2 --pool-mode=separate`
-reserves that key. Filling a pending key keeps the mode chosen during setup
-or sync. The older `set <id> --allow-herdr=true|false` changes only access.
-Re-enabling a separate key this way keeps it separate. On machines running
-an older Pool, Accounts keeps the Herdr checkbox and Sync warns before
-skipping unsupported mode changes.
+Use `--pool-mode=pool|separate|off` with `api-keys <provider> add`,
+`set`, or `add-provider --stdin`. Filling a pending key keeps its settings.
+Use `--expect-pool-mode` with a mode change to reject stale edits.
+
+```bash
+herdr-pool api-keys google-ai-studio pool-herdr --enabled=false
+herdr-pool api-keys openrouter set or-2 --pool-mode=separate --separate-herdr=false
+herdr-pool api-keys openrouter set or-2 --separate-herdr=true
+```
+
+**Sync** lists the pool switch separately. Select it explicitly when
+copying a pause. A paused key can only fill a slot with Herdr access
+disabled. Older destinations skip transfers that cannot preserve a pause.
+
+### Automatic retries
+
+The OpenCode gateway keeps the provider and model fixed for the launch.
+Before output starts, a connection failure, empty response, timeout or HTTP
+401, 402, 403, 408, 429 or 5xx can move the same request to the next eligible
+key. There is no sleep between attempts. Every attempt rechecks access,
+the Space policy and the configured proxy. Each eligible key gets at most
+one attempt per request. Shared limits can rule out several keys at once.
+
+Each attempt has up to 15 seconds to deliver the first response byte,
+including connection setup and headers. A successful stream can run longer.
+Pool never retries a canceled request or replays output already sent to
+OpenCode. A provider might process an unanswered request and charge it
+even if the gateway times out. Network and provider time still add up
+when several keys are silent.
+
+When every eligible key is unavailable, the gateway returns **Pool exhausted**
+with the earliest known reset time. An explicit selection returns
+**Account unavailable** and never tries another key. Both stop the current
+turn with a local HTTP 400 and `X-Should-Retry: false`. The chat stays open.
+Pool activity retains the actual upstream codes. To pick up gateway changes,
+relaunch or resume the affected OpenCode worker. The parent orchestrator
+can stay open.
 
 ### Live API pool activity
 
-In **Agents**, right-click a running OpenCode agent or helper using an
-API-key gateway to open **Pool activity**. The window shows the selected
+In **Agents**, right-click a running OpenCode agent or nested helper using
+an API-key gateway, or click **Pool** on its row. **Pool activity** shows the
 model, accounts serving requests right now, and the most recent 96 events
 for this launch. When idle, the last account used is shown separately.
 An explicit handoff to a different model also shows the previous model.
@@ -409,14 +440,15 @@ An explicit handoff to a different model also shows the previous model.
 on a retry. **All events** shows each transition, newest first. Hover over
 a row for the full account name and details.
 
-- A new request gets a new number. **Retries** counts additional upstream
-  attempts for that same number, such as a switch after HTTP 429. OpenCode
-  can also retry on its own, which starts a new request. **Blocked** counts
-  requests stopped locally before any upstream attempt. **Errors** counts
-  failed upstream attempts, even if a later retry succeeded.
-- HTTP 503 can temporarily pause one Google project or the model across
-  projects. A shared pause has its own countdown. Google usage is observed
-  locally per project, so keys on the same project can show the same counts.
+- **OpenCode requests** counts calls received from the client. A retry in
+  the OpenCode terminal creates a new request number. **Attempts** counts
+  upstream calls and **Pool retries** counts additional attempts under the
+  same request number. Three requests with one attempt each therefore
+  show zero Pool retries.
+- **Blocked** counts requests refused locally before any upstream attempt.
+  **Errors** counts failed attempts, including those followed by success.
+- A shared pause has its own countdown. Google usage is observed locally
+  per project, so keys on the same project can show the same counts.
 - Gateway events arrive as they happen. Shared cooldowns refresh about
   every three seconds. The monitor sends no provider requests and stores
   no prompts, response text or API keys in the event history.
@@ -437,6 +469,7 @@ continues to use its own global settings. See [Space folders and policies](#spac
 
 Spaces inherit the global mode by default. A global **Separate** key can
 only be **Separate** or **Off** in a Space. A global **Off** key stays off.
+A paused key stays unavailable and keeps its place in a custom Space list.
 Use **Inherit** on a key to remove its local restriction. This keeps the
 Space's other settings, including its account list and model choices.
 
@@ -461,17 +494,16 @@ keep the account checkboxes until their CLI is updated.
 The local gateway gives OpenCode a temporary token and keeps provider keys
 outside the sandbox. During automatic launches it distributes requests
 over eligible keys for the same provider and model, using each key's proxy.
-On a per-key HTTP 429 before generation, it can retry once per remaining
-eligible key. A temporary 503 pauses the model across this provider.
-The gateway never replays started streams or network failures.
-Revoking access applies to the next request, including failover attempts.
+[Automatic retries](#automatic-retries) move to another eligible account
+after a key-specific failure. Revoking access applies to the next attempt.
 
 [OpenRouter limits](https://openrouter.ai/docs/api/reference/limits) can
 apply globally. A free-tier 429 with exhausted rate-limit headers pauses
 all OpenRouter `:free` models and `openrouter/free` together. For
 [OpenAI-style headers](https://developers.openai.com/api/docs/guides/rate-limits),
 Pool reads the retry time and exhausted request or token windows. Without a
-usable reset hint the default is 60 seconds for 429 or 30 seconds for 503.
+usable reset hint the default is 60 seconds for 429, five minutes for
+401/402/403 and 30 seconds for other temporary key failures.
 The displayed time is a local retry estimate. External usage can affect it.
 Pool and Hindsight share cooldowns for shared keys on this machine.
 Run `herdr-hindsight rebuild` once after upgrading the sidecar.
@@ -496,6 +528,14 @@ Built-in AGY, Codex, ZCode, OpenCode, and Kimi orchestrator profiles already
 include this Hindsight MCP. Pool finds the project from the launch directory
 (`--cwd`), using the focused pane in the active tab when available. Space
 policy and native chat history keep their existing keys.
+
+For disposable test launches set `HERDR_POOL_DISABLE_HINDSIGHT=1`.
+Pool also recognizes its own `herdr-pool/.verify-cache.*` and
+`herdr-pool/.zcode-qa.*` scratch directories. These launches omit the
+Hindsight MCP server, bank marker and automatic provisioning. A profile
+whose Hindsight server is explicitly disabled also skips provisioning.
+Project names such as `space` and `work` are unaffected. Explicit
+`hindsight bank`, `ensure` and `bind` commands remain available.
 
 ### Keeping project memory across moves
 
