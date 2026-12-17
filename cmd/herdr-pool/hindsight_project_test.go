@@ -273,6 +273,62 @@ func TestHindsightLaunch(t *testing.T) {
 			t.Errorf("disabled launch %s staged wrong MCP servers: %v", tc.id, servers)
 		}
 	}
+	disabledProfileConfig := "[mcp_servers.hindsight]\nurl = '" + server.URL + "/mcp/stale/'\nenabled = false\n[mcp_servers.docs]\nurl = 'https://docs.test/mcp/'\n"
+	write(workerPath, disabledProfileConfig)
+	disabledProfileCwd := filepath.Join(t.TempDir(), "work")
+	if err := os.MkdirAll(disabledProfileCwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := run("disabled-profile", disabledProfileCwd, "--profile", "codex/example", "--net", NetModeHost,
+		"--task", "Check disabled profile MCP")
+	if err != nil {
+		t.Fatalf("disabled profile launch: %v: %s", err, out)
+	}
+	if got := int(requests.Load()); got != 2 {
+		t.Errorf("disabled profile made a Hindsight request, total = %d", got)
+	}
+	if _, err := os.Stat(filepath.Join(disabledProfileCwd, ".herdr-hindsight-bank")); !os.IsNotExist(err) {
+		t.Errorf("disabled profile created bank marker: %v", err)
+	}
+	if strings.Contains(out, "Hindsight Memory Bank:") || strings.Contains(out, "HERDR_HINDSIGHT_BANK\x00") {
+		t.Errorf("disabled profile launch supplied Hindsight prompt or environment: %q", out)
+	}
+	if raw, err := os.ReadFile(workerPath); err != nil || string(raw) != disabledProfileConfig {
+		t.Errorf("disabled profile launch rewrote live profile: %v", err)
+	}
+	disabledAlias := server.URL + "/mcp/disabled/"
+	mixedProfileConfig := "[mcp_servers.hindsight]\nurl = '" + server.URL + "/mcp/stale/'\n[mcp_servers.legacy-memory]\nurl = '" + disabledAlias + "'\ndisabled = true\n"
+	write(workerPath, mixedProfileConfig)
+	mixedProfileCwd := filepath.Join(t.TempDir(), "space")
+	if err := os.MkdirAll(mixedProfileCwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err = run("mixed-profile", mixedProfileCwd, "--profile", "codex/example", "--net", NetModeHost,
+		"--task", "Check mixed profile MCP")
+	if err != nil {
+		t.Fatalf("mixed profile launch: %v: %s", err, out)
+	}
+	if got := int(requests.Load()); got != 3 {
+		t.Errorf("mixed profile bank checks = %d, want 3", got)
+	}
+	if !strings.Contains(out, "HERDR_HINDSIGHT_BANK\x00") || !strings.Contains(out, "Hindsight Memory Bank:") {
+		t.Errorf("enabled Hindsight entry was not used for mixed profile: %q", out)
+	}
+	staged, err := readModelConfig(filepath.Join(p.SessionDir("mixed-profile"), "state", "codex", "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagedServers, _ := staged["mcp_servers"].(map[string]any)
+	if got := stringValue(stagedServers, "hindsight.url"); !strings.HasPrefix(got, server.URL+"/mcp/") || strings.Contains(got, "stale") {
+		t.Errorf("enabled Hindsight entry was not scoped: %q", got)
+	}
+	legacy, _ := stagedServers["legacy-memory"].(map[string]any)
+	if legacy["url"] != disabledAlias || legacy["disabled"] != true {
+		t.Errorf("disabled entry was changed while staging mixed profile: %v", legacy)
+	}
+	if raw, err := os.ReadFile(workerPath); err != nil || string(raw) != mixedProfileConfig {
+		t.Errorf("mixed profile launch rewrote live profile: %v", err)
+	}
 	write(workerPath, "[mcp_servers.hindsight\n")
 	if out, err := run("broken", space, "--profile", "codex/example"); err == nil || !strings.Contains(out, "read codex MCP config") {
 		t.Fatalf("malformed MCP config was not rejected: %v: %s", err, out)
