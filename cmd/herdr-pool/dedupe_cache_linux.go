@@ -62,7 +62,7 @@ func cacheLocation(p Paths, id, harness string) (dir, root string) {
 		return dir, filepath.Join(dir, "state")
 	}
 	if name, ok := strings.CutPrefix(id, "@"); ok && len(name) == 64 {
-		if _, err := hex.DecodeString(name); err == nil && (harness == "agy" || harness == "codex") {
+		if _, err := hex.DecodeString(name); err == nil && validCacheHarness(harness) {
 			dir = filepath.Join(p.DataDir, "orchestrator-state", name, harness)
 			return dir, dir
 		}
@@ -158,10 +158,16 @@ func (c *cachePass) asset(id, harness, rel string, file *os.File, size int64) er
 			return nil
 		}
 	}
-	if donor != "" || len(c.refs) < maxCacheReferences {
-		c.refs[key] = id
-		c.changed = true
+	// All entries are replaceable hints. A full index must still learn
+	// fingerprints for newly installed versions.
+	if donor == "" && len(c.refs) >= maxCacheReferences {
+		for old := range c.refs {
+			delete(c.refs, old)
+			break
+		}
 	}
+	c.refs[key] = id
+	c.changed = true
 	return nil
 }
 

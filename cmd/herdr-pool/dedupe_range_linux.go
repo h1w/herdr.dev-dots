@@ -41,6 +41,33 @@ func dedupeFilePair(src, dst *os.File, size int64) (shared int64, err error) {
 	if size == 0 {
 		return 0, nil
 	}
+	return dedupeWithAlignment(src, size, func(n int64) (int64, error) {
+		return dedupeRange(src, dst, n)
+	})
+}
+
+// Equal-size files can normally share the partial block at EOF. If the
+// filesystem requires alignment, retry just the complete blocks once.
+// The kernel still compares every shared byte and the tail remains private.
+func dedupeWithAlignment(src *os.File, size int64, attempt func(int64) (int64, error)) (int64, error) {
+	n, err := attempt(size)
+	if err != syscall.EINVAL {
+		return n, err
+	}
+	var fs syscall.Statfs_t
+	statErr := syscall.Fstatfs(int(src.Fd()), &fs)
+	runtime.KeepAlive(src)
+	if statErr != nil || fs.Bsize <= 0 {
+		return n, err
+	}
+	aligned := size - size%int64(fs.Bsize)
+	if aligned == 0 || aligned == size {
+		return n, err
+	}
+	return attempt(aligned)
+}
+
+func dedupeRange(src, dst *os.File, size int64) (int64, error) {
 	srcFD, dstFD := src.Fd(), dst.Fd()
 	info := fileDedupeRangeInfo{DestFd: int64(dstFD)}
 	req := struct {

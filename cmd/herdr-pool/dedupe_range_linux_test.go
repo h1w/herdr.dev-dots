@@ -47,9 +47,7 @@ func TestDedupeFilePairIdenticalAndCopyOnWrite(t *testing.T) {
 				}
 				t.Fatal(err)
 			}
-			if shared != int64(size) {
-				t.Fatalf("shared = %d, want %d", shared, size)
-			}
+			checkDedupeLength(t, src, shared, int64(size))
 			gotSrc := make([]byte, size)
 			gotDst := make([]byte, size)
 			if _, err := src.ReadAt(gotSrc, 0); err != nil {
@@ -114,5 +112,50 @@ func TestDedupeFilePairClosedSourceReturnsEBADF(t *testing.T) {
 
 func isDedupeUnsupported(err error) bool {
 	var errno syscall.Errno
-	return errors.As(err, &errno) && (errno == syscall.EOPNOTSUPP || errno == syscall.ENOTTY || errno == syscall.EINVAL)
+	return errors.As(err, &errno) && (errno == syscall.EOPNOTSUPP || errno == syscall.ENOTTY || errno == syscall.ENOSYS)
+}
+
+func checkDedupeLength(t *testing.T, src *os.File, shared, size int64) {
+	t.Helper()
+	var fs syscall.Statfs_t
+	if err := syscall.Fstatfs(int(src.Fd()), &fs); err != nil {
+		t.Fatal(err)
+	}
+	if shared <= 0 || (shared != size && shared != size-size%int64(fs.Bsize)) {
+		t.Fatalf("shared = %d, want %d or the complete blocks", shared, size)
+	}
+}
+
+func TestDedupeFilePairAlignmentRetry(t *testing.T) {
+	src, _ := dedupeFixtures(t, nil, nil)
+	var fs syscall.Statfs_t
+	if err := syscall.Fstatfs(int(src.Fd()), &fs); err != nil {
+		t.Fatal(err)
+	}
+	block := int64(fs.Bsize)
+	attempts := 0
+	got, err := dedupeWithAlignment(src, 2*block+3, func(n int64) (int64, error) {
+		attempts++
+		if n%block != 0 {
+			return 0, syscall.EINVAL
+		}
+		return n, nil
+	})
+	if err != nil || got != 2*block || attempts != 2 {
+		t.Fatalf("retry = %d, %v after %d tries", got, err, attempts)
+	}
+	for _, n := range []int64{block - 1, block, block + 1} {
+		attempts = 0
+		failure := syscall.EINVAL
+		if n > block {
+			failure = syscall.EBADF
+		}
+		_, err := dedupeWithAlignment(src, n, func(int64) (int64, error) {
+			attempts++
+			return 0, failure
+		})
+		if err != failure || attempts != 1 {
+			t.Fatalf("unexpected retry for %d bytes: %v after %d tries", n, err, attempts)
+		}
+	}
 }

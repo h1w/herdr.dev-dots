@@ -174,11 +174,10 @@ func openDirPath(p string) (int, error) {
 }
 
 func openDirAtPath(fd int, rel string) (int, error) {
-	cur, err := syscall.Dup(fd)
+	cur, err := syscall.Openat(fd, ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
-	syscall.CloseOnExec(cur)
 	parts := strings.Split(rel, "/")
 	for _, part := range parts {
 		if part == "" {
@@ -210,12 +209,13 @@ func allowedCacheAssetRel(rel, harness string) bool {
 			return false
 		}
 	}
-	lowerParts := strings.Split(strings.ToLower(rel), "/")
-	for _, forbidden := range []string{"auth", "credential", "token", "password", "secret", "database", "config", "settings", "transcript", "chatlog", "chat-log", "chat_log", ".db", ".sqlite", ".sql", ".log"} {
-		for _, part := range lowerParts {
-			if strings.Contains(part, forbidden) || strings.HasSuffix(part, ".sqlite3") {
-				return false
-			}
+	lower := strings.ToLower(rel)
+	for _, forbidden := range []string{
+		"auth", "credential", "token", "password", "secret", "database", "config", "settings",
+		"transcript", "chatlog", "chat-log", "chat_log", ".db", ".sql", ".log", ".jsonl", ".env", ".pem",
+	} {
+		if strings.Contains(lower, forbidden) {
+			return false
 		}
 	}
 	switch harness {
@@ -225,10 +225,7 @@ func allowedCacheAssetRel(rel, harness string) bool {
 		if strings.HasPrefix(rel, "agy-cli/builtin/") || strings.HasPrefix(rel, "agy-cli/cache/marketplaces/") {
 			return true
 		}
-		if len(parts) != 4 || parts[0] != "agy-cli" || parts[1] != "mcp" || !strings.HasSuffix(rel, ".json") {
-			return false
-		}
-		return true
+		return len(parts) == 4 && parts[0] == "agy-cli" && parts[1] == "mcp" && strings.HasSuffix(rel, ".json")
 	}
 	return false
 }

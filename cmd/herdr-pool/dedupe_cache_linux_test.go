@@ -7,8 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 )
 
@@ -212,15 +212,21 @@ func TestCacheCoWAcrossLaunches(t *testing.T) {
 	c.loadIndex()
 	before, _ := os.Stat(x)
 	err := c.process("worker-x", "codex")
-	if errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOTTY) {
+	if isDedupeUnsupported(err) {
 		t.Skip("requires extent sharing")
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := c.reports["codex"]; r.SharedBytes != int64(len(a)) || r.Errors != 0 {
+	if r := c.reports["codex"]; r.Matches != 1 || r.Errors != 0 {
 		t.Fatalf("CoW pairing failed: %+v", r)
 	}
+	f, err := os.Open(y)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	checkDedupeLength(t, f, c.reports["codex"].SharedBytes, int64(len(a)))
 	after, _ := os.Stat(x)
 	if !os.SameFile(before, after) || before.Mode() != after.Mode() || before.ModTime() != after.ModTime() {
 		t.Fatal("deduplication replaced a file or modified metadata")
@@ -283,5 +289,22 @@ func TestCacheBusyDonorAndExitBudget(t *testing.T) {
 	c.byteLimit = int64(len(data))
 	if err := c.process("worker-b", "codex"); !errors.Is(err, errCacheBudget) || c.reports["codex"].Files != 1 {
 		t.Fatalf("expected a bounded scan: %+v, %v", c.reports["codex"], err)
+	}
+}
+
+func TestCacheFullIndexLearnsNewVersions(t *testing.T) {
+	p, _ := testOrchestratorPaths(t)
+	c := newCachePass(p, false)
+	for i := 0; i < maxCacheReferences; i++ {
+		c.refs[strconv.Itoa(i)] = "old"
+	}
+	for _, id := range []string{"new-a", "new-b"} {
+		cacheFixture(t, p, id, sampleCodexAsset, bytes.Repeat([]byte("X"), 4096))
+		if err := c.process(id, "codex"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(c.refs) != maxCacheReferences || c.reports["codex"].Matches != 1 {
+		t.Fatalf("index has %d references, report %+v", len(c.refs), c.reports["codex"])
 	}
 }
