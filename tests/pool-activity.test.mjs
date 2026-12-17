@@ -71,6 +71,65 @@ test("signals distinguish streaming, blocked, and an error with an account coold
   assert.match(eventText({ request: 8, attempt: 1, kind: "attempt" }), /Request 8 · Attempt 1/);
 });
 
+test("a slow new request stays waiting and shows the most recent unrecovered upstream failure", () => {
+  const now = 200_000;
+  const accounts = new Map([
+    ["gai-15", { id: "gai-15", label: "GAI 15" }],
+    ["gai-16", { id: "gai-16", label: "GAI 16" }],
+  ]);
+  const events = [
+    { request: 53, attempt: 1, kind: "error", at_ms: now - 110_000, status: 429, account: "gai-15" },
+    { request: 54, attempt: 1, kind: "error", at_ms: now - 100_000, status: 503, account: "gai-16" },
+    { request: 55, attempt: 1, kind: "attempt", at_ms: now - 92_000, account: "gai-15" },
+  ];
+  const status = activityStatus("live", [
+    { request: 55, attempt: 1, kind: "attempt", at_ms: now - 92_000, account: "gai-15" },
+  ], events, accounts, now);
+  assert.equal(status.tone, "bad", "long pending work must be prominent without implying success");
+  assert.match(status.compact, /Slow · #55 waiting 1m 32s/);
+  assert.match(status.compact, /#54 HTTP 503 GAI 16/);
+  assert.doesNotMatch(status.compact, /Pool retry|succeeded|ready/i, "a new OpenCode request is not a Pool retry");
+
+  const retry = activityStatus("live", [
+    { request: 54, attempt: 2, kind: "attempt", at_ms: now - 92_000, account: "gai-15" },
+  ], events, accounts, now);
+  assert.match(retry.compact, /Pool retry 1 · #54 waiting 1m 32s/);
+  assert.doesNotMatch(retry.compact, /Pool retry 2|OpenCode #54/);
+
+  const recovered = activityStatus("live", [
+    { request: 56, attempt: 1, kind: "attempt", at_ms: now - 1000, account: "gai-15" },
+  ], [
+    { request: 54, attempt: 1, kind: "error", at_ms: now - 10_000, status: 503, account: "gai-16" },
+    { request: 55, attempt: 1, kind: "success", at_ms: now - 2000, account: "gai-15" },
+    { request: 56, attempt: 1, kind: "attempt", at_ms: now - 1000, account: "gai-15" },
+  ], accounts, now);
+  assert.doesNotMatch(recovered.compact, /#54 HTTP 503/, "a later request success recovers the prior failure for the summary");
+});
+
+test("latest terminal state follows oldest-to-newest snapshots including success and blocked", () => {
+  const accounts = new Map();
+  const afterSuccess = activityStatus("live", [], [
+    { request: 1, kind: "error", status: 503, at_ms: 100 },
+    { request: 2, kind: "success", at_ms: 200 },
+  ], accounts, 300);
+  assert.match(afterSuccess.compact, /^Idle · last success/);
+  assert.equal(afterSuccess.tone, "good");
+
+  const afterBlocked = activityStatus("live", [], [
+    { request: 1, kind: "error", status: 503, at_ms: 100 },
+    { request: 2, kind: "success", at_ms: 200 },
+    { request: 3, kind: "blocked", status: 429, at_ms: 300, reason: "Cooling down" },
+  ], accounts, 400);
+  assert.match(afterBlocked.compact, /^Last request blocked/);
+
+  const afterCanceled = activityStatus("live", [{ request: 4, attempt: 1, kind: "attempt", at_ms: 350 }], [
+    { request: 1, kind: "error", status: 503, at_ms: 100 },
+    { request: 2, kind: "canceled", at_ms: 200 },
+    { request: 4, kind: "attempt", at_ms: 350 },
+  ], accounts, 400);
+  assert.doesNotMatch(afterCanceled.compact, /#1 HTTP 503/);
+});
+
 test("monitor binds polling to its captured machine and closes its overlay", async () => {
   calls.length = 0;
   response = { state: "ended", revision: 4, now_ms: 9000 };
@@ -230,6 +289,50 @@ test("attempt history retains key changes and expands to every event", () => {
   assert.match(text(allEvents[3]), /Started GAI 14\s+From GAI 12/);
 });
 
+test("All events keeps the historical attempt and live stream distinct while pending stays prominent", () => {
+  const now = Date.now();
+  const streamStart = now - 8000;
+  const monitor = new PoolActivity();
+  monitor.session = { id: "worker", provider: "Google AI Studio" };
+  monitor.agentName = "Worker";
+  monitor.model = "fixed-model";
+  monitor.state = "live";
+  monitor.receivedAt = now;
+  monitor.snapshot = {
+    now_ms: now,
+    accounts: [
+      { id: "stream", label: "Google AI Studio project with a deliberately long account label" },
+      { id: "pending", label: "Google AI Studio second project with another long account label" },
+    ],
+    active: [
+      { request: 7, attempt: 1, kind: "streaming", account: "stream", at_ms: now - 5000 },
+      { request: 8, attempt: 1, kind: "attempt", account: "pending", at_ms: now - 20_000 },
+    ],
+    events: [
+      { request: 7, attempt: 1, kind: "attempt", account: "stream", at_ms: streamStart, duration_ms: 842 },
+      { request: 7, attempt: 1, kind: "streaming", account: "stream", at_ms: now - 5000, duration_ms: 900 },
+      { request: 8, attempt: 1, kind: "attempt", account: "pending", at_ms: now - 20_000 },
+    ],
+  };
+  const find = (node, id) => node?.key === id ? node : node?.items?.map(child => find(child, id)).find(Boolean);
+  const text = node => typeof node === "string" ? node : (node?.items ?? []).map(text).join(" ");
+  const accounts = new Map(monitor.snapshot.accounts.map(account => [account.id, account]));
+  const status = activityStatus("live", monitor.snapshot.active, monitor.snapshot.events, accounts, now);
+  assert.match(status.compact, /^Slow · #8 waiting 20s · Streaming #7/);
+  assert.doesNotMatch(status.compact, /deliberately long|another long/);
+
+  const tree = monitor.render();
+  find(tree, "pool-activity-mode-1").events.on_click(null, { notify() {} });
+  const rows = find(monitor.render(), "pool-activity-events").items;
+  const streamRow = rows.find(row => text(row).includes("#7 Streaming"));
+  const attemptRow = rows.find(row => text(row).includes("#7 Started"));
+  assert.ok(streamRow, "the streaming event retains its own live row");
+  assert.ok(attemptRow, "the historical attempt retains its original row");
+  assert.match(text(streamRow), /#7 Streaming .*5s/);
+  assert.match(text(attemptRow), /#7 Started .*842ms/);
+  assert.match(text(tree), /Active · Slow pending 20s/);
+});
+
 test("activity view shows provider state, usage, attempt sequence and legacy limits", () => {
   const monitor = new PoolActivity();
   monitor.session = { id: "work519", provider: "Google AI Studio" };
@@ -249,7 +352,9 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   assert.match(allText, /OpenCode requests 4/);
   assert.match(allText, /Pool retries 1/);
   assert.match(allText, /13\/20 today/);
-  assert.match(allText, /Ready/);
+  assert.match(allText, /1 eligible/);
+  assert.match(allText, /No observed cooldown/);
+  assert.match(allText, /Older gateway · relaunch this worker for updated retries/);
   assert.match(allText, /#3 · retry 1 Failed · HTTP 503 Key one 842ms/);
   assert.match(allText, /LAST USED/);
   assert.match(allText, /Blocked 1/);
@@ -268,14 +373,16 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
       { id: "red", label: "Daily", reason: "RPD limit", until_ms: now + 9000000 },
       { id: "slow", label: "Timed out", reason: "Provider timeout (504)", until_ms: now + 15000 },
       { id: "ok", label: "Next key" },
-      { id: "active", label: "Current" },
+      { id: "active", label: "Current", reason: "HTTP 429", until_ms: now + 25000 },
+      { id: "unavailable", label: "Unavailable key", reason: "Credentials unavailable", until_ms: null },
     ],
     active: [{ kind: "attempt", request: 5, attempt: 2, account: "active", at_ms: now }],
     events: [],
   };
   const switching = text(monitor.render());
-  assert.match(switching, /Pool retry 1 · Current/);
-  assert.match(switching, /Current Active .*Next key Ready .*Timed out 504 cooldown .*Daily RPD limit/);
+  assert.match(switching, /Pool retry 1 · #5 waiting .*Current/);
+  assert.match(switching, /Current Active .*Next key No observed cooldown .*Timed out 504 cooldown .*Daily RPD limit .*Unavailable key Credentials unavailable/);
+  assert.match(switching, /1 active · 1 eligible · 2 cooling · 1 unavailable/);
   monitor.snapshot.accounts.length = 2;
   monitor.snapshot.active = [];
   monitor.snapshot.events.push({ request: 5, attempt: 2, kind: "blocked", status: 504, until_ms: now + 15000 });
@@ -299,7 +406,7 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   };
   const inFlight = monitor.render();
   const activeText = text(inFlight);
-  assert.match(activeText, /1 streaming · 1 pending/);
+  assert.match(activeText, /#5 waiting .*Streaming #4/);
   assert.match(activeText, /ACTIVE NOW/);
   assert.match(activeText, /GAI 4, GAI 5/);
   assert.match(activeText, /Active · Streaming · 2s/);
@@ -311,6 +418,36 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   visit(monitor.render());
   assert.equal(ids.length, monitor.snapshot.events.length);
   assert.equal(new Set(ids).size, ids.length, "same-millisecond request events have unique timeline IDs");
+
+  const waitStart = Date.now() - 92_000;
+  monitor.receivedAt = Date.now();
+  monitor.snapshot = {
+    now_ms: Date.now(), initial_timeout_ms: 120_000,
+    accounts: [{ id: "gai-15", label: "GAI 15" }, { id: "gai-16", label: "GAI 16" }],
+    active: [{ request: 55, attempt: 1, kind: "attempt", account: "gai-15", at_ms: waitStart }],
+    events: [
+      { request: 54, attempt: 1, kind: "error", account: "gai-16", status: 503, at_ms: waitStart - 8000, duration_ms: 842 },
+      { request: 55, attempt: 1, kind: "attempt", account: "gai-15", at_ms: waitStart },
+    ],
+  };
+  const waitingTree = monitor.render();
+  const waitingText = text(waitingTree);
+  assert.match(waitingText, /Slow · #55 waiting 1m 32s · #54 HTTP 503 GAI 16/);
+  assert.match(waitingText, /Initial timeout · 2m/);
+  assert.match(waitingText, /#55 Waiting GAI 15 1m 32s/);
+  const waitingTooltips = [];
+  const collectWaitingTooltips = node => { if (node?.tooltipText) waitingTooltips.push(node.tooltipText); for (const child of node?.items ?? []) collectWaitingTooltips(child); };
+  collectWaitingTooltips(waitingTree);
+  assert.ok(waitingTooltips.some(value => String(value).includes("does not verify that the key is healthy")));
+
+  const streamStart = Date.now() - 5000;
+  monitor.receivedAt = Date.now();
+  monitor.snapshot = {
+    now_ms: Date.now(), accounts: [{ id: "gai-15", label: "GAI 15" }],
+    active: [{ request: 56, attempt: 1, kind: "streaming", account: "gai-15", at_ms: streamStart }],
+    events: [{ request: 56, attempt: 1, kind: "streaming", account: "gai-15", at_ms: streamStart }],
+  };
+  assert.match(text(monitor.render()), /#56 Streaming GAI 15 5s/);
 
   monitor.state = "legacy";
   monitor.snapshot = { now_ms: Date.now(), requests: 0, attempts: 0, retries: 0, errors: 0,
