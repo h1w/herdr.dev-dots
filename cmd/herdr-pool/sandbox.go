@@ -1475,7 +1475,11 @@ func cmdRun(p Paths, args []string) {
 			}
 			if isOrchestrator && strings.EqualFold(harness, "zcode") && strings.TrimSpace(modelQuery) == "" {
 				previous := readZcodeRuntimeModel(orchestratorRoot)
-				modelQuery, effortQuery = permittedSavedZcodePreference(chosenAcc.ID, chosenSnap, policy, previous)
+				var savedEffort string
+				modelQuery, savedEffort = permittedSavedZcodePreference(chosenAcc.ID, chosenSnap, policy, previous)
+				if effortQuery == "" {
+					effortQuery = savedEffort
+				}
 			}
 			modelQuery, effortQuery, lerr = resolveWorkerLaunchModel(profInfo, chosenAcc.ID, chosenSnap, chosenRanked, policy, modelQuery, effortQuery)
 			if lerr != nil {

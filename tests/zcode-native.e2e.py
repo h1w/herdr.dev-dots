@@ -182,6 +182,11 @@ def verify(pool, binary, root, server):
     for target in ("auto", "zcode-1"):
         invoke(*launch[:-1], target, "--space", str(work), "--space-id", "qa-b", "--cwd", str(work),
                "--task", "Check globally disabled account", "--", "--json", ok=False)
+    invoke(*launch, *scope, "--model", "GLM-5.4", "--task", "Check rejected model", "--", "--json", ok=False)
+    invoke(*launch, *scope, "--effort", "high", "--task", "Check rejected effort", "--", "--json", ok=False)
+    invoke("space", "set", str(work), "--space-id=qa-a", "--account-effort=zcode-1:glm-5.3-flash:low=disabled")
+    invoke(*launch, *scope, "--task", "Check no enabled efforts", "--", "--json", ok=False)
+    invoke("space", "set", str(work), "--space-id=qa-a", "--account-effort=zcode-1:glm-5.3-flash:low=inherit")
     assert not server.calls, server.calls
     first = invoke(*launch, *scope, "--task", "Check A", "--", "--json")
     resumed = invoke(*launch, *scope, "--resume", "--task", "Check A again", "--", "--json")
