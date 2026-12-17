@@ -63,6 +63,10 @@ func copyWinSize(srcFd, dstFd uintptr) {
 }
 
 func makeRawTerminal(fd uintptr) (func(), error) {
+	return setRawTerminalMode(fd, false)
+}
+
+func setRawTerminalMode(fd uintptr, lineOutput bool) (func(), error) {
 	var orig syscall.Termios
 	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TCGETS, uintptr(unsafe.Pointer(&orig))); errno != 0 {
 		return func() {}, errno
@@ -70,6 +74,9 @@ func makeRawTerminal(fd uintptr) (func(), error) {
 	raw := orig
 	raw.Iflag &^= syscall.IGNBRK | syscall.BRKINT | syscall.PARMRK | syscall.ISTRIP | syscall.INLCR | syscall.IGNCR | syscall.ICRNL | syscall.IXON
 	raw.Oflag &^= syscall.OPOST
+	if lineOutput {
+		raw.Oflag |= syscall.OPOST | syscall.ONLCR
+	}
 	raw.Lflag &^= syscall.ECHO | syscall.ECHONL | syscall.ICANON | syscall.ISIG | syscall.IEXTEN
 	raw.Cflag &^= syscall.CSIZE | syscall.PARENB
 	raw.Cflag |= syscall.CS8

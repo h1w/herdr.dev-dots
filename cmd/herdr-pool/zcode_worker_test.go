@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,7 +52,7 @@ func TestParseZcodeJSONTurnRequiresExactNativeIdentity(t *testing.T) {
 }
 
 func TestReadZcodeTaskTreatsBracketedMultilinePasteAsOneTurn(t *testing.T) {
-	reader := bufio.NewReader(strings.NewReader("\x1b[200~first line\nsecond line\x1b[201~"))
+	reader := bufio.NewReader(strings.NewReader("\x1b[200~first line\nsecond line\x1b[201~\r"))
 	var out bytes.Buffer
 	task, exit, err := readZcodeTask(reader, &out)
 	if err != nil || exit || task != "first line\nsecond line" {
@@ -58,6 +60,78 @@ func TestReadZcodeTaskTreatsBracketedMultilinePasteAsOneTurn(t *testing.T) {
 	}
 	if _, err := reader.ReadByte(); err == nil {
 		t.Fatal("paste parser left trailing bytes that could trigger a second submission")
+	}
+}
+
+func TestReadZcodeTaskEchoesUTF8WithoutChangingBytes(t *testing.T) {
+	const text = "Проверка 2"
+	reader := bufio.NewReader(strings.NewReader(text + "\r"))
+	var out bytes.Buffer
+	task, exit, err := readZcodeTask(reader, &out)
+	if err != nil || exit || task != text {
+		t.Fatalf("readZcodeTask() = (%q, %t, %v)", task, exit, err)
+	}
+	if got := out.String(); got != text+"\n" {
+		t.Fatalf("echo changed UTF-8 bytes: %q", got)
+	}
+}
+
+func TestZcodeBracketedPasteModeDisablesOnError(t *testing.T) {
+	var out bytes.Buffer
+	wantErr := errors.New("turn failed")
+	err := withZcodeBracketedPaste(&out, func(terminal io.Writer) error {
+		_, writeErr := io.WriteString(terminal, "первая\nвторая\n")
+		if writeErr != nil {
+			return writeErr
+		}
+		return wantErr
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("withZcodeBracketedPaste() error = %v", err)
+	}
+	if got, want := out.String(), "\x1b[?2004hпервая\nвторая\n\x1b[?2004l"; got != want {
+		t.Fatalf("terminal output = %q, want %q", got, want)
+	}
+}
+
+func TestZcodeTerminalModeUsesOnlcrWhileRelayKeepsRawOutput(t *testing.T) {
+	ptmx, pts, err := openPTY()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ptmx.Close()
+	defer pts.Close()
+
+	restoreZcode, err := setRawTerminalMode(pts.Fd(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pts.Write([]byte("one\ntwo\n")); err != nil {
+		t.Fatal(err)
+	}
+	gotCRLF := make([]byte, len("one\r\ntwo\r\n"))
+	if _, err := io.ReadFull(ptmx, gotCRLF); err != nil {
+		t.Fatal(err)
+	}
+	if string(gotCRLF) != "one\r\ntwo\r\n" {
+		t.Fatalf("ZCode PTY output = %q", gotCRLF)
+	}
+	restoreZcode()
+
+	restoreRelay, err := makeRawTerminal(pts.Fd())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoreRelay()
+	if _, err := pts.Write([]byte("one\ntwo\n")); err != nil {
+		t.Fatal(err)
+	}
+	gotRaw := make([]byte, len("one\ntwo\n"))
+	if _, err := io.ReadFull(ptmx, gotRaw); err != nil {
+		t.Fatal(err)
+	}
+	if string(gotRaw) != "one\ntwo\n" {
+		t.Fatalf("OSC relay PTY output changed: %q", gotRaw)
 	}
 }
 
@@ -131,7 +205,7 @@ func TestZcodeInteractiveLoopSendsInitialTaskAndResumesFollowups(t *testing.T) {
 		return json.Marshal(zcodeTurnResult{SessionID: sessionID, TurnID: turnID, Response: response})
 	}
 	err := runZcodeInteractiveLoop("initial task", "", "", state, "GLM-5.3-Flash", "low",
-		strings.NewReader("\x1b[200~two\nlines\x1b[201~\x04"), &output, &errorOutput, call,
+		strings.NewReader("\x1b[200~two\nlines\x1b[201~\r\x04"), &output, &errorOutput, call,
 		func(id string) error { saved = append(saved, id); return nil })
 	if err != nil {
 		t.Fatal(err)
@@ -149,6 +223,9 @@ func TestZcodeInteractiveLoopSendsInitialTaskAndResumesFollowups(t *testing.T) {
 	}
 	if errorOutput.Len() != 0 {
 		t.Fatalf("unexpected error output: %q", errorOutput.String())
+	}
+	if got := strings.Count(output.String(), "\n> "); got != 2 {
+		t.Fatalf("multiline hc send produced %d prompts, want one after each turn", got)
 	}
 }
 

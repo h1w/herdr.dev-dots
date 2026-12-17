@@ -363,6 +363,20 @@ func (b *zcodeErrorBuffer) bytes() []byte {
 	return append(result, b.tail...)
 }
 
+func withZcodeBracketedPaste(dst io.Writer, run func(io.Writer) error) (err error) {
+	_, startErr := io.WriteString(dst, "\x1b[?2004h")
+	defer func() {
+		_, stopErr := io.WriteString(dst, "\x1b[?2004l")
+		if err == nil {
+			err = stopErr
+		}
+	}()
+	if startErr != nil {
+		return startErr
+	}
+	return run(dst)
+}
+
 func classifyZcodeCLIError(stderr []byte) error {
 	if zcodeBilling1113Code.Match(stderr) || zcodeBilling1113Tag.Match(stderr) {
 		return errors.New("ZCode billing/key type error (1113): check that this key belongs to a Personal Coding Plan, not a Standard plan; this is not normal quota exhaustion")
@@ -398,35 +412,22 @@ func runZcodeInteractiveLoop(initialTask, nativeSession, savedExcerpt string, st
 		if savedExcerpt != "" {
 			fmt.Fprintln(output, sanitizeZcodeResponse(savedExcerpt, 4000))
 		}
-		if initialTask != "" {
-			if len(initialTask) > zcodeTaskLimit {
-				return errors.New("ZCode initial task exceeds the input limit")
-			}
-			writeZcodeOSC(output, "working")
-			var err error
-			nativeSession, err = runZcodeTurn(initialTask, nativeSession, stateDir, model, effort, output, errorOutput, call, saveSession)
-			if err != nil {
-				writeZcodeOSC(output, "error")
-				return err
-			}
-			writeZcodeOSC(output, "idle")
-		} else {
-			writeZcodeOSC(output, "idle")
-		}
-	} else {
-		if strings.TrimSpace(initialTask) == "" {
-			return errors.New("a ZCode worker requires an initial task")
-		}
-		if len(initialTask) > zcodeTaskLimit {
-			return errors.New("ZCode initial task exceeds the input limit")
-		}
+	} else if strings.TrimSpace(initialTask) == "" {
+		return errors.New("a ZCode worker requires an initial task")
+	}
+	if len(initialTask) > zcodeTaskLimit {
+		return errors.New("ZCode initial task exceeds the input limit")
+	}
+	if initialTask != "" {
 		writeZcodeOSC(output, "working")
 		var err error
-		nativeSession, err = runZcodeTurn(initialTask, "", stateDir, model, effort, output, errorOutput, call, saveSession)
+		nativeSession, err = runZcodeTurn(initialTask, nativeSession, stateDir, model, effort, output, errorOutput, call, saveSession)
 		if err != nil {
 			writeZcodeOSC(output, "error")
 			return err
 		}
+		writeZcodeOSC(output, "idle")
+	} else {
 		writeZcodeOSC(output, "idle")
 	}
 
@@ -458,13 +459,15 @@ func runZcodeInteractiveLoop(initialTask, nativeSession, savedExcerpt string, st
 
 func runZcodeInteractivePTY(initialTask, nativeSession, savedExcerpt string, stateDir, model, effort string,
 	call func(task, sessionID string) ([]byte, error), saveSession func(string) error) error {
-	restore, err := makeRawTerminal(os.Stdin.Fd())
+	restore, err := setRawTerminalMode(os.Stdin.Fd(), true)
 	if err != nil {
 		return fmt.Errorf("prepare ZCode worker prompt: %w", err)
 	}
 	defer restore()
-	return runZcodeInteractiveLoop(initialTask, nativeSession, savedExcerpt, stateDir, model, effort,
-		os.Stdin, os.Stdout, os.Stderr, call, saveSession)
+	return withZcodeBracketedPaste(os.Stdout, func(output io.Writer) error {
+		return runZcodeInteractiveLoop(initialTask, nativeSession, savedExcerpt, stateDir, model, effort,
+			os.Stdin, output, os.Stderr, call, saveSession)
+	})
 }
 
 func runZcodeTurn(task, previousSession, stateDir, model, effort string, output, errorOutput io.Writer,
@@ -536,7 +539,7 @@ func readZcodeTask(reader *bufio.Reader, output io.Writer) (task string, exit bo
 				pasting = true
 			case "\x1b[201~":
 				if pasting {
-					return b.String(), false, nil
+					pasting = false
 				}
 			default:
 				// Ignore terminal key sequences; they must never become task text.
@@ -549,8 +552,15 @@ func readZcodeTask(reader *bufio.Reader, output io.Writer) (task string, exit bo
 		if pasting {
 			if c == '\r' {
 				b.WriteByte('\n')
+				lastCR = true
+			} else if c == '\n' {
+				if !lastCR {
+					b.WriteByte('\n')
+				}
+				lastCR = false
 			} else if c >= 0x20 || c == '\n' || c == '\t' {
 				b.WriteByte(c)
+				lastCR = false
 			}
 			if b.Len() > zcodeTaskLimit {
 				return "", false, errors.New("ZCode task exceeds the input limit")
@@ -584,6 +594,6 @@ func readZcodeTask(reader *bufio.Reader, output io.Writer) (task string, exit bo
 		if b.Len() > zcodeTaskLimit {
 			return "", false, errors.New("ZCode task exceeds the input limit")
 		}
-		fmt.Fprintf(output, "%c", c)
+		_, _ = output.Write([]byte{c})
 	}
 }
