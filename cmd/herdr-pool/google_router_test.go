@@ -228,6 +228,32 @@ func TestSpaceKeyModeNarrowsEstablishedAndPinnedGatewayRoutes(t *testing.T) {
 	// Space restriction immediately removes it from refresh and failover.
 	checkCredentials(route, "gai-3")
 	checkCredentials(pinned, "gai-2")
+	// Both routes and the activity panel must agree when a Space pauses a
+	// provider's pool without pausing its separately assigned manual key.
+	monitor := newActivityMonitor(route)
+	sp.APIPoolHerdrEnabled = map[string]bool{googleStudioKeys.ID: false}
+	reg.Spaces[route.ws.SpaceKey] = sp
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	checkCredentials(route)
+	checkCredentials(pinned, "gai-2")
+	if rows := monitor.snapshot(nil, nil).Accounts; len(rows) != len(route.allowed) ||
+		slices.ContainsFunc(rows, func(row activityAccount) bool { return row.Reason != "No longer eligible" }) {
+		t.Fatalf("paused Space still shows an eligible Google key: %+v", rows)
+	}
+	sp.APIPoolHerdrEnabled = nil
+	sp.APISeparateHerdrEnabled = map[string]bool{"gai-2": false}
+	reg.Spaces[route.ws.SpaceKey] = sp
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	checkCredentials(route, "gai-3")
+	checkCredentials(pinned)
+	if rows := monitor.snapshot(nil, nil).Accounts; len(rows) != 3 || rows[2].ID != "gai-3" || rows[2].Reason != "" {
+		t.Fatalf("resumed Space did not restore the eligible Google key: %+v", rows)
+	}
+	sp.APISeparateHerdrEnabled = nil
 	sp.APIKeyModes["gai-2"] = "off"
 	reg.Spaces[route.ws.SpaceKey] = sp
 	if err := saveRegistry(route.paths, reg); err != nil {
