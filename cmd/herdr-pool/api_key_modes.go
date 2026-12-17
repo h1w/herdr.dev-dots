@@ -28,10 +28,11 @@ func (r Registry) setSpaceAPIKeyMode(sp *SpacePolicy, arg string) error {
 	if mode != "pool" && mode != "separate" && mode != "off" && mode != "inherit" {
 		return fmt.Errorf("invalid --api-key-mode state %q (expected pool, separate, off, or inherit)", mode)
 	}
-	if mode == "pool" && (!account.AllowHerdr || account.ManualOnly) {
+	globalMode := configuredAPIKeyMode(*account)
+	if mode == "pool" && (account.Pending || globalMode != "pool") {
 		return fmt.Errorf("API key %q cannot be promoted to pool above its global mode", accountID)
 	}
-	if mode == "separate" && !account.AllowHerdr {
+	if mode == "separate" && (account.Pending || globalMode == "off") {
 		return fmt.Errorf("API key %q cannot be promoted to separate above its global mode", accountID)
 	}
 	previousMode := configuredSpaceAPIKeyMode(*sp, *account)
@@ -45,7 +46,9 @@ func (r Registry) setSpaceAPIKeyMode(sp *SpacePolicy, arg string) error {
 		sp.APIKeyModes[accountID] = mode
 	}
 	poolHerdrEnabled, hasLocalPoolPreference := sp.APIPoolHerdrEnabled[account.Provider]
-	if mode == "separate" && previousMode == "pool" && hasLocalPoolPreference && !poolHerdrEnabled {
+	globallyPausedPool := !account.AllowHerdr && account.HerdrPaused && !account.ManualOnly
+	locallyPausedPool := hasLocalPoolPreference && !poolHerdrEnabled
+	if mode == "separate" && previousMode == "pool" && (globallyPausedPool || locallyPausedPool) {
 		if sp.APISeparateHerdrEnabled == nil {
 			sp.APISeparateHerdrEnabled = map[string]bool{}
 		}

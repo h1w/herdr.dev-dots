@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -298,6 +299,13 @@ func TestSpaceLocalAPIHerdrFlagsPersistAndResolve(t *testing.T) {
 		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAPIKeysCommandHelper$", "--", "space"}, args...)...)
 		return cmd.CombinedOutput()
 	}
+	globalSet := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAPIKeysCommandHelper$", "--"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("global API key set %v: %v: %s", args, err, out)
+		}
+	}
 	fallback := t.TempDir()
 	const spaceID = "space-herdr-local"
 	set := func(args ...string) {
@@ -427,6 +435,50 @@ func TestSpaceLocalAPIHerdrFlagsPersistAndResolve(t *testing.T) {
 	}
 	if policy := get(defaultID); policy.HasOverrides || len(policy.RawPolicy.APIPoolHerdrEnabled) != 0 {
 		t.Fatalf("Pool true should clear the local override for an otherwise default Space: %+v", policy)
+	}
+	pausedID := "space-herdr-globally-paused"
+	globalSet("fixture-compatible", "pool-herdr", "--enabled=false")
+	globalConfigPath := filepath.Join(paths.ConfigDir, "fixture-compatible.json")
+	globalConfigBeforeSpaceChange, err := os.ReadFile(globalConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = call("set", fallback, "--space-id="+pausedID, "--api-key-mode=api-fixture-compatible-1=separate")
+	if err != nil {
+		t.Fatalf("prepare Separate mode while global Pool is paused: %v: %s", err, out)
+	}
+	pausedPolicy := get(pausedID)
+	pausedSeparateChoice, hasPausedSeparateChoice := pausedPolicy.RawPolicy.APISeparateHerdrEnabled["api-fixture-compatible-1"]
+	if pausedPolicy.ConfiguredAPIKeyModes["api-fixture-compatible-1"] != "separate" || pausedPolicy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "off" ||
+		!hasPausedSeparateChoice || pausedSeparateChoice {
+		t.Fatalf("globally paused Pool to Separate should remain inaccessible and start unchecked: configured=%v effective=%v prefs=%v", pausedPolicy.ConfiguredAPIKeyModes, pausedPolicy.EffectiveAPIKeyModes, pausedPolicy.RawPolicy.APISeparateHerdrEnabled)
+	}
+	globalConfigAfterSpaceChange, err := os.ReadFile(globalConfigPath)
+	if err != nil || !slices.Equal(globalConfigBeforeSpaceChange, globalConfigAfterSpaceChange) {
+		t.Fatalf("Space mode change edited global provider config: read error=%v", err)
+	}
+	globalSet("fixture-compatible", "set", "api-fixture-compatible-3", "--pool-mode=separate", "--separate-herdr=false")
+	globalConfigBeforeManualChange, err := os.ReadFile(globalConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = call("set", fallback, "--space-id="+pausedID, "--api-key-mode=api-fixture-compatible-3=separate")
+	if err != nil {
+		t.Fatalf("prepare Separate mode while global manual access is paused: %v: %s", err, out)
+	}
+	pausedPolicy = get(pausedID)
+	if pausedPolicy.ConfiguredAPIKeyModes["api-fixture-compatible-3"] != "separate" || pausedPolicy.EffectiveAPIKeyModes["api-fixture-compatible-3"] != "off" {
+		t.Fatalf("globally paused manual key should accept local Separate without granting access: configured=%v effective=%v", pausedPolicy.ConfiguredAPIKeyModes, pausedPolicy.EffectiveAPIKeyModes)
+	}
+	globalConfigAfterManualSpaceChange, err := os.ReadFile(globalConfigPath)
+	if err != nil || !slices.Equal(globalConfigBeforeManualChange, globalConfigAfterManualSpaceChange) {
+		t.Fatalf("Space Separate change edited global manual config: read error=%v", err)
+	}
+	globalSet("fixture-compatible", "pool-herdr", "--enabled=true")
+	globalSet("fixture-compatible", "set", "api-fixture-compatible-3", "--pool-mode=separate", "--separate-herdr=true")
+	pausedPolicy = get(pausedID)
+	if pausedPolicy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "off" || pausedPolicy.EffectiveAPIKeyModes["api-fixture-compatible-3"] != "separate" {
+		t.Fatalf("local mode choices should persist after global access is restored: modes=%v", pausedPolicy.EffectiveAPIKeyModes)
 	}
 	for _, args := range [][]string{{"--api-pool-herdr=missing-provider=false"}, {"--api-separate-herdr=missing-account=false"}, {"--api-separate-herdr=api-fixture-compatible-2=nope"}} {
 		if out, err := call(append([]string{"set", fallback, "--space-id=" + spaceID}, args...)...); err == nil {
