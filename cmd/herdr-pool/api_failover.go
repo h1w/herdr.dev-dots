@@ -83,6 +83,22 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 	return nil, true
 }
 
+// An error embedded in a started stream can only affect the next request.
+// Preserve the original stream even when the cooldown store is unavailable.
+// Google 429s are recorded by geminiquota using their structured details.
+func (a *apiActivity) streamFailure(account string, status int, headers http.Header) {
+	route := a.gateway.route
+	model := workerAPIModelID(route.provider, route.model.ID)
+	store := apipool.Store{DataDir: route.paths.DataDir}
+	var block apipool.Block
+	if status == http.StatusTooManyRequests && route.provider.ID != googleStudioKeys.ID {
+		block, _ = store.Observe(route.provider.ID, account, model, time.Now(), status, headers)
+	} else if apipool.IsKeyFailure(status) {
+		block, _ = store.ObserveKeyFailure(route.provider.ID, account, model, time.Now(), status, headers)
+	}
+	a.emit("error", account, status, apiStatusReason(status)+" during streaming", block.Until)
+}
+
 // The provider status belongs to the activity event. A terminal local
 // refusal must stop OpenCode from starting its own backoff and retry loop.
 func (a *apiActivity) exhausted(w http.ResponseWriter, c apiCooldown) {

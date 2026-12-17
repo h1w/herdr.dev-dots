@@ -194,8 +194,13 @@ func TestGoogleSSEUnavailableThenQuotaReportsOnce(t *testing.T) {
 	if w.Code != 200 || w.Body.String() != payload {
 		t.Fatalf("changed SSE response: %d %q", w.Code, w.Body.String())
 	}
-	if len(events) != 3 || events[0].Kind != "attempt" || events[1].Kind != "streaming" || events[2].Kind != "error" || events[2].Status != 503 || !strings.Contains(events[2].Reason, "unavailable") || events[2].UntilMS != 0 {
+	if len(events) != 3 || events[0].Kind != "attempt" || events[1].Kind != "streaming" || events[2].Kind != "error" || events[2].Status != 503 || !strings.Contains(events[2].Reason, "unavailable") || events[2].UntilMS <= started.UnixMilli() {
 		t.Fatalf("unexpected SSE 503 events: %+v", events)
+	}
+	failures, err := (apipool.Store{DataDir: route.paths.DataDir}).Load()
+	if err != nil || failures.Blocked(googleStudioKeys.ID, "gai-1", "gemini-4-hydrogen", started).Status != 503 ||
+		failures.Blocked(googleStudioKeys.ID, "gai-2", "gemini-4-hydrogen", started).Status != 0 {
+		t.Fatalf("stream failure must pause only the affected key: %v", err)
 	}
 	raw, _ := json.Marshal(events)
 	if strings.Contains(string(raw), "private provider detail") {
@@ -225,8 +230,28 @@ func TestCompatibleSSEProviderErrorFramePreventsFalseSuccess(t *testing.T) {
 	if w.Code != 200 || w.Body.String() != payload {
 		t.Fatalf("changed provider stream: %d %q", w.Code, w.Body.String())
 	}
-	if len(events) != 3 || events[0].Kind != "attempt" || events[1].Kind != "streaming" || events[2].Kind != "error" || events[2].Status != 503 || strings.Contains(events[2].Reason, "private") {
+	if len(events) != 3 || events[0].Kind != "attempt" || events[1].Kind != "streaming" || events[2].Kind != "error" || events[2].Status != 503 || events[2].UntilMS <= 0 || strings.Contains(events[2].Reason, "private") {
 		t.Fatalf("provider SSE error was not safely reported: %+v", events)
+	}
+}
+
+func TestCompatibleSSEQuotaAppliesToNextRequestWithoutMonitor(t *testing.T) {
+	route, _, _ := compatibleFixture(t, "fixture", "")
+	const payload = `data: {"error":{"code":429}}` + "\n\n"
+	calls := 0
+	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		return fixtureReply(200, payload), nil
+	})}}
+	for i := 1; i <= 2; i++ {
+		w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
+		if w.Code != 200 || w.Body.String() != payload || calls != i {
+			t.Fatalf("request %d was replayed or modified: response %d, attempts %d", i, w.Code, calls)
+		}
+	}
+	w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
+	if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || !strings.Contains(w.Body.String(), "429") || calls != 2 {
+		t.Fatalf("expected a local terminal block after two 429 streams: %d, attempts %d", w.Code, calls)
 	}
 }
 

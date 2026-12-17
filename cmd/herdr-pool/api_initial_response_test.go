@@ -219,6 +219,23 @@ func TestInitialResponseBoundsStalledErrorBody(t *testing.T) {
 	waitUpstreamClosed(t, done)
 }
 
+func TestInitialResponseDoesNotWaitForStalledGoogleQuotaDetails(t *testing.T) {
+	srv, done := stallServer(t, http.StatusTooManyRequests, true)
+	g := initialResponseGateway(apiRoute{provider: googleStudioKeys}, 0)
+	resp, err := initialResponseCall(g, srv.URL)
+	if err != nil || resp == nil || resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("quota response = %+v, %v", resp, err)
+	}
+	start := time.Now()
+	_, err = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	requireInitialResponseTimeout(t, err)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("stalled quota details held up failover for %s", elapsed)
+	}
+	waitUpstreamClosed(t, done)
+}
+
 func TestInitialResponseErrorBodyStillDrains(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)

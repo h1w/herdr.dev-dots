@@ -187,7 +187,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 				activity.emit("error", key.ID, status, latest.Reason(), latest.Until)
 				return
 			}
-			activity.emit("error", key.ID, status, "Google AI Studio temporarily unavailable (503)", time.Time{})
+			activity.streamFailure(key.ID, status, resp.Header)
 		})
 		activity.stream(w, r, resp, key.ID, inStreamFailure.Load)
 		return

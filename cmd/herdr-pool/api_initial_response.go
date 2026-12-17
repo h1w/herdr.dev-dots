@@ -15,6 +15,9 @@ const (
 	// seconds keeps a silent key from holding the request when another key can
 	// serve it, and still bounds a pinned or single-account attempt.
 	apiInitialResponseTimeout = 15 * time.Second
+	// A 429 already establishes the quota failure. Give the optional
+	// structured Google quota details a much shorter budget to arrive.
+	apiQuotaDetailTimeout = 500 * time.Millisecond
 	// The peek buffer stays in front of the stream, so match the streaming
 	// read size instead of adding many tiny reads.
 	apiInitialResponseBuffer = 32 << 10

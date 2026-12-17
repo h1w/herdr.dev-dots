@@ -180,6 +180,7 @@ func (g *apiGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *apiGateway) request(r *http.Request, target string, body []byte, cred apiCredential) (*http.Response, error) {
 	parent := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
 	timeout := g.initialResponseTimeout()
+	expires := time.Now().Add(timeout)
 	// The timer cancels only this attempt, so the retry loop can still use the
 	// parent request after a timeout. Stopping it once a successful response
 	// starts is what keeps an ongoing stream alive.
@@ -222,8 +223,12 @@ func (g *apiGateway) request(r *http.Request, target string, body []byte, cred a
 	}
 	buffered := bufio.NewReaderSize(resp.Body, apiInitialResponseBuffer)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// The error body stays under the same ceiling so a stalled body cannot
-		// hold the retry loop; the caller drains or closes it.
+		// Only Google 429s need the body. Never spend the full first-byte
+		// timeout waiting for optional quota details, or extend the deadline.
+		if resp.StatusCode == http.StatusTooManyRequests && g.route.provider.ID == googleStudioKeys.ID &&
+			time.Until(expires) > apiQuotaDetailTimeout {
+			timer.Reset(apiQuotaDetailTimeout)
+		}
 		resp.Body = &apiInitialResponseBody{reader: buffered, closer: resp.Body, ctx: ctx, cancel: cancel, timer: timer}
 		return resp, nil
 	}

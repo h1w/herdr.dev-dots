@@ -70,14 +70,14 @@ func (a *apiActivity) emit(kind, account string, status int, reason string, unti
 
 func (a *apiActivity) stream(w http.ResponseWriter, r *http.Request, resp *http.Response, account string, knownFailure func() bool) {
 	frameFailure := false
-	if a.gateway.route.activity != nil && a.gateway.route.provider.ID != googleStudioKeys.ID &&
+	if a.gateway.route.provider.ID != googleStudioKeys.ID &&
 		strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		resp.Body = &apiErrorStreamBody{ReadCloser: resp.Body, onError: func(status int) {
 			if frameFailure {
 				return
 			}
 			frameFailure = true
-			a.emit("error", account, status, "Provider reported an error during streaming", time.Time{})
+			a.streamFailure(account, status, resp.Header)
 		}}
 	}
 	a.emit("streaming", account, resp.StatusCode, "", time.Time{})
