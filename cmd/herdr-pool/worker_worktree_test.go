@@ -36,6 +36,7 @@ func workerWorktreeFixture(t *testing.T, branch, name string) (repo, tree string
 
 func TestCaptureAndEnsureWorkerWorktreeUsesActualNestedBranch(t *testing.T) {
 	repo, tree, ws := workerWorktreeFixture(t, "feature/nested", "human-readable-name")
+	runGit(t, repo, "tag", "feature/nested") // A same-named tag makes --short ambiguous.
 	gotRepo, gotBranch, gotIdentity := captureWorkerWorktree(ws)
 	if gotRepo != repo || gotBranch != "feature/nested" || gotIdentity == "" {
 		t.Fatalf("captured repo/branch/identity = %q/%q/%q", gotRepo, gotBranch, gotIdentity)
@@ -57,7 +58,7 @@ func TestCaptureAndEnsureWorkerWorktreeUsesActualNestedBranch(t *testing.T) {
 	if top, err := workerGit(tree, "rev-parse", "--show-toplevel"); err != nil || top != tree {
 		t.Fatalf("restored top level = %q (%v)", top, err)
 	}
-	if branch, err := workerGit(tree, "symbolic-ref", "--quiet", "--short", "HEAD"); err != nil || branch != "feature/nested" {
+	if branch, err := localBranchAtHead(tree); err != nil || branch != "feature/nested" {
 		t.Fatalf("restored branch = %q (%v)", branch, err)
 	}
 }
@@ -185,6 +186,75 @@ func TestWorkerGitIgnoresAmbientGitRepositoryVariables(t *testing.T) {
 		t.Fatalf("ambient Git variables changed capture: %q %q", gotRepo, gotBranch)
 	}
 	t.Setenv("GIT_DIR", "")
+}
+
+func TestPlainExistingWorkerPathValidation(t *testing.T) {
+	root := t.TempDir()
+	validDir := filepath.Join(root, "valid directory")
+	if err := os.Mkdir(validDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plainFile := filepath.Join(root, "ordinary-file")
+	if err := os.WriteFile(plainFile, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	directLink := filepath.Join(root, "direct-link")
+	if err := os.Symlink(validDir, directLink); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(root, "linked-parent")
+	if err := os.Symlink(root, linkParent); err != nil {
+		t.Fatal(err)
+	}
+	throughAncestor := filepath.Join(linkParent, "valid directory")
+
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{"file", plainFile, "missing"},
+		{"direct symlink", directLink, "missing"},
+		{"symlink ancestor", throughAncestor, "missing"},
+		{"plain directory", validDir, "present"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := SessionMeta{Cwd: tc.path}
+			status, branch := workerWorktreeStatus(meta)
+			if status != tc.want || branch != "" {
+				t.Fatalf("status/branch = %q/%q; want %q/empty", status, branch, tc.want)
+			}
+			err := ensureWorkerWorktree(meta)
+			if tc.want == "present" && err != nil {
+				t.Fatalf("valid plain directory rejected: %v", err)
+			}
+			if tc.want == "missing" && err == nil {
+				t.Fatal("invalid plain path accepted")
+			}
+		})
+	}
+}
+
+func TestWorkerBranchInUseSupportsSpacesAndUnicodePaths(t *testing.T) {
+	repo, tree, _ := workerWorktreeFixture(t, "feature/雪", "worker")
+	runGit(t, repo, "worktree", "remove", tree)
+	external := filepath.Join(t.TempDir(), "checkout with spaces – 雪")
+	runGit(t, repo, "worktree", "add", external, "feature/雪")
+	if !workerBranchInUse(repo, "feature/雪", filepath.Join(t.TempDir(), "target"), false) {
+		t.Fatal("branch checked out at a spaced Unicode path was reported available")
+	}
+}
+
+func TestResolveWorkspaceIgnoresAmbientGitDirAndWorkTree(t *testing.T) {
+	repo, tree, _ := workerWorktreeFixture(t, "feature", "worker")
+	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "wrong-git-dir"))
+	t.Setenv("GIT_WORK_TREE", filepath.Join(t.TempDir(), "wrong-work-tree"))
+	t.Setenv("GIT_COMMON_DIR", filepath.Join(t.TempDir(), "wrong-common-dir"))
+	ws, err := resolveWorkspace(tree, repo)
+	if err != nil || !ws.IsWorktree || ws.Cwd != tree || ws.MainRepo != repo {
+		t.Fatalf("ambient Git variables changed workspace resolution: %+v (%v)", ws, err)
+	}
 }
 
 func TestWorkerWorktreeDoesNotCaptureExternalOrOrdinaryPaths(t *testing.T) {

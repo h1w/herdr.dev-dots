@@ -20,13 +20,24 @@ func captureWorkerWorktree(ws WorkspaceResolution) (repo, branch, identity strin
 		return "", "", ""
 	}
 	top, topErr := workerGit(ws.Cwd, "rev-parse", "--show-toplevel")
-	branch, branchErr := workerGit(ws.Cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
+	branch, branchErr := localBranchAtHead(ws.Cwd)
 	common, commonErr := workerGit(ws.Cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	identity, identityErr := gitRepositoryIdentity(ws.MainRepo)
 	if topErr != nil || branchErr != nil || commonErr != nil || identityErr != nil || canonicalPath(top) != canonicalPath(ws.Cwd) || canonicalPath(common) != canonicalPath(ws.gitCommonDir) || !validLocalBranch(ws.MainRepo, branch) {
 		return "", "", ""
 	}
 	return canonicalPath(ws.MainRepo), strings.TrimSpace(branch), identity
+}
+
+func localBranchAtHead(repo string) (string, error) {
+	ref, err := workerGit(repo, "symbolic-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(ref, "refs/heads/") {
+		return "", fmt.Errorf("HEAD is not attached to a local branch")
+	}
+	return strings.TrimPrefix(ref, "refs/heads/"), nil
 }
 
 func gitRepositoryIdentity(repo string) (string, error) {
@@ -197,7 +208,7 @@ func workerWorktreeRestorePlan(meta SessionMeta) (workerWorktreeRestore, bool) {
 			return workerWorktreeRestore{}, false
 		}
 		actualWS, err := resolveWorkspace(meta.Cwd, "")
-		actualBranch, branchErr := workerGit(meta.Cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
+		actualBranch, branchErr := localBranchAtHead(meta.Cwd)
 		if err != nil || !actualWS.IsWorktree || canonicalPath(actualWS.MainRepo) != repo || filepath.Clean(actualWS.Cwd) != filepath.Clean(meta.Cwd) || branchErr != nil || actualBranch != branch {
 			return workerWorktreeRestore{}, false
 		}
@@ -206,17 +217,17 @@ func workerWorktreeRestorePlan(meta SessionMeta) (workerWorktreeRestore, bool) {
 }
 
 func workerBranchInUse(repo, branch, target string, targetExists bool) bool {
-	list, err := workerGit(repo, "worktree", "list", "--porcelain")
+	list, err := workerGit(repo, "worktree", "list", "--porcelain", "-z")
 	if err != nil {
 		return true
 	}
 	var path string
-	for _, line := range strings.Split(list, "\n") {
-		if strings.HasPrefix(line, "worktree ") {
-			path = strings.TrimPrefix(line, "worktree ")
+	for _, field := range strings.Split(list, "\x00") {
+		if strings.HasPrefix(field, "worktree ") {
+			path = strings.TrimPrefix(field, "worktree ")
 			continue
 		}
-		if line == "branch refs/heads/"+branch {
+		if field == "branch refs/heads/"+branch {
 			if filepath.Clean(path) != filepath.Clean(target) || !targetExists {
 				return true
 			}
@@ -237,7 +248,9 @@ func ensureWorkerWorktree(meta SessionMeta) error {
 	}
 	if exists {
 		if strings.TrimSpace(meta.WorkerWorktreeRepo) == "" && strings.TrimSpace(meta.WorkerWorktreeBranch) == "" && !legacyManagedPath(meta) {
-			return nil
+			if plainExistingWorkerPathValid(meta.Cwd) {
+				return nil
+			}
 		}
 		return fmt.Errorf("worker worktree path exists but does not match its saved repository and branch: %s", meta.Cwd)
 	}
@@ -265,11 +278,19 @@ func applyWorkerWorktreeRestore(plan workerWorktreeRestore) error {
 	if err != nil || !ws.IsWorktree || canonicalPath(ws.MainRepo) != plan.repo || filepath.Clean(ws.Cwd) != filepath.Clean(plan.path) {
 		return fmt.Errorf("restored worktree failed identity verification at %s", plan.path)
 	}
-	branch, err := workerGit(plan.path, "symbolic-ref", "--quiet", "--short", "HEAD")
+	branch, err := localBranchAtHead(plan.path)
 	if err != nil || strings.TrimSpace(branch) != plan.branch {
 		return fmt.Errorf("restored worktree branch verification failed at %s", plan.path)
 	}
 	return nil
+}
+
+func plainExistingWorkerPathValid(path string) bool {
+	if !filepath.IsAbs(path) || hasSymlinkComponent(path) {
+		return false
+	}
+	fi, err := os.Lstat(path)
+	return err == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0
 }
 
 func mkdirParentsNoSymlinks(root, parent string) error {
@@ -320,7 +341,9 @@ func workerWorktreeStatus(meta SessionMeta) (status, branch string) {
 		if strings.TrimSpace(meta.WorkerWorktreeRepo) != "" || strings.TrimSpace(meta.WorkerWorktreeBranch) != "" || legacyManagedPath(meta) {
 			return "missing", ""
 		}
-		return "present", ""
+		if plainExistingWorkerPathValid(meta.Cwd) {
+			return "present", ""
+		}
 	}
 	return "missing", ""
 }
