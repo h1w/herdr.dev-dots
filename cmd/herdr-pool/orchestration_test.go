@@ -445,8 +445,8 @@ func TestNewHarnessesZcodeOpencodeKimi(t *testing.T) {
 	if err := initZcodeProfileDir(zProf); err != nil {
 		t.Fatal(err)
 	}
-	if m, _ := readZcodeProfileModel(zProf); m != "zai/GLM-5.3" {
-		t.Fatalf("expected default zcode model zai/GLM-5.3, got %q", m)
+	if m, effort := readZcodeProfileModel(zProf); m != "zai/GLM-5.3" || effort != "low" {
+		t.Fatalf("expected ZCode profile zai/GLM-5.3 with low reasoning, got %q / %q", m, effort)
 	}
 	zLayout, err := buildZcodeSandboxLayout(SandboxBuildCtx{
 		RealHome:    filepath.Join(tmp, "home"),

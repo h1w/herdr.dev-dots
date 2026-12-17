@@ -142,7 +142,15 @@ func readZcodeRuntimeModel(root string) zcodeModelPreference {
 	if root == "" {
 		return zcodeModelPreference{}
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "zcode", "v2", "provider_config.json"))
+	selection := readZcodeProviderSelection(filepath.Join(root, "zcode", "v2", "provider_config.json"))
+	if selection.ProviderID == "" {
+		return zcodeModelPreference{}
+	}
+	return selection
+}
+
+func readZcodeProviderSelection(path string) zcodeModelPreference {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return zcodeModelPreference{}
 	}
@@ -151,10 +159,16 @@ func readZcodeRuntimeModel(root string) zcodeModelPreference {
 			Selection zcodeModelPreference `json:"defaultModelSelection"`
 		} `json:"config"`
 	}
-	if json.Unmarshal(raw, &doc) != nil || doc.Config.Selection.ProviderID == "" || doc.Config.Selection.ModelID == "" {
+	if json.Unmarshal(raw, &doc) != nil {
 		return zcodeModelPreference{}
 	}
-	return doc.Config.Selection
+	selection := doc.Config.Selection
+	selection.ModelID = strings.TrimSpace(selection.ModelID)
+	selection.ProviderID = strings.TrimSpace(selection.ProviderID)
+	if selection.ModelID == "" {
+		return zcodeModelPreference{}
+	}
+	return selection
 }
 
 func (pref zcodeModelPreference) effort() string {

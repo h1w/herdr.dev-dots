@@ -255,29 +255,14 @@ func normalizeZcodeOAuth(raw []byte) ([]byte, string, error) {
 }
 
 func readZcodeProfileModel(profileDir string) (string, string) {
-	// Prefer ZCode v0.18+ v2 provider_config.json defaultModelSelection when present
-	if raw, err := os.ReadFile(filepath.Join(profileDir, "provider_config.json")); err == nil {
-		var obj map[string]any
-		if json.Unmarshal(raw, &obj) == nil && obj != nil {
-			if cfg, ok := obj["config"].(map[string]any); ok {
-				if sel, ok := cfg["defaultModelSelection"].(map[string]any); ok {
-					prov, _ := sel["providerId"].(string)
-					mod, _ := sel["modelId"].(string)
-					prov = strings.TrimSpace(prov)
-					mod = strings.TrimSpace(mod)
-					if mod != "" {
-						switch prov {
-						case "", zcodeTemplateZaiID, "account:zai-individual-coding-plan":
-							return "zai/" + mod, ""
-						case zcodeTemplateBigModelID, "account:bigmodel-individual-coding-plan":
-							return "bigmodel/" + mod, ""
-						default:
-							return prov + "/" + mod, ""
-						}
-					}
-				}
-			}
+	// The v2 picker stores model and reasoning level together. Keep the
+	// profile preference distinct from the active model in the session.
+	selection := readZcodeProviderSelection(filepath.Join(profileDir, "provider_config.json"))
+	if selection.ModelID != "" {
+		if selection.ProviderID == "" {
+			selection.ProviderID = zcodeTemplateZaiID
 		}
+		return selection.model(), zcodecatalog.NormalizeEffort(selection.effort())
 	}
 	raw, err := os.ReadFile(filepath.Join(profileDir, "config.json"))
 	if err != nil {
