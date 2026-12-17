@@ -1527,6 +1527,7 @@ Usage:
   herdr-pool run (--auto | --profile <harness/name>) --handoff-from <run-id> [--task "..."]
   herdr-pool history --space <path> [--space-id <id>] [--unassigned] [--harness <name>] [--profile <harness/name>] [--limit N] [--offset N] [--session-id <run-id>]
   herdr-pool sessions [--active]
+  herdr-pool sessions --sidebar <terminals-json> | --activity <launch-json>
   herdr-pool dedupe-cache [--apply]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates

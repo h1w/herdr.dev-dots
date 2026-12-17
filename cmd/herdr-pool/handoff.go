@@ -120,7 +120,21 @@ func cmdSessions(p Paths, args []string) {
 	activeOnly := fs.Bool("active", false, "show only currently active sessions")
 	limitFlag := fs.Int("limit", 30, "maximum sessions to list")
 	sidebar := fs.String("sidebar", "", "show display metadata for the supplied Herdr terminals (JSON)")
+	var activity *activityQuery
+	fs.Func("activity", "read API gateway activity for a sidebar launch (JSON)", func(raw string) error {
+		var query activityQuery
+		if err := json.Unmarshal([]byte(raw), &query); err != nil || !validRunID(query.RunID) || query.ID == "" || query.StartedAt == "" {
+			return fmt.Errorf("activity requires a run_id, terminal id and started_at")
+		}
+		activity = &query
+		return nil
+	})
 	_ = fs.Parse(args)
+
+	if activity != nil {
+		printJSON(sessionActivity(p, *activity))
+		return
+	}
 
 	if *sidebar != "" {
 		var terminals []sidebarTerminal

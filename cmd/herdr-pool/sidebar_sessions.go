@@ -18,12 +18,23 @@ type sidebarTerminal struct {
 // Keep this projection separate from session listings, which also contain task
 // prompts, paths and other data the sidebar does not need.
 type sidebarSession struct {
-	Harness    string `json:"harness"`
-	Profile    string `json:"profile"`
-	Account    string `json:"account,omitempty"`
-	Model      string `json:"model,omitempty"`
-	ModelLabel string `json:"model_label,omitempty"`
-	Effort     string `json:"effort,omitempty"`
+	Harness    string           `json:"harness"`
+	Profile    string           `json:"profile"`
+	Account    string           `json:"account,omitempty"`
+	Model      string           `json:"model,omitempty"`
+	ModelLabel string           `json:"model_label,omitempty"`
+	Effort     string           `json:"effort,omitempty"`
+	Activity   *sidebarActivity `json:"activity,omitempty"`
+}
+
+type sidebarActivity struct {
+	RunID         string `json:"run_id"`
+	StartedAt     string `json:"started_at"`
+	Provider      string `json:"provider"`
+	Pinned        bool   `json:"pinned"`
+	Legacy        bool   `json:"legacy,omitempty"`
+	JEV           bool   `json:"jev,omitempty"`
+	PreviousModel string `json:"previous_model,omitempty"`
 }
 
 func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sidebarSession {
@@ -55,7 +66,7 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 			continue
 		}
 		meta, err := loadSessionMeta(p.SessionDir(entry.Name()))
-		if err != nil || meta.EndedAt != "" {
+		if err != nil || meta.EndedAt != "" || (meta.RunID != "" && meta.RunID != entry.Name()) {
 			continue
 		}
 		if meta.TerminalID != "" {
@@ -109,7 +120,18 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 			Harness: meta.Harness, Profile: profile, Account: firstSidebarValue(labels[meta.AccountID], meta.AccountID),
 			Model: model, Effort: effort,
 		}
-		switch providerID := sidebarPoolProvider(meta, reg); providerID {
+		providerID := sidebarPoolProvider(meta, reg)
+		if gatewayID := firstSidebarValue(meta.APIActivityProvider, providerID); gatewayID != "" &&
+			meta.TerminalID == id && validRunID(meta.RunID) && onlineOpenCode(meta) {
+			provider, _ := reg.apiKeyProvider(gatewayID)
+			row.Activity = &sidebarActivity{
+				RunID: meta.RunID, StartedAt: meta.StartedAt,
+				Provider: firstSidebarValue(provider.Label, "API provider"),
+				Pinned:   providerID == "", Legacy: meta.APIActivityProvider == "",
+				JEV: meta.JevSelected, PreviousModel: previousActivityModel(p, meta),
+			}
+		}
+		switch providerID {
 		case "":
 			// A pinned key or an ordinary account keeps its launch label.
 		case googleStudioKeys.ID:
@@ -130,13 +152,32 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 	return result
 }
 
+// Only an explicit handoff can link a change of model to this worker. A
+// different key serving another attempt uses the same fixed session model.
+func previousActivityModel(p Paths, meta SessionMeta) string {
+	if !validRunID(meta.ParentRunID) || meta.Orchestrator || meta.Cwd == "" || meta.SpaceKey == "" {
+		return ""
+	}
+	parent, err := loadSessionMeta(p.SessionDir(meta.ParentRunID))
+	if err != nil || !validHistoryMeta(meta.ParentRunID, parent) || parent.Cwd != meta.Cwd ||
+		!sameWorkerSpace(parent, meta) || parent.Model == meta.Model {
+		return ""
+	}
+	return historyPlainText(parent.Model, 256)
+}
+
+func onlineOpenCode(meta SessionMeta) bool {
+	return !meta.EditProfile && meta.Harness == "opencode" &&
+		(meta.NetworkMode == NetModeHost || meta.NetworkMode == NetModeIsolated)
+}
+
 // The launch marker records routing independently of subsequent account edits.
 // Before this marker existed, only JEV workers unambiguously used Auto.
 func sidebarPoolProvider(meta SessionMeta, reg Registry) string {
-	if meta.EditProfile || meta.Harness != "opencode" || (meta.NetworkMode != NetModeHost && meta.NetworkMode != NetModeIsolated) {
+	if !onlineOpenCode(meta) {
 		return ""
 	}
-	if meta.APIPoolProvider != "" {
+	if meta.APIPoolProvider != "" || meta.APIActivityProvider != "" {
 		return meta.APIPoolProvider
 	}
 	if meta.Orchestrator || !meta.JevSelected {

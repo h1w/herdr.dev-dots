@@ -29,7 +29,8 @@ type SessionMeta struct {
 	Orchestrator           bool   `json:"orchestrator,omitempty"`
 	AccountID              string `json:"account_id"`
 	GoogleRouter           bool   `json:"google_router,omitempty"`
-	APIPoolProvider        string `json:"api_pool_provider,omitempty"` // Display only. AccountID retains the launch account.
+	APIPoolProvider        string `json:"api_pool_provider,omitempty"`     // Display only. AccountID retains the launch account.
+	APIActivityProvider    string `json:"api_activity_provider,omitempty"` // Live monitor, including explicitly pinned API keys.
 	Model                  string `json:"model,omitempty"`
 	Effort                 string `json:"effort,omitempty"`
 	JevSelected            bool   `json:"jev_selected,omitempty"`
@@ -1611,6 +1612,7 @@ func cmdRun(p Paths, args []string) {
 	apiProvider, isAPIKey := reg.apiKeyProvider(chosenAcc.Provider)
 	var launchAPIKey string
 	var launchAPIModel ModelInfoSnap
+	var activity *activityMonitor
 	if isAPIKey {
 		snap := workerAPISnapshot(chosenAcc, apiProvider)
 		usable := extractUsableModelsForAccount(harness, chosenAcc.ID, snap, policy, false)
@@ -1633,6 +1635,10 @@ func cmdRun(p Paths, args []string) {
 			fatal("choose an enabled %s model from the local catalog", apiProvider.Label)
 		}
 		route := newAPIRoute(p, ws, reg, policy, apiProvider, chosenAcc.ID, pinned, exclude, launchAPIModel, effortQuery)
+		if !*editProfileFlag && netMode != NetModeOffline && os.Getenv("HC_TERMINAL_ID") != "" {
+			activity = newActivityMonitor(route)
+			route.activity = activity.record
+		}
 		base, token, closeGateway, err := startAPIGateway(route, netMode)
 		if err != nil {
 			fatal("start %s router: %v", apiProvider.Label, err)
@@ -1715,6 +1721,9 @@ func cmdRun(p Paths, args []string) {
 		SandboxProxy:           sandboxProxy,
 		EditProfile:            *editProfileFlag,
 		StartedAt:              time.Now().UTC().Format(time.RFC3339),
+	}
+	if activity != nil {
+		meta.APIActivityProvider = apiProvider.ID
 	}
 	// A refused resume must not overwrite the original account/model metadata.
 	if !resumeSessionValid {
@@ -2047,6 +2056,15 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
+	var stopActivity func()
+	if activity != nil {
+		// Monitoring is best effort. A missing socket must never prevent inference.
+		stopActivity, err = activity.listen(sessionDir, meta)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "herdr-pool: live API activity unavailable")
+		}
+	}
+
 	exitCode := 0
 	oscApp := ""
 	if observer != nil {
@@ -2135,6 +2153,9 @@ func cmdRun(p Paths, args []string) {
 		}
 	}
 
+	if stopActivity != nil {
+		stopActivity()
+	}
 	cleanupPrivateEnv()
 	// Final sync-back of OAuth and --edit-profile files
 	syncSandboxFiles(p, layout.SyncFiles)

@@ -387,6 +387,28 @@ Re-enabling a separate key this way keeps it separate. On machines running
 an older Pool, Accounts keeps the Herdr checkbox and Sync warns before
 skipping unsupported mode changes.
 
+### Live API pool activity
+
+In **Agents**, right-click a running OpenCode agent or helper using an
+API-key gateway to open **Pool activity**. The window shows the selected
+model, accounts serving requests right now, and the most recent 96 events
+for this launch. When idle, the last account used is shown separately.
+An explicit handoff to a different model also shows the previous model.
+
+- A new request gets a new number. **Retries** counts additional upstream
+  attempts for that same number, such as a switch after HTTP 429. OpenCode
+  can also retry on its own, which starts a new request.
+- HTTP 503 can temporarily pause one Google project or the model across
+  projects. A shared pause has its own countdown. Google usage is observed
+  locally per project, so keys on the same project can show the same counts.
+- Gateway events arrive as they happen. Shared cooldowns refresh about
+  every three seconds. The monitor sends no provider requests and stores
+  no prompts, response text or API keys in the event history.
+
+Launches started before this feature have no event history. For recognized
+pools the window shows shared observations under the current Space policy.
+The next launch gets full monitoring.
+
 ### API keys in one Space
 
 Open **⚙** beside the Space name and scroll to **Allowed Accounts**. Google AI

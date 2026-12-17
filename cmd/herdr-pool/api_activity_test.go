@@ -1,0 +1,319 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"herdr-pool/internal/apipool"
+	"herdr-pool/internal/geminiquota"
+)
+
+func activityFixture(t *testing.T, route apiRoute) (Paths, SessionMeta, activityQuery) {
+	t.Helper()
+	p := route.paths
+	p.SessionsDir = filepath.Join(t.TempDir(), strings.Repeat("long", 30), "sessions")
+	now := time.Now().UTC()
+	meta := SessionMeta{
+		RunID: "run-monitor", TerminalID: "t42", StartedAt: now.Format(time.RFC3339),
+		Harness: "opencode", Profile: "opencode/developer", AccountID: route.allowed[0],
+		Model: route.model.ID, SpaceKey: route.ws.SpaceKey, NetworkMode: NetModeIsolated,
+		APIActivityProvider: route.provider.ID, Task: "private task", Cwd: "/private/path",
+	}
+	if !route.pinned {
+		meta.APIPoolProvider = route.provider.ID
+	}
+	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
+		t.Fatal(err)
+	}
+	q := activityQuery{RunID: meta.RunID, StartedAt: meta.StartedAt, ID: meta.TerminalID, CreatedMS: now.UnixMilli()}
+	return p, meta, q
+}
+
+func TestAPIActivityWatchFailover(t *testing.T) {
+	route, _, cfg := newGoogleRouteFixture(t)
+	cfg.Keys[0].Label = "Research"
+	cfg.Keys[2].Label = "bad label " + cfg.Keys[2].APIKey
+	if err := saveAPIKeyConfig(route.paths, route.provider, cfg); err != nil {
+		t.Fatal(err)
+	}
+	p, meta, q := activityFixture(t, route)
+	a := newActivityMonitor(route)
+	route.activity = a.record
+	stop, err := a.listen(p.SessionDir(q.RunID), meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	path := filepath.Join(p.SessionDir(q.RunID), "activity.sock")
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("private listener = %v, %v", info, err)
+	}
+	refs := []sidebarTerminal{{ID: q.ID, CreatedMS: q.CreatedMS}}
+	row := collectSidebarSessions(p, refs)[q.ID]
+	if row.Account != "gai-pool" || row.Activity == nil || row.Activity.Pinned || row.Activity.Legacy ||
+		row.Activity.RunID != q.RunID || row.Activity.Provider != googleStudioKeys.Label {
+		t.Fatalf("sidebar projection = %+v", row)
+	}
+	initial := sessionActivity(p, q)
+	if initial.State != "live" || initial.Revision != 0 || len(initial.Accounts) != 3 || initial.Accounts[0].Label != "Research" || len(initial.Active) != 0 {
+		t.Fatalf("initial = %+v", initial)
+	}
+	q.After = &initial.Revision
+	updates := make(chan activitySnapshot, 1)
+	go func() { updates <- sessionActivity(p, q) }()
+	// Hold the second attempt open so we can inspect it before the provider
+	// replies, then finish the same request through the regular gateway.
+	gotSecond := make(chan struct{})
+	release := make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	g := apiGateway{route: route, token: "hidden-token", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("x-goog-api-key") == cfg.Keys[0].APIKey {
+			return fixtureReply(429, googleQuotaReply), nil
+		}
+		close(gotSecond)
+		<-release
+		return fixtureReply(200, "data: {}\n\n"), nil
+	})}}
+	done := make(chan int, 1)
+	go func() { done <- callGoogleGateway(&g, googleTestPath, g.token).Code }()
+	select {
+	case <-gotSecond:
+	case <-time.After(2 * time.Second):
+		t.Fatal("gateway never attempted the second project")
+	}
+	select {
+	case got := <-updates:
+		if got.State != "live" || got.Revision == 0 {
+			t.Fatalf("change not received: %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("new activity must wake a pending read before the refresh timeout")
+	}
+	q.After = nil
+	live := sessionActivity(p, q)
+	if live.Attempts != 2 || live.Requests != 1 || live.Errors != 1 || live.Retries != 1 ||
+		len(live.Active) != 1 || live.Active[0].Account != "gai-3" || live.Active[0].Attempt != 2 {
+		t.Fatalf("active fallback = %+v", live)
+	}
+	for _, row := range live.Accounts[:2] {
+		if row.UntilMS <= live.NowMS || !strings.Contains(row.Reason, "RPD") ||
+			row.Usage == nil || row.Usage.RPD != 1 || row.Usage.RPDLimit != 20 {
+			t.Fatalf("grouped account state = %+v", row)
+		}
+	}
+	if last := live.Accounts[2]; last.Label != "gai-3" || last.Reason != "" || last.UntilMS != 0 {
+		t.Fatalf("healthy fallback = %+v", last)
+	}
+	finish()
+	if status := <-done; status != 200 {
+		t.Fatalf("response code = %d", status)
+	}
+	final := sessionActivity(p, q)
+	if len(final.Active) != 0 || len(final.Events) != 5 || final.Events[1].Status != 429 ||
+		final.Events[4].Kind != "success" || final.Events[4].Account != "gai-3" {
+		t.Fatalf("finished = %+v", final)
+	}
+	raw, err := json.Marshal([]any{row, live, final})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"private-", "private task", "/private/path", "gai-4", "gai-5", "gai-6", g.token, "QuotaFailure", "127.0.0.1", "api_key", "project:"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("activity leaked %q", secret)
+		}
+	}
+}
+
+func TestAPIActivityIsolationAndResume(t *testing.T) {
+	route, _, _ := compatibleFixture(t, "fixture", "")
+	route.allowed, route.pinned = route.allowed[:1], true
+	p, meta, q := activityFixture(t, route)
+	dir := p.SessionDir(meta.RunID)
+	a := newActivityMonitor(route)
+	stop, err := a.listen(dir, meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	row := collectSidebarSessions(p, []sidebarTerminal{{ID: q.ID, CreatedMS: q.CreatedMS}})[q.ID]
+	if row.Activity == nil || !row.Activity.Pinned || row.Activity.Legacy || row.Activity.Provider != "Fixture" || row.Account != route.allowed[0] {
+		t.Fatalf("pinned key row = %+v", row)
+	}
+	if got := sessionActivity(p, q); got.State != "live" || len(got.Accounts) != 1 {
+		t.Fatalf("pinned activity = %+v", got)
+	}
+	for _, change := range []func(*activityQuery){
+		func(q *activityQuery) { q.ID = "t99" },
+		func(q *activityQuery) { q.RunID = "../run-monitor" },
+		func(q *activityQuery) { q.StartedAt = "stale" },
+		func(q *activityQuery) { q.CreatedMS += 5_000 },
+	} {
+		other := q
+		change(&other)
+		if got := sessionActivity(p, other); got.State == "live" || len(got.Accounts) != 0 {
+			t.Fatalf("wrong launch received activity: %+v", got)
+		}
+	}
+	meta.TerminalID = "t99"
+	if err := saveSessionMeta(dir, meta); err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionActivity(p, q); got.State != "ended" {
+		t.Fatalf("old poll attached to resume: %+v", got)
+	}
+	q.ID = meta.TerminalID
+	if got := sessionActivity(p, q); got.State != "unavailable" {
+		t.Fatalf("old socket returned for new launch: %+v", got)
+	}
+}
+
+func TestAPIActivityHistoryAndStop(t *testing.T) {
+	route, _, _ := compatibleFixture(t, "openrouter", "")
+	p, meta, q := activityFixture(t, route)
+	a := newActivityMonitor(route)
+	stop, err := a.listen(p.SessionDir(q.RunID), meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop = sync.OnceFunc(stop)
+	defer stop()
+	a.record(apiEvent{Request: 1, Attempt: 1, Account: "or-1", Kind: "attempt"})
+	a.record(apiEvent{Request: 1, Attempt: 1, Account: "or-1", Kind: "streaming"})
+	var wg sync.WaitGroup
+	for i := range activityHistory {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e := apiEvent{Request: uint64(i + 2), Attempt: 1, Account: "or-2", Kind: "attempt"}
+			a.record(e)
+			e.Kind = "success"
+			a.record(e)
+		}()
+	}
+	wg.Wait()
+	got := sessionActivity(p, q)
+	if len(got.Events) != activityHistory || len(got.Active) != 1 || got.Active[0].Request != 1 ||
+		got.Active[0].Kind != "streaming" || got.Requests != 1+activityHistory || got.Requests != got.Attempts {
+		t.Fatalf("active request or totals lost during rollover: %+v", got)
+	}
+	stop()
+	if _, err := os.Lstat(filepath.Join(p.SessionDir(q.RunID), "activity.sock")); !os.IsNotExist(err) {
+		t.Errorf("socket cleanup = %v", err)
+	}
+	if got := sessionActivity(p, q); got.State != "unavailable" || len(got.Active) > 0 {
+		t.Errorf("stale gateway state = %+v", got)
+	}
+}
+
+func TestAPIActivitySharedCooldownAndLegacy(t *testing.T) {
+	route, _, cfg := compatibleFixture(t, "openrouter", "")
+	p, meta, q := activityFixture(t, route)
+	store := apipool.Store{DataDir: p.DataDir}
+	block, err := store.Observe(route.provider.ID, route.allowed[0], sampleAPIModel, time.Now(), 503, http.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta.APIActivityProvider = ""
+	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
+		t.Fatal(err)
+	}
+	row := collectSidebarSessions(p, []sidebarTerminal{{ID: q.ID}})[q.ID]
+	if row.Activity == nil || !row.Activity.Legacy {
+		t.Fatalf("missing legacy signal: %+v", row)
+	}
+	got := sessionActivity(p, q)
+	if got.State != "legacy" || len(got.Active) != 0 || len(got.Events) != 0 || len(got.Accounts) != 2 ||
+		got.SharedPause == nil || got.SharedPause.Status != 503 || got.SharedPause.UntilMS != block.Until.UnixMilli() {
+		t.Fatalf("misleading legacy activity = %+v", got)
+	}
+	for _, k := range got.Accounts {
+		if !strings.Contains(k.Reason, "503") || k.UntilMS != block.Until.UnixMilli() {
+			t.Errorf("missing shared 503: %+v", k)
+		}
+	}
+	// A live gateway's original exclusions remain binding. Revoking a key
+	// must immediately remove any suggestion that it is ready.
+	cfg.Keys[0].AllowHerdr = false
+	cfg.Keys[2].ManualOnly = false
+	if err := saveAPIKeyConfig(p, route.provider, cfg); err != nil {
+		t.Fatal(err)
+	}
+	current := newActivityMonitor(route).snapshot(nil, nil)
+	if rows := current.Accounts; len(rows) != 2 || rows[0].Reason != "No longer eligible" || rows[0].UntilMS != 0 {
+		t.Errorf("monitor widened or ignored the grant: %+v", rows)
+	}
+}
+
+func TestAPIActivityGoogleUnavailableScope(t *testing.T) {
+	route, _, _ := newGoogleRouteFixture(t)
+	store := geminiquota.Store{DataDir: route.paths.DataDir}
+	now := time.Now()
+	if _, err := store.ObserveUnavailable(geminiquota.Key{ID: "gai-1", Project: "a"}, route.model.ID, now, http.Header{"Retry-After": {"90"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	a := newActivityMonitor(route)
+	first := a.snapshot(nil, nil)
+	rows := first.Accounts
+	if first.SharedPause != nil || len(rows) != 3 || rows[0].UntilMS == 0 || rows[0].UntilMS != rows[1].UntilMS || rows[2].UntilMS != 0 {
+		t.Fatalf("single project 503 = %+v", rows)
+	}
+	if _, err := store.ObserveUnavailable(geminiquota.Key{ID: "gai-3", Project: "b"}, route.model.ID, now, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	second := a.snapshot(nil, nil)
+	if pause := second.SharedPause; pause == nil || pause.Status != 503 || pause.UntilMS <= second.NowMS || pause.UntilMS >= rows[0].UntilMS {
+		t.Fatalf("shared pause must be distinct from project Retry-After: %+v", pause)
+	}
+	for _, row := range second.Accounts {
+		if row.UntilMS <= now.UnixMilli() || !strings.Contains(row.Reason, "503") {
+			t.Errorf("model pause lost: %+v", row)
+		}
+	}
+}
+
+func TestAPIActivityModelHandoff(t *testing.T) {
+	route, _, _ := newGoogleRouteFixture(t)
+	p, meta, q := activityFixture(t, route)
+	meta.ParentRunID, meta.JevSelected = "previous-worker", true
+	meta.SpaceID = "space-matching"
+	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
+		t.Fatal(err)
+	}
+	parent := meta
+	parent.RunID, parent.ParentRunID, parent.TerminalID = meta.ParentRunID, "", "t41"
+	parent.EndedAt, parent.Model = meta.StartedAt, "google/previous-model"
+	read := func(m SessionMeta) string {
+		t.Helper()
+		if err := saveSessionMeta(p.SessionDir(meta.ParentRunID), m); err != nil {
+			t.Fatal(err)
+		}
+		row := collectSidebarSessions(p, []sidebarTerminal{{ID: q.ID, CreatedMS: q.CreatedMS}})[q.ID]
+		if row.Activity == nil || !row.Activity.JEV || row.Activity.Pinned || row.Model != route.model.ID {
+			t.Fatalf("unexpected handoff details: %+v", row)
+		}
+		return row.Activity.PreviousModel
+	}
+	if got := read(parent); got != parent.Model {
+		t.Fatalf("previous model = %q", got)
+	}
+	for _, change := range []func(*SessionMeta){
+		func(m *SessionMeta) { m.Model = meta.Model },
+		func(m *SessionMeta) { m.SpaceID = "unrelated" },
+		func(m *SessionMeta) { m.Cwd += "-other" },
+		func(m *SessionMeta) { m.RunID = "unrelated" },
+		func(m *SessionMeta) { m.Orchestrator = true },
+	} {
+		other := parent
+		change(&other)
+		if got := read(other); got != "" {
+			t.Errorf("unverified handoff model = %q", got)
+		}
+	}
+}
