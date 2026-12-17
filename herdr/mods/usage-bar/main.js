@@ -3734,15 +3734,10 @@ export default class UsageBar extends View {
     );
   }
 
-  setPoolHerdrEnabled(cx, provider, enabled, expectedEnabled = !enabled) {
+  setPoolHerdrEnabled(cx, provider, enabled) {
     if (this.apiKeyBusy || this.busy || this.hsPriority?.saving) return;
     const config = this.apiKeyConfigs[provider];
     if (typeof config?.pool_herdr_enabled !== "boolean" || config.pool_herdr_enabled === enabled) return;
-    if (config.pool_herdr_enabled !== expectedEnabled) {
-      this.apiKeyErrors[provider] = "The Pool Herdr setting changed. Refresh the key list before changing it again.";
-      cx.notify();
-      return;
-    }
     this.updateAPIKeys(cx, provider,
       () => this.target.pool(["api-keys", provider, "pool-herdr", `--enabled=${enabled}`]),
       { reloadRouter: false });
@@ -8244,9 +8239,11 @@ export default class UsageBar extends View {
         key: opt.mode, label: opt.label, count: counts[opt.mode], color: opt.color(t), tooltip: opt.tooltip,
       })),
     ];
-    const hintText = poolPaused
-      ? "Herdr paused for Pool · new Pool keys stay paused"
-      : counts.pool > 0 ? "New Pool keys follow this setting · Separate is manual only" : null;
+    const addMenuShowsPausedHint = poolPaused && Boolean(this.apiKeyAddMenus[provider]);
+    const hintText = addMenuShowsPausedHint ? null
+      : poolPaused ? "Herdr paused for Pool · new Pool keys stay paused"
+      : poolHerdrSupported && counts.pool > 0 ? "New Pool keys follow this setting · Separate is manual only"
+        : !poolHerdrSupported && keys.length > 0 ? "Separate is manual only" : null;
     const hint = hintText ? div()
       .id(`${provider}-pool-hint`)
       .min_w(0)
@@ -8259,7 +8256,7 @@ export default class UsageBar extends View {
       ? this.renderCheckbox(t, `${provider}-pool-herdr`, this.apiKeyConfigs[provider].pool_herdr_enabled,
           `Herdr for Pool (${counts.pool})`, "Pause or enable Herdr access for keys configured in Pool. Separate and Hindsight settings are unchanged.",
           this.apiKeyBusy || this.busy || this.hsPriority?.saving || !hasConfig,
-          (_e, cx) => this.setPoolHerdrEnabled(cx, provider, !poolHerdrEnabled, poolHerdrEnabled))
+          (_e, cx) => this.setPoolHerdrEnabled(cx, provider, !poolHerdrEnabled))
       : null;
 
     const bar = keys.length > 0

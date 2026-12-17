@@ -2297,7 +2297,10 @@ test("shared provider Pool controls keep filters, actions, and add choices provi
   assert.ok(findNode(tree, `api-key-pool-${custom}-same-key-separate`));
   assert.ok(findNode(tree, "api-key-openrouter-shared-same-key"));
   assert.ok(findNode(tree, `api-key-${custom}-shared-same-key`));
-  assert.ok(containsText(findNode(tree, "openrouter-pool-hint"), "New Pool keys follow this setting"));
+  assert.ok(containsText(findNode(tree, "openrouter-pool-hint"), "Separate is manual only"));
+  assert.equal(containsText(findNode(tree, "openrouter-pool-hint"), "New Pool keys follow this setting"), false,
+    "older mode-aware backends do not imply that a Pool preference switch exists");
+  assert.equal(findNode(tree, "openrouter-pool-herdr"), undefined);
   assert.ok(hasText(findNode(tree, "openrouter-filter-pool"), "Pool (1)"));
   assert.ok(hasText(findNode(tree, `${custom}-filter-separate`), "Separate (1)"));
 
@@ -2548,6 +2551,7 @@ test("shared Herdr switches preserve configured modes, filters, and Hindsight", 
 
   let card = render();
   assert.ok(containsText(findNode(card, provider + "-pool-herdr"), "Herdr for Pool (1)"));
+  assert.ok(containsText(findNode(card, provider + "-pool-hint"), "New Pool keys follow this setting"));
   assert.equal(findNode(card, "api-key-separate-herdr-" + provider + "-pool-1"), undefined);
   assert.ok(findNode(card, "api-key-separate-herdr-" + provider + "-separate-1"));
   assert.equal(findNode(card, "api-key-separate-herdr-" + provider + "-off-1"), undefined);
@@ -2631,6 +2635,8 @@ test("shared Herdr switches preserve configured modes, filters, and Hindsight", 
   card = render();
   eventFor(card, provider + "-shared-api-key-menu", "on_open_change")(true, f.cx);
   card = render();
+  assert.equal(findNode(card, provider + "-pool-hint"), undefined,
+    "the add menu carries the paused hint while open to avoid a duplicate");
   assert.ok(containsText(findNode(card, provider + "-shared-api-key-menu"), "new Pool keys stay paused"));
   eventFor(card, provider + "-shared-api-key-add", "on_click")(null, f.cx);
   await f.tasks.at(-1);
