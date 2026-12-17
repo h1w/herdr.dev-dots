@@ -85,6 +85,13 @@ func TestWorkerHistoryRoundTrip(t *testing.T) {
 	}
 	logFile := filepath.Join(logDir, "rollout.jsonl")
 	write(logFile, `{"type":"response_item","payload":{"role":"assistant","type":"message","content":[{"text":"Saved result"}]}}`)
+	// Model an installed plugin in the worker's private CODEX_HOME. A real
+	// run/resume should index the asset only after the child has exited.
+	asset := filepath.Join(p.SessionDir(runID), "state", sampleCodexAsset)
+	if err := os.MkdirAll(filepath.Dir(asset), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(asset, strings.Repeat("X", 8192))
 	runGit(t, repo, "worktree", "remove", tree)
 	write(p.RegistryFile, strings.Replace(config, `"jev_auto_select":false`, `"jev_auto_select":true`, 1))
 	history := cli(false, "history", "--space", space, "--space-id", "alpha", "--profile", "codex/developer")
@@ -115,6 +122,26 @@ func TestWorkerHistoryRoundTrip(t *testing.T) {
 	}
 	if _, err := os.Stat(logFile); err != nil {
 		t.Fatal(err)
+	}
+	pass := newCachePass(p, false)
+	pass.loadIndex()
+	if len(pass.refs) != 1 {
+		t.Fatalf("exit did not index the plugin: %v", pass.refs)
+	}
+	for _, owner := range pass.refs {
+		if owner != runID {
+			t.Fatalf("unexpected plugin owner %q", owner)
+		}
+	}
+	var preview struct {
+		Applied   bool                   `json:"applied"`
+		Harnesses map[string]cacheReport `json:"harnesses"`
+	}
+	if err := json.Unmarshal([]byte(cli(false, "dedupe-cache")), &preview); err != nil || preview.Applied || preview.Harnesses["codex"].Files != 1 {
+		t.Fatalf("cache preview: %+v (%v)", preview, err)
+	}
+	if err := json.Unmarshal([]byte(cli(false, "dedupe-cache", "--apply")), &preview); err != nil || !preview.Applied || preview.Harnesses["codex"].Matches != 0 {
+		t.Fatalf("cache apply: %+v (%v)", preview, err)
 	}
 	meta, err := loadSessionMeta(p.SessionDir(runID))
 	if err != nil || meta.Task != task || meta.Cwd != tree || meta.SpaceID != "alpha" || meta.AccountID != "codex-1" {

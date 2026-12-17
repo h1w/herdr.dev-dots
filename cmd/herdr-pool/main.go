@@ -1521,6 +1521,7 @@ Usage:
   herdr-pool run (--auto | --profile <harness/name>) --handoff-from <run-id> [--task "..."]
   herdr-pool history --space <path> [--space-id <id>] [--unassigned] [--harness <name>] [--profile <harness/name>] [--limit N] [--offset N] [--session-id <run-id>]
   herdr-pool sessions [--active]
+  herdr-pool dedupe-cache [--apply]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
   herdr-pool migrate-volume <podman-volume> <%s> [--label NAME]
@@ -1585,6 +1586,8 @@ func main() {
 		cmdWorkerHistory(p, os.Args[2:], workerWorktreeStatus)
 	case "sessions":
 		cmdSessions(p, os.Args[2:])
+	case "dedupe-cache":
+		cmdDedupeCache(p, os.Args[2:])
 	case "handoff":
 		cmdHandoff(p, os.Args[2:])
 	case "sync-templates":

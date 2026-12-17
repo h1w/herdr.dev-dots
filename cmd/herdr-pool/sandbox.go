@@ -2056,6 +2056,7 @@ func cmdRun(p Paths, args []string) {
 	if router != nil {
 		router.Close()
 	}
+	shareCacheOnExit(p, meta, orchestratorRoot)
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}

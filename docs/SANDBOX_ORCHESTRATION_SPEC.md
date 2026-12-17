@@ -78,6 +78,9 @@
 │   └── codex-1/.codex/auth.json
 ├── leases/                           # Active agent execution leases (PID-tracked, auto-pruned)
 │   └── <run-id>.json
+├── .asset-index.json                 # Cache fingerprints and candidate store IDs
+├── orchestrator-state/              # Persistent homes per Space and harness
+│   └── <space-hash>/<harness>/
 └── sessions/                         # Per-run isolated harness runtime state (SQLite, logs, brain, rollouts)
     └── <run-id>/
         ├── meta.json                 # run_id, harness, profile, account_id, space_key, cwd, task, started_at
@@ -309,6 +312,43 @@ Each worker run gets an isolated writable session state dir (`~/.local/share/her
 - **Codex launch flags enforced by `herdr-pool run`:** always inject `--no-daemon` and `-c cli_auth_credentials_store="file"` (per `hc --skill` requirement so commands stay inside the managed terminal and credentials stay in file store).
 - **OAuth Sync-Back Guard:** Before copying an updated OAuth file back into the vault, acquire `p.withLock(...)`, verify the new file is valid JSON (`normalizeAndValidateOAuth`) and has a newer `mtime` / different content than the pre-launch hash, then atomically write via `.tmp` + `rename` (`0600`). Do NOT overwrite if the vault was independently refreshed with an even newer `mtime` unless the sandbox file is strictly newer.
 
+#### Cache storage
+
+Pool mounts shared skills and local MCP server installations read-only for normal
+runs. Each harness receives its own configuration and writable runtime directory.
+Native plugin installation, update checks and downloads remain under the control
+of the harness. A running session can therefore use extra space until it exits.
+
+After Codex or AGY exits and final sync finishes, Pool checks a bounded set of
+files in that session while its lock is still held. It hashes up to 128 MiB at
+exit. To scan existing worker and orchestrator stores, run `herdr-pool dedupe-cache`.
+The default is a read-only preview. With `--apply`, Pool also asks the filesystem
+to share matching blocks and rebuilds the index. Both modes skip busy stores.
+
+| Harness | Eligible paths relative to the runtime root |
+|---|---|
+| Codex | `codex/plugins/cache/openai-curated-remote/` |
+| AGY | `agy-cli/builtin/`, `agy-cli/cache/marketplaces/`, `agy-cli/mcp/<server>/<tool>.json` |
+| OpenCode, Kimi, ZCode | None. OpenCode data includes databases and snapshots. Both Kimi home paths use one directory. ZCode keeps credentials and history in its runtime tree. |
+
+Pool considers single-link regular files from 4 KiB through 16 MiB. It skips
+symlinks and sensitive filenames. It limits each walk to 16,384 entries and
+32 levels. Conversation stores, profile settings, OAuth files, vaults and
+session databases remain outside the selected paths.
+
+The private index holds up to 8,192 SHA-256 fingerprints of relative paths and
+file contents paired with run IDs or Space hashes. Pool reopens each candidate
+in an idle store and asks Linux to compare both files with `FIDEDUPERANGE`.
+Only identical ranges can share physical blocks. The files retain separate inodes,
+permissions and contents on subsequent writes. There is no shared writable
+plugin directory. A missing donor, stale index or unsupported filesystem cannot
+change the native exit status.
+
+The JSON report counts matching files and logical bytes. `kernel_matched_bytes`
+includes any blocks that were already shared. Compare free space before and after
+the first pass to estimate the physical savings. On Btrfs, `btrfs filesystem du -s`
+also shows how much space remains exclusive to the selected files.
+
 ### 4.4 Environment Variables Preserved
 Inside `bwrap`, sanitize host env (`--clearenv`) and explicitly pass:
 - `HOME=<realHome>`, `USER`, `LOGNAME`, `SHELL=/bin/bash`
@@ -470,6 +510,9 @@ herdr-pool run --profile <harness/name> \
 
 # Lists active/recent sandbox sessions & leases.
 herdr-pool sessions [--active]
+
+# Preview duplicate assets in idle stores. Pass --apply for copy-on-write sharing.
+herdr-pool dedupe-cache [--apply]
 
 # Browse or inspect saved workers in one Space.
 herdr-pool history --space <folder> [--space-id <id>] [--unassigned] [--profile <harness/name>] \
