@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -83,13 +84,13 @@ func TestWorkerHistoryResumeReasonsAndLock(t *testing.T) {
 	for _, meta := range got.Sessions {
 		byID[meta.RunID] = meta
 	}
-	codex := makeWorkerHistoryEntry(p.SessionDir("run-codex"), byID["run-codex"], nil)
+	codex := makeWorkerHistoryEntry(p.SessionDir("run-codex"), byID["run-codex"], historyTestInspector)
 	if !codex.CanResume {
 		t.Fatalf("codex should resume: %+v", codex)
 	}
 	for id, reason := range map[string]string{"run-zcode": "ZCode", "run-opencode": "native session ID"} {
-		entry := makeWorkerHistoryEntry(p.SessionDir(id), byID[id], nil)
-		if entry.CanResume || !stringsContains(entry.Reason, reason) {
+		entry := makeWorkerHistoryEntry(p.SessionDir(id), byID[id], historyTestInspector)
+		if entry.CanResume || !strings.Contains(entry.Reason, reason) {
 			t.Errorf("%s eligibility = %+v", id, entry)
 		}
 	}
@@ -215,11 +216,24 @@ func TestWorkerHistoryDetailsRejectsSessionDirectorySymlink(t *testing.T) {
 	}
 }
 
-func stringsContains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
+func historyTestInspector(meta SessionMeta) (string, string) {
+	if meta.RunID == "" || meta.Cwd == "" {
+		return "missing", ""
 	}
-	return false
+	return "present", "test-branch"
+}
+
+func TestWorkerHistoryDetailsPreserveMultilineRussianText(t *testing.T) {
+	task := "Исправить каталог\nи сохранить историю"
+	summary := "Проверено чтение\nСессия восстановлена"
+	gotTask, gotSummary := formatWorkerHistoryDetails(task, summary)
+	if gotTask != task || gotSummary != summary {
+		t.Fatalf("details changed line formatting: task=%q summary=%q", gotTask, gotSummary)
+	}
+	if title := historyPlainText(task, 160); title != "Исправить каталог и сохранить историю" {
+		t.Fatalf("title is not single-line: %q", title)
+	}
+	if got := historyDetailText("я界", 1); got != "я" {
+		t.Fatalf("rune limit split UTF-8 text: %q", got)
+	}
 }

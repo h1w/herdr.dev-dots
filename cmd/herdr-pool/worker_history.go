@@ -173,24 +173,9 @@ func validHistoryMeta(dirName string, meta SessionMeta) bool {
 func makeWorkerHistoryEntry(dir string, meta SessionMeta, inspect func(SessionMeta) (status, branch string)) workerHistoryEntry {
 	entry := workerHistoryEntry{RunID: meta.RunID, Harness: meta.Harness, Profile: meta.Profile, Model: meta.Model, Title: historyPlainText(meta.Task, 160), StartedAt: meta.StartedAt}
 	entry.Active = workerHistoryActive(dir)
+	entry.Worktree, entry.Branch = inspect(meta)
 	stateInfo, stateErr := os.Stat(filepath.Join(dir, "state"))
-	cwdInfo, cwdErr := os.Stat(meta.Cwd)
 	statePresent := stateErr == nil && stateInfo.IsDir()
-	switch {
-	case !statePresent:
-		entry.Worktree = "missing"
-	case cwdErr == nil && cwdInfo.IsDir():
-		entry.Worktree = "present"
-	default:
-		entry.Worktree = "restorable"
-	}
-	if inspect != nil {
-		status, branch := inspect(meta)
-		if status == "present" || status == "restorable" || status == "missing" {
-			entry.Worktree = status
-		}
-		entry.Branch = branch
-	}
 	entry.CanResume, entry.Reason = historyResumeEligibility(meta, entry.Active, entry.Worktree, statePresent)
 	return entry
 }
@@ -233,16 +218,22 @@ func workerHistoryDetails(p Paths, id, spaceKey, spaceID string) map[string]stri
 	if err != nil {
 		fatal("session is not available in this Space")
 	}
-	task := historyPlainText(meta.Task, workerHistoryTextLimit)
+	task := historyDetailText(meta.Task, workerHistoryTextLimit)
 	summary := ""
 	if spec, _, ok := findHarnessSpec(meta.Harness); ok && spec.ExtractHandoffSummary != nil {
-		budget := workerHistoryTextLimit - len(task)
-		if budget <= 0 {
-			budget = 1
+		budget := workerHistoryTextLimit - utf8.RuneCountInString(task)
+		if budget > 0 {
+			summary, _ = spec.ExtractHandoffSummary(filepath.Join(dir, "state"), budget)
 		}
-		summary, _ = spec.ExtractHandoffSummary(filepath.Join(dir, "state"), budget)
 	}
-	return map[string]string{"task": task, "summary": historyPlainText(summary, workerHistoryTextLimit-len(task))}
+	task, summary = formatWorkerHistoryDetails(meta.Task, summary)
+	return map[string]string{"task": task, "summary": summary}
+}
+
+func formatWorkerHistoryDetails(task, summary string) (string, string) {
+	task = historyDetailText(task, workerHistoryTextLimit)
+	remaining := workerHistoryTextLimit - utf8.RuneCountInString(task)
+	return task, historyDetailText(summary, remaining)
 }
 
 func loadWorkerHistoryDetailsMeta(p Paths, id, spaceKey, spaceID string) (string, SessionMeta, error) {
@@ -268,29 +259,26 @@ func loadWorkerHistoryDetailsMeta(p Paths, id, spaceKey, spaceID string) (string
 }
 
 func historyPlainText(value string, maxChars int) string {
+	clean := historyDetailText(value, maxChars)
+	return strings.Join(strings.Fields(clean), " ")
+}
+
+func historyDetailText(value string, maxChars int) string {
 	value = strings.ToValidUTF8(value, "")
 	var b strings.Builder
+	count := 0
 	for _, r := range value {
-		if r == '\n' || r == '\r' || r == '\t' || r >= 0x20 && r != 0x7f {
-			b.WriteRune(r)
-		} else {
-			b.WriteRune(' ')
+		if r == '\r' {
+			continue
 		}
-		if maxChars > 0 && b.Len() >= maxChars {
+		if r != '\n' && r != '\t' && (r < 0x20 || r == 0x7f) {
+			r = ' '
+		}
+		if maxChars <= 0 || count >= maxChars {
 			break
 		}
+		b.WriteRune(r)
+		count++
 	}
-	clean := strings.TrimSpace(b.String())
-	clean = strings.Join(strings.Fields(clean), " ")
-	if maxChars <= 0 {
-		return ""
-	}
-	if len(clean) <= maxChars {
-		return clean
-	}
-	for len(clean) > maxChars {
-		_, size := utf8.DecodeLastRuneInString(clean)
-		clean = clean[:len(clean)-size]
-	}
-	return clean
+	return strings.TrimSpace(b.String())
 }
