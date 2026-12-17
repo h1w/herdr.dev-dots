@@ -1,0 +1,234 @@
+//go:build linux
+
+package main
+
+import (
+	"errors"
+	"io"
+	"os"
+	"path"
+	"strings"
+	"syscall"
+)
+
+const (
+	cacheAssetMinSize    = 4096
+	cacheAssetMaxSize    = 16 << 20
+	cacheAssetMaxEntries = 16 << 10
+	cacheAssetMaxDepth   = 32
+	cacheAssetReadBatch  = 128
+)
+
+func walkCacheAssets(root, harness string, writable bool, visit func(rel string, f *os.File, size int64) error) error {
+	if visit == nil || !validCacheHarness(harness) {
+		return nil
+	}
+	rootFD, err := openDirPath(root)
+	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(rootFD)
+	remaining := cacheAssetMaxEntries
+
+	var roots []string
+	switch harness {
+	case "codex":
+		roots = []string{"codex/plugins/cache/openai-curated-remote"}
+	case "agy":
+		roots = []string{"agy-cli/builtin", "agy-cli/cache/marketplaces", "agy-cli/mcp"}
+	}
+	for _, rel := range roots {
+		if remaining == 0 {
+			break
+		}
+		fd, err := openDirAtPath(rootFD, rel)
+		if err != nil {
+			continue
+		}
+		if err := walkAssetDir(fd, rel, 0, harness, writable, &remaining, visit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func openCacheAsset(root, rel string) (*os.File, error) {
+	if !allowedCacheAssetRel(rel, "codex") && !allowedCacheAssetRel(rel, "agy") {
+		return nil, syscall.EPERM
+	}
+	rootFD, err := openDirPath(root)
+	if err != nil {
+		return nil, err
+	}
+	defer syscall.Close(rootFD)
+	parent, leaf := path.Split(rel)
+	fd, err := openDirAtPath(rootFD, strings.TrimSuffix(parent, "/"))
+	if err != nil {
+		return nil, err
+	}
+	defer syscall.Close(fd)
+	fileFD, err := syscall.Openat(fd, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := cacheAssetSize(fileFD); !ok {
+		syscall.Close(fileFD)
+		return nil, syscall.EPERM
+	}
+	return os.NewFile(uintptr(fileFD), rel), nil
+}
+
+func walkAssetDir(fd int, rel string, depth int, harness string, writable bool, remaining *int, visit func(string, *os.File, int64) error) error {
+	dir := os.NewFile(uintptr(fd), rel)
+	defer dir.Close()
+	if depth >= cacheAssetMaxDepth || *remaining == 0 {
+		return nil
+	}
+	for *remaining > 0 {
+		names, err := dir.Readdirnames(min(*remaining, cacheAssetReadBatch))
+		*remaining -= len(names)
+		for _, name := range names {
+			if name == "." || name == ".." || strings.Contains(name, "/") {
+				continue
+			}
+			childRel := rel + "/" + name
+			flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+			childFD, e := syscall.Openat(fd, name, flags|syscall.O_DIRECTORY, 0)
+			if e == nil {
+				if e := walkAssetDir(childFD, childRel, depth+1, harness, writable, remaining, visit); e != nil {
+					return e
+				}
+				if *remaining == 0 {
+					return nil
+				}
+				continue
+			}
+			if !errors.Is(e, syscall.ENOTDIR) || !allowedCacheAssetRel(childRel, harness) {
+				continue
+			}
+			fileFlags := syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+			if writable {
+				fileFlags |= syscall.O_RDWR
+			} else {
+				fileFlags |= syscall.O_RDONLY
+			}
+			fileFD, e := syscall.Openat(fd, name, fileFlags, 0)
+			if e != nil {
+				continue
+			}
+			size, ok := cacheAssetSize(fileFD)
+			if !ok {
+				syscall.Close(fileFD)
+				continue
+			}
+			f := os.NewFile(uintptr(fileFD), childRel)
+			e = func() error {
+				defer f.Close()
+				return visit(childRel, f, size)
+			}()
+			if e != nil {
+				return e
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cacheAssetSize(fd int) (int64, bool) {
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || st.Size < cacheAssetMinSize || st.Size > cacheAssetMaxSize {
+		return 0, false
+	}
+	return st.Size, true
+}
+
+func openDirPath(p string) (int, error) {
+	if !path.IsAbs(p) {
+		return -1, syscall.EINVAL
+	}
+	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(path.Clean(p), "/"), "/") {
+		if part == "" {
+			continue
+		}
+		next, e := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		syscall.Close(fd)
+		if e != nil {
+			return -1, e
+		}
+		fd = next
+	}
+	return fd, nil
+}
+
+func openDirAtPath(fd int, rel string) (int, error) {
+	cur, err := syscall.Dup(fd)
+	if err != nil {
+		return -1, err
+	}
+	syscall.CloseOnExec(cur)
+	parts := strings.Split(rel, "/")
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		if part == "." || part == ".." {
+			syscall.Close(cur)
+			return -1, syscall.EPERM
+		}
+		next, e := syscall.Openat(cur, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		syscall.Close(cur)
+		if e != nil {
+			return -1, e
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+func validCacheHarness(harness string) bool { return harness == "codex" || harness == "agy" }
+
+func allowedCacheAssetRel(rel, harness string) bool {
+	if !validCacheHarness(harness) || path.IsAbs(rel) || strings.Contains(rel, "\\") {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	for _, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+	}
+	lowerParts := strings.Split(strings.ToLower(rel), "/")
+	for _, forbidden := range []string{"auth", "credential", "token", "password", "secret", "database", "config", "settings", "transcript", "chatlog", "chat-log", "chat_log", ".db", ".sqlite", ".sql", ".log"} {
+		for _, part := range lowerParts {
+			if strings.Contains(part, forbidden) || strings.HasSuffix(part, ".sqlite3") {
+				return false
+			}
+		}
+	}
+	switch harness {
+	case "codex":
+		return strings.HasPrefix(rel, "codex/plugins/cache/openai-curated-remote/")
+	case "agy":
+		if strings.HasPrefix(rel, "agy-cli/builtin/") || strings.HasPrefix(rel, "agy-cli/cache/marketplaces/") {
+			return true
+		}
+		if len(parts) != 4 || parts[0] != "agy-cli" || parts[1] != "mcp" || !strings.HasSuffix(rel, ".json") {
+			return false
+		}
+		return true
+	}
+	return false
+}
