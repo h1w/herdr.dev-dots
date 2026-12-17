@@ -149,6 +149,8 @@ func TestZcodeCacheAssetAllowlist(t *testing.T) {
 	root := t.TempDir()
 	good := []string{
 		sampleZcodeAsset,
+		"zcode/cli/plugins/cache/zcode-plugins-official/plugin-a/0.1.2/plugin.js",
+		"zcode/cli/plugins/cache/zcode-plugins-official/plugin-b/0.8.0/plugin.js",
 		"zcode/cache/runtime_tools/linux-x64/ripgrep/14.1.0-rc.1-" + strings.Repeat("a", 64) + "/rg",
 		"zcode/cache/runtime_tools/linux-x64/ugrep/7.5.0-" + strings.Repeat("b", 64) + "/ugrep",
 		"zcode/cache/runtime_tools/linux-x64/bfs/4.0-" + strings.Repeat("c", 64) + "/bfs",
@@ -157,6 +159,8 @@ func TestZcodeCacheAssetAllowlist(t *testing.T) {
 	bad := []string{
 		"zcode/cli/plugins/cache/community/plugin/1.0/file.js",
 		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/file.js",
+		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/data/file.js",
+		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/junk/file.js",
 		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/1.0/settings.json",
 		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/1.0/transcripts/chat.jsonl",
 		"zcode/cache/runtime_tools/linux-arm64/ripgrep/14.1.0-" + strings.Repeat("a", 64) + "/rg",

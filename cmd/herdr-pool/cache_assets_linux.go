@@ -245,7 +245,7 @@ func allowedZcodeCacheAsset(parts []string) bool {
 		// Official extensions are versioned independently. Only files within a
 		// plugin/version tree are eligible; directories and neighboring caches
 		// are never treated as official assets.
-		return parts[5] != "" && parts[6] != ""
+		return parts[5] != "" && isZcodePluginVersion(parts[6])
 	}
 	if len(parts) == 7 && strings.Join(parts[:4], "/") == "zcode/cache/runtime_tools/linux-x64" {
 		tool, version, binary := parts[4], parts[5], parts[6]
@@ -266,6 +266,25 @@ func allowedZcodeCacheAsset(parts []string) bool {
 		return isSHA256(parts[3])
 	}
 	return false
+}
+
+func isZcodePluginVersion(version string) bool {
+	version = strings.TrimPrefix(version, "v")
+	components := strings.Split(version, ".")
+	if len(components) != 3 {
+		return false
+	}
+	for _, component := range components {
+		if component == "" {
+			return false
+		}
+		for _, r := range component {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isSHA256Version(version string) bool {
