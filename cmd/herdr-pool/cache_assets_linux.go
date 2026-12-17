@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path"
 	"strings"
@@ -11,8 +12,11 @@ import (
 )
 
 const (
-	cacheAssetMinSize = 4096
-	cacheAssetMaxSize = 16 << 20
+	cacheAssetMinSize    = 4096
+	cacheAssetMaxSize    = 16 << 20
+	cacheAssetMaxEntries = 16 << 10
+	cacheAssetMaxDepth   = 32
+	cacheAssetReadBatch  = 128
 )
 
 func walkCacheAssets(root, harness string, writable bool, visit func(rel string, f *os.File, size int64) error) error {
@@ -27,6 +31,7 @@ func walkCacheAssets(root, harness string, writable bool, visit func(rel string,
 		return err
 	}
 	defer syscall.Close(rootFD)
+	remaining := cacheAssetMaxEntries
 
 	var roots []string
 	switch harness {
@@ -36,14 +41,14 @@ func walkCacheAssets(root, harness string, writable bool, visit func(rel string,
 		roots = []string{"agy-cli/builtin", "agy-cli/cache/marketplaces", "agy-cli/mcp"}
 	}
 	for _, rel := range roots {
-		fd, err := openDirAtPath(rootFD, rel)
-		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
-			continue
+		if remaining == 0 {
+			break
 		}
+		fd, err := openDirAtPath(rootFD, rel)
 		if err != nil {
 			continue
 		}
-		if err := walkAssetDir(fd, rel, harness, writable, visit); err != nil {
+		if err := walkAssetDir(fd, rel, 0, harness, writable, &remaining, visit); err != nil {
 			return err
 		}
 	}
@@ -69,70 +74,81 @@ func openCacheAsset(root, rel string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !validAssetFD(fileFD) {
+	if _, ok := cacheAssetSize(fileFD); !ok {
 		syscall.Close(fileFD)
 		return nil, syscall.EPERM
 	}
 	return os.NewFile(uintptr(fileFD), rel), nil
 }
 
-func walkAssetDir(fd int, rel, harness string, writable bool, visit func(string, *os.File, int64) error) error {
+func walkAssetDir(fd int, rel string, depth int, harness string, writable bool, remaining *int, visit func(string, *os.File, int64) error) error {
 	dir := os.NewFile(uintptr(fd), rel)
 	defer dir.Close()
-	names, err := dir.Readdirnames(-1)
-	if err != nil {
-		return err
+	if depth >= cacheAssetMaxDepth || *remaining == 0 {
+		return nil
 	}
-	for _, name := range names {
-		if name == "." || name == ".." || strings.Contains(name, "/") {
-			continue
-		}
-		childRel := rel + "/" + name
-		flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
-		childFD, e := syscall.Openat(fd, name, flags|syscall.O_DIRECTORY, 0)
-		if e == nil {
-			e = walkAssetDir(childFD, childRel, harness, writable, visit)
+	for *remaining > 0 {
+		names, err := dir.Readdirnames(min(*remaining, cacheAssetReadBatch))
+		*remaining -= len(names)
+		for _, name := range names {
+			if name == "." || name == ".." || strings.Contains(name, "/") {
+				continue
+			}
+			childRel := rel + "/" + name
+			flags := syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+			childFD, e := syscall.Openat(fd, name, flags|syscall.O_DIRECTORY, 0)
+			if e == nil {
+				if e := walkAssetDir(childFD, childRel, depth+1, harness, writable, remaining, visit); e != nil {
+					return e
+				}
+				if *remaining == 0 {
+					return nil
+				}
+				continue
+			}
+			if !errors.Is(e, syscall.ENOTDIR) || !allowedCacheAssetRel(childRel, harness) {
+				continue
+			}
+			fileFlags := syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+			if writable {
+				fileFlags |= syscall.O_RDWR
+			} else {
+				fileFlags |= syscall.O_RDONLY
+			}
+			fileFD, e := syscall.Openat(fd, name, fileFlags, 0)
+			if e != nil {
+				continue
+			}
+			size, ok := cacheAssetSize(fileFD)
+			if !ok {
+				syscall.Close(fileFD)
+				continue
+			}
+			f := os.NewFile(uintptr(fileFD), childRel)
+			e = func() error {
+				defer f.Close()
+				return visit(childRel, f, size)
+			}()
 			if e != nil {
 				return e
 			}
-			continue
 		}
-		if !errors.Is(e, syscall.ENOTDIR) {
-			continue
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
-		if !allowedCacheAssetRel(childRel, harness) {
-			continue
-		}
-		fileFlags := syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
-		if writable {
-			fileFlags |= syscall.O_RDWR
-		} else {
-			fileFlags |= syscall.O_RDONLY
-		}
-		fileFD, e := syscall.Openat(fd, name, fileFlags, 0)
-		if e != nil {
-			continue
-		}
-		var st syscall.Stat_t
-		if syscall.Fstat(fileFD, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || st.Size < cacheAssetMinSize || st.Size > cacheAssetMaxSize {
-			syscall.Close(fileFD)
-			continue
-		}
-		f := os.NewFile(uintptr(fileFD), childRel)
-		e = func() error {
-			defer f.Close()
-			return visit(childRel, f, st.Size)
-		}()
-		if e != nil {
-			return e
+		if err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func validAssetFD(fd int) bool {
+func cacheAssetSize(fd int) (int64, bool) {
 	var st syscall.Stat_t
-	return syscall.Fstat(fd, &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG && st.Nlink == 1 && st.Size >= cacheAssetMinSize && st.Size <= cacheAssetMaxSize
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || st.Size < cacheAssetMinSize || st.Size > cacheAssetMaxSize {
+		return 0, false
+	}
+	return st.Size, true
 }
 
 func openDirPath(p string) (int, error) {
@@ -163,7 +179,8 @@ func openDirAtPath(fd int, rel string) (int, error) {
 		return -1, err
 	}
 	syscall.CloseOnExec(cur)
-	for _, part := range strings.Split(rel, "/") {
+	parts := strings.Split(rel, "/")
+	for _, part := range parts {
 		if part == "" {
 			continue
 		}
@@ -187,14 +204,15 @@ func allowedCacheAssetRel(rel, harness string) bool {
 	if !validCacheHarness(harness) || path.IsAbs(rel) || strings.Contains(rel, "\\") {
 		return false
 	}
-	for _, part := range strings.Split(rel, "/") {
+	parts := strings.Split(rel, "/")
+	for _, part := range parts {
 		if part == "" || part == "." || part == ".." {
 			return false
 		}
 	}
-	lower := strings.ToLower(rel)
-	for _, forbidden := range []string{"auth", "credential", "token", "password", "secret", "database", "config", "settings", ".db", ".sqlite", ".sql"} {
-		for _, part := range strings.Split(lower, "/") {
+	lowerParts := strings.Split(strings.ToLower(rel), "/")
+	for _, forbidden := range []string{"auth", "credential", "token", "password", "secret", "database", "config", "settings", "transcript", "chatlog", "chat-log", "chat_log", ".db", ".sqlite", ".sql", ".log"} {
+		for _, part := range lowerParts {
 			if strings.Contains(part, forbidden) || strings.HasSuffix(part, ".sqlite3") {
 				return false
 			}
@@ -207,7 +225,6 @@ func allowedCacheAssetRel(rel, harness string) bool {
 		if strings.HasPrefix(rel, "agy-cli/builtin/") || strings.HasPrefix(rel, "agy-cli/cache/marketplaces/") {
 			return true
 		}
-		parts := strings.Split(rel, "/")
 		if len(parts) != 4 || parts[0] != "agy-cli" || parts[1] != "mcp" || !strings.HasSuffix(rel, ".json") {
 			return false
 		}

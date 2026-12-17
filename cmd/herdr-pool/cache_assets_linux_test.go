@@ -4,6 +4,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -105,7 +106,9 @@ func TestWalkCacheAssetsModesErrorsAndMissingRoot(t *testing.T) {
 	}); !errors.Is(err, stop) {
 		t.Fatalf("got %v, want visitor error", err)
 	}
-	if _, err := openCacheAsset(root, "agy-cli/builtin/file"); err != nil {
+	if f, err := openCacheAsset(root, "agy-cli/builtin/file"); err != nil {
+		t.Fatal(err)
+	} else if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for _, rel := range []string{"../secret", "/etc/passwd", "agy-cli/settings.json", "agy-cli/mcp/config.json", "codex/plugins/cache/other/file"} {
@@ -113,6 +116,44 @@ func TestWalkCacheAssetsModesErrorsAndMissingRoot(t *testing.T) {
 			f.Close()
 			t.Errorf("opened out-of-scope %q", rel)
 		}
+	}
+}
+
+func TestWalkCacheAssetsDepthBoundAndSpecialFiles(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, "agy-cli/builtin")
+	if err := os.MkdirAll(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "visible"), make([]byte, 4096), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "transcript.json"), make([]byte, 4096), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(base, "pipe"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	deepPath := base
+	for i := 0; i < cacheAssetMaxDepth+1; i++ {
+		name := fmt.Sprintf("d%02d", i)
+		deepPath = filepath.Join(deepPath, name)
+	}
+	if err := os.MkdirAll(deepPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepPath, "hidden"), make([]byte, 4096), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	if err := walkCacheAssets(root, "agy", false, func(rel string, _ *os.File, _ int64) error {
+		got = append(got, rel)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "agy-cli/builtin/visible" {
+		t.Fatalf("got %v; want only visible shallow asset", got)
 	}
 }
 
