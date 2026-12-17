@@ -3725,11 +3725,12 @@ export default class UsageBar extends View {
       cx.notify();
       return;
     }
-    if (apiKeyPoolMode(currentKey) === mode) return;
+    const expected = typeof config.pool_herdr_enabled === "boolean"
+      ? [`--expect-pool-mode=${apiKeyPoolMode(currentKey)}`] : [];
     this.updateAPIKeys(
       cx,
       provider,
-      () => this.target.pool(["api-keys", provider, "set", key.id, `--pool-mode=${mode}`]),
+      () => this.target.pool(["api-keys", provider, "set", key.id, `--pool-mode=${mode}`, ...expected]),
       { reloadRouter: false }
     );
   }
@@ -10691,6 +10692,9 @@ export default class UsageBar extends View {
           if (destination.supports_pool_modes) {
             // Move to Separate and set its access together, before a pending key can be filled.
             const flags = mode === "separate" && switches ? [`--separate-herdr=${herdrEnabled}`] : [];
+            if (typeof destination.pool_herdr_enabled === "boolean") {
+              flags.push(`--expect-pool-mode=${apiKeyPoolMode(current)}`);
+            }
             const row = add("Herdr mode", change, `--pool-mode=${mode}`, ...flags);
             row.keyAccess = true;
             if (mode === "pool" && pausePool) row.requiresPoolPause = provider;

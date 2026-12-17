@@ -2591,7 +2591,7 @@ test("shared Herdr switches preserve configured modes, filters, and Hindsight", 
   eventFor(render(), "api-key-pool-" + provider + "-off-1-separate", "on_click")(null, f.cx);
   await f.tasks.at(-1);
   assert.ok(f.calls.some((call) => call.args?.join(" ") ===
-    "api-keys " + provider + " set off-1 --pool-mode=separate"));
+    "api-keys " + provider + " set off-1 --pool-mode=separate --expect-pool-mode=off"));
   assert.equal(f.view.apiKeyConfigs[provider].keys[2].separate_herdr_enabled, true);
 
   // If a captured Separate checkbox becomes stale, the current configured mode prevents the write.
@@ -2608,7 +2608,7 @@ test("shared Herdr switches preserve configured modes, filters, and Hindsight", 
   eventFor(render(), "api-key-pool-" + provider + "-pool-1-separate", "on_click")(null, f.cx);
   await f.tasks.at(-1);
   assert.ok(f.calls.some((call) => call.args?.join(" ") ===
-    "api-keys " + provider + " set pool-1 --pool-mode=separate"));
+    "api-keys " + provider + " set pool-1 --pool-mode=separate --expect-pool-mode=pool"));
 
   // Busy and error paths retain the saved provider preference.
   f.view.apiKeyConfigs[provider].keys = keys.map((key) => key.id === "pool-1"
@@ -3234,7 +3234,7 @@ test("Sync preserves paused memberships and Separate access without changing Hin
   const rows = await compare(machine(source, false), machine(destination, true));
   assert.deepEqual(Array.from(rows, r => r.args.join(" ")), [
     "api-keys openrouter pool-herdr --enabled=false",
-    "api-keys openrouter set or-2 --pool-mode=separate --separate-herdr=false",
+    "api-keys openrouter set or-2 --pool-mode=separate --separate-herdr=false --expect-pool-mode=pool",
     "api-keys openrouter set or-3 --separate-herdr=true",
   ]);
   assert.equal((await compare(machine(source, false), machine(source, false))).length, 0);
@@ -3242,6 +3242,9 @@ test("Sync preserves paused memberships and Separate access without changing Hin
   const legacy = await compare(machine(source.slice(0, 2), false), machine([]), warnings);
   assert.equal(legacy.length, 0);
   assert.match([...warnings].join(), /paused/);
+  const legacyOff = machine(source.slice(0, 2).map(key => ({ id: key.id, enabled: true })));
+  assert.equal((await compare(machine(source.slice(0, 2), false), legacyOff)).length, 0,
+    "an older destination cannot represent paused modes and must leave existing Off keys alone");
   const created = await compare(machine(source.slice(1, 2), false), machine([], false));
   const payload = JSON.parse(created[0].args[1].slice("--json=".length));
   assert.equal(payload.pool_mode, "separate");
