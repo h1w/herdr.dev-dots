@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"herdr-pool/shared/zcodecatalog"
@@ -981,7 +982,7 @@ const zcodeModelIORecordLimit = 8 << 20
 const zcodeModelIOScanLimit = 32 << 20
 
 func readZcodeModelIOTailSummary(path string, maxRecords, maxChars int) string {
-	file, err := os.Open(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return ""
 	}
@@ -1064,7 +1065,6 @@ func readZcodeModelIOTailSummary(path string, maxRecords, maxChars int) string {
 			mergeZcodeHandoffExcerpts(&excerpts, recordExcerpts, maxRecords)
 		}
 	}
-	return zcodeHandoffExcerptText(excerpts, maxChars)
 }
 
 func zcodeHandoffExcerptText(excerpts []string, maxChars int) string {
