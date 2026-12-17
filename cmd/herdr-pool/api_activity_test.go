@@ -268,10 +268,9 @@ func TestAPIActivitySharedCooldownAndLegacy(t *testing.T) {
 			t.Errorf("missing shared 503: %+v", k)
 		}
 	}
-	// A live gateway's original exclusions remain binding. Revoking a key
-	// must immediately remove any suggestion that it is ready.
+	// Revoking a key removes it from current membership without retaining an
+	// unavailable row. Leave the unrelated manual-only key unchanged here.
 	cfg.Keys[0].AllowHerdr = false
-	cfg.Keys[2].ManualOnly = false
 	if err := saveAPIKeyConfig(p, route.provider, cfg); err != nil {
 		t.Fatal(err)
 	}

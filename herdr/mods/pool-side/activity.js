@@ -463,10 +463,9 @@ export default class PoolActivity {
     }
     for (const item of active) activeByAttempt.set(`${item.request ?? "x"}/${item.attempt ?? 0}`, item);
     const legacy = this.state === "legacy" || this.session.legacy;
-    const showGatewayInfo = this.state === "live" && !this.error;
+    const showGatewayInfo = this.state === "live" && !this.error && !legacy;
     const gateway = gatewayStatus(data, active, now);
-    const membershipWarning = this.state === "live" && !this.session?.pinned && data.live_membership !== true;
-    const gatewayDetail = gateway.detail;
+    const membershipWarning = showGatewayInfo && !this.session?.pinned && data.live_membership !== true;
     const last = events.find(item => item.account);
     const activeLabels = [...activeByAccount.keys()].map(id => accountMap.get(id)?.label || id);
     const lastLabel = last ? accountMap.get(last.account)?.label || last.account : "None yet";
@@ -475,12 +474,14 @@ export default class PoolActivity {
     const statusColor = t[signal.tone] ?? t.muted;
     const activeKeys = activeByAccount.size;
     const activeEligibleKeys = [...activeByAccount.keys()].filter(id => accountMap.has(id)).length;
+    const activePoolKeys = this.session?.pinned ? activeKeys : activeEligibleKeys;
+    const activeOutsidePoolKeys = this.session?.pinned ? 0 : activeKeys - activeEligibleKeys;
     const cooling = accounts.filter(account => !activeByAccount.has(account.id) && Number.isFinite(account.until_ms) && account.until_ms > now).length;
     const unavailable = accounts.filter(account => !activeByAccount.has(account.id) && !Number.isFinite(account.until_ms) && account.reason).length;
     const idleEligible = Math.max(0, accounts.length - activeEligibleKeys - cooling - unavailable);
-    const counts = [`${activeKeys} active`, `${idleEligible} eligible`, `${cooling} cooling`, unavailable && `${unavailable} unavailable`]
+    const counts = [activePoolKeys > 0 && `${activePoolKeys} active`, accounts.length && `${idleEligible} eligible`, cooling && `${cooling} cooling`, unavailable && `${unavailable} unavailable`]
       .filter(Boolean).join(" · ");
-    const excluded = this.state === "live" && !this.error && !this.session?.pinned && Number.isSafeInteger(data.space_excluded) && data.space_excluded > 0
+    const excluded = showGatewayInfo && !this.session?.pinned && Number.isSafeInteger(data.space_excluded) && data.space_excluded > 0
       ? `${data.space_excluded} Pool key${data.space_excluded === 1 ? "" : "s"} excluded by Space` : "";
     const priority = account => activeByAccount.has(account.id) ? 0
       : Number.isFinite(account.until_ms) && account.until_ms > now ? account.until_ms
@@ -515,7 +516,9 @@ export default class PoolActivity {
           .when(Boolean(this.session.previous_model), el => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.muted)
             .tooltip(`Handed off from ${this.session.previous_model}`).child(`Handed off from ${this.session.previous_model}`))))
         .child(v_flex().flex_none().max_w(190).gap(3)
-          .child(div().text_size(10).text_color(t.muted).child(legacy ? "ACTIVE ACCOUNT" : active.length ? "ACTIVE NOW" : "LAST USED"))
+          .child(div().text_size(10).text_color(t.muted).child(legacy ? "ACTIVE ACCOUNT"
+            : active.length && !this.session?.pinned && activeEligibleKeys === 0 ? "ACTIVE · OUTSIDE POOL"
+              : active.length ? "ACTIVE NOW" : "LAST USED"))
           .child(div().min_w(0).truncate().text_size(12).text_color(active.length ? t.accent : t.fg)
             .tooltip(legacy ? "Earlier launches do not report the active account." : activeLabels.join(", ") || lastLabel)
             .child(legacy ? "Unknown" : accountLabel))))
@@ -533,15 +536,15 @@ export default class PoolActivity {
         .tooltip("This running gateway has a fixed Pool key list. Resume or relaunch this worker to include newly eligible Pool keys.")
         .child("Fixed key list · relaunch worker to add keys")))
       .when(!legacy && showGatewayInfo, el => el.child(h_flex().id("pool-activity-gateway-info").h(27).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
-        .tooltip(gatewayDetail)
+        .tooltip(gateway.detail)
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(gateway.warn ? t.bad : t.muted).child(gateway.label))
         .when(Boolean(gateway.extra), row => row.child(div().max_w(300).truncate().text_size(11).text_color(t.muted).child(gateway.extra)))))
       .child(v_flex().flex_1().min_h(0).overflow_hidden().px(12).py(10).gap(6)
         .child(h_flex().h(22).px(8).flex_none().items_center().justify_between()
           .child(div().text_size(12).font_medium().child(`${legacy ? "Current pool for this Space" : "Accounts"} · ${accounts.length}`))
           .child(div().min_w(0).truncate().text_size(11).text_color(t.muted)
-            .tooltip(excluded ? `${excluded}. See Space → Allowed Accounts → Excluded/Pool. Active keys are serving requests. Idle eligible means no observed cooldown. Key health is unverified.` : "Active keys are serving requests. Idle eligible means no observed cooldown. Key health is unverified.")
-            .child([accounts.length ? counts : "", excluded].filter(Boolean).join(" · "))))
+            .tooltip(excluded ? "Space → Allowed Accounts · choose Pool to include a key." : "Active keys are serving requests. Idle eligible means no observed cooldown. Key health is unverified.")
+            .child([counts, activeOutsidePoolKeys > 0 && `${activeOutsidePoolKeys} active outside pool`, excluded].filter(Boolean).join(" · "))))
         .child(v_flex().id("pool-activity-accounts").min_h(0).gap(2)
           .when(legacy, el => el.flex_1())
           .when(!legacy, el => el.flex_none().h(Math.min(5, Math.max(accounts.length, 1)) * 33))

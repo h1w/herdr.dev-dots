@@ -236,7 +236,7 @@ test("live membership notices distinguish old pooled gateways, exclusions, pinne
   let rendered = text(tree);
   assert.match(rendered, /1 Pool key excluded by Space/);
   assert.doesNotMatch(rendered, /New Pool keys require resuming/);
-  const accountHeader = findTooltip(tree, "Excluded/Pool");
+  const accountHeader = findTooltip(tree, "Space → Allowed Accounts · choose Pool to include a key.");
   assert.ok(accountHeader, "the excluded count explains where to change Space policy");
 
   monitor.snapshot.live_membership = false;
@@ -251,6 +251,7 @@ test("live membership notices distinguish old pooled gateways, exclusions, pinne
   monitor.error = "Could not refresh activity. Retrying shortly.";
   rendered = text(monitor.render());
   assert.doesNotMatch(rendered, /Pool key excluded by Space/, "stale exclusions are hidden while reconnecting");
+  assert.doesNotMatch(rendered, /Fixed key list/, "the fixed-list banner is hidden while reconnecting");
   monitor.error = null;
 
   monitor.session.pinned = true;
@@ -262,6 +263,7 @@ test("live membership notices distinguish old pooled gateways, exclusions, pinne
   monitor.snapshot.space_excluded = 2;
   rendered = text(monitor.render());
   assert.doesNotMatch(rendered, /New Pool keys require resuming|Pool keys excluded by Space/);
+  assert.doesNotMatch(rendered, /Fixed key list/);
 
   monitor.state = "live";
   monitor.snapshot.live_membership = true;
@@ -284,9 +286,16 @@ test("removed active IDs remain active without consuming current idle eligibilit
   };
   const text = node => typeof node === "string" ? node : (node?.items ?? []).map(text).join(" ");
   const rendered = text(monitor.render());
-  assert.match(rendered, /1 active · 2 eligible/);
+  assert.match(rendered, /2 eligible · 1 active outside pool/);
+  assert.match(rendered, /ACTIVE · OUTSIDE POOL/);
   assert.match(rendered, /#7 waiting/);
   assert.match(rendered, /removed-key/);
+
+  monitor.session.pinned = true;
+  const pinned = text(monitor.render());
+  assert.match(pinned, /ACTIVE NOW/);
+  assert.doesNotMatch(pinned, /active outside pool|ACTIVE · OUTSIDE POOL/);
+  assert.match(pinned, /1 active/);
 });
 
 test("closing during a pending poll ignores its late active response and retry never overlaps", async () => {
