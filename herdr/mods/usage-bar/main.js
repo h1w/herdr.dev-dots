@@ -1155,6 +1155,7 @@ export default class UsageBar extends View {
       this.spFolderInput.on("submit", (_e, cx) => this.saveSpaceFolder(cx));
       this.spProfileProxyPickerId = null;
       this.spAPIKeyProviderFilters = Object.create(null);
+      this.spAPIKeyProviderExpanded = Object.create(null);
       this.spExpandedAccountModelsId = null;
       this.spModelsFilter = "all";
       this.modelsScrollHandle = ScrollHandle.new();
@@ -1368,6 +1369,7 @@ export default class UsageBar extends View {
       this.apiKeyProxyPickerId = null;
       this.apiKeyConfirmDeleteId = null;
       this.apiKeyPoolFilters = Object.create(null);
+      this.apiKeyCardExpanded = Object.create(null);
       this.apiKeyAddMenus = Object.create(null);
       this.editingAPIKeyNote = null;
       this.apiKeyNoteFocused = false;
@@ -4127,6 +4129,9 @@ export default class UsageBar extends View {
   applySpacePolicyResponse(res, cx = null) {
     if (res.workspace) this.workspace = res.workspace;
     if (res.policy) this.policy = res.policy;
+    // `space set` may return fresh accounts alongside policy. Keep global
+    // mode and pause badges aligned with successful policy saves.
+    if (Array.isArray(res.accounts)) this.accounts = res.accounts;
     if (res.defaults) this.defaults = res.defaults;
     if (res.spaces) this.updateLaunchModes(res.spaces);
     if (cx && this.accounts?.length && this.policy !== this.spModelSummaryDeps?.policy) {
@@ -4238,7 +4243,7 @@ export default class UsageBar extends View {
         if (this.spaceInfo?.id && res.workspace?.space_id !== this.spaceInfo.id) {
           throw new Error("This Pool version does not support Space ID policies. Update Pool before editing this Space.");
         }
-        this.applySpacePolicyResponse(res, cx);
+        this.applySpacePolicyResponse(res);
         this.workspace = res.workspace ?? { space_key: folder, cwd: folder };
         this.profiles = Array.isArray(res.profiles) ? res.profiles : [];
         this.accounts = Array.isArray(res.accounts) ? res.accounts : [];
@@ -4287,6 +4292,11 @@ export default class UsageBar extends View {
         cx.notify();
       }
     });
+  }
+
+  setSpaceAPIKeyHerdrEnabled(cx, flag, id, enabled) {
+    if (this.spBusy) return;
+    this.saveSpacePolicy(cx, [`--${flag}=${id}=${enabled}`]);
   }
 
   resetSpacePolicy(cx) {
@@ -7937,6 +7947,16 @@ export default class UsageBar extends View {
       .child(`${label} (${count})`);
   }
 
+  renderAPIKeyDisclosureHeader(t, id, label, expanded, onToggle) {
+    const action = `${expanded ? "Collapse" : "Expand"} ${label}`;
+    return h_flex().id(id).flex_1().min_w(0).h(28).px(3).gap(6).items_center().rounded(4)
+      .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+      .role("button").tab_index(0).accessibility_label(`${action} API keys`).tooltip(`${action} API keys`)
+      .on_click(onToggle)
+      .child(div().text_size(13.5).text_color(t.muted).flex_none().child(expanded ? "⌄" : "›"))
+      .child(div().min_w(0).flex_1().text_size(11.5).font_semibold().truncate().child(label));
+  }
+
   renderAPIKeyRow(t, provider, scope, k, liveById) {
     const rowID = `${provider}-${scope}-${k.id}`;
     const live = liveById?.get(k.id);
@@ -8253,13 +8273,6 @@ export default class UsageBar extends View {
       .flex_none()
       .tooltip("Hindsight has its own switch.")
       .child(hintText) : null;
-    const poolHerdrControl = poolHerdrSupported && counts.pool > 0
-      ? this.renderCheckbox(t, `${provider}-pool-herdr`, this.apiKeyConfigs[provider].pool_herdr_enabled,
-          `Herdr for Pool (${counts.pool})`, "Pause or enable Herdr access for keys configured in Pool. Separate and Hindsight settings are unchanged.",
-          this.apiKeyBusy || this.busy || this.hsPriority?.saving || !hasConfig,
-          (_e, cx) => this.setPoolHerdrEnabled(cx, provider, !poolHerdrEnabled))
-      : null;
-
     const bar = keys.length > 0
       ? h_flex()
           .id(`${provider}-pool-filters`)
@@ -8278,7 +8291,6 @@ export default class UsageBar extends View {
                 }, item.tooltip, item.key !== "all");
             })
           )
-          .when(Boolean(poolHerdrControl), (el) => el.child(poolHerdrControl))
           .child(div().flex_1().min_w(0))
           .when(Boolean(hint), (el) => el.child(hint))
       : null;
@@ -8345,11 +8357,14 @@ export default class UsageBar extends View {
     const supportsPoolHerdr = typeof view.pool_herdr_enabled === "boolean";
     const legacyGoogle = shared && provider === GOOGLE_STUDIO && hasConfig &&
       !view.supports_pool_modes && !supportsPoolHerdr;
-    const poolList = shared && ((provider === GOOGLE_STUDIO && !legacyGoogle) ||
+    this.apiKeyCardExpanded ??= Object.create(null);
+    const cardKey = `${provider}:${scope}`;
+    const expanded = this.apiKeyCardExpanded[cardKey] === true;
+    const poolList = expanded && shared && ((provider === GOOGLE_STUDIO && !legacyGoogle) ||
       view.supports_pool_modes === true || supportsPoolHerdr)
       ? this.renderPoolModeList(t, provider, keys, this.apiKeyErrors[provider], hasConfig)
       : null;
-    const visibleKeys = poolList ? poolList.visibleKeys : keys;
+    const visibleKeys = poolList ? poolList.visibleKeys : expanded ? keys : [];
     const override = Boolean(view.override_enabled);
     const error = this.apiKeyErrors[provider];
     const form = this.apiKeyForms[`${provider}-${scope}`];
@@ -8366,6 +8381,8 @@ export default class UsageBar extends View {
     const message = shared
       ? (override ? `${service} override is on` : `Shared with ${service}`)
       : `${mode}${status?.inactive ? ` · ${status.inactive}` : ""}`;
+    const poolCount = shared ? keys.filter((key) => apiKeyPoolMode(key) === "pool").length : 0;
+    const showPoolHerdr = shared && supportsPoolHerdr && poolCount > 0;
     const liveById = provider === "openrouter"
       ? new Map((this.hsPriority.runtime.data?.openrouter_accounts ?? []).map((entry) => [entry.id, entry]))
       : undefined;
@@ -8373,56 +8390,75 @@ export default class UsageBar extends View {
     return v_flex()
       .w_full().flex_shrink_0().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
       .child(
-        h_flex().w_full().items_center().justify_between().gap(8)
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground)
-            .child(shared ? `${label} (${keys.length})` : provider === "openrouter" ? "OpenRouter · Hindsight override keys" : `${label} API Keys`))
+        h_flex().w_full().items_center().gap(7)
+          .child(this.renderAPIKeyDisclosureHeader(t, `api-key-card-toggle-${provider}-${scope}`,
+            shared ? `${label} (${keys.length})` : provider === "openrouter" ? `OpenRouter · Hindsight override keys (${keys.length})` : `${label} API Keys (${keys.length})`,
+            expanded, (_e, cx) => {
+              this.apiKeyCardExpanded[cardKey] = !expanded;
+              cx.notify();
+            }))
           .child(div().text_size(10).text_color(t.muted).child(message))
-          .when(shared && this.canDiscoverAPIModels(provider) && (isWorkerKeyProvider(provider) || keys.length > 0), (el) => el.child(
+          .when(showPoolHerdr, (el) => el.child(this.renderCheckbox(t, `${provider}-pool-herdr`, view.pool_herdr_enabled,
+            `Herdr for Pool (${poolCount})`, "Pause or enable Herdr access for keys configured in Pool. Separate and Hindsight settings are unchanged.",
+            this.apiKeyBusy || this.busy || this.hsPriority?.saving || !hasConfig,
+            (_e, cx) => this.setPoolHerdrEnabled(cx, provider, !view.pool_herdr_enabled))))
+          .when(shared && supportsPoolHerdr && view.pool_herdr_enabled === false, (el) => el.child(
+            div().id(`${provider}-pool-paused-hint`).px(5).py(2).rounded(4).bg(t.raised).flex_none()
+              .text_size(9).text_color(t.muted).tooltip("New Pool keys stay paused until Herdr for Pool is enabled.")
+              .child("Herdr paused for Pool")))
+          .when(!expanded && keys.length === 0, (el) => el.child(h_flex().id(`api-key-expand-add-${provider}-${scope}`).h(23).px(6)
+            .items_center().flex_none().rounded(4).text_size(10).text_color(t.muted).cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Expand to add an API key")
+            .on_click((_e, cx) => {
+              this.apiKeyCardExpanded[cardKey] = true;
+              cx.notify();
+            }).child("+ Add key")))
+          .when(expanded && shared && this.canDiscoverAPIModels(provider) && (isWorkerKeyProvider(provider) || keys.length > 0), (el) => el.child(
             this.renderAccountModelRefresh(t, `${provider}-catalog-refresh`, { provider, label })
           ))
       )
-      .when(Boolean(endpoint), (el) => el.child(div().id(`api-key-base-url-${provider}`).min_w(0).truncate().tooltip(endpoint)
+      .when(expanded && Boolean(endpoint), (el) => el.child(div().id(`api-key-base-url-${provider}`).min_w(0).truncate().tooltip(endpoint)
         .text_size(10).text_color(t.muted).child(endpoint)))
-      .when(shared && typeof view.share_models === "boolean", (el) => el.child(
+      .when(expanded && shared && typeof view.share_models === "boolean", (el) => el.child(
         this.renderCheckbox(t, `${provider}-share-models`, view.share_models, "Share model selection across keys",
           "Use one OpenCode model list for this provider. Spaces can override this. Hindsight is unaffected.",
           this.apiKeyBusy || this.busy, (_e, cx) => this.updateAPIKeys(cx, provider, () =>
             this.target.pool(["api-keys", provider, "share-models", `--enabled=${!view.share_models}`]),
           { reloadRouter: false }))
       ))
-      .when(!shared && selected.length > 0 && !override, (el) =>
+      .when(expanded && !shared && selected.length > 0 && !override, (el) =>
         el.child(h_flex().w_full().gap(5).flex_wrap().children(selected.map((key) =>
           div().px(5).py(2).rounded(4).bg(t.background).border_1().border_color(t.border)
             .text_size(10).text_color(t.muted).child(`${key.label || key.id} · ${key.key_masked}`)
         )))
       )
-      .when(!shared && override && !keys.some((key) => key.enabled), (el) =>
+      .when(expanded && !shared && override && !keys.some((key) => key.enabled), (el) =>
         el.child(div().text_size(10.5).text_color(t.blocked)
           .child("No enabled override keys. Shared keys will not be used."))
       )
-      .when(!shared && !override && status && selected.length === 0, (el) =>
+      .when(expanded && !shared && !override && status && selected.length === 0, (el) =>
         el.child(div().text_size(10.5).text_color(t.dim).child("No enabled shared keys. Add one in Accounts or set an override here."))
       )
-      .when(!shared && (keys.length > 0 || override), (el) => el.child(
+      .when(expanded && !shared && (keys.length > 0 || override), (el) => el.child(
         this.renderCheckbox(t, `${id}-toggle`, override, `Use ${service} override`,
           "Replace the shared key set for this service only", this.apiKeyBusy,
           (_e, cx) => this.updateAPIKeys(cx, provider, () =>
             this.target.pool(["api-keys", provider, "override", `--enabled=${!override}`])))
       ))
-      .child(
+      .when(expanded, (el) => el.child(
         h_flex().w_full().gap(6).items_center()
           .child(Input.new(form.input).flex_1().min_w(0).h(26).px(8).rounded(6).border_1()
             .border_color(form.focused ? t.accent : t.input).bg(t.background).text_color(t.foreground).text_size(11))
           .child(poolList ? this.renderPoolModeAddKey(t, id, provider)
             : actionBtn(`${id}-add`, !shared && !override ? "Add & use override" : "+ Add key", true, this.apiKeyBusy,
               (_e, cx) => this.addAPIKey(cx, provider, scope)))
-      )
+      ))
       .when(Boolean(error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(error)))
       .when(legacyGoogle, (el) => el.child(div().text_size(10.5).text_color(t.muted)
         .child("Update Herdr Pool on this machine to use Pool, Separate and Off.")))
-      .when(Boolean(poolList?.bar), (el) => el.child(poolList.bar))
-      .when(Boolean(poolList?.empty), (el) => el.child(poolList.empty))
-      .children(visibleKeys.map((key) => this.renderAPIKeyRow(t, provider, scope, key, liveById)));
+      .when(expanded && Boolean(poolList?.bar), (el) => el.child(poolList.bar))
+      .when(expanded && Boolean(poolList?.empty), (el) => el.child(poolList.empty))
+      .when(expanded, (el) => el.children(visibleKeys.map((key) => this.renderAPIKeyRow(t, provider, scope, key, liveById))));
   }
 
   renderSharedAPIKeys(t, actionBtn) {
@@ -9029,7 +9065,7 @@ export default class UsageBar extends View {
       );
   }
 
-  renderSpaceAPIModelSharing(t, segBtn, onlyProvider = null) {
+  renderSpaceAPIModelSharing(t, segBtn, provider) {
     const global = this.policy?.global_api_model_sharing ?? {};
     const overrides = this.policy?.raw_policy?.api_model_sharing ?? {};
     const controls = (id) => {
@@ -9045,17 +9081,7 @@ export default class UsageBar extends View {
           segBtn(`sp-api-model-sharing-${id}-${value}`, name, mode === value, (_e, cx) =>
             this.saveSpacePolicy(cx, [`--api-model-sharing=${id}=${value}`]))));
     };
-    if (onlyProvider) return Object.hasOwn(global, onlyProvider) ? controls(onlyProvider) : null;
-    // Older Pool versions show provider controls above the ungrouped account list.
-    const present = new Set(this.accounts.map((account) => account.provider));
-    const providers = Object.keys(global).filter((id) => present.has(id));
-    return v_flex().when(providers.length > 0, (el) => el.gap(5).p(7).rounded(5).bg(t.background)
-      .child(div().text_size(10.5).text_color(t.muted).child("API key model selection"))
-      .children(providers.map((id) => {
-        return h_flex().gap(6).items_center().flex_wrap()
-          .child(div().w(112).flex_none().text_size(10.5).child(this.apiKeyProviderLabel(id) || id))
-          .child(controls(id));
-      })));
+    return Object.hasOwn(global, provider) ? controls(provider) : null;
   }
 
   renderSpacePolicyDialog(cx) {
@@ -9110,7 +9136,8 @@ export default class UsageBar extends View {
         .child(label);
 
     const allowedProfSet = new Set(this.policy?.allowed_profiles ?? []);
-    const hasSpaceAPIKeyModes = Object.hasOwn(this.policy ?? {}, "effective_api_key_modes");
+    const hasConfiguredAPIKeyModes = Object.hasOwn(this.policy ?? {}, "configured_api_key_modes");
+    const hasSpaceAPIKeyModes = hasConfiguredAPIKeyModes || Object.hasOwn(this.policy ?? {}, "effective_api_key_modes");
     // Pausing Herdr must not remove keys from the list when switching from
     // inherited to custom accounts. The global access check still applies.
     const globalBaseAccountIDs = [...new Set(
@@ -9124,12 +9151,16 @@ export default class UsageBar extends View {
         : this.policy?.allowed_accounts ?? []);
     const rawProfileProxies = raw.profile_proxies ?? {};
     const effectiveAPIKeyModes = this.policy?.effective_api_key_modes ?? {};
+    const configuredAPIKeyModes = this.policy?.configured_api_key_modes ?? effectiveAPIKeyModes;
     const rawAPIKeyModes = raw.api_key_modes ?? {};
+    const rawPoolHerdr = raw.api_pool_herdr_enabled ?? {};
+    const rawSeparateHerdr = raw.api_separate_herdr_enabled ?? {};
     this.spAPIKeyProviderFilters ??= Object.create(null);
+    this.spAPIKeyProviderExpanded ??= Object.create(null);
     const accountDisplayRows = [];
     const apiGroups = new Map();
     for (const acc of this.accounts) {
-      if (!hasSpaceAPIKeyModes || !isAPIKeyAccount(acc)) {
+      if (!isAPIKeyAccount(acc)) {
         accountDisplayRows.push(acc);
         continue;
       }
@@ -9141,13 +9172,18 @@ export default class UsageBar extends View {
         this.apiKeyProviderLabel(provider) || provider;
       const counts = { all: accounts.length, pool: 0, separate: 0, off: 0 };
       for (const acc of accounts) {
-        const mode = effectiveAPIKeyModes[acc.id];
+        const mode = configuredAPIKeyModes[acc.id];
         if (Object.hasOwn(counts, mode)) counts[mode]++;
       }
       const filter = this.spAPIKeyProviderFilters[provider] ?? "all";
-      const visible = filter === "all" ? accounts : accounts.filter((acc) => effectiveAPIKeyModes[acc.id] === filter);
-      accountDisplayRows.push({ spaceAPIProvider: provider, label, counts });
-      accountDisplayRows.push(...visible);
+      const visible = !hasSpaceAPIKeyModes || filter === "all"
+        ? accounts
+        : accounts.filter((acc) => configuredAPIKeyModes[acc.id] === filter);
+      const expanded = this.spAPIKeyProviderExpanded[provider] === true;
+      accountDisplayRows.push({ spaceAPIProvider: provider, label, counts, expanded,
+        globalPoolPaused: accounts.some((acc) => acc.herdr_paused === true && acc.manual_only !== true),
+        globalSeparatePaused: accounts.some((acc) => acc.herdr_paused === true && acc.manual_only === true) });
+      if (expanded) accountDisplayRows.push(...visible);
     }
 
     const renderSpaceProfileProxy = (pr) => {
@@ -9725,8 +9761,6 @@ export default class UsageBar extends View {
                       )
                     )
                 )
-                .when(!hasSpaceAPIKeyModes, (el) =>
-                  el.child(this.renderSpaceAPIModelSharing(t, segBtn)))
                 .when(this.accounts.length === 0, (el) =>
                   el.child(div().text_size(11).text_color(t.dim).child("No accounts added yet."))
                 )
@@ -9737,16 +9771,37 @@ export default class UsageBar extends View {
                       .children(
                         accountDisplayRows.map((entry) => {
                           if (entry?.spaceAPIProvider) {
-                            const { spaceAPIProvider: provider, label, counts } = entry;
+                            const { spaceAPIProvider: provider, label, counts, expanded, globalPoolPaused, globalSeparatePaused } = entry;
                             const filter = this.spAPIKeyProviderFilters[provider] ?? "all";
-                            const filterItems = [
+                            const filterItems = hasSpaceAPIKeyModes ? [
                               { key: "all", label: "All" },
                               ...API_KEY_POOL_MODES.map(({ mode, label: modeLabel, color }) => ({ key: mode, label: modeLabel, color: color(t) })),
-                            ];
+                            ] : [];
+                            const poolHerdrEnabled = rawPoolHerdr[provider] !== false;
+                            const providerHeader = h_flex().w_full().gap(6).items_center().flex_wrap()
+                              .child(this.renderAPIKeyDisclosureHeader(t, `sp-api-provider-toggle-${provider}`,
+                                `${label} (${counts.all})`, expanded, (_e, cx) => {
+                                  this.spAPIKeyProviderExpanded[provider] = !expanded;
+                                  cx.notify();
+                                }))
+                              .when(rawPoolHerdr[provider] === false, (row) => row.child(div().px(5).py(2).rounded(4).bg(t.raised)
+                                .text_size(9).text_color(t.muted).tooltip("This Space pauses Herdr access for Pool keys.")
+                                .child("Space Pool paused")))
+                              .when(globalPoolPaused, (row) => row.child(div().px(5).py(2).rounded(4).bg(t.raised)
+                                .text_size(9).text_color(t.muted).tooltip("Global Accounts settings pause Herdr access for Pool keys in this provider.")
+                                .child("Global Pool paused")))
+                              .when(globalSeparatePaused, (row) => row.child(div().px(5).py(2).rounded(4).bg(t.raised)
+                                .text_size(9).text_color(t.muted).tooltip("Global Accounts settings pause Herdr access for Separate keys in this provider.")
+                                .child("Global Separate paused")))
+                              .when(hasConfiguredAPIKeyModes && counts.pool > 0, (row) => row.child(this.renderCheckbox(
+                                t, `sp-api-pool-herdr-${provider}`, poolHerdrEnabled, `Herdr for Pool (${counts.pool})`,
+                                "Space preference for Herdr to use Pool keys. Global Accounts pauses still restrict access; this setting does not grant access.",
+                                this.spBusy,
+                                (_e, cx) => this.setSpaceAPIKeyHerdrEnabled(cx, "api-pool-herdr", provider, !poolHerdrEnabled)
+                              )));
                             return v_flex().id(`sp-api-provider-${provider}`).w_full().gap(4).pt(4)
-                              .child(h_flex().w_full().gap(6).items_center().flex_wrap()
-                                .child(div().min_w(0).flex_1().text_size(11.5).font_semibold().text_color(t.foreground)
-                                  .truncate().tooltip(label).child(label))
+                              .child(providerHeader)
+                              .when(expanded && hasSpaceAPIKeyModes, (group) => group.child(h_flex().w_full().gap(6).items_center().flex_wrap()
                                 .children(filterItems.map((item) => {
                                   const active = filter === item.key;
                                   return this.renderAPIKeyModeFilter(t, `sp-api-filter-${provider}-${item.key}`,
@@ -9756,9 +9811,9 @@ export default class UsageBar extends View {
                                       cx.notify();
                                     },
                                     `Show ${item.key === "all" ? "all" : item.key} keys for ${label}.`, item.key !== "all");
-                                }))
-                                .child(this.renderSpaceAPIModelSharing(t, segBtn, provider)))
-                              .when(counts[filter] === 0, (el) => el.child(div().id(`sp-api-filter-empty-${provider}`)
+                                }))))
+                              .when(expanded, (group) => group.child(this.renderSpaceAPIModelSharing(t, segBtn, provider)))
+                              .when(expanded && hasSpaceAPIKeyModes && counts[filter] === 0, (el) => el.child(div().id(`sp-api-filter-empty-${provider}`)
                                 .w_full().px(7).py(3).text_size(10).text_color(t.dim)
                                 .child(`No API keys in ${filter === "all" ? "this provider" : filter + " mode"}.`)));
                           }
@@ -9800,9 +9855,9 @@ export default class UsageBar extends View {
                           const globalAPIKeyMode = apiKeyAccount ? apiKeyPoolMode(acc) : null;
                           const globallyOff = globalAPIKeyMode === "off";
                           const globallySeparate = globalAPIKeyMode === "separate";
-                          const paused = globallyOff && acc.herdr_paused === true;
+                          const paused = acc.herdr_paused === true;
                           const localAPIKeyMode = rawAPIKeyModes[acc.id];
-                          const effectiveAPIKeyMode = effectiveAPIKeyModes[acc.id];
+                          const configuredAPIKeyMode = configuredAPIKeyModes[acc.id] ?? effectiveAPIKeyModes[acc.id];
                           const inCustomList = raw.use_default_accounts !== true && allowedAccSet.has(acc.id);
                           const customListExcluded = hasSpaceAPIKeyModes && raw.use_default_accounts === false && !inCustomList;
                           const apiQuotaLines = acc.provider === GOOGLE_STUDIO
@@ -9845,12 +9900,19 @@ export default class UsageBar extends View {
                                     .child(detail)
                                 ))
                                 .when(modernKey, (el) =>
-                                  el.child(this.renderAPIKeyModeSegment(t, `sp-api-key-seg-${acc.id}`, effectiveAPIKeyMode,
+                                  el.child(this.renderAPIKeyModeSegment(t, `sp-api-key-seg-${acc.id}`, configuredAPIKeyMode,
                                     (_e, cx, mode) => this.saveSpacePolicy(cx, [`--api-key-mode=${acc.id}=${mode}`]), {
                                       disabled: this.spBusy,
                                       buttonPrefix: `sp-api-key-mode-${acc.id}`,
                                       globalMode: globalAPIKeyMode,
                                     }))
+                                    .when(hasConfiguredAPIKeyModes && configuredAPIKeyMode === "separate", (row) => {
+                                      const separateHerdrEnabled = rawSeparateHerdr[acc.id] !== false;
+                                      return row.child(this.renderCheckbox(t, `sp-api-separate-herdr-${acc.id}`, separateHerdrEnabled,
+                                        "Herdr", "Personal Herdr preference for this Separate key. Global Accounts pauses still restrict access; this setting does not grant access.",
+                                        this.spBusy,
+                                        (_e, cx) => this.setSpaceAPIKeyHerdrEnabled(cx, "api-separate-herdr", acc.id, !separateHerdrEnabled)));
+                                    })
                                     .when(localAPIKeyMode === "separate" || localAPIKeyMode === "off", (row) =>
                                       row.child(h_flex().id(`sp-api-key-inherit-${acc.id}`).h(22).px(7).items_center().rounded(4)
                                         .border_1().border_color(t.border).bg(t.background).text_size(9.5).text_color(t.muted)
@@ -9858,15 +9920,15 @@ export default class UsageBar extends View {
                                         .when(!this.spBusy, (button) => button.cursor_pointer().hover((s) => s.bg(t.hover))
                                           .on_click((_e, cx) => this.saveSpacePolicy(cx, [`--api-key-mode=${acc.id}=inherit`])))
                                         .when(this.spBusy, (button) => button.opacity(0.5)).child("Inherit")))
-                                    .when(globallyOff || globallySeparate, (row) =>
+                                    .when(paused || globallyOff || globallySeparate, (row) =>
                                       row.child(div().id(`sp-api-global-${acc.id}`).px(5).py(2).flex_none().rounded(4)
                                         .bg(globallyOff ? t.blocked : t.raised).text_size(9).text_color(globallyOff ? t.solid_foreground : t.muted)
                                         .tooltip(paused ? (acc.manual_only
-                                          ? "Turn on Herdr for this Separate key in Accounts to use it here."
-                                          : "Turn on Herdr for this provider’s pool in Accounts to use it here.")
+                                          ? "Global Accounts settings pause Herdr access for this Separate key."
+                                          : "Global Accounts settings pause Herdr access for this Pool key.")
                                           : globallyOff ? "Global API key settings disable Herdr access for this key."
                                           : "Global Separate keeps this key manual-only, even if Space is set to Pool.")
-                                        .child(paused ? (acc.manual_only ? "Separate paused" : "Pool paused")
+                                        .child(paused ? (acc.manual_only ? "Global Separate paused" : "Global Pool paused")
                                           : globallyOff ? "Global Off" : "Global Separate")))
                                 )
                                 .when(modernKey && raw.use_default_accounts === false, (el) =>
