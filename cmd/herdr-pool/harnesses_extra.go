@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"herdr-pool/shared/zcodecatalog"
 )
@@ -960,10 +961,13 @@ func extractZcodeHandoffSummary(sessionStateDir string, maxChars int) (string, e
 		return "", nil
 	}
 	tail := readZcodeModelIOTailSummary(newestPath, 20, maxChars)
-	if tail == "" {
-		return "", nil
+	const heading = "### Recent ZCode session\n"
+	// Preserve the final words even if the history viewer also enforces
+	// maxChars. A heading is optional when the conversation fills the budget.
+	if tail == "" || utf8.RuneCountInString(tail)+len(heading) > maxChars {
+		return tail, nil
 	}
-	return "### Recent ZCode session\n" + tail, nil
+	return heading + tail, nil
 }
 
 const zcodeModelIORecordLimit = 8 << 20
@@ -1042,11 +1046,11 @@ func readZcodeModelIOTailSummary(path string, maxRecords, maxChars int) string {
 				continue
 			}
 			content := stripZcodeSystemReminders(zcodeModelMessageText(message["content"]))
-			appendZcodeHandoffExcerpt(&recordExcerpts, role, content, maxRecords)
+			appendZcodeHandoffExcerpt(&recordExcerpts, role, content, maxRecords, maxChars)
 		}
 		response, _ := record["response"].(map[string]any)
 		responseText, _ := response["text"].(string)
-		appendZcodeHandoffExcerpt(&recordExcerpts, "assistant", responseText, maxRecords)
+		appendZcodeHandoffExcerpt(&recordExcerpts, "assistant", responseText, maxRecords, maxChars)
 		if request["messagesKind"] == "full" {
 			excerpts = recordExcerpts
 		} else {
@@ -1079,8 +1083,8 @@ func zcodeModelMessageText(content any) string {
 	return strings.Join(textParts, " ")
 }
 
-func appendZcodeHandoffExcerpt(excerpts *[]string, role, text string, maxRecords int) {
-	text = historyTailDetailText(text, 1200)
+func appendZcodeHandoffExcerpt(excerpts *[]string, role, text string, maxRecords, maxChars int) {
+	text = historyTailDetailText(text, maxChars)
 	if text == "" {
 		return
 	}

@@ -113,6 +113,27 @@ func TestExtractZcodeHandoffSummaryFiltersRemindersAndOverlappingSnapshots(t *te
 	}
 }
 
+func TestZcodeHistoryKeepsWholeReplyWhenItFitsAndPreservesTail(t *testing.T) {
+	state := t.TempDir()
+	dir := filepath.Join(state, "zcode", "cli", "rollout")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reply := "Review verdict " + strings.Repeat("д", 1600) + " final words"
+	line := `{"type":"model_io","querySource":"main_turn","response":{"text":"` + reply + `"}}`
+	if err := os.WriteFile(filepath.Join(dir, "model-io-session.jsonl"), []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	whole, err := extractZcodeHandoffSummary(state, 2000)
+	if err != nil || !strings.Contains(whole, "Assistant: "+reply) {
+		t.Fatalf("reply truncated despite sufficient budget: %d runes, %v", len([]rune(whole)), err)
+	}
+	tail, err := extractZcodeHandoffSummary(state, 250)
+	if err != nil || len([]rune(tail)) > 250 || !strings.HasSuffix(tail, " final words") {
+		t.Fatalf("history must fit the budget and keep the last words: %q, %v", tail, err)
+	}
+}
+
 func TestExtractZcodeHandoffSummaryIgnoresSymlinkedTranscript(t *testing.T) {
 	stateDir := t.TempDir()
 	rolloutDir := filepath.Join(stateDir, "zcode", "cli", "rollout")
