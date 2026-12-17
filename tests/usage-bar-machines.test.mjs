@@ -1649,6 +1649,7 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
     agents: () => [parent],
     terminals: () => [parent, worker, plain, { ...parent, address: "t1" }],
     panes: () => [], focused: () => null, shared() {}, hc() {}, run() {}, setAgentOrder() {},
+    openOverlay() {},
     spaces: () => [{ active: true, machine }], window: () => ({ visible: true }),
     layoutOptions: () => ({}), home: () => LOCAL_HOME,
     exec: async (cmd, args, { on }) => {
@@ -1668,6 +1669,7 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
     "gpui-base": shim({ h_flex: element }),
     herdr: shim(api),
     "./machine-scope.js": new vm.SourceTextModule(sidebarSource, { context }),
+    "./activity.js": shim({ eligibleActivity: (session) => Boolean(session?.activity) }),
   };
   const mod = new vm.SourceTextModule(agentSource, { context });
   await mod.link(name => deps[name]);

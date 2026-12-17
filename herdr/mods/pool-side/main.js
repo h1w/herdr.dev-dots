@@ -5,11 +5,13 @@ import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
 import { machineTerminals, selectedMachine } from "./machine-scope.js";
+import PoolActivity from "./activity.js";
 import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememberWidth, toggleSidebar } from "./sidebar.js";
 
 export default class SheetSide extends View {
   init(_props, cx) {
     const options = props();
+    if (options?.activityMonitor) { this.activity = new PoolActivity(options, cx); return; }
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     this.part = options?.part ?? "spaces";
     const persist = !checking();
@@ -150,6 +152,7 @@ export default class SheetSide extends View {
   }
 
   render() {
+    if (this.activity) return this.activity.render();
     const t = theme();
     if (this.menu) return this.menu.render(t);
     const root = layout();
