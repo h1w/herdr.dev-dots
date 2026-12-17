@@ -288,6 +288,10 @@ func (k APIKeyEntry) configuredPoolMode() string {
 
 func (cfg APIKeyConfig) poolHerdrEnabled() bool { return boolDefaultTrue(cfg.PoolHerdrEnabled) }
 
+func (k APIKeyEntry) herdrPaused() bool {
+	return !k.AllowHerdr && k.configuredPoolMode() != "off"
+}
+
 func transitionAPIKeyMode(k *APIKeyEntry, mode string, poolEnabled bool, separateEnabled *bool) {
 	mode = strings.TrimSpace(mode)
 	previousMode, previousAccess := k.configuredPoolMode(), k.AllowHerdr

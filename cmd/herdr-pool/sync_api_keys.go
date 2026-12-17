@@ -359,8 +359,7 @@ func listSyncAPIKeys(p Paths) ([]syncAPIKeyItem, error) {
 				}
 				if provider.OpenCode && !override {
 					item.AllowHerdr = k.AllowHerdr
-					mode := k.configuredPoolMode()
-					item.HerdrPaused = !k.AllowHerdr && (mode == "pool" || mode == "separate")
+					item.HerdrPaused = k.herdrPaused()
 				}
 				items = append(items, item)
 			}
@@ -448,8 +447,7 @@ func exportSyncAPIKey(p Paths, kind, providerID, id string, override bool) (sync
 				Override: override,
 				APIKey:   raw,
 			}
-			mode := k.configuredPoolMode()
-			if !override && provider.OpenCode && !k.AllowHerdr && (mode == "pool" || mode == "separate") {
+			if !override && provider.OpenCode && k.herdrPaused() {
 				payload.HerdrPaused = boolPtr(true)
 			}
 			return payload, nil

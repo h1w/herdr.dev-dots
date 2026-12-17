@@ -106,7 +106,7 @@ func opencodeAPIAccount(provider apiKeyProvider, key APIKeyEntry) Account {
 		ID: key.ID, Harness: "opencode", Provider: provider.ID, Number: number, Label: label,
 		QuotaProject: key.QuotaProject,
 		ManualOnly:   key.ManualOnly,
-		HerdrPaused:  !key.AllowHerdr && (key.configuredPoolMode() == "pool" || key.configuredPoolMode() == "separate"),
+		HerdrPaused:  key.herdrPaused(),
 		AllowHerdr:   key.AllowHerdr, ProxyID: key.ProxyID, EnabledModels: cleanModelIDList(key.EnabledModels),
 		DisabledEfforts: cleanEffortMap(key.DisabledEfforts), CreatedAt: key.CreatedAt,
 	}
