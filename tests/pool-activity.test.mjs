@@ -199,7 +199,7 @@ test("the OpenCode retry notice and the gateway deadline are independent of Pool
   const now = monitor.receivedAt = Date.now();
   const text = node => typeof node === "string" ? node : (node?.items ?? []).map(text).join(" ");
   monitor.snapshot = {
-    now_ms: now, requests: 55, attempts: 53, retries: 0, errors: 26, blocked: 2,
+    now_ms: now, live_membership: true, requests: 55, attempts: 53, retries: 0, errors: 26, blocked: 2,
     accounts: [{ id: "key" }], active: [], events: [{ kind: "blocked", status: 503, request: 54 }],
     client_retry: { attempt: 5, until_ms: now + 13000 },
   };
@@ -217,6 +217,52 @@ test("the OpenCode retry notice and the gateway deadline are independent of Pool
   assert.doesNotMatch(text(monitor.render()), /19s left|deadline reached/);
   monitor.state = "ended";
   assert.doesNotMatch(text(monitor.render()), /Initial timeout|Older gateway/);
+});
+
+test("live membership notices distinguish old pooled gateways, exclusions, pinned keys, and empty pools", () => {
+  const monitor = new PoolActivity();
+  monitor.state = "live";
+  monitor.session = { id: "worker", pinned: false };
+  monitor.model = "fixed-model";
+  monitor.snapshot = {
+    now_ms: Date.now(), live_membership: true, space_excluded: 1,
+    accounts: [{ id: "eligible" }], active: [], events: [],
+    initial_timeout_ms: 60_000, connect_timeout_ms: 15_000,
+  };
+  const text = node => typeof node === "string" ? node : (node?.items ?? []).map(text).join(" ");
+  const findTooltip = (node, pattern) => typeof node?.tooltipText === "string" && node.tooltipText.includes(pattern) ? node
+    : node?.items?.map(child => findTooltip(child, pattern)).find(Boolean);
+  let tree = monitor.render();
+  let rendered = text(tree);
+  assert.match(rendered, /1 Pool key excluded by Space/);
+  assert.doesNotMatch(rendered, /New Pool keys require resuming/);
+  const accountHeader = findTooltip(tree, "Excluded/Pool");
+  assert.ok(accountHeader, "the excluded count explains where to change Space policy");
+
+  monitor.snapshot.live_membership = false;
+  tree = monitor.render();
+  rendered = text(tree);
+  assert.match(rendered, /New Pool keys require resuming or relaunching this worker/);
+  assert.ok(findTooltip(tree, "fixed Pool key list"));
+  assert.match(rendered, /1 Pool key excluded by Space/, "membership warning and Space exclusion can be shown together");
+
+  monitor.session.pinned = true;
+  rendered = text(monitor.render());
+  assert.doesNotMatch(rendered, /New Pool keys require resuming|Pool key excluded by Space/);
+
+  monitor.session.pinned = false;
+  monitor.state = "legacy";
+  monitor.snapshot.space_excluded = 2;
+  rendered = text(monitor.render());
+  assert.doesNotMatch(rendered, /New Pool keys require resuming|Pool keys excluded by Space/);
+
+  monitor.state = "live";
+  monitor.snapshot.live_membership = true;
+  monitor.snapshot.space_excluded = 0;
+  monitor.snapshot.accounts = [];
+  rendered = text(monitor.render());
+  assert.match(rendered, /No eligible accounts\./);
+  assert.doesNotMatch(rendered, /Pool key excluded by Space/);
 });
 
 test("closing during a pending poll ignores its late active response and retry never overlaps", async () => {
@@ -261,7 +307,7 @@ test("failed polls back off, clear stale account activity, and recover without o
     polls++;
     if (polls === 1) return { code: 1, stdout: "" };
     const reply = polls === 2 ? { state: "unavailable" } : polls === 3
-      ? { state: "live", revision: 41, active: [], accounts: [], events: [] }
+      ? { state: "live", live_membership: true, revision: 41, active: [], accounts: [], events: [] }
       : { state: "ended" };
     return { code: 0, stdout: JSON.stringify(reply) };
   };
@@ -324,6 +370,7 @@ test("attempt history retains key changes and expands to every event", () => {
   monitor.session = { id: "worker", provider: "Google AI Studio" };
   monitor.state = "live";
   monitor.snapshot = {
+    live_membership: true,
     accounts: [{ id: "a", label: "Google AI Studio 12" }, { id: "b", label: "Google AI Studio 14" }],
     events: [
       { request: 1, attempt: 1, kind: "attempt", account: "a" },
@@ -361,7 +408,7 @@ test("All events keeps the historical attempt and live stream distinct while pen
   monitor.state = "live";
   monitor.receivedAt = now;
   monitor.snapshot = {
-    now_ms: now,
+    now_ms: now, live_membership: true,
     accounts: [
       { id: "stream", label: "Google AI Studio project with a deliberately long account label" },
       { id: "pending", label: "Google AI Studio second project with another long account label" },
@@ -402,7 +449,7 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   monitor.model = "fixed-model";
   monitor.state = "live";
   monitor.snapshot = {
-    now_ms: Date.now(), requests: 4, attempts: 4, retries: 1, errors: 1, blocked: 1,
+    now_ms: Date.now(), live_membership: true, requests: 4, attempts: 4, retries: 1, errors: 1, blocked: 1,
     accounts: [{ id: "key-1", label: "Key one", usage: { rpd: 13, rpd_limit: 20, rpm: 1 } }],
     events: [{ at_ms: Date.now(), request: 3, attempt: 2, kind: "error", account: "key-1", status: 503, reason: "Google AI Studio temporarily unavailable (503)", duration_ms: 842 }],
     active: [],
