@@ -209,7 +209,7 @@ test("attempt history retains key changes and expands to every event", () => {
       { request: 1, attempt: 1, kind: "error", status: 429, account: "a" },
       { request: 1, attempt: 2, kind: "attempt", account: "b" },
       { request: 1, attempt: 2, kind: "streaming", account: "b" },
-      { request: 2, attempt: 0, kind: "blocked", status: 503 },
+      { request: 2, attempt: 0, kind: "blocked", status: 503, reason: "provider temporarily unavailable (503)", until_ms: 55000 },
       { request: 1, attempt: 2, kind: "success", account: "b" },
     ],
   };
@@ -220,7 +220,9 @@ test("attempt history retains key changes and expands to every event", () => {
   assert.equal(rows.length, 3);
   assert.match(text(rows[0]), /#1 · retry 1 Succeeded GAI 14\s+From GAI 12/);
   assert.match(rows[0].tooltipText, /Google AI Studio 14 · From Google AI Studio 12/);
-  assert.match(text(rows[1]), /#2 Blocked · HTTP 503/);
+  assert.match(text(rows[1]), /#2 Blocked locally .*503 · until \d\d:\d\d:55/);
+  assert.match(rows[1].tooltipText, /provider temporarily unavailable \(503\)/);
+  assert.doesNotMatch(text(rows[1]), /HTTP 503/);
   assert.match(text(rows[2]), /#1 Failed · HTTP 429 GAI 12/);
   find(tree, "pool-activity-mode-1").events.on_click(null, { notify() {} });
   const allEvents = find(monitor.render(), "pool-activity-events").items;

@@ -53,7 +53,9 @@ function deadline(until) {
 
 function shortReason(reason) {
   return (reason || "").replace(/^Google AI Studio (?:Free Tier )?/i, "")
-    .replace(/temporarily unavailable \(503\)/i, "Temporarily unavailable");
+    .replace(/^provider /i, "")
+    .replace(/ \([45]\d\d\)$/, "")
+    .replace(/^[a-z]/, c => c.toUpperCase());
 }
 
 // Keep account numbers visible in narrow columns. The row tooltip and the
@@ -85,7 +87,7 @@ export function eventText(event) {
   const sequence = Number.isFinite(event.request) ? `Request ${event.request}` : "Request";
   const attempt = Number.isFinite(event.attempt) && event.attempt > 0
     ? event.attempt > 1 ? ` · Retry ${event.attempt - 1} (attempt ${event.attempt})` : ` · Attempt 1` : "";
-  const status = Number.isFinite(event.status) ? ` · HTTP ${event.status}` : "";
+  const status = Number.isFinite(event.status) ? ` · ${event.kind === "blocked" ? "Reason" : "HTTP"} ${event.status}` : "";
   const duration = Number.isFinite(event.duration_ms)
     ? ` · ${event.duration_ms < 1000 ? `${Math.round(event.duration_ms)}ms` : event.duration_ms < 10_000 ? `${(event.duration_ms / 1000).toFixed(1)}s` : countdown(event.duration_ms)}` : "";
   const label = event.kind === "attempt" ? `Attempt ${event.attempt || 1}` : labels[event.kind] ?? "Activity";
@@ -210,14 +212,16 @@ function timelineRow(t, event, accounts, index, events, allEvents) {
   const request = Number.isFinite(event.request) ? `#${event.request}` : "—";
   const attempt = event.attempt > 1 ? ` · retry ${event.attempt - 1}` : "";
   const kind = { attempt: "Started", streaming: "Streaming", success: "Succeeded", error: "Failed", blocked: "Blocked", canceled: "Canceled" }[event.kind] ?? "Event";
-  const status = event.kind === "blocked" && event.attempt ? "No further retry"
+  const status = event.kind === "blocked" ? event.attempt ? "No further retry" : "Blocked locally"
     : event.status >= 400 ? `${kind} · HTTP ${event.status}` : kind;
   const duration = Number.isFinite(event.duration_ms) ? elapsed(event.duration_ms) : "";
   const rawReason = reason || (event.status === 429 ? "Rate limited" : event.status === 503 ? "Temporarily unavailable" : "");
   const previous = (event.kind === "attempt" || !allEvents && event.account) && event.attempt > 1
     ? events.find(e => e.request === event.request && e.kind === "error" && e.attempt === event.attempt - 1) : null;
   const previousLabel = previous && (accounts.get(previous.account)?.label || previous.account);
-  const note = [previousLabel && `From ${shortAccount(previousLabel)}`, shortReason(rawReason)].filter(Boolean).join(" · ");
+  const note = event.kind === "blocked"
+    ? [event.status, event.until_ms ? `until ${deadline(event.until_ms)}` : shortReason(rawReason)].filter(Boolean).join(" · ")
+    : [previousLabel && `From ${shortAccount(previousLabel)}`, shortReason(rawReason)].filter(Boolean).join(" · ");
   const details = [eventText(event), account, previousLabel && `From ${previousLabel}`, reason, event.until_ms && `until ${deadline(event.until_ms)}`].filter(Boolean).join(" · ");
   return h_flex().id(`pool-activity-event-${event.request ?? "x"}-${event.kind}-${event.attempt ?? 0}-${event.at_ms ?? "x"}-${index}`).h(27).px(8).gap(8).flex_none().items_center().rounded(5)
     .hover(s => s.bg(t.hover))
