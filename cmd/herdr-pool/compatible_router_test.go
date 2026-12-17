@@ -98,7 +98,7 @@ func compatibleCall(g *apiGateway, path, body string) *httptest.ResponseRecorder
 }
 
 func TestCompatibleRouteFailsClosedWhenPersistedRegistryIsUnavailable(t *testing.T) {
-	for name, invalid := range map[string][]byte{"missing": nil, "empty": {}, "null": []byte("null")} {
+	for name, invalid := range map[string][]byte{"missing": nil, "empty": {}, "null": []byte("null"), "invalid": []byte("{")} {
 		t.Run(name, func(t *testing.T) {
 			route, reg, cfg := compatibleFixture(t, "fixture", "")
 			if invalid == nil {
@@ -110,6 +110,10 @@ func TestCompatibleRouteFailsClosedWhenPersistedRegistryIsUnavailable(t *testing
 			}
 			if ids, _, err := route.credentials(); err == nil || len(ids) != 0 {
 				t.Fatalf("unavailable persisted registry authorized %v or returned no error, err=%v", ids, err)
+			}
+			rows := newActivityMonitor(route).snapshot(nil, nil).Accounts
+			if len(rows) != len(route.allowed) || slices.ContainsFunc(rows, func(a activityAccount) bool { return a.Reason != "Route unavailable" }) {
+				t.Fatalf("monitor reported available keys without saved settings: %+v", rows)
 			}
 
 			if err := saveRegistry(route.paths, reg); err != nil {
@@ -141,9 +145,6 @@ func TestCompatibleFirstUseRouteRemembersPersistedRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Restore only provider proxy configuration needed by the synthetic keys;
-	// the source registry snapshot itself has no Space policy.
-	reg.Proxies = persistedReg.Proxies
 	ws := WorkspaceResolution{SpaceKey: t.TempDir(), explicitSpace: true}
 	policy := resolveWorkspacePolicy(reg, nil, ws)
 	firstUse := newAPIRoute(route.paths, ws, reg, policy, route.provider, cfg.Keys[0].ID, false, nil, route.model, "")
@@ -151,12 +152,13 @@ func TestCompatibleFirstUseRouteRemembersPersistedRegistry(t *testing.T) {
 	if ids, _, err := firstUse.credentials(); err != nil || !slices.Equal(ids, firstUseWant) {
 		t.Fatalf("first-use defaults authorized %v, err=%v", ids, err)
 	}
+	reg.Proxies = persistedReg.Proxies // The second key needs this proxy.
 	if err := saveRegistry(route.paths, reg); err != nil {
 		t.Fatal(err)
 	}
-	persistedWant := []string{cfg.Keys[0].ID, cfg.Keys[1].ID, cfg.Keys[4].ID}
-	if ids, _, err := firstUse.credentials(); err != nil || !slices.Equal(ids, persistedWant) {
-		t.Fatalf("first persisted snapshot authorized %v, err=%v", ids, err)
+	// The monitor sees the file first. The gateway must remember it too.
+	if rows := newActivityMonitor(firstUse).snapshot(nil, nil).Accounts; len(rows) != 3 || rows[1].ID != cfg.Keys[1].ID {
+		t.Fatalf("first persisted snapshot = %+v", rows)
 	}
 	if err := os.Remove(route.paths.RegistryFile); err != nil {
 		t.Fatal(err)

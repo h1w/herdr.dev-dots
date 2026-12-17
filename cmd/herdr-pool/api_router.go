@@ -30,11 +30,13 @@ type apiRoute struct {
 	effort   string
 	pinned   bool
 	// allowed only gates startup and supplies unavailable rows on read errors.
-	allowed                   []string
-	selected                  string
-	exclude                   map[string]bool
-	persistedRegistryObserved *atomic.Bool
-	activity                  func(apiEvent)
+	allowed  []string
+	selected string
+	exclude  map[string]bool
+	// Shared by the gateway and monitor. First-use defaults are only safe
+	// until either has seen persisted settings.
+	registrySeen *atomic.Bool
+	activity     func(apiEvent)
 }
 
 func allowsAPIModel(policy ResolvedSpacePolicy, account string, model ModelInfoSnap, effort string) bool {
@@ -47,13 +49,12 @@ func allowsAPIModel(policy ResolvedSpacePolicy, account string, model ModelInfoS
 }
 
 func newAPIRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedSpacePolicy, provider apiKeyProvider, selected string, pinned bool, exclude map[string]bool, model ModelInfoSnap, effort string) apiRoute {
-	persistedRegistryObserved := &atomic.Bool{}
-	persistedRegistryObserved.Store(reg.persisted || policy.HasOverrides)
 	route := apiRoute{
 		provider: provider, paths: p, ws: ws, model: model, effort: effort,
 		pinned: pinned, selected: selected, exclude: maps.Clone(exclude),
-		persistedRegistryObserved: persistedRegistryObserved,
+		registrySeen: new(atomic.Bool),
 	}
+	route.registrySeen.Store(reg.persisted || policy.HasOverrides)
 	for _, a := range reg.OpenCodeAPIAccounts {
 		if a.Provider != provider.ID || route.exclude[a.ID] ||
 			(pinned && a.ID != selected) ||
@@ -85,12 +86,12 @@ func (route apiRoute) resolveCredentials() ([]string, map[string]apiCredential, 
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if reg.persisted {
-		if route.persistedRegistryObserved != nil {
-			route.persistedRegistryObserved.Store(true)
+	if route.registrySeen != nil {
+		if reg.persisted {
+			route.registrySeen.Store(true)
+		} else if route.registrySeen.Load() {
+			return nil, nil, 0, errors.New("API registry unavailable")
 		}
-	} else if route.persistedRegistryObserved != nil && route.persistedRegistryObserved.Load() {
-		return []string{}, map[string]apiCredential{}, 0, errors.New("API registry unavailable")
 	}
 	// Do not send a new credential to an old endpoint if a registered
 	// provider is removed or reconfigured during an OpenCode session.
