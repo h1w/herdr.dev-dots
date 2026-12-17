@@ -39,8 +39,7 @@ func TestZcodeDriverUsageAndAuth(t *testing.T) {
 	home := t.TempDir()
 	drv := NewZcodeDriver(SlotConfig{ID: "zcode-1", Harness: "zcode", Label: "ZCODE 1", Home: home}, 5*time.Second)
 	drv.usageURL = srv.URL
-	start, err := drv.StartAuth(context.Background())
-	if err != nil || start.InputKind != "api_key" || !strings.Contains(start.Hint, "Personal Coding Plan") {
+	if start, err := drv.StartAuth(context.Background()); err != nil || start.InputKind != "api_key" || !strings.Contains(start.Hint, "Personal Coding Plan") {
 		t.Fatalf("ZCode auth should identify the correct key type, got %+v (%v)", start, err)
 	}
 
