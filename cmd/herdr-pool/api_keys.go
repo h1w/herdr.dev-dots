@@ -498,8 +498,9 @@ func cmdAPIKeys(p Paths, args []string) {
 	var id, raw, label, proxy, enabled, filename, pendingID string
 	var override, stdin bool
 	var note, quotaProject *string
-	var poolMode, separateHerdr string
+	var poolMode, separateHerdr, expectPoolMode string
 	var separateHerdrSet bool
+	var expectPoolModeSet bool
 	var separateHerdrValue, poolHerdrValue *bool
 	switch action {
 	case "set", "remove", "reveal":
@@ -532,6 +533,10 @@ func cmdAPIKeys(p Paths, args []string) {
 	if action == "set" && provider.OpenCode {
 		fs.Func("separate-herdr", "enable Herdr access while in Separate mode", func(value string) error {
 			separateHerdr, separateHerdrSet = value, true
+			return nil
+		})
+		fs.Func("expect-pool-mode", "require the key to still have this Herdr mode", func(value string) error {
+			expectPoolMode, expectPoolModeSet = value, true
 			return nil
 		})
 	}
@@ -584,6 +589,17 @@ func cmdAPIKeys(p Paths, args []string) {
 	}
 	if separateHerdrSet && poolMode != "" && poolMode != "separate" {
 		fatal("--separate-herdr requires --pool-mode=separate")
+	}
+	if expectPoolModeSet {
+		if expectPoolMode != "pool" && expectPoolMode != "separate" && expectPoolMode != "off" {
+			fatal("--expect-pool-mode requires pool, separate, or off")
+		}
+		if action != "set" || poolMode == "" {
+			fatal("--expect-pool-mode requires set with --pool-mode")
+		}
+		if override {
+			fatal("--expect-pool-mode is only valid for a shared key")
+		}
 	}
 	if quotaProjectSet {
 		if provider.ID != googleStudioKeys.ID {
@@ -708,6 +724,9 @@ func cmdAPIKeys(p Paths, args []string) {
 			}
 			k := &(*keys)[i]
 			oldMode := k.configuredPoolMode()
+			if expectPoolModeSet && oldMode != expectPoolMode {
+				return fmt.Errorf("Herdr mode changed (expected %s, current %s). Refresh and try again.", expectPoolMode, oldMode)
+			}
 			if separateHerdrSet && poolMode == "" && oldMode != "separate" {
 				return fmt.Errorf("API key %q is no longer in Separate mode; refresh and retry with --pool-mode=separate", id)
 			}
