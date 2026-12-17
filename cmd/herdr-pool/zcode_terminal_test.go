@@ -219,6 +219,14 @@ func awaitZcodeInput(t *testing.T, inp *zcodeTestInput, d time.Duration, fragmen
 	}
 }
 
+func assertNoZcodeInput(t *testing.T, inp *zcodeTestInput, d time.Duration, fragment string) {
+	t.Helper()
+	time.Sleep(d)
+	if strings.Contains(inp.text(), fragment) {
+		t.Fatalf("terminal input contained %q before it was expected", fragment)
+	}
+}
+
 func zcodeReadyFires(z *zcodeTerminal, d time.Duration) bool {
 	select {
 	case <-z.ready:
@@ -578,6 +586,10 @@ func TestZcodeTerminalMonitorTurnLifecycleAndFollowUp(t *testing.T) {
 	m := startZcodeMonitorTest(t, "do the thing", "", zcodeTestModel, zcodeTestEffort, nil)
 	writeTestZcodeModelIO(t, m.state, zcodeTestSession, "turn-1", zcodeTestModel, zcodeTestEffort)
 
+	// The first task must wait for the MCP startup signal, or its requests
+	// would race the still-loading tool catalog.
+	assertNoZcodeInput(t, m.inp, 600*time.Millisecond, "\x1b[200~do the thing")
+	m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
 	awaitZcodeInput(t, m.inp, 5*time.Second, "\x1b[200~do the thing\x1b[201~")
 	awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
 
@@ -647,26 +659,24 @@ func TestZcodeTerminalMonitorResumesSavedSessionBeforeFollowUp(t *testing.T) {
 	t.Cleanup(m.stopMonitor)
 
 	awaitZcodeInput(t, m.inp, 5*time.Second, "\x1b[200~/resume "+zcodeTestSession+"\x1b[201~")
-	// The resume poll consumes these; only the matching session counts.
+	awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
+	// Only the restored session's own catalog signal may end the wait.
 	m.appendEvent("session.resumed", zcodeTestSessionB, "r0")
 	m.appendEvent("session.resumed", zcodeTestSession, "r1")
+	resumedAt := time.Now()
+	m.appendEvent("mcp.startup.completed", zcodeTestSessionB, "")
+	assertNoZcodeInput(t, m.inp, 600*time.Millisecond, "\x1b[200~follow up")
+	m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
 	writes := awaitZcodeInput(t, m.inp, 5*time.Second, "\x1b[200~follow up\x1b[201~")
-	var resumePaste, resumeEnter, taskPaste = -1, -1, -1
-	for i, w := range writes {
-		switch {
-		case resumePaste < 0 && strings.Contains(w.data, "/resume "+zcodeTestSession):
-			resumePaste = i
-		case resumePaste >= 0 && resumeEnter < 0 && taskPaste < 0 && w.data == "\r":
-			resumeEnter = i
-		case resumeEnter >= 0 && taskPaste < 0 && strings.Contains(w.data, "follow up"):
-			taskPaste = i
+	var taskAt time.Time
+	for _, w := range writes {
+		if strings.Contains(w.data, "\x1b[200~follow up") {
+			taskAt = w.at
+			break
 		}
 	}
-	if resumePaste < 0 || resumeEnter < 0 || taskPaste < 0 || resumeEnter < resumePaste || taskPaste < resumeEnter {
-		t.Fatalf("resume and follow-up writes out of order: %+v", writes)
-	}
-	if pause := writes[taskPaste].at.Sub(writes[resumeEnter].at); pause < 390*time.Millisecond {
-		t.Errorf("follow-up submitted %s after resume; the composer needs the 400ms settle pause", pause)
+	if pause := taskAt.Sub(resumedAt); pause < 400*time.Millisecond {
+		t.Errorf("follow-up submitted %s after restore; the composer needs the 400ms settle pause", pause)
 	}
 
 	// Events for other sessions never drive this worker's lifecycle.
@@ -692,11 +702,25 @@ func TestZcodeTerminalMonitorResumesSavedSessionBeforeFollowUp(t *testing.T) {
 	}
 }
 
+func TestZcodeTerminalMonitorTaskWaitsBoundedWithoutMCPSignal(t *testing.T) {
+	// A stalled MCP server must not hold an otherwise usable terminal
+	// forever: without any startup signal, the fallback deadline ends the
+	// wait and an empty task leaves the composer idle.
+	m := startZcodeMonitorTest(t, "", "", zcodeTestModel, zcodeTestEffort, nil)
+	select {
+	case <-m.ev.idle:
+		t.Fatal("idle reported before the MCP startup fallback deadline")
+	case <-time.After(15 * time.Second):
+	}
+	awaitZcodeSignal(t, m.ev.idle, 8*time.Second, "idle after the MCP fallback deadline")
+}
+
 func TestZcodeTerminalMonitorRequiresVerifiedModelIOBeforeIdle(t *testing.T) {
 	t.Run("effort mismatch", func(t *testing.T) {
 		m := startZcodeMonitorTest(t, "task", "", zcodeTestModel, zcodeTestEffort, func(state string) {
 			writeTestZcodeModelIO(t, state, zcodeTestSession, "turn-1", zcodeTestModel, "high")
 		})
+		m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
 		awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
 		m.appendEvent("turn.started", zcodeTestSession, "turn-1")
 		awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "working")
@@ -718,6 +742,7 @@ func TestZcodeTerminalMonitorRequiresVerifiedModelIOBeforeIdle(t *testing.T) {
 			// matching record instead of letting it stand in for the turn.
 			appendZcodeTestBytes(t, path, []byte(`{"type":"model_io","querySource":"main_turn"`+"\n"))
 		})
+		m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
 		awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
 		m.appendEvent("turn.started", zcodeTestSession, "turn-1")
 		awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "working")
@@ -739,6 +764,7 @@ func TestZcodeTerminalMonitorRequiresVerifiedModelIOBeforeIdle(t *testing.T) {
 func TestZcodeTerminalMonitorSurfacesSaveFailure(t *testing.T) {
 	m := startZcodeMonitorTest(t, "task", "", zcodeTestModel, zcodeTestEffort, nil)
 	writeTestZcodeModelIO(t, m.state, zcodeTestSession, "turn-1", zcodeTestModel, zcodeTestEffort)
+	m.appendEvent("mcp.startup.completed", zcodeTestSession, "")
 	awaitZcodeInput(t, m.inp, 5*time.Second, "\r")
 	m.appendEvent("turn.started", zcodeTestSession, "turn-1")
 	awaitZcodeSignal(t, m.ev.worked, 5*time.Second, "working")
