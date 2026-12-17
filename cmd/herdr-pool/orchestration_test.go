@@ -1103,13 +1103,13 @@ func TestCrossHarnessModelRoutingAndAgyThirdPartyQuota(t *testing.T) {
 		t.Fatalf("expected only agy-3 eligible for gemini-4-neon-high, got ranked=%+v exh=%+v", cGemini, exhGemini)
 	}
 
-	// 3. Codex model routes to codex/systems-dev; ZCode prefixed model zai/glm-5.4 routes to zcode/systems-dev with normalized ID glm-5.4
+	// 3. Codex model routes to codex/systems-dev; ZCode prefixed model zai/glm-5.4 routes with the native canonical ID.
 	cCodex, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "gpt-6.2-sol", nil, nil)
 	if len(cCodex) != 1 || cCodex[0].Harness != "codex" || cCodex[0].ProfileID != "codex/systems-dev" {
 		t.Fatalf("expected codex/systems-dev for gpt-6.2-sol, got %+v", cCodex)
 	}
 	cZcode, _, _ := rankCandidatesForModel(reg, st, snaps, pol, "", "systems-dev", "zai/GLM-5.4", nil, nil)
-	if len(cZcode) != 1 || cZcode[0].Harness != "zcode" || cZcode[0].ResolvedModel != "glm-5.4" {
+	if len(cZcode) != 1 || cZcode[0].Harness != "zcode" || cZcode[0].ResolvedModel != "GLM-5.4" {
 		t.Fatalf("expected zcode/systems-dev with resolved glm-5.4, got %+v", cZcode)
 	}
 

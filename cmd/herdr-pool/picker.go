@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"herdr-pool/shared/zcodecatalog"
 )
 
 type QuotaBucketSnap struct {
@@ -190,6 +192,9 @@ func isEffortDisabledOnAccount(policy ResolvedSpacePolicy, accID, harness, forma
 		return false
 	}
 	effLow := strings.ToLower(strings.TrimSpace(effort))
+	if strings.EqualFold(harness, "zcode") {
+		effLow = zcodecatalog.NormalizeEffort(effLow)
+	}
 	candA := strings.ToLower(strings.TrimSpace(formattedID))
 	candB := strings.ToLower(strings.TrimSpace(rawID))
 	for mk, lvls := range byModel {
@@ -205,7 +210,11 @@ func isEffortDisabledOnAccount(policy ResolvedSpacePolicy, accID, harness, forma
 			continue
 		}
 		for _, lv := range lvls {
-			if strings.ToLower(strings.TrimSpace(lv)) == effLow {
+			policyLevel := strings.ToLower(strings.TrimSpace(lv))
+			if strings.EqualFold(harness, "zcode") {
+				policyLevel = zcodecatalog.NormalizeEffort(policyLevel)
+			}
+			if policyLevel == effLow {
 				return true
 			}
 		}
@@ -214,6 +223,7 @@ func isEffortDisabledOnAccount(policy ResolvedSpacePolicy, accID, harness, forma
 }
 
 func allowedReasoningLevelsForAccount(policy ResolvedSpacePolicy, accID, harness, formattedID string, m ModelInfoSnap) (levels []string, allDisabled bool) {
+	m = normalizeCatalogModel(harness, m)
 	if len(m.ReasoningLevels) == 0 {
 		return nil, false
 	}
@@ -231,6 +241,13 @@ func allowedReasoningLevelsForAccount(policy ResolvedSpacePolicy, accID, harness
 		return nil, true
 	}
 	return levels, false
+}
+
+func normalizeCatalogModel(harness string, m ModelInfoSnap) ModelInfoSnap {
+	if strings.EqualFold(strings.TrimSpace(harness), "zcode") {
+		m.ID, m.ReasoningLevels, m.ReasoningDefault = zcodecatalog.Apply(m.ID, m.Name, m.ReasoningLevels, m.ReasoningDefault)
+	}
+	return m
 }
 
 func mergeReasoningLevels(existing, add []string) []string {
@@ -281,6 +298,9 @@ func formatAccountModelID(harness string, m ModelInfoSnap) string {
 	id := strings.TrimSpace(m.ID)
 	if id == "" {
 		return ""
+	}
+	if strings.EqualFold(harness, "zcode") {
+		id, _, _ = zcodecatalog.Apply(id, m.Name, m.ReasoningLevels, m.ReasoningDefault)
 	}
 	if strings.EqualFold(harness, "opencode") && !strings.Contains(id, "/") {
 		if strings.EqualFold(strings.TrimSpace(m.Group), "OpenCode Go") {
@@ -445,6 +465,15 @@ func skipModelInCatalog(harness string, snap AccountQuotaSnap, m ModelInfoSnap) 
 	if isDecisionOnlyModel(m) {
 		return true
 	}
+	if strings.EqualFold(strings.TrimSpace(harness), "zcode") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), "glm-") {
+		if snap.APIKeyAccount {
+			if !zcodecatalog.IsNativeGLM(m.ID) {
+				return true
+			}
+		} else if !zcodecatalog.IsCodingPlanModel(m.ID) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -512,7 +541,7 @@ func matchAccountModel(harness string, snap AccountQuotaSnap, requested string) 
 	for _, m := range snap.Models {
 		fid := formatAccountModelID(harness, m)
 		if strings.ToLower(fid) == req {
-			return m, fid, true
+			return normalizeCatalogModel(harness, m), fid, true
 		}
 	}
 	// Pass 2: exact match on raw model ID (preferring free / Zen Free models if duplicates exist)
@@ -523,7 +552,7 @@ func matchAccountModel(harness string, snap AccountQuotaSnap, requested string) 
 		if strings.ToLower(strings.TrimSpace(m.ID)) == req {
 			fid := formatAccountModelID(harness, m)
 			if isModelFree(m) && !strings.HasPrefix(fid, "opencode-go/") {
-				return m, fid, true
+				return normalizeCatalogModel(harness, m), fid, true
 			}
 			if fallbackMatch == nil {
 				mc := m
@@ -533,7 +562,7 @@ func matchAccountModel(harness string, snap AccountQuotaSnap, requested string) 
 		}
 	}
 	if fallbackMatch != nil {
-		return *fallbackMatch, fallbackID, true
+		return normalizeCatalogModel(harness, *fallbackMatch), fallbackID, true
 	}
 	// Pass 3: strip zai/ or bigmodel/ prefix for ZCode
 	if strings.EqualFold(harness, "zcode") {
@@ -547,7 +576,7 @@ func matchAccountModel(harness string, snap AccountQuotaSnap, requested string) 
 		if stripped != req {
 			for _, m := range snap.Models {
 				if strings.ToLower(strings.TrimSpace(m.ID)) == stripped {
-					return m, formatAccountModelID(harness, m), true
+					return normalizeCatalogModel(harness, m), formatAccountModelID(harness, m), true
 				}
 			}
 		}
@@ -991,6 +1020,9 @@ func rankCandidatesForModelWithEffort(
 	roleName = strings.TrimSpace(roleName)
 	modelQuery = strings.TrimSpace(modelQuery)
 	effortQuery = strings.ToLower(strings.TrimSpace(effortQuery))
+	if strings.EqualFold(harnessFilter, "zcode") {
+		effortQuery = zcodecatalog.NormalizeEffort(effortQuery)
+	}
 
 	roleProfileByHarness := allowedProfilesByRole(policy, roleName)
 
@@ -1143,6 +1175,13 @@ func rankCandidatesForModelWithEffort(
 						})
 						continue
 					}
+				} else if strings.EqualFold(acc.Harness, "zcode") {
+					exhausted = append(exhausted, ExhaustedAccount{
+						AccountID: acc.ID, Label: acc.Label, Harness: acc.Harness, Status: "disabled",
+						Reason:     "effort " + effortQuery + " is unsupported for " + resolvedModel,
+						FreeModels: freeModels,
+					})
+					continue
 				}
 			}
 		} else if effortQuery != "" && isEffortDisabledOnAccount(policy, acc.ID, acc.Harness, resolvedModel, resolvedModel, effortQuery) {
@@ -1454,6 +1493,7 @@ func buildOrchestratorCatalog(
 				continue
 			}
 			for _, m := range snap.Models {
+				m = normalizeCatalogModel(h, m)
 				if skipModelInCatalog(h, snap, m) {
 					continue
 				}

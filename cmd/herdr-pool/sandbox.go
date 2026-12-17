@@ -51,6 +51,14 @@ type SessionMeta struct {
 	ExitCode               *int   `json:"exit_code,omitempty"`
 }
 
+func canUseUnrankedAccountFallback(harness string, isOrchestrator, editProfile bool) bool {
+	return editProfile || (isOrchestrator && !strings.EqualFold(harness, "zcode"))
+}
+
+func isZcodeAccountAllowed(policy ResolvedSpacePolicy, accountID string) bool {
+	return slices.Contains(policy.AllowedAccounts, accountID)
+}
+
 func (p Paths) SessionDir(runID string) string {
 	return filepath.Join(p.SessionsDir, runID)
 }
@@ -1349,8 +1357,8 @@ func cmdRun(p Paths, args []string) {
 					ranked, _, earliestReset = rankAccountsForHarness(reg, st, snaps, policy, harness, exclude, leaseCounts)
 				}
 				if len(ranked) == 0 {
-					if isOrchestrator || *editProfileFlag {
-						// For orchestrators or --edit-profile, fall back to first existing account of this harness
+					if canUseUnrankedAccountFallback(harness, isOrchestrator, *editProfileFlag) {
+						// Keep the legacy orchestrator/edit fallback for non-ZCode harnesses.
 						for _, a := range st.Accounts {
 							if a.Harness == harness && !isOpencodeAPIAccount(a.Harness, a.Provider) && !exclude[a.ID] {
 								chosenAcc = a
@@ -1425,21 +1433,33 @@ func cmdRun(p Paths, args []string) {
 		if chosenAcc.Harness != harness {
 			return fmt.Errorf("account %q is harness %q, expected %q", chosenAcc.ID, chosenAcc.Harness, harness)
 		}
+		if strings.EqualFold(harness, "zcode") && !*editProfileFlag && !isZcodeAccountAllowed(policy, chosenAcc.ID) {
+			return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
+		}
 		if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
 			if *editProfileFlag || !apiKeyModeAllows(policy, chosenAcc.ID, pinned, chosenAcc.AllowHerdr, chosenAcc.ManualOnly) || !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
 				return fmt.Errorf("%s key %q is not enabled for Herdr in this Space", provider.Label, chosenAcc.ID)
 			}
 		}
 
-		if !isOrchestrator && !*editProfileFlag {
+		if (!isOrchestrator || strings.EqualFold(harness, "zcode")) && !*editProfileFlag {
 			if !hasChosenSnap {
-				chosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
+				if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
+					chosenSnap = workerAPISnapshot(chosenAcc, provider)
+				} else {
+					chosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
+				}
+				hasChosenSnap = true
+			}
+			if isOrchestrator && strings.EqualFold(harness, "zcode") && strings.TrimSpace(modelQuery) == "" {
+				previous := readZcodeRuntimeModel(orchestratorRoot)
+				modelQuery, effortQuery = permittedSavedZcodePreference(chosenAcc.ID, chosenSnap, policy, previous)
 			}
 			modelQuery, effortQuery, lerr = resolveWorkerLaunchModel(profInfo, chosenAcc.ID, chosenSnap, chosenRanked, policy, modelQuery, effortQuery)
 			if lerr != nil {
 				return lerr
 			}
-			if *resumeFlag && harness == "zcode" {
+			if !isOrchestrator && *resumeFlag && harness == "zcode" {
 				// ZCode 0.18 resumes with the session's saved model, even
 				// when both runtime config files pin a different model.
 				if sourceID != "" {
@@ -1512,7 +1532,9 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	effectiveModel := modelQuery
-	if isOrchestrator && chosenRanked != nil && strings.TrimSpace(chosenRanked.ResolvedModel) != "" {
+	if isOrchestrator && strings.EqualFold(harness, "zcode") && strings.TrimSpace(modelQuery) != "" {
+		effectiveModel = strings.TrimSpace(modelQuery)
+	} else if isOrchestrator && chosenRanked != nil && strings.TrimSpace(chosenRanked.ResolvedModel) != "" {
 		effectiveModel = strings.TrimSpace(chosenRanked.ResolvedModel)
 	} else if isOrchestrator && effectiveModel == "" && chosenRanked != nil {
 		if chosenRanked.FreeModelsOnly && len(chosenRanked.FreeModels) > 0 {
@@ -1670,6 +1692,10 @@ func cmdRun(p Paths, args []string) {
 	if !isOrchestrator && !*editProfileFlag {
 		launchModel = workerHarnessModel(harness, effectiveModel)
 	}
+	var nativeAllowedModels []string
+	if strings.EqualFold(harness, "zcode") && !*editProfileFlag && hasChosenSnap {
+		nativeAllowedModels = extractUsableModelsForAccount(harness, chosenAcc.ID, chosenSnap, policy, false)
+	}
 	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
 		OpencodeAPIProvider:   apiProvider,
 		OpencodeAPIModel:      launchAPIModel,
@@ -1683,6 +1709,7 @@ func cmdRun(p Paths, args []string) {
 		Autonomous:            *autonomousFlag,
 		Model:                 launchModel,
 		Effort:                effortQuery,
+		AllowedModels:         nativeAllowedModels,
 		BinPath:               binPath,
 		TrustedPaths:          []string{ws.Cwd, ws.MainRepo, ws.WorktreesDir},
 		HindsightBankID:       hindsightBankID,

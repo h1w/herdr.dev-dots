@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"herdr-pool/shared/zcodecatalog"
 )
 
 func workerHarnessModel(harness, catalogID string) string {
@@ -14,6 +16,30 @@ func workerHarnessModel(harness, catalogID string) string {
 		return "kimi-code/" + catalogID
 	}
 	return catalogID
+}
+
+func permittedSavedZcodePreference(account string, snap AccountQuotaSnap, policy ResolvedSpacePolicy, preference zcodeModelPreference) (string, string) {
+	if snap.Status != "ok" || preference.ModelID == "" {
+		return "", ""
+	}
+	info, model, matched := matchAccountModel("zcode", snap, preference.model())
+	if !matched || skipModelInCatalog("zcode", snap, info) ||
+		isModelIDDisabledOnAccount(policy, account, "zcode", model, info.ID) {
+		return "", ""
+	}
+	available := extractUsableModelsForAccount("zcode", account, snap, policy, false)
+	if !slices.Contains(available, model) {
+		return "", ""
+	}
+	effort := zcodecatalog.NormalizeEffort(preference.effort())
+	if effort == "" {
+		return model, ""
+	}
+	levels, allDisabled := allowedReasoningLevelsForAccount(policy, account, "zcode", model, info)
+	if allDisabled || !slices.Contains(levels, effort) {
+		return model, ""
+	}
+	return model, effort
 }
 
 // Resolve the exact model and effort that will reach the harness. Even manual
@@ -49,6 +75,14 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 	}
 
 	info, canonical, matched := matchAccountModel(harness, snap, model)
+	if strings.EqualFold(harness, "zcode") && matched && strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.ID)), "glm-") {
+		if snap.APIKeyAccount && !zcodecatalog.IsNativeGLM(info.ID) {
+			return "", "", fmt.Errorf("model %q is listed by the account but is unavailable in the native ZCode model catalog", canonical)
+		}
+		if !snap.APIKeyAccount && !zcodecatalog.IsCodingPlanModel(info.ID) {
+			return "", "", fmt.Errorf("model %q is listed by the account but is unavailable in the native ZCode Coding Plan catalog (supported: GLM-5.4, GLM-5.3, GLM-5.3-Flash)", canonical)
+		}
+	}
 	if !matched || skipModelInCatalog(harness, snap, info) || isModelIDDisabledOnAccount(policy, account, harness, canonical, info.ID) ||
 		(ranked != nil && ranked.FreeModelsOnly && !isModelFree(info)) {
 		return "", "", fmt.Errorf("model %q is disabled or unavailable on account %q", model, account)
@@ -61,6 +95,9 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 	}
 	levels, allOff := allowedReasoningLevelsForAccount(policy, account, harness, canonical, info)
 	effort = strings.ToLower(strings.TrimSpace(effort))
+	if strings.EqualFold(harness, "zcode") {
+		effort = zcodecatalog.NormalizeEffort(effort)
+	}
 	if allOff || (effort != "" && !slices.Contains(levels, effort)) {
 		return "", "", fmt.Errorf("reasoning effort %q is disabled or unavailable for %q on account %q", effort, canonical, account)
 	}
@@ -71,7 +108,11 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 		if preferred := strings.ToLower(strings.TrimSpace(info.ReasoningDefault)); slices.Contains(levels, preferred) {
 			effort = preferred
 		}
-		if _, pinned, ok := matchAccountModel(harness, snap, profile.DefaultModel); ok && pinned == canonical {
+		if strings.EqualFold(harness, "zcode") {
+			if preferred := zcodecatalog.NormalizeEffort(profile.ReasoningEffort); slices.Contains(levels, preferred) {
+				effort = preferred
+			}
+		} else if _, pinned, ok := matchAccountModel(harness, snap, profile.DefaultModel); ok && pinned == canonical {
 			if preferred := strings.ToLower(strings.TrimSpace(profile.ReasoningEffort)); slices.Contains(levels, preferred) {
 				effort = preferred
 			}

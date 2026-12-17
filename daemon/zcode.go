@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"herdr-pool/shared/zcodecatalog"
 )
 
 const (
@@ -643,11 +645,13 @@ func (d *ZcodeDriver) resolveModelsURLs(baseURL string) []string {
 func parseZcodeModelsPayload(body []byte) ([]ModelInfo, error) {
 	var parsed struct {
 		Data []struct {
-			ID          string `json:"id"`
-			DisplayName string `json:"display_name"`
-			Name        string `json:"name"`
-			CreatedAt   string `json:"created_at"`
-			Created     int64  `json:"created"`
+			ID               string   `json:"id"`
+			DisplayName      string   `json:"display_name"`
+			Name             string   `json:"name"`
+			CreatedAt        string   `json:"created_at"`
+			Created          int64    `json:"created"`
+			ReasoningLevels  []string `json:"reasoning_levels"`
+			ReasoningDefault string   `json:"reasoning_default"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -670,9 +674,12 @@ func parseZcodeModelsPayload(body []byte) ([]ModelInfo, error) {
 		if name == "" {
 			name = id
 		}
+		id, reasoningLevels, reasoningDefault := zcodecatalog.Apply(id, name, it.ReasoningLevels, it.ReasoningDefault)
 		out = append(out, ModelInfo{
-			ID:   id,
-			Name: name,
+			ID:               id,
+			Name:             name,
+			ReasoningDefault: reasoningDefault,
+			ReasoningLevels:  reasoningLevels,
 		})
 	}
 	return out, nil

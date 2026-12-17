@@ -210,6 +210,7 @@ func TestHindsightScopingAllHarnesses(t *testing.T) {
 		SessionDir:      zcSess,
 		BinPath:         "/usr/bin/zcode",
 		Model:           "glm-5.4",
+		AllowedModels:   []string{"GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"},
 		HindsightBankID: bank,
 		NetworkMode:     NetModeHost,
 	}); err != nil {
