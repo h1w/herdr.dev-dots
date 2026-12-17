@@ -2638,6 +2638,7 @@ test("shared Herdr switches preserve configured modes, filters, and Hindsight", 
   let card = render();
   assert.ok(containsText(findNode(card, provider + "-pool-herdr"), "Herdr for Pool (1)"));
   assert.ok(containsText(findNode(card, provider + "-pool-hint"), "New Pool keys follow this setting"));
+  assert.ok(containsText(findNode(card, provider + "-pool-hint"), "custom Space lists"));
   assert.equal(findNode(card, "api-key-separate-herdr-" + provider + "-pool-1"), undefined);
   assert.ok(findNode(card, "api-key-separate-herdr-" + provider + "-separate-1"));
   assert.equal(findNode(card, "api-key-separate-herdr-" + provider + "-off-1"), undefined);

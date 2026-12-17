@@ -195,13 +195,11 @@ func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 	}
 	s.Accounts = make([]activityAccount, 0, len(accountIDs))
 	for _, id := range accountIDs {
-		cred, ok := creds[id]
+		cred := creds[id]
 		row := activityAccount{ID: id, Label: firstSidebarValue(historyPlainText(cred.label, 128), id)}
 		switch {
 		case err != nil:
 			row.Reason = "Route unavailable"
-		case !ok:
-			row.Reason = "No longer eligible"
 		case readErr != nil:
 			row.Reason = "Quota state unavailable"
 		case route.provider.ID == googleStudioKeys.ID:

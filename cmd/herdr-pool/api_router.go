@@ -20,9 +20,8 @@ import (
 	"herdr-pool/internal/apipool"
 )
 
-// A running worker is authorized for exactly its selected provider and model. The
-// intersection with current policy lets an operator revoke keys mid-turn,
-// without letting later changes expand the original worker's capabilities.
+// The Space, provider, model, effort, explicit exclusions and any account pin
+// stay fixed for a worker. Pool members follow current policy on every attempt.
 type apiRoute struct {
 	provider apiKeyProvider
 	paths    Paths
@@ -30,8 +29,7 @@ type apiRoute struct {
 	model    ModelInfoSnap
 	effort   string
 	pinned   bool
-	// allowed is the immutable launch snapshot. It gates gateway startup and
-	// preserves the original selected account's preference in live snapshots.
+	// allowed only gates startup and supplies unavailable rows on read errors.
 	allowed  []string
 	selected string
 	exclude  map[string]bool
@@ -48,7 +46,10 @@ func allowsAPIModel(policy ResolvedSpacePolicy, account string, model ModelInfoS
 }
 
 func newAPIRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedSpacePolicy, provider apiKeyProvider, selected string, pinned bool, exclude map[string]bool, model ModelInfoSnap, effort string) apiRoute {
-	route := apiRoute{provider: provider, paths: p, ws: ws, model: model, effort: effort, pinned: pinned, selected: selected, exclude: maps.Clone(exclude)}
+	route := apiRoute{
+		provider: provider, paths: p, ws: ws, model: model, effort: effort,
+		pinned: pinned, selected: selected, exclude: maps.Clone(exclude),
+	}
 	for _, a := range reg.OpenCodeAPIAccounts {
 		if a.Provider != provider.ID || route.exclude[a.ID] ||
 			(pinned && a.ID != selected) ||
@@ -94,55 +95,16 @@ func (route apiRoute) resolveCredentials() ([]string, map[string]apiCredential, 
 	// are being edited while OpenCode is running.
 	reg.setOpenCodeAPIAccounts(provider, cfg)
 	policy := resolveWorkspacePolicy(reg, nil, route.ws)
-	ids, creds, err := route.credentialsFromSnapshot(reg, cfg, policy)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	spaceExcluded := 0
-	if !route.pinned {
-		spaceExcluded = spaceExcludedPoolKeys(reg, policy, route.provider.ID)
-	}
-	return ids, creds, spaceExcluded, nil
-}
-
-// spaceExcludedPoolKeys reports current provider Pool keys excluded by a
-// custom Space membership list. It uses the same registry/policy snapshot as
-// credential resolution and deliberately does not count pinned-only keys.
-func spaceExcludedPoolKeys(reg Registry, policy ResolvedSpacePolicy, providerID string) int {
-	if policy.RawPolicy.UseDefaultAccounts {
-		return 0
-	}
-	allowed := make(map[string]bool, len(policy.RawPolicy.AllowedAccounts))
-	for _, id := range policy.RawPolicy.AllowedAccounts {
-		allowed[id] = true
-	}
-	seen := make(map[string]bool)
-	count := 0
-	for _, account := range reg.OpenCodeAPIAccounts {
-		if account.Provider != providerID || seen[account.ID] || allowed[account.ID] ||
-			configuredAPIKeyMode(account) != "pool" {
-			continue
-		}
-		seen[account.ID] = true
-		count++
-	}
-	return count
-}
-
-// credentialsFromSnapshot evaluates one coherent registry, key config and
-// policy snapshot. Callers that already loaded these can share the exact same
-// live eligibility rules without a second registry read.
-func (route apiRoute) credentialsFromSnapshot(reg Registry, cfg APIKeyConfig, policy ResolvedSpacePolicy) ([]string, map[string]apiCredential, error) {
-	creds := map[string]apiCredential{}
 	if policy.NetworkMode == NetModeOffline {
-		return nil, nil, errors.New("offline Space")
+		return nil, nil, 0, errors.New("offline Space")
 	}
 	// An empty launch grant cannot be repaired by a later policy change: no
 	// gateway should have started with this route in the first place.
 	if len(route.allowed) == 0 {
-		return []string{}, map[string]apiCredential{}, nil
+		return nil, nil, 0, nil
 	}
 	keys := make([]string, 0, len(cfg.Keys))
+	creds := make(map[string]apiCredential, len(cfg.Keys))
 	seen := make(map[string]bool, len(cfg.Keys))
 	for _, k := range cfg.Keys {
 		id := k.ID
@@ -165,8 +127,7 @@ func (route apiRoute) credentialsFromSnapshot(reg Registry, cfg APIKeyConfig, po
 			if !ok {
 				continue
 			}
-			parsed, err := url.Parse(pr.URL)
-			proxy = parsed
+			proxy, err = url.Parse(pr.URL)
 			if err != nil || proxy.Hostname() == "" || (proxy.Scheme != "socks5" && proxy.Scheme != "socks5h") {
 				continue // A missing or malformed proxy must never silently become direct.
 			}
@@ -176,10 +137,34 @@ func (route apiRoute) credentialsFromSnapshot(reg Registry, cfg APIKeyConfig, po
 		creds[id] = apiCredential{secret: k.APIKey, project: k.QuotaProject, label: label, proxy: proxy}
 	}
 	if index := slices.Index(keys, route.selected); index > 0 {
-		keys = slices.Delete(keys, index, index+1)
-		keys = append([]string{route.selected}, keys...)
+		copy(keys[1:index+1], keys[:index])
+		keys[0] = route.selected
 	}
-	return keys, creds, nil
+	excluded := 0
+	if !route.pinned {
+		excluded = spaceExcludedPoolKeys(reg, policy, route.provider.ID)
+	}
+	return keys, creds, excluded, nil
+}
+
+// Count configured Pool keys outside a custom Space list, independently of
+// model availability and temporary pauses, just like the Space settings.
+func spaceExcludedPoolKeys(reg Registry, policy ResolvedSpacePolicy, providerID string) int {
+	if policy.RawPolicy.UseDefaultAccounts {
+		return 0
+	}
+	seen := make(map[string]bool, len(policy.RawPolicy.AllowedAccounts))
+	for _, id := range policy.RawPolicy.AllowedAccounts {
+		seen[id] = true
+	}
+	count := 0
+	for _, account := range reg.OpenCodeAPIAccounts {
+		if account.Provider == providerID && !seen[account.ID] && configuredAPIKeyMode(account) == "pool" {
+			seen[account.ID] = true
+			count++
+		}
+	}
+	return count
 }
 
 type apiProxyContextKey struct{}

@@ -8264,7 +8264,7 @@ export default class UsageBar extends View {
     const addMenuShowsPausedHint = poolPaused && Boolean(this.apiKeyAddMenus[provider]);
     const hintText = addMenuShowsPausedHint ? null
       : poolPaused ? "Herdr paused for Pool · new Pool keys stay paused"
-      : poolHerdrSupported && counts.pool > 0 ? "New Pool keys follow this setting · Separate is manual only"
+      : poolHerdrSupported && counts.pool > 0 ? "New Pool keys follow this setting · Check custom Space lists"
         : !poolHerdrSupported && keys.length > 0 ? "Separate is manual only" : null;
     const hint = hintText ? div()
       .id(`${provider}-pool-hint`)
@@ -8272,7 +8272,7 @@ export default class UsageBar extends View {
       .text_size(10)
       .text_color(t.muted)
       .flex_none()
-      .tooltip("Hindsight has its own switch.")
+      .tooltip("Add new keys to custom Space lists separately. Separate keys require manual selection. Hindsight has its own switch.")
       .child(hintText) : null;
     const bar = keys.length > 0
       ? h_flex()
@@ -9516,7 +9516,7 @@ export default class UsageBar extends View {
                         )
                     ))
                     .child(div().w_full().text_size(10.5).text_color(t.dim)
-                      .child("Changes apply when you reopen the orchestrator. Policy settings stay with this Space."))
+                      .child("Reopen the orchestrator to change its folder. New workers use the latest Space settings."))
                 )
                 .child(
                   v_flex()
