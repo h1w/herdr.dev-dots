@@ -8347,7 +8347,7 @@ export default class UsageBar extends View {
         );
     }
 
-    return { bar, empty, visibleKeys };
+    return { bar, empty, visibleKeys, poolCount: counts.pool };
   }
 
   renderAPIKeyCard(t, actionBtn, provider, scope, status = null) {
@@ -8378,13 +8378,18 @@ export default class UsageBar extends View {
     const mode = status?.source === "env"
       ? "Environment fallback"
       : override ? `${service} override` : "Shared keys from Accounts";
-    const selected = status?.keys ?? (override ? [] : view.keys?.filter((key) => key.enabled)) ?? [];
+    const selected = expanded && !shared
+      ? status?.keys ?? (override ? [] : view.keys?.filter((key) => key.enabled)) ?? []
+      : [];
     const message = shared
       ? (override ? `${service} override is on` : `Shared with ${service}`)
       : `${mode}${status?.inactive ? ` · ${status.inactive}` : ""}`;
-    const poolCount = shared ? keys.filter((key) => apiKeyPoolMode(key) === "pool").length : 0;
+    let poolCount = poolList?.poolCount ?? 0;
+    if (shared && supportsPoolHerdr && !expanded) {
+      for (const key of keys) if (apiKeyPoolMode(key) === "pool") poolCount++;
+    }
     const showPoolHerdr = shared && supportsPoolHerdr && poolCount > 0;
-    const liveById = provider === "openrouter"
+    const liveById = expanded && provider === "openrouter"
       ? new Map((this.hsPriority.runtime.data?.openrouter_accounts ?? []).map((entry) => [entry.id, entry]))
       : undefined;
 
@@ -8399,10 +8404,6 @@ export default class UsageBar extends View {
               cx.notify();
             }))
           .child(div().text_size(10).text_color(t.muted).child(message))
-          .when(showPoolHerdr, (el) => el.child(this.renderCheckbox(t, `${provider}-pool-herdr`, view.pool_herdr_enabled,
-            `Herdr for Pool (${poolCount})`, "Pause or enable Herdr access for keys configured in Pool. Separate and Hindsight settings are unchanged.",
-            this.apiKeyBusy || this.busy || this.hsPriority?.saving || !hasConfig,
-            (_e, cx) => this.setPoolHerdrEnabled(cx, provider, !view.pool_herdr_enabled))))
           .when(shared && supportsPoolHerdr && view.pool_herdr_enabled === false, (el) => el.child(
             div().id(`${provider}-pool-paused-hint`).px(5).py(2).rounded(4).bg(t.raised).flex_none()
               .text_size(9).text_color(t.muted).tooltip("New Pool keys stay paused until Herdr for Pool is enabled.")
@@ -8417,6 +8418,10 @@ export default class UsageBar extends View {
           .when(expanded && shared && this.canDiscoverAPIModels(provider) && (isWorkerKeyProvider(provider) || keys.length > 0), (el) => el.child(
             this.renderAccountModelRefresh(t, `${provider}-catalog-refresh`, { provider, label })
           ))
+          .when(showPoolHerdr, (el) => el.child(this.renderCheckbox(t, `${provider}-pool-herdr`, view.pool_herdr_enabled,
+            `Herdr for Pool (${poolCount})`, "Pause or enable Herdr access for keys configured in Pool. Separate and Hindsight settings are unchanged.",
+            this.apiKeyBusy || this.busy || this.hsPriority?.saving || !hasConfig,
+            (_e, cx) => this.setPoolHerdrEnabled(cx, provider, !view.pool_herdr_enabled))))
       )
       .when(expanded && Boolean(endpoint), (el) => el.child(div().id(`api-key-base-url-${provider}`).min_w(0).truncate().tooltip(endpoint)
         .text_size(10).text_color(t.muted).child(endpoint)))
