@@ -245,8 +245,10 @@ def verify(pool, binary, root, server):
     interactive(pool, env, work, [*resume, "--no-prompt"],
                 [(None, b"Reopened ZCode session"), (b"Check context\r", b"POOL_RESUMED_334")])
     assert len(server.calls) == before + 1
+    interactive(pool, env, work, [*resume, "--task", "Check resume with task"], [(None, b"POOL_RESUMED_334")])
+    assert len(server.calls) == before + 2
     assert json.loads(meta.read_text())["native_session_id"] == initial["native_session_id"]
-    assert server.calls[-3:] == [(FLASH, "low", again) for again in [False, True, True]], server.calls
+    assert server.calls[-4:] == [(FLASH, "low", again) for again in [False, True, True, True]], server.calls
     print("ZCode PTY, multiline input, Worker history and verified resume passed")
 
 
