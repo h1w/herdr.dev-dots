@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -823,16 +824,131 @@ func extractZcodeHandoffSummary(sessionStateDir string, maxChars int) (string, e
 	if maxChars <= 0 {
 		maxChars = 4000
 	}
-	root := filepath.Join(sessionStateDir, "zcode")
-	newestPath := findNewestMatchingFile(root, ".jsonl")
+	// The Agent CLI persists its canonical transcript in cli/db/db.sqlite. Its
+	// portable handoff evidence is the per-session model_io stream under debug
+	// (development) or rollout (production), not arbitrary JSONL under ~/.zcode.
+	root := filepath.Join(sessionStateDir, "zcode", "cli")
+	var newestPath string
+	var newestMod int64
+	for _, dir := range []string{"debug", "rollout"} {
+		modelIODir := filepath.Join(root, dir)
+		_ = filepath.Walk(modelIODir, func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() || !strings.HasPrefix(info.Name(), "model-io-") || !strings.HasSuffix(strings.ToLower(info.Name()), ".jsonl") {
+				return nil
+			}
+			if mod := info.ModTime().UnixNano(); mod > newestMod {
+				newestMod, newestPath = mod, path
+			}
+			return nil
+		})
+	}
 	if newestPath == "" {
 		return "", nil
 	}
-	tail := readJSONLTailSummary(newestPath, 20, maxChars)
+	tail := readZcodeModelIOTailSummary(newestPath, 20, maxChars)
 	if tail == "" {
 		return "", nil
 	}
 	return "### Recent ZCode session\n" + tail, nil
+}
+
+const zcodeModelIORecordLimit = 8 << 20
+
+func readZcodeModelIOTailSummary(path string, maxRecords, maxChars int) string {
+	file, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	if maxRecords <= 0 {
+		maxRecords = 20
+	}
+	var excerpts []string
+	reader := bufio.NewReaderSize(file, 64*1024)
+	for {
+		var line []byte
+		oversized := false
+		for {
+			fragment, more, readErr := reader.ReadLine()
+			if readErr != nil {
+				return zcodeHandoffExcerptText(excerpts, maxChars)
+			}
+			if !oversized {
+				if len(line)+len(fragment) > zcodeModelIORecordLimit {
+					oversized = true
+					line = nil
+				} else {
+					line = append(line, fragment...)
+				}
+			}
+			if !more {
+				break
+			}
+		}
+		if oversized {
+			continue
+		}
+		var record map[string]any
+		if json.Unmarshal(line, &record) != nil || record["type"] != "model_io" {
+			continue
+		}
+		if source, _ := record["querySource"].(string); source != "" && source != "main_turn" {
+			continue
+		}
+		request, _ := record["request"].(map[string]any)
+		messages, _ := request["messages"].([]any)
+		for _, rawMessage := range messages {
+			message, _ := rawMessage.(map[string]any)
+			role, _ := message["role"].(string)
+			if role != "user" && role != "assistant" {
+				continue
+			}
+			content := zcodeModelMessageText(message["content"])
+			appendZcodeHandoffExcerpt(&excerpts, role, content, maxRecords)
+		}
+		response, _ := record["response"].(map[string]any)
+		responseText, _ := response["text"].(string)
+		appendZcodeHandoffExcerpt(&excerpts, "assistant", responseText, maxRecords)
+	}
+	return zcodeHandoffExcerptText(excerpts, maxChars)
+}
+
+func zcodeHandoffExcerptText(excerpts []string, maxChars int) string {
+	if len(excerpts) == 0 {
+		return ""
+	}
+	return historyDetailText(strings.Join(excerpts, "\n"), maxChars)
+}
+
+func zcodeModelMessageText(content any) string {
+	if text, ok := content.(string); ok {
+		return strings.TrimSpace(text)
+	}
+	parts, _ := content.([]any)
+	var textParts []string
+	for _, rawPart := range parts {
+		part, _ := rawPart.(map[string]any)
+		if text, ok := part["text"].(string); ok && strings.TrimSpace(text) != "" {
+			textParts = append(textParts, strings.TrimSpace(text))
+		}
+	}
+	return strings.Join(textParts, " ")
+}
+
+func appendZcodeHandoffExcerpt(excerpts *[]string, role, text string, maxRecords int) {
+	text = historyDetailText(text, 1200)
+	if text == "" {
+		return
+	}
+	entry := strings.ToUpper(role[:1]) + role[1:] + ": " + text
+	if len(*excerpts) > 0 && (*excerpts)[len(*excerpts)-1] == entry {
+		return
+	}
+	if len(*excerpts) == maxRecords {
+		copy(*excerpts, (*excerpts)[1:])
+		(*excerpts) = (*excerpts)[:len(*excerpts)-1]
+	}
+	*excerpts = append(*excerpts, entry)
 }
 
 // --- OPENCODE (anomalyco/opencode — OpenCode Go / Zen / BYOK) ---
