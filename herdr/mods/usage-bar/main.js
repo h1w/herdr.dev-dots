@@ -3726,9 +3726,10 @@ export default class UsageBar extends View {
     const config = this.apiKeyConfigs[provider];
     if (config?.supports_pool_modes !== true || config?.supports_bulk_pool_modes !== true) return;
     const keys = config.keys ?? [];
-    const changed = keys.filter((key) => apiKeyPoolMode(key) !== mode);
+    const snapshot = keys.map((key) => [key.id, apiKeyPoolMode(key)]);
+    const changedCount = snapshot.filter(([, current]) => current !== mode).length;
     this.apiKeyBulkPoolNotice = null;
-    if (changed.length === 0) {
+    if (keys.length < 2 || changedCount === 0) {
       this.apiKeyBulkPoolConfirm = null;
       cx.notify();
       return;
@@ -3736,8 +3737,8 @@ export default class UsageBar extends View {
     this.apiKeyBulkPoolConfirm = {
       provider,
       mode,
-      keys: keys.map((key) => [key.id, apiKeyPoolMode(key)]),
-      changedCount: changed.length,
+      keys: snapshot,
+      changedCount,
       totalCount: keys.length,
     };
     cx.notify();
@@ -3750,22 +3751,12 @@ export default class UsageBar extends View {
     if (!confirmation || confirmation.provider !== provider ||
         config?.supports_pool_modes !== true || config?.supports_bulk_pool_modes !== true) return;
     const keys = config.keys ?? [];
-    const currentSnapshot = keys.map((key) => [key.id, apiKeyPoolMode(key)]);
-    if (JSON.stringify(currentSnapshot) !== JSON.stringify(confirmation.keys)) {
+    if (keys.length !== confirmation.totalCount || keys.some((key, i) =>
+        key.id !== confirmation.keys[i][0] || apiKeyPoolMode(key) !== confirmation.keys[i][1])) {
       this.apiKeyBulkPoolConfirm = null;
       this.apiKeyBulkPoolNotice = {
         provider,
         message: "The key list or modes changed. Choose a bulk mode again.",
-      };
-      cx.notify();
-      return;
-    }
-    const changedCount = keys.filter((key) => apiKeyPoolMode(key) !== confirmation.mode).length;
-    if (changedCount === 0 || changedCount !== confirmation.changedCount) {
-      this.apiKeyBulkPoolConfirm = null;
-      this.apiKeyBulkPoolNotice = {
-        provider,
-        message: "The key modes changed. Choose a bulk mode again.",
       };
       cx.notify();
       return;
@@ -8160,33 +8151,34 @@ export default class UsageBar extends View {
     const providerLabel = this.apiKeyProviderLabel(provider) || "this provider";
     const bulkControl = bulkSupported
       ? h_flex().id(`${provider}-pool-bulk`).w_full().min_w(0).gap(4).items_center().flex_wrap()
-            .child(div().flex_none().text_size(11).font_medium().text_color(t.muted).child(`Set all ${keys.length}`))
-            .children(API_KEY_POOL_MODES.map((opt) => h_flex()
+          .child(div().flex_none().text_size(11).font_medium().text_color(t.muted).child(`Set all ${keys.length}`))
+          .children(API_KEY_POOL_MODES.map((opt) => {
+            const current = counts[opt.mode] === counts.all;
+            return h_flex()
               .id(`${provider}-bulk-pool-${opt.mode}`).h(22).px(7).items_center().flex_none().rounded(4)
-              .border_1().border_color(keys.every((key) => apiKeyPoolMode(key) === opt.mode) ? opt.color(t) : t.border)
-              .bg(keys.every((key) => apiKeyPoolMode(key) === opt.mode) ? t.selected : t.background)
+              .border_1().border_color(current ? opt.color(t) : t.border)
+              .bg(current ? opt.activeBg(t) : t.background)
               .text_size(10).text_color(t.foreground)
-              .tooltip(keys.every((key) => apiKeyPoolMode(key) === opt.mode)
+              .tooltip(current
                 ? `All ${keys.length} ${providerLabel} keys are already ${opt.label}.`
                 : `Set every ${providerLabel} key to ${opt.label}, including keys hidden by the current filter.`)
-              .when(bulkDisabled || keys.every((key) => apiKeyPoolMode(key) === opt.mode), (el) => el.opacity(0.58))
-              .when(!bulkDisabled && !keys.every((key) => apiKeyPoolMode(key) === opt.mode), (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+              .when(bulkDisabled, (el) => el.opacity(0.58))
+              .when(!bulkDisabled && !current, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
                 .on_click((_e, cx) => this.requestBulkAPIKeyPoolMode(cx, provider, opt.mode)))
-              .when(keys.every((key) => apiKeyPoolMode(key) === opt.mode), (el) => el.child(" ✓"))
-              .child(opt.label)))
+              .child(current ? `✓ ${opt.label}` : opt.label);
+          }))
           .when(Boolean(bulkConfirm), (el) => el
             .child(div().id(`${provider}-bulk-pool-confirm`).min_w(0).text_size(11).text_color(t.foreground)
               .child(`Change ${bulkConfirm.changedCount} of ${bulkConfirm.totalCount} ${providerLabel} keys to ${
                 API_KEY_POOL_MODES.find((opt) => opt.mode === bulkConfirm.mode)?.label ?? bulkConfirm.mode
-              }?${this.apiKeyPoolFilters[provider] && this.apiKeyPoolFilters[provider] !== "all" ? " Includes hidden keys." : ""}`))
-            .child(h_flex().id(`${provider}-bulk-pool-apply`).h(20).px(7).items_center().flex_none()
-              .rounded(4).border_1().border_color(t.solid).bg(t.solid).text_size(9.5)
+              }?${visibleKeys.length < counts.all ? " Includes hidden keys." : ""}`))
+            .child(h_flex().id(`${provider}-bulk-pool-apply`).h(22).px(8).items_center().flex_none()
+              .rounded(4).border_1().border_color(t.solid).bg(t.solid).text_size(10.5)
               .text_color(t.solid_foreground).when(!bulkDisabled, (btn) => btn.cursor_pointer().hover((s) => s.opacity(0.88))
                 .on_click((_e, cx) => this.applyBulkAPIKeyPoolMode(cx, provider)))
-              .when(bulkDisabled, (btn) => btn.opacity(0.5)).child("Apply")))
-          .when(Boolean(bulkConfirm), (el) => el.child(
-            h_flex().id(`${provider}-bulk-pool-cancel`).h(20).px(7).items_center().flex_none()
-              .rounded(4).border_1().border_color(t.border).bg(t.background).text_size(9.5)
+              .when(bulkDisabled, (btn) => btn.opacity(0.5)).child("Apply"))
+            .child(h_flex().id(`${provider}-bulk-pool-cancel`).h(22).px(8).items_center().flex_none()
+              .rounded(4).border_1().border_color(t.border).bg(t.background).text_size(10.5)
               .text_color(t.muted).when(!this.apiKeyBusy, (btn) => btn.cursor_pointer().hover((s) => s.bg(t.hover))
                 .on_click((_e, cx) => { this.apiKeyBulkPoolConfirm = null; cx.notify(); }))
               .when(this.apiKeyBusy, (btn) => btn.opacity(0.5)).child("Cancel")))
