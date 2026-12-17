@@ -176,7 +176,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			latest := latestGoogleViolation(violations)
-			activity.emit("error", key.ID, 429, latest.Reason(), latest.Until)
+			activity.emitFrom(apiResponseSource(resp), "error", key.ID, 429, latest.Reason(), latest.Until)
 			if key.Project != "" {
 				triedProjects[key.Project] = true
 			}

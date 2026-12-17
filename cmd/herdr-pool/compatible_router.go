@@ -149,7 +149,7 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 				compatibleError(w, 503, "Could not record API cooldown")
 				return
 			}
-			activity.emit("error", id, status, block.Reason(), block.Until)
+			activity.emitFrom(apiResponseSource(resp), "error", id, status, block.Reason(), block.Until)
 			// Shared provider limits cannot be relieved by choosing another key.
 			if block.Shared {
 				activity.exhausted(w, keyCooldown(block))

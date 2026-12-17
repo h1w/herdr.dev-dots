@@ -15,6 +15,8 @@ import (
 	"slices"
 	"sync/atomic"
 	"time"
+
+	"herdr-pool/internal/apipool"
 )
 
 // A running worker is authorized for exactly its selected provider and model. The
@@ -230,7 +232,14 @@ func (a *apiActivity) requestUpstream(r *http.Request, target string, body []byt
 	if resp.Body == nil {
 		resp.Body = http.NoBody
 	}
-	buffered := bufio.NewReaderSize(resp.Body, apiInitialResponseBuffer)
+	isSSE := apipool.IsEventStream(resp.Header)
+	size := apiInitialResponseBuffer
+	if isSSE {
+		size = apiStreamFrameLimit
+	}
+	buffered := bufio.NewReaderSize(resp.Body, size)
+	initial := &apiInitialResponseBody{reader: buffered, closer: resp.Body, ctx: ctx, cancel: cancel, timer: timer}
+	resp.Body = initial
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Only Google 429s need the body. Never spend the full first-byte
 		// timeout waiting for optional quota details, or extend the deadline.
@@ -238,28 +247,35 @@ func (a *apiActivity) requestUpstream(r *http.Request, target string, body []byt
 			time.Until(expires) > apiQuotaDetailTimeout {
 			timer.Reset(apiQuotaDetailTimeout)
 		}
-		resp.Body = &apiInitialResponseBody{reader: buffered, closer: resp.Body, ctx: ctx, cancel: cancel, timer: timer}
 		return resp, nil
 	}
-	// Wait for the first byte, not just the headers: a 2xx with an empty or
-	// stuck body has not produced a usable response. Peek leaves the byte (and
-	// any error returned with it) in the buffer, so the stream is never
-	// truncated by this probe, buffered beyond one read, or replayed.
-	if _, err := buffered.Peek(1); err != nil {
-		timedOut := apiInitialResponseTimedOut(ctx)
-		timer.Stop()
-		cancel(context.Canceled)
-		_ = resp.Body.Close()
-		if timedOut {
-			return nil, context.DeadlineExceeded
+	// A 2xx with an empty or stuck body has not produced a usable response.
+	first, err := buffered.Peek(1)
+	var status int
+	var raw []byte
+	if err == nil && isSSE {
+		switch first[0] {
+		case 'd', 'e', 'i', 'r', ':', '\r', '\n': // data, event, id, retry, or a keepalive
+			status, raw, err = initial.firstSSEError()
 		}
+	}
+	timer.Stop()
+	if cause := context.Cause(ctx); cause != nil {
+		_ = initial.Close()
+		return nil, cause
+	}
+	if err != nil {
+		_ = initial.Close()
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
 		return nil, fmt.Errorf("upstream response ended before any content: %w", err)
 	}
-	timer.Stop()
-	resp.Body = &apiInitialResponseBody{reader: buffered, closer: resp.Body, ctx: ctx, cancel: cancel, timer: timer}
+	if status != 0 {
+		_ = initial.Close()
+		resp.StatusCode = status
+		resp.Body = &apiStreamErrorBody{io.NopCloser(bytes.NewReader(raw))}
+	}
 	return resp, nil
 }
 

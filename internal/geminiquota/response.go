@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"strings"
 	"time"
+
+	"herdr-pool/internal/apipool"
 )
 
 // TrackResponse observes the provider's final input-token count without
@@ -18,7 +19,7 @@ func (s Store) TrackResponse(resp *http.Response, key Key, model string) {
 // TrackResponseWithProviderError reports recognized provider errors from SSE
 // while preserving response bytes and existing quota tracking behavior.
 func (s Store) TrackResponseWithProviderError(resp *http.Response, key Key, model string, onError func(int, []Violation)) {
-	stream := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
+	stream := apipool.IsEventStream(resp.Header)
 	started := time.Now()
 	s.markAvailable(model, started)
 	quotaRecorded, errorReported := false, false

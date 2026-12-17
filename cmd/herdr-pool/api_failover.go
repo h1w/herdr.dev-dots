@@ -97,6 +97,7 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 		}
 	} else {
 		status, headers = resp.StatusCode, resp.Header
+		source = apiResponseSource(resp)
 		_ = resp.Body.Close()
 	}
 	provider := g.route.provider

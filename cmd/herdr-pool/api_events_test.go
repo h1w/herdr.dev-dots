@@ -148,9 +148,9 @@ func TestGoogleSSEQuotaErrorSuppressesSuccessAndDuplicateTruncation(t *testing.T
 	route, _, _ := newGoogleRouteFixture(t)
 	var events []apiEvent
 	route.activity = func(e apiEvent) { events = append(events, e) }
-	const payload = `data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 35s."}}` + "\n\n"
+	const payload = "data: {}\n\n" + `data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 35s."}}` + "\n\n"
 	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: &errorAfterPayload{payload: []byte(payload)}}, nil
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"Text/Event-Stream; charset=utf-8"}}, Body: &errorAfterPayload{payload: []byte(payload)}}, nil
 	})}}
 	req := httptest.NewRequest(http.MethodPost, googleTestPath, strings.NewReader(`{"contents":[]}`))
 	req.Header.Set("x-goog-api-key", "token")
@@ -184,7 +184,7 @@ func TestGoogleSSEUnavailableThenQuotaReportsOnce(t *testing.T) {
 	route, _, _ := newGoogleRouteFixture(t)
 	var events []apiEvent
 	route.activity = func(e apiEvent) { events = append(events, e) }
-	const payload = `data: {"error":{"code":503,"status":"UNAVAILABLE","message":"private provider detail"}}` + "\n\n" +
+	const payload = "data: {}\n\n" + `data: {"error":{"code":503,"status":"UNAVAILABLE","message":"private provider detail"}}` + "\n\n" +
 		`data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 35s."}}` + "\n\n"
 	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
@@ -219,10 +219,11 @@ func TestCompatibleSSEProviderErrorFramePreventsFalseSuccess(t *testing.T) {
 	route, _, _ := compatibleFixture(t, "fixture", "")
 	var events []apiEvent
 	route.activity = func(e apiEvent) { events = append(events, e) }
-	const payload = "data: {\"error\": {\"code\": 503,\r\n" +
+	const payload = "data: {}\r\n\r\ndata: {\"error\": {\"code\": 503,\r\n" +
 		"data: \"message\": \"private provider detail\"}}\r\n\r\n"
 	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
 		resp := fixtureReply(200, "")
+		resp.Header.Set("Content-Type", "TEXT/EVENT-STREAM; charset=utf-8")
 		resp.Body = io.NopCloser(&fragmentedReader{data: []byte(payload), chunk: 1})
 		return resp, nil
 	})}}
@@ -237,7 +238,7 @@ func TestCompatibleSSEProviderErrorFramePreventsFalseSuccess(t *testing.T) {
 
 func TestCompatibleSSEQuotaAppliesToNextRequestWithoutMonitor(t *testing.T) {
 	route, _, _ := compatibleFixture(t, "fixture", "")
-	const payload = `data: {"error":{"code":429}}` + "\n\n"
+	const payload = "data: {}\n\n" + `data: {"error":{"code":429}}` + "\n\n"
 	calls := 0
 	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
 		calls++

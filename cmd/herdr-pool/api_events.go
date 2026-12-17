@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"herdr-pool/internal/apipool"
 )
 
 const apiStreamFrameLimit = 64 << 10
@@ -84,8 +86,7 @@ func (a *apiActivity) emitFrom(source, kind, account string, status int, reason 
 
 func (a *apiActivity) stream(w http.ResponseWriter, r *http.Request, resp *http.Response, account string, knownFailure func() bool) {
 	frameFailure := false
-	if a.gateway.route.provider.ID != googleStudioKeys.ID &&
-		strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+	if a.gateway.route.provider.ID != googleStudioKeys.ID && apipool.IsEventStream(resp.Header) {
 		resp.Body = &apiErrorStreamBody{ReadCloser: resp.Body, onError: func(status int) {
 			if frameFailure {
 				return

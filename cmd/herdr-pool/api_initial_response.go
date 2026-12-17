@@ -2,12 +2,17 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptrace"
 	"sync"
 	"time"
+
+	"herdr-pool/internal/apipool"
 )
 
 const (
@@ -54,6 +59,7 @@ func apiConnectTrace(ctx context.Context, cancel context.CancelCauseFunc, limit 
 // error that a single Read returned together with data.
 type apiInitialResponseBody struct {
 	reader   *bufio.Reader
+	peekErr  error
 	closer   io.Closer
 	ctx      context.Context
 	cancel   context.CancelCauseFunc
@@ -63,6 +69,12 @@ type apiInitialResponseBody struct {
 
 func (b *apiInitialResponseBody) Read(p []byte) (int, error) {
 	n, err := b.reader.Read(p)
+	// Peek consumes a pending read error when asking for one byte beyond
+	// the buffered prefix. Deliver it with the last bytes of that prefix.
+	if b.peekErr != nil && b.reader.Buffered() == 0 {
+		err = b.peekErr
+		b.peekErr = nil
+	}
 	if err != nil {
 		b.release()
 		if apiInitialResponseTimedOut(b.ctx) {
@@ -82,4 +94,76 @@ func (b *apiInitialResponseBody) release() {
 		b.timer.Stop()
 		b.cancel(context.Canceled)
 	})
+}
+
+// An SSE endpoint can report an error as the first event of an HTTP 200.
+// Inspect at most one buffer without consuming response bytes. Ignore only
+// empty lines and comments (including OpenRouter keepalives). Once a real
+// event is seen, no later event can cause this request to be sent again.
+func (b *apiInitialResponseBody) firstSSEError() (int, []byte, error) {
+	frameStart, lineStart, scanned := 0, 0, 0
+	hasFields := false
+	for {
+		buf, _ := b.reader.Peek(b.reader.Buffered())
+		for scanned < len(buf) {
+			n := bytes.IndexByte(buf[scanned:], '\n')
+			if n < 0 {
+				scanned = len(buf)
+				break
+			}
+			end := scanned + n
+			line := bytes.TrimSuffix(buf[lineStart:end], []byte{'\r'})
+			scanned, lineStart = end+1, end+1
+			if len(line) != 0 {
+				hasFields = hasFields || line[0] != ':'
+				continue
+			}
+			if hasFields {
+				status, raw := standaloneSSEError(buf[frameStart:scanned])
+				return status, raw, nil
+			}
+			frameStart = scanned
+		}
+		if len(buf) == b.reader.Size() {
+			return 0, nil, nil
+		}
+		if _, err := b.reader.Peek(len(buf) + 1); err != nil {
+			if frameStart == len(buf) {
+				// Only comments have arrived so far.
+				return 0, nil, err
+			}
+			b.peekErr = err
+			return 0, nil, nil
+		}
+	}
+}
+
+func standaloneSSEError(frame []byte) (int, []byte) {
+	if !bytes.Contains(frame, apiSSEErrorField) {
+		return 0, nil
+	}
+	// apiSSEData compacts in place. Keep the original frame byte-for-byte
+	// intact in case it contains generated content or an unknown envelope.
+	data := apiSSEData(bytes.Clone(frame))
+	var envelope map[string]json.RawMessage
+	var detail struct {
+		Code int
+	}
+	if json.Unmarshal(data, &envelope) != nil || len(envelope) != 1 ||
+		json.Unmarshal(envelope["error"], &detail) != nil ||
+		(detail.Code != http.StatusTooManyRequests && !apipool.IsKeyFailure(detail.Code)) {
+		return 0, nil
+	}
+	return detail.Code, data
+}
+
+// Reuse the normal quota and failover paths while preserving the original
+// error source in telemetry. No part of this body is sent to OpenCode.
+type apiStreamErrorBody struct{ io.ReadCloser }
+
+func apiResponseSource(resp *http.Response) string {
+	if _, ok := resp.Body.(*apiStreamErrorBody); ok {
+		return "stream"
+	}
+	return ""
 }
