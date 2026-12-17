@@ -115,7 +115,7 @@ func TestOrchestratorContextRecoversSpaceIDFromMatchingRunMetadata(t *testing.T)
 	}
 
 	reg := defaultRegistry()
-	ws, err := resolveSpaceWorkspace(p, reg, activeFolder, "", "", true, true)
+	ws, err := resolveSpaceWorkspace(p, reg, activeFolder, "", "", true)
 	if err != nil || ws.Cwd != activeFolder || ws.SpaceKey != canonicalPath(space) || ws.SpaceID != "space-stable-1" {
 		t.Fatalf("without a saved folder preserve active cwd and separate Space identity: %+v (%v)", ws, err)
 	}
@@ -123,7 +123,7 @@ func TestOrchestratorContextRecoversSpaceIDFromMatchingRunMetadata(t *testing.T)
 	t.Setenv("HERDR_POOL_RUN_ID", "")
 	t.Setenv("HERDR_POOL_SPACE", "")
 	reg.Spaces[spaceIDPolicyKey("space-stable-1")] = SpacePolicy{Folder: savedFolder}
-	ws, err = resolveSpaceWorkspace(p, reg, activeFolder, space, "space-stable-1", true, true)
+	ws, err = resolveSpaceWorkspace(p, reg, activeFolder, space, "space-stable-1", true)
 	if err != nil || ws.Cwd != canonicalPath(savedFolder) || ws.SpaceKey != canonicalPath(savedFolder) {
 		t.Fatalf("saved folder should apply only at orchestrator startup: %+v (%v)", ws, err)
 	}
@@ -132,6 +132,48 @@ func TestOrchestratorContextRecoversSpaceIDFromMatchingRunMetadata(t *testing.T)
 	id, inheritedSpace, keep = spaceCommandContext(p, "", "different-space")
 	if id != "different-space" || inheritedSpace != "" || keep {
 		t.Fatalf("explicit ID mismatch should remain explicit and leave inherited context: (%q, %q, %v)", id, inheritedSpace, keep)
+	}
+}
+
+func TestExplicitSpacePreservesActiveWorkerFolderWhileOverrideIsPending(t *testing.T) {
+	p, _ := testOrchestratorPaths(t)
+	activeFolder, pendingFolder, siblingPending := t.TempDir(), t.TempDir(), t.TempDir()
+	reg := defaultRegistry()
+	reg.Spaces[spaceIDPolicyKey("space-a")] = SpacePolicy{Folder: pendingFolder, UseDefaultProfiles: false, AllowedProfiles: []string{"codex/developer"}}
+	reg.Spaces[spaceIDPolicyKey("space-b")] = SpacePolicy{Folder: siblingPending, UseDefaultProfiles: false, AllowedProfiles: []string{"codex/reviewer"}}
+	for _, key := range []string{"HERDR_POOL_ORCHESTRATOR", "HERDR_POOL_RUN_ID", "HERDR_POOL_SPACE", "HERDR_POOL_SPACE_ID"} {
+		t.Setenv(key, "")
+	}
+
+	// hc run starts a child with a clean environment. Its explicit --space is
+	// the parent's still-active folder, while --space-id selects policy.
+	child, err := resolveSpaceWorkspace(p, reg, activeFolder, activeFolder, "space-a", false)
+	if err != nil || child.Cwd != activeFolder || child.SpaceKey != canonicalPath(activeFolder) || child.SpaceID != "space-a" {
+		t.Fatalf("explicit child Space should remain active while the override is pending: %+v (%v)", child, err)
+	}
+	profiles := []ProfileInfo{{ID: "codex/developer", Harness: "codex", Enabled: true}, {ID: "codex/reviewer", Harness: "codex", Enabled: true}}
+	policy := resolveWorkspacePolicy(reg, profiles, child)
+	if policy.SpaceKey != canonicalPath(activeFolder) || policy.Folder != canonicalPath(pendingFolder) ||
+		!slices.Equal(policy.AllowedProfiles, []string{"codex/developer"}) {
+		t.Fatalf("policy must use ID but report pending folder separately: %+v", policy)
+	}
+
+	sibling, err := resolveSpaceWorkspace(p, reg, activeFolder, activeFolder, "space-b", false)
+	if err != nil || sibling.SpaceKey != canonicalPath(activeFolder) || sibling.SpaceID != "space-b" {
+		t.Fatalf("sibling ID inherited another folder override: %+v (%v)", sibling, err)
+	}
+	siblingPolicy := resolveWorkspacePolicy(reg, profiles, sibling)
+	if !slices.Equal(siblingPolicy.AllowedProfiles, []string{"codex/reviewer"}) || siblingPolicy.SpaceKey != canonicalPath(activeFolder) {
+		t.Fatalf("sibling ID policy/path mismatch: %+v", siblingPolicy)
+	}
+
+	freshWorker, err := resolveSpaceWorkspace(p, reg, activeFolder, "", "space-a", false)
+	if err != nil || freshWorker.Cwd != activeFolder || freshWorker.SpaceKey != canonicalPath(pendingFolder) {
+		t.Fatalf("without explicit Space, external worker should use the saved folder but retain cwd: %+v (%v)", freshWorker, err)
+	}
+	freshOrchestrator, err := resolveSpaceWorkspace(p, reg, activeFolder, activeFolder, "space-a", true)
+	if err != nil || freshOrchestrator.Cwd != canonicalPath(pendingFolder) || freshOrchestrator.SpaceKey != canonicalPath(pendingFolder) {
+		t.Fatalf("fresh orchestrator should activate its saved folder for cwd and Space: %+v (%v)", freshOrchestrator, err)
 	}
 }
 
@@ -157,6 +199,33 @@ func TestLegacyWorkerCanBeAdoptedWithoutRelaxingPathChecks(t *testing.T) {
 	}
 	if _, err := loadWorkerForContinuation(p, meta.RunID, cwd, space, "adopted-space"); err == nil {
 		t.Fatal("accepted a worker assigned to a different Space ID")
+	}
+}
+
+func TestIDContinuationAllowsFolderChangeButKeepsCwdAndIDChecks(t *testing.T) {
+	p, _ := testOrchestratorPaths(t)
+	cwd, oldFolder, newFolder := t.TempDir(), t.TempDir(), t.TempDir()
+	meta := SessionMeta{RunID: "run-id-worker", Harness: "codex", Cwd: cwd, SpaceKey: oldFolder, SpaceID: "space-a"}
+	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadWorkerForContinuation(p, meta.RunID, cwd, newFolder, "space-a"); err != nil {
+		t.Fatalf("same-ID continuation should survive a folder change: %v", err)
+	}
+	if _, err := loadWorkerForContinuation(p, meta.RunID, t.TempDir(), newFolder, "space-a"); err == nil {
+		t.Fatal("same-ID continuation must still require the original worker cwd")
+	}
+	if _, err := loadWorkerForContinuation(p, meta.RunID, cwd, newFolder, "space-b"); err == nil {
+		t.Fatal("continuation must reject a sibling Space ID")
+	}
+	prev := meta
+	prev.SpaceKey = newFolder
+	if !sameWorkerSpace(meta, prev) {
+		t.Fatal("handoff ancestry should follow stable Space ID across folder changes")
+	}
+	prev.SpaceID = "space-b"
+	if sameWorkerSpace(meta, prev) {
+		t.Fatal("handoff ancestry crossed sibling Space IDs")
 	}
 }
 

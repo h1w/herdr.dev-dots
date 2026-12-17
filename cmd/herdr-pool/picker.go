@@ -1609,7 +1609,7 @@ func cmdAvailable(p Paths, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
-	ws, err := resolveSpaceWorkspace(p, reg, *cwdFlag, *spaceFlag, *spaceIDFlag, true, false)
+	ws, err := resolveSpaceWorkspace(p, reg, *cwdFlag, *spaceFlag, *spaceIDFlag, false)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -1739,7 +1739,7 @@ func cmdPick(p Paths, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
-	ws, err := resolveSpaceWorkspace(p, reg, *cwdFlag, *spaceFlag, *spaceIDFlag, true, false)
+	ws, err := resolveSpaceWorkspace(p, reg, *cwdFlag, *spaceFlag, *spaceIDFlag, false)
 	if err != nil {
 		fatal("%v", err)
 	}
