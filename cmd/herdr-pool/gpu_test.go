@@ -94,3 +94,69 @@ func TestGPUDeviceSelection(t *testing.T) {
 		t.Fatalf("non-device files or symlinks must not be passed through: %q", got)
 	}
 }
+
+func TestGPUDeviceArgsNVIDIAInitstate(t *testing.T) {
+	dev := t.TempDir()
+	sys := t.TempDir()
+	for _, name := range []string{"nvidia0", "nvidia-uvm"} {
+		if err := os.WriteFile(filepath.Join(dev, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{}
+	for _, name := range []string{"nvidia", "nvidia_uvm"} {
+		path := filepath.Join(sys, "module", name, "initstate")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("live\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, "--ro-bind-try", path, path)
+	}
+	got := gpuDeviceArgsWithDeviceCheck(dev, sys, func(string) bool { return true })
+	if len(got) < 6 || !slices.Equal(got[len(got)-6:], want) {
+		t.Fatalf("NVIDIA initstate mounts missing or unexpected: %q", got)
+	}
+	for i := 0; i < len(got)-6; i++ {
+		if got[i] == "--ro-bind-try" {
+			t.Fatalf("unexpected broader read-only mount: %q", got)
+		}
+	}
+}
+
+func TestGPUDeviceArgsDoesNotMountNVIDIAInitstateWithoutNVIDIA(t *testing.T) {
+	dev := t.TempDir()
+	sys := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dev, "dri"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// An ordinary file named like a NVIDIA node must not enable the mounts.
+	if err := os.WriteFile(filepath.Join(dev, "nvidia0"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"nvidia", "nvidia_uvm"} {
+		path := filepath.Join(sys, "module", name, "initstate")
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("live\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := gpuDeviceArgsWithDeviceCheck(dev, sys, func(string) bool { return false }); len(got) != 0 {
+		t.Fatalf("NVIDIA initstate mounts must require a real NVIDIA device, got %q", got)
+	}
+	if err := os.MkdirAll(filepath.Join(dev, "dri"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dev, "dri", "renderD128"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := gpuDeviceArgsWithDeviceCheck(dev, sys, func(path string) bool {
+		return filepath.Base(path) == "renderD128"
+	})
+	if slices.Contains(got, "--ro-bind-try") || slices.Contains(got, filepath.Join(sys, "module", "nvidia", "initstate")) {
+		t.Fatalf("AMD render node must not enable NVIDIA initstate mounts: %q", got)
+	}
+}

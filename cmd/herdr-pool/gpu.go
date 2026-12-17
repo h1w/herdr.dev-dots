@@ -75,13 +75,18 @@ func gpuDRMSysfsArgs(sysRoot, renderName string, bound map[string]bool) []string
 // bwrap's ordinary --bind is nodev. Pass through only specific GPU character
 // devices. The process still needs the host's device permissions.
 func gpuDeviceArgs(devRoot, sysRoot string) []string {
+	return gpuDeviceArgsWithDeviceCheck(devRoot, sysRoot, isCharDevice)
+}
+
+func gpuDeviceArgsWithDeviceCheck(devRoot, sysRoot string, isDevice func(string) bool) []string {
 	var args []string
+	hasNVIDIA := false
 	bound := make(map[string]bool)
 	if names, err := os.ReadDir(filepath.Join(devRoot, "dri")); err == nil {
 		for _, entry := range names {
 			name := entry.Name()
 			path := filepath.Join(devRoot, "dri", name)
-			if numberedGPUNode(name, "renderD") && isCharDevice(path) {
+			if numberedGPUNode(name, "renderD") && isDevice(path) {
 				args = append(args, "--dev-bind-try", path, path)
 				args = append(args, gpuDRMSysfsArgs(sysRoot, name, bound)...)
 			}
@@ -91,8 +96,19 @@ func gpuDeviceArgs(devRoot, sysRoot string) []string {
 		for _, entry := range names {
 			name := entry.Name()
 			path := filepath.Join(devRoot, name)
-			if nvidiaOrComputeNode(name) && isCharDevice(path) {
+			if nvidiaOrComputeNode(name) && isDevice(path) {
 				args = append(args, "--dev-bind-try", path, path)
+				if strings.HasPrefix(name, "nvidia") {
+					hasNVIDIA = true
+				}
+			}
+		}
+	}
+	if hasNVIDIA {
+		for _, name := range []string{"nvidia", "nvidia_uvm"} {
+			path := filepath.Join(sysRoot, "module", name, "initstate")
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				args = append(args, "--ro-bind-try", path, path)
 			}
 		}
 	}
