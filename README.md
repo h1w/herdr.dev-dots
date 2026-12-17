@@ -410,16 +410,28 @@ disabled. Older destinations skip transfers that cannot preserve a pause.
 The OpenCode gateway keeps the provider and model fixed for the launch.
 Before output starts, a connection failure, empty response, timeout or HTTP
 401, 402, 403, 408, 429 or 5xx can move the same request to the next eligible
-key. There is no sleep between attempts. Every attempt rechecks access,
-the Space policy and the configured proxy. Each eligible key gets at most
-one attempt per request. Shared limits can rule out several keys at once.
+key. A standalone numeric error in the first SSE event can also trigger a
+switch, even if the HTTP status was 200. The gateway inspects up to 64 KiB
+of the initial stream and skips keepalive comments within that prefix.
+It preserves ambiguous events and never replays output sent to OpenCode.
 
-Each attempt has up to 15 seconds to deliver the first response byte,
-including connection setup and headers. A successful stream can run longer.
-Pool never retries a canceled request or replays output already sent to
-OpenCode. A provider might process an unanswered request and charge it
-even if the gateway times out. Network and provider time still add up
-when several keys are silent.
+Each key gets at most one attempt per request. The gateway rechecks access,
+the Space policy and the configured proxy before each attempt. It switches
+without sleeping or waiting for a cooldown to expire. Keys can share a
+proxy. Only a known shared limit, such as a configured Google project
+quota or an exhausted OpenRouter free tier, can exclude multiple keys.
+
+Connection setup, including proxy negotiation and TLS, has a **15 second**
+limit. One **60 second** window covers the start of the response across
+all attempts, including connection time. Google quota details on a 429
+have up to 500 ms within that window. Once output starts a stream can run
+longer. A canceled request stops immediately. The provider may still
+charge for work performed before the disconnect.
+
+**Initial response deadline reached** stops the turn even if untried keys
+remain. A silent key that had at least 90% of the window gets a short
+cooldown. A fallback that only had a fraction of the window remains
+eligible. Canceling a request leaves key health unchanged.
 
 When every eligible key is unavailable, the gateway returns **Pool exhausted**
 with the earliest known reset time. An explicit selection returns
@@ -446,7 +458,17 @@ a row for the full account name and details.
   same request number. Three requests with one attempt each therefore
   show zero Pool retries.
 - **Blocked** counts requests refused locally before any upstream attempt.
-  **Errors** counts failed attempts, including those followed by success.
+  **Errors** counts failed attempts, including timeouts and failures
+  followed by a successful retry. The timeline distinguishes provider HTTP
+  codes, network failures, in-stream errors and the local response deadline.
+- **Slow** highlights a wait of 15 seconds or longer. The gateway reports
+  the remaining time before output starts. An eligible idle key has no
+  observed cooldown. Its next request may still fail.
+- After a failure, an open monitor can also show the retry notice currently
+  visible in the busy OpenCode terminal. The local CLI checks the terminal
+  identity and reads the current screen only. It returns just the attempt
+  number and optional countdown. Missing or ambiguous notices are omitted.
+  Older gateways that do not report deadlines have a relaunch hint.
 - A shared pause has its own countdown. Google usage is observed locally
   per project, so keys on the same project can show the same counts.
 - Gateway events arrive as they happen. Shared cooldowns refresh about
