@@ -3192,6 +3192,39 @@ test("a Space keeps paused members when switching to a custom account list, with
   assert.deepEqual(writes, [["--use-default-accounts=false", "--allowed-accounts=or-1,or-2"]]);
 });
 
+test("a custom Space shows new Pool keys outside its account list and admits them individually", async () => {
+  const { view, cx } = await fixture({ view: "space-policy" });
+  const provider = "custom-dl-new";
+  const key = { provider, provider_label: "dl.new", harness: "opencode", allow_herdr: true };
+  view.spLoading = false;
+  view.accounts = [
+    ...[1, 2, 3].map(n => ({ ...key, id: `dl-${n}`, label: `dl.new ${n}` })),
+    { ...key, id: "separate", manual_only: true },
+    { ...key, id: "off", allow_herdr: false },
+    { ...key, id: "pending", pending: true },
+  ];
+  const modes = { "dl-1": "pool", "dl-2": "pool", "dl-3": "off" };
+  view.policy = { configured_api_key_modes: modes, effective_api_key_modes: modes,
+    raw_policy: { use_default_accounts: false, allowed_accounts: ["dl-1", "dl-2"] } };
+  const header = () => findNode(view.render(cx), `sp-api-provider-${provider}`);
+  assert.ok(hasText(header(), "Herdr for Pool (2)"));
+  assert.ok(hasText(header(), "1 Pool key excluded"));
+  assert.equal(findNode(header(), "sp-acc-dl-3"), undefined);
+  const writes = [];
+  view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
+  const tree = expandSpaceAPIProvider(view, cx, provider);
+  eventFor(tree, "sp-api-key-mode-dl-3-pool", "on_click")(null, cx);
+  assert.deepEqual(writes, [["--api-key-mode=dl-3=pool"]]);
+  view.policy.raw_policy.allowed_accounts.push("dl-3");
+  modes["dl-3"] = "pool";
+  assert.ok(hasText(header(), "Herdr for Pool (3)"));
+  assert.equal(hasText(header(), "1 Pool key excluded"), false);
+  view.policy.raw_policy.allowed_accounts = ["dl-1"];
+  assert.ok(hasText(header(), "2 Pool keys excluded"));
+  view.policy.raw_policy.use_default_accounts = true;
+  assert.equal(hasText(header(), "2 Pool keys excluded"), false);
+});
+
 test("older Space policy responses omit API key mode controls", async () => {
   const f = await fixture({ view: "space-policy" });
   f.view.spLoading = false;

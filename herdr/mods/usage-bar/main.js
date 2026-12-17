@@ -9163,6 +9163,13 @@ export default class UsageBar extends View {
     const rawAPIKeyModes = raw.api_key_modes ?? {};
     const rawPoolHerdr = raw.api_pool_herdr_enabled ?? {};
     const rawSeparateHerdr = raw.api_separate_herdr_enabled ?? {};
+    const globalKeyMode = (acc) => {
+      if (hasConfiguredAPIKeyModes && acc.herdr_paused === true && !acc.pending &&
+          !["pool", "separate", "off"].includes(acc.pool_mode)) {
+        return acc.manual_only === true ? "separate" : "pool";
+      }
+      return apiKeyPoolMode(acc);
+    };
     this.spAPIKeyProviderFilters ??= Object.create(null);
     this.spAPIKeyProviderExpanded ??= Object.create(null);
     const accountDisplayRows = [];
@@ -9181,9 +9188,12 @@ export default class UsageBar extends View {
       const counts = { all: accounts.length, pool: 0, separate: 0, off: 0 };
       let globalPoolPaused = false;
       let globalSeparatePausedCount = 0;
+      let excludedPoolKeys = 0;
       for (const acc of accounts) {
         const mode = configuredAPIKeyModes[acc.id];
         if (Object.hasOwn(counts, mode)) counts[mode]++;
+        if (hasSpaceAPIKeyModes && raw.use_default_accounts === false && !acc.pending &&
+            !allowedAccSet().has(acc.id) && globalKeyMode(acc) === "pool") excludedPoolKeys++;
         if (acc.herdr_paused === true) {
           if (acc.manual_only === true) globalSeparatePausedCount++;
           else globalPoolPaused = true;
@@ -9194,7 +9204,7 @@ export default class UsageBar extends View {
       const visible = !expanded || !hasSpaceAPIKeyModes || filter === "all"
         ? accounts
         : accounts.filter((acc) => configuredAPIKeyModes[acc.id] === filter);
-      accountDisplayRows.push({ spaceAPIProvider: provider, label, counts, expanded, globalPoolPaused, globalSeparatePausedCount });
+      accountDisplayRows.push({ spaceAPIProvider: provider, label, counts, expanded, globalPoolPaused, globalSeparatePausedCount, excludedPoolKeys });
       if (expanded) accountDisplayRows.push(...visible);
     }
 
@@ -9757,7 +9767,7 @@ export default class UsageBar extends View {
                         "sp-def-accs",
                         Boolean(raw.use_default_accounts),
                         "Use global account list",
-                        "Base account list only. Per-key modes apply separately.",
+                        "Include new global accounts automatically. With a custom list, add new keys here. Per-key modes still apply.",
                         this.spBusy,
                         (_e, cx) => {
                           const next = !raw.use_default_accounts;
@@ -9783,7 +9793,7 @@ export default class UsageBar extends View {
                       .children(
                         accountDisplayRows.map((entry) => {
                           if (entry?.spaceAPIProvider) {
-                            const { spaceAPIProvider: provider, label, counts, expanded, globalPoolPaused, globalSeparatePausedCount } = entry;
+                            const { spaceAPIProvider: provider, label, counts, expanded, globalPoolPaused, globalSeparatePausedCount, excludedPoolKeys } = entry;
                             const filter = this.spAPIKeyProviderFilters[provider] ?? "all";
                             const filterItems = hasSpaceAPIKeyModes ? [
                               { key: "all", label: "All" },
@@ -9796,6 +9806,10 @@ export default class UsageBar extends View {
                                   this.spAPIKeyProviderExpanded[provider] = !expanded;
                                   cx.notify();
                                 }))
+                              .when(excludedPoolKeys > 0, (row) => row.child(div().px(5).py(2).rounded(4).bg(t.raised)
+                                .text_size(9).text_color(t.muted)
+                                .tooltip("This Space uses a custom account list. Expand the provider and choose Pool on a key to include it.")
+                                .child(`${excludedPoolKeys} Pool ${excludedPoolKeys === 1 ? "key" : "keys"} excluded`)))
                               .when(rawPoolHerdr[provider] === false, (row) => row.child(div().px(5).py(2).rounded(4).bg(t.raised)
                                 .text_size(9).text_color(t.muted).tooltip("This Space pauses Herdr access for Pool keys.")
                                 .child("Space Pool paused")))
@@ -9864,11 +9878,7 @@ export default class UsageBar extends View {
                           if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
                           if (modelDetails?.freeCount > 0) qParts.push(`${modelDetails.freeCount} free`);
                           if (snap?.plan_type && !apiKeyAccount) qParts.push(snap.plan_type);
-                          const pausedModeCanBeInferred = hasConfiguredAPIKeyModes && acc.herdr_paused === true &&
-                            acc.pending !== true && !["pool", "separate", "off"].includes(acc.pool_mode);
-                          const globalAPIKeyMode = !apiKeyAccount ? null
-                            : pausedModeCanBeInferred ? (acc.manual_only === true ? "separate" : "pool")
-                            : apiKeyPoolMode(acc);
+                          const globalAPIKeyMode = apiKeyAccount ? globalKeyMode(acc) : null;
                           const globallyOff = globalAPIKeyMode === "off";
                           const globallySeparate = globalAPIKeyMode === "separate";
                           const paused = acc.herdr_paused === true;
