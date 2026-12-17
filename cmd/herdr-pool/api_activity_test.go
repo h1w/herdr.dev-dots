@@ -310,6 +310,63 @@ func TestAPIActivityRemovalKeepsInFlightAndHistory(t *testing.T) {
 	}
 }
 
+func TestAPIActivitySpaceExclusionsWithOlderSocket(t *testing.T) {
+	route, reg, _ := compatibleFixture(t, "fixture", "")
+	p, meta, q := activityFixture(t, route)
+	// The folder policy excludes one Pool key. A second Space with the same
+	// folder uses a different list. The old gateway must still own its rows.
+	meta.SpaceID = "another-space"
+	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
+		t.Fatal(err)
+	}
+	a := newActivityMonitor(route)
+	if got := a.snapshot(nil, nil); !got.LiveMembership || got.SpaceExcluded != 1 || len(got.Accounts) != 2 {
+		t.Fatalf("new gateway membership = %+v", got)
+	}
+	a.summary.LiveMembership = false
+	stop, err := a.listen(p.SessionDir(meta.RunID), meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	check := func(excluded int) {
+		t.Helper()
+		got := sessionActivity(p, q)
+		if got.State != "live" || got.LiveMembership || got.SpaceExcluded != excluded || len(got.Accounts) != 2 {
+			t.Fatalf("older socket with %d Space exclusions = %+v", excluded, got)
+		}
+	}
+	check(0) // The ID-based Space starts with the global list.
+	sp := defaultSpacePolicy("test")
+	sp.UseDefaultAccounts = false
+	sp.AllowedAccounts = []string{route.allowed[0]}
+	reg.Spaces[spaceIDPolicyKey(meta.SpaceID)] = sp
+	if err := saveRegistry(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+}
+
+func TestAPIActivityNewPoolMemberHonorsSharedCooldown(t *testing.T) {
+	route, _, cfg := compatibleFixture(t, "openrouter", "")
+	a := newActivityMonitor(route)
+	store := apipool.Store{DataDir: route.paths.DataDir}
+	block, err := store.Observe(route.provider.ID, route.allowed[0], sampleAPIModel, time.Now(), 503, http.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Keys[0].AllowHerdr = false
+	cfg.Keys[2].ManualOnly = false
+	if err := saveAPIKeyConfig(route.paths, route.provider, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := a.snapshot(nil, nil)
+	if len(got.Accounts) != 2 || got.Accounts[0].ID != "or-2" || got.Accounts[1].ID != "or-3" ||
+		got.SharedPause == nil || got.Accounts[1].UntilMS != block.Until.UnixMilli() {
+		t.Fatalf("new Pool member missing or escaped the shared cooldown: %+v", got)
+	}
+}
+
 func TestGoogleKeyFailureScopeAndProjectQuota(t *testing.T) {
 	route, reg, _ := newGoogleRouteFixture(t)
 	now := time.Now().UTC()

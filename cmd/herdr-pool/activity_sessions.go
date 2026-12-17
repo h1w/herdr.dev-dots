@@ -108,6 +108,15 @@ func sessionActivity(p Paths, q activityQuery) activitySnapshot {
 	if json.NewEncoder(conn).Encode(q) != nil || json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&snapshot) != nil {
 		return unavailable
 	}
+	// Older live sockets know only the keys present at launch. Explain any
+	// additional Space restriction without adding rows the gateway cannot use.
+	if snapshot.State == "live" && !snapshot.LiveMembership && meta.APIPoolProvider != "" &&
+		meta.APIPoolProvider == meta.APIActivityProvider && meta.SpaceKey != "" {
+		if reg, err := loadRegistry(p); err == nil {
+			ws := WorkspaceResolution{SpaceKey: meta.SpaceKey, SpaceID: meta.SpaceID, explicitSpace: true}
+			snapshot.SpaceExcluded = spaceExcludedPoolKeys(reg, resolveWorkspacePolicy(reg, nil, ws), meta.APIPoolProvider)
+		}
+	}
 	if q.ClientStatus && snapshot.mayHaveClientRetry() {
 		snapshot.ClientRetry = readOpenCodeRetry(q, snapshot.NowMS)
 	}

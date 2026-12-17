@@ -157,11 +157,12 @@ func (a *activityMonitor) snapshot(after *uint64, done <-chan struct{}) activity
 }
 
 // Refresh current membership and cooldowns without reserving a key or rotating
-// the pool. Routing exclusions and pins are enforced by credentials().
+// the pool. Use the same Space policy snapshot as the gateway.
 func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 	s.NowMS = now.UnixMilli()
 	s.SharedPause = nil
-	ids, creds, err := route.credentials()
+	ids, creds, excluded, err := route.resolveCredentials()
+	s.SpaceExcluded = excluded
 	model := workerAPIModelID(route.provider, route.model.ID)
 	var google geminiquota.Snapshot
 	var usage map[string][]geminiquota.Report
