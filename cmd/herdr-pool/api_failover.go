@@ -44,13 +44,37 @@ func apiTransportFailureStatus(err error) int {
 	return http.StatusBadGateway
 }
 
+// A local deadline can leave eligible keys untried. Report that separately
+// from pool exhaustion and never invent a reset time for these keys.
+func (a *apiActivity) stopBeforeAttempt(w http.ResponseWriter, r *http.Request) bool {
+	if r.Context().Err() != nil {
+		a.emit("canceled", "", 0, "Request canceled", time.Time{})
+		return true
+	}
+	if time.Now().Before(a.deadline) {
+		return false
+	}
+	a.stopForDeadline(w)
+	return true
+}
+
+func (a *apiActivity) stopForDeadline(w http.ResponseWriter) {
+	const reason = "Initial response deadline reached"
+	a.emit("blocked", "", http.StatusGatewayTimeout, reason, time.Time{})
+	compatibleError(w, http.StatusBadRequest, reason)
+}
+
 // tryKey handles pre-output failures shared by the Google and compatible
 // gateways. Each provider handles its own quota responses and stream format.
 // A nil response means either try the next key or the request has ended.
 func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target string, body []byte, id string, cred apiCredential) (resp *http.Response, retry bool) {
 	g := a.gateway
+	// The reservation may have waited for a concurrent writer.
+	if a.stopBeforeAttempt(w, r) {
+		return nil, false
+	}
 	a.beginAttempt(id)
-	resp, err := g.request(r, target, body, cred)
+	resp, err := a.requestUpstream(r, target, body, cred)
 	if err == nil && !apipool.IsKeyFailure(resp.StatusCode) {
 		return resp, false
 	}
@@ -62,6 +86,13 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 			return nil, false
 		}
 		status = apiTransportFailureStatus(err)
+		if status == http.StatusGatewayTimeout && !time.Now().Before(a.deadline) {
+			// A key might only have had a small fraction of a second left.
+			// Do not attribute a spent request budget to the last key.
+			a.emit("error", id, status, "Initial response deadline reached", time.Time{})
+			a.stopForDeadline(w)
+			return nil, false
+		}
 	} else {
 		status, headers = resp.StatusCode, resp.Header
 		_ = resp.Body.Close()

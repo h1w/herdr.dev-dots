@@ -112,6 +112,9 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 			compatibleError(w, 403, "No authorized API key for this model")
 			return
 		}
+		if activity.stopBeforeAttempt(w, r) {
+			return
+		}
 		id, blocked, err := store.ReserveUntried(provider.ID, ids, model, time.Now(), tried)
 		if err != nil {
 			activity.emit("blocked", "", 503, "API cooldown state unavailable", time.Time{})

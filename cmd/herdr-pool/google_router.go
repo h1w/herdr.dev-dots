@@ -137,6 +137,9 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 			activity.exhausted(w, terminal)
 			return
 		}
+		if activity.stopBeforeAttempt(w, r) {
+			return
+		}
 		key, block, err := store.Reserve(keys, model, time.Now())
 		if err != nil {
 			activity.emit("blocked", "", 503, "Google AI Studio quota state unavailable", time.Time{})

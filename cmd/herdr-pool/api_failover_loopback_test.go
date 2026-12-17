@@ -77,7 +77,7 @@ func failoverCall(t *testing.T, g *apiGateway, path, body string) (*httptest.Res
 }
 
 func TestFailoverLoopbackSilentKeyThen503ThenLongStream(t *testing.T) {
-	// The injected deadline is far below the successful stream's lifetime.
+	// A transport timeout on one key still leaves time to try another.
 	const deadline = 200 * time.Millisecond
 	const first, rest = "data: first\n\n", "data: rest\n\n"
 	var cfg APIKeyConfig
@@ -119,8 +119,9 @@ func TestFailoverLoopbackSilentKeyThen503ThenLongStream(t *testing.T) {
 	var events []apiEvent
 	route.activity = func(e apiEvent) { events = append(events, e) }
 	g := &apiGateway{
-		route: route, token: "fixture-token", client: &http.Client{},
-		initialResponseTimeoutOverride: deadline,
+		route: route, token: "fixture-token",
+		client:                         &http.Client{Transport: &http.Transport{ResponseHeaderTimeout: deadline}},
+		initialResponseTimeoutOverride: 3 * deadline,
 	}
 	w, recovered := failoverCall(t, g, "/v1/chat/completions", sampleAPIRequest)
 	if recovered != nil {

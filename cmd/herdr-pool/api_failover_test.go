@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"herdr-pool/internal/apipool"
 )
@@ -92,6 +93,77 @@ func TestLocalGatewayErrorsDisableRetries(t *testing.T) {
 			write(w)
 			if w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") != "" {
 				t.Fatalf("local error included retry behavior: %v", w.Header())
+			}
+		})
+	}
+}
+
+// An immediate error may start a new attempt. A silent request must not
+// multiply its deadline by the number of credentials in the pool.
+func TestAPIResponseBudget(t *testing.T) {
+	for _, provider := range []string{"fixture", "openrouter", "google-ai-studio", "pinned"} {
+		t.Run(provider, func(t *testing.T) {
+			var route apiRoute
+			google := provider == googleStudioKeys.ID || provider == "pinned"
+			if google {
+				route, _, _ = newGoogleRouteFixture(t)
+			} else {
+				route, _, _ = compatibleFixture(t, provider, "")
+			}
+			if provider == "pinned" {
+				route.allowed, route.pinned = route.allowed[:1], true
+			}
+			calls := 0
+			monitor := newActivityMonitor(route)
+			route.activity = monitor.record
+			const limit = 250 * time.Millisecond
+			g := &apiGateway{route: route, token: "fixture", initialResponseTimeoutOverride: limit,
+				client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+					calls++
+					if calls == 1 && !route.pinned {
+						time.Sleep(60 * time.Millisecond)
+						return fixtureReply(503, ""), nil
+					}
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})}}
+			var w *httptest.ResponseRecorder
+			if google {
+				w = callGoogleGateway(g, googleTestPath, g.token)
+			} else {
+				w = compatibleCall(g, "/v1/chat/completions", sampleAPIRequest)
+			}
+			wantCalls := 2
+			if route.pinned {
+				wantCalls = 1
+			}
+			if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || calls != wantCalls ||
+				!strings.Contains(w.Body.String(), "Initial response deadline reached") ||
+				strings.Contains(w.Body.String(), "exhausted") || strings.Contains(w.Body.String(), "reset") {
+				t.Fatalf("unexpected deadline response: %d %q after %d attempts", w.Code, w.Body.String(), calls)
+			}
+			s := monitor.snapshot(nil, nil)
+			if len(s.Active) != 0 || s.Attempts != uint64(wantCalls) || s.Requests != 1 || s.Retries != uint64(wantCalls-1) ||
+				len(s.Events) != 2*wantCalls+1 || s.Events[len(s.Events)-1].Kind != "blocked" {
+				t.Fatalf("budget events = %+v", s)
+			}
+			deadline := s.Events[0].DeadlineMS
+			if deadline <= s.Events[0].AtMS || deadline-s.Events[0].AtMS > limit.Milliseconds() {
+				t.Fatalf("missing or inflated deadline: %+v", s.Events[0])
+			}
+			for _, e := range s.Events {
+				if e.Kind == "attempt" && e.DeadlineMS != deadline {
+					t.Fatalf("attempt extended the deadline: %+v", e)
+				}
+			}
+			for _, a := range s.Accounts {
+				if !route.pinned && a.ID == s.Events[0].Account {
+					if a.UntilMS <= s.NowMS || !strings.Contains(a.Reason, "503") {
+						t.Fatalf("actual 503 not recorded: %+v", a)
+					}
+				} else if a.UntilMS != 0 || a.Reason != "" {
+					t.Fatalf("request deadline counted as key failure: %+v", a)
+				}
 			}
 		})
 	}

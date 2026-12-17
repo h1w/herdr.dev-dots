@@ -23,7 +23,7 @@ func initialResponseGateway(route apiRoute, timeout time.Duration) *apiGateway {
 
 func initialResponseCall(g *apiGateway, target string) (*http.Response, error) {
 	req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{}`))
-	return g.request(req, target, []byte(`{}`), apiCredential{secret: "private-test-secret"})
+	return g.newActivityRequest().requestUpstream(req, target, []byte(`{}`), apiCredential{secret: "private-test-secret"})
 }
 
 // stallServer accepts one request, optionally sends a status and headers, then
@@ -310,7 +310,7 @@ func TestInitialResponseCancellationClosesUpstream(t *testing.T) {
 	g := initialResponseGateway(apiRoute{allowed: []string{"a", "b"}}, 10*time.Second)
 	req := httptest.NewRequest(http.MethodPost, srv.URL, strings.NewReader(`{}`)).WithContext(ctx)
 	started := time.Now()
-	resp, err := g.request(req, srv.URL, []byte(`{}`), apiCredential{secret: "private-test-secret"})
+	resp, err := g.newActivityRequest().requestUpstream(req, srv.URL, []byte(`{}`), apiCredential{secret: "private-test-secret"})
 	elapsed := time.Since(started)
 	if resp != nil {
 		resp.Body.Close()

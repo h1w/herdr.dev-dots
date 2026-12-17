@@ -24,8 +24,8 @@ const (
 	apiInitialResponseBuffer = 32 << 10
 )
 
-// initialResponseTimeout is the per-attempt ceiling. Tests inject a shorter
-// interval through the gateway field; zero keeps the production value.
+// The deadline is set once for the OpenCode request, including all swaps.
+// Tests may shorten this interval through the gateway field.
 func (g *apiGateway) initialResponseTimeout() time.Duration {
 	if g.initialResponseTimeoutOverride > 0 {
 		return g.initialResponseTimeoutOverride

@@ -177,10 +177,14 @@ func (g *apiGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.serveOpenAI(w, r)
 }
 
-func (g *apiGateway) request(r *http.Request, target string, body []byte, cred apiCredential) (*http.Response, error) {
+func (a *apiActivity) requestUpstream(r *http.Request, target string, body []byte, cred apiCredential) (*http.Response, error) {
+	g := a.gateway
 	parent := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
-	timeout := g.initialResponseTimeout()
-	expires := time.Now().Add(timeout)
+	expires := a.deadline
+	timeout := time.Until(expires)
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
+	}
 	// The timer cancels only this attempt, so the retry loop can still use the
 	// parent request after a timeout. Stopping it once a successful response
 	// starts is what keeps an ongoing stream alive.

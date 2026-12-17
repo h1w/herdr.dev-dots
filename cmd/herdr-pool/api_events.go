@@ -25,18 +25,24 @@ type apiEvent struct {
 	Reason     string `json:"reason,omitempty"`
 	UntilMS    int64  `json:"until_ms,omitempty"`
 	DurationMS int64  `json:"duration_ms,omitempty"`
+	DeadlineMS int64  `json:"deadline_ms,omitempty"`
 }
 
 type apiActivity struct {
 	gateway        *apiGateway
 	request        uint64
 	started        time.Time
+	deadline       time.Time
 	attemptStarted time.Time
 	attempt        int
 }
 
 func (g *apiGateway) newActivityRequest() *apiActivity {
-	return &apiActivity{gateway: g, request: g.requests.Add(1), started: time.Now()}
+	started := time.Now()
+	return &apiActivity{
+		gateway: g, request: g.requests.Add(1), started: started,
+		deadline: started.Add(g.initialResponseTimeout()),
+	}
 }
 
 func (a *apiActivity) beginAttempt(account string) {
@@ -59,6 +65,9 @@ func (a *apiActivity) emit(kind, account string, status int, reason string, unti
 	}
 	if !until.IsZero() {
 		e.UntilMS = until.UnixMilli()
+	}
+	if kind == "attempt" {
+		e.DeadlineMS = a.deadline.UnixMilli()
 	}
 	started := a.attemptStarted
 	if started.IsZero() {
