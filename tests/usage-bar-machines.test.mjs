@@ -1693,7 +1693,7 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
   // An existing worker picks up the pool label on the next sidebar refresh.
   assert.equal(list.poolDetails.get(machine).activity.size, 0);
   const activity = { run_id: "test-run", started_at: "2026-12-17T10:00:00Z", provider: "Google AI Studio" };
-  workerSession = { harness: "opencode", profile: "developer", account: "gai-pool", model: "google/gemini-3.6-flash", activity };
+  workerSession = { harness: "opencode", api_pool_provider: "google-ai-studio", profile: "developer", account: "gai-pool", model: "google/gemini-3.6-flash", activity };
   list.refreshPoolDetails(cx);
   await jobs.at(-1);
   const updated = list.rows({}, false, "vps", [parent], [parent], [agentSpace], false);
