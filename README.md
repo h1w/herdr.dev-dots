@@ -30,7 +30,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
       - Optionally tick **Sync all API keys · no OAuth** (or individual **Copy API key** rows) to copy missing or empty API keys only—covering OpenRouter, Google AI Studio, TypeSafe, custom OpenAI-compatible providers, API-key-backed ZCode/OpenCode/Kimi accounts, and the JEV direct OpenCode key. Secrets pipe directly from source export to destination import over `stdin` without touching CLI arguments; existing destination keys and all OAuth files are never copied or overwritten.
       - Review global routing and sandbox defaults, individual models and efforts, model notes, profile prompts and account settings. The Hindsight checkbox replaces the priority list when compatible. If catalogs differ, review the skipped models and reasoning defaults. In that case the destination keeps its other routes after the compatible entries. Check the text of prompts and notes for sensitive content before copying.
       - Accounts match by provider, harness and ID. Verify both labels because IDs are local to each machine. Use **Accounts** on the destination to sign in OAuth accounts or manage local overrides. Sync leaves OAuth files, proxy definitions, host paths, MCP servers, skills, Space overrides and Hindsight banks on their original machines.
-  - **Per-Space Policy** (`⚙` beside a Space in the sidebar) controls accounts, models, reasoning levels, profiles, and sandbox settings. A Space can [restrict API key modes](#api-keys-in-one-space) within global permissions. Orchestrator launches carry the Space folder separately from the worker worktree.
+  - **Per-Space Policy** (`⚙` beside a Space in the sidebar) controls the [launch folder](#space-folders-and-policies), accounts, models, reasoning levels, profiles, and sandbox settings. A Space can [restrict API key modes](#api-keys-in-one-space) within global permissions. Orchestrator launches carry the Space folder separately from the worker worktree.
   - Adaptive footer pills ordered `AGY 1, AGY 2, ..., CODEX 1, CODEX 2, ...` showing live 5h & weekly limits.
 - **Sandboxed Orchestration (`bwrap` + Split-Proxy + Handoff)**:
   - Launches isolated per-agent Bubblewrap (`bwrap`) sandboxes with read-only host tools, auto-mounted Space + Herdr worktrees (`~/.herdr/worktrees/<repo>`), copy-in/sync-back OAuth (no `EBUSY`), PID lease tracking, and a pure-Go HTTP CONNECT + SOCKS5h split-proxy router.
@@ -40,14 +40,14 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - To keep worker chats free of Core tags, launch with `hc run --bg --no-notify`, supply the first prompt via Pool's `--task`, and send follow-ups with `env -u HC_TERMINAL_ID hc send <worker> "<text>"`. Omit the terminal ID only for that send. Collect status and output with `hc wait` and `hc read`. To apply plain delivery and suppress automatic parent notes for all terminals on a machine, set `notes = false` at the top level of `~/.config/herdr-core/config.toml`.
   - At acceptance, the orchestrator preserves the worker's changes, artifacts, and review findings at the agreed destination. After the worker exits, the orchestrator removes its dedicated worktree with `git worktree remove` when it is clean and no longer needed. The branch and any worktree still needed for review or continuation are kept.
   - After a worker hits quota, the orchestrator can reuse its native session with `run --resume --session-id <run-id> --exclude-account <old-account>`. If native resume is unavailable, `run --auto --handoff-from <run-id>` gives an eligible replacement the original task, readable saved transcript excerpts, and current Git status in the same worktree. No commit is required. Install `sqlite3` if you want OpenCode SQLite transcript recovery on a manual install.
-  - All Pool workers, including manual launches, pass an explicit model checked against their account and Space policy. AGY checks the native account catalog and stages a matching default. OpenCode verifies the model and effort against its native catalog and binds them to the session before sending the task. Use handoff for ZCode workers because ZCode native resume can restore a different model from its history.
-  - For hardware-accelerated GUI or compute, enable GPU access for new orchestrators and workers with `herdr-pool space set /path/to/space --gpu-access=true`, or set the local pool default with `herdr-pool config set --gpu-access=true`. An explicit Space `false` overrides the pool default. Reopen existing harnesses to pick up the mounts. On hybrid machines, Vulkan can discover NVIDIA alongside the integrated GPU on the first query. Pool leaves the choice of GPU to the application.
+  - All Pool workers, including manual launches, pass an explicit model checked against their account and Space policy. AGY checks the native account catalog and stages a matching default. OpenCode verifies the model and effort against its native catalog and binds them to the session before sending the task. ZCode validates the chosen Coding Plan model and reasoning level and stages the allowed models in its native provider configuration.
+  - For hardware-accelerated GUI or compute, enable GPU access for new orchestrators and workers with `herdr-pool space set /path/to/space --space-id="$HERDR_POOL_SPACE_ID" --gpu-access=true`, or set the local pool default with `herdr-pool config set --gpu-access=true`. An explicit Space `false` overrides the pool default. Reopen existing harnesses to pick up the mounts. On hybrid machines, Vulkan can discover NVIDIA alongside the integrated GPU on the first query. Pool leaves the choice of GPU to the application.
   - Built-in orchestrators keep native session history for AGY, Codex, ZCode, OpenCode, and Kimi under `~/.local/share/herdr-pool/orchestrator-state/`. Reopen the same harness in the same Herdr Space and use its native session picker or resume command. Each Space ID gets separate history, even if two Spaces use the same folder. Histories are not interchangeable between harnesses, and worker state stays per-run.
-  - Workers keep their files in `~/.local/share/herdr-pool/sessions/<run-id>/state/`. On filesystems that support Linux extent sharing, Pool automatically deduplicates identical Codex plugin files and selected AGY assets after the harness exits. Each run keeps independent files. Codex and AGY can still download their own versions. Shared skills and local MCP servers are mounted read-only during normal runs.
+  - Workers keep their files in `~/.local/share/herdr-pool/sessions/<run-id>/state/`. On filesystems that support Linux extent sharing, Pool automatically deduplicates identical Codex plugin files, selected AGY assets, and versioned ZCode plugin, tool and skill files after the harness exits. Each run keeps independent files. Each harness can still download its own versions. Shared skills and local MCP servers are mounted read-only during normal runs.
   - Run `herdr-pool dedupe-cache` to preview matches in existing idle stores. Add `--apply` to share matching blocks and rebuild the index. The reported byte counts include previously shared blocks. Use filesystem free space to estimate savings, since ordinary `du` can count a shared block many times. See [cache scope and limits](docs/SANDBOX_ORCHESTRATION_SPEC.md#cache-storage).
   - Open **⚡ → Worker history** in the current Space to filter by profile, read a saved task and transcript excerpts, or **Resume** a stopped worker without sending a prompt. Each run keeps its own writable history so parallel workers can use the same profile. Pool checks the original account, model and current policy before reopening. OpenCode needs a verified native session ID. ZCode requires handoff. Choose **Older runs** for workers saved in this folder without a Space ID. Reopening one links it to this Space.
   - From a Pool orchestrator, use `herdr-pool history` to list workers and `herdr-pool history --session-id <run-id>` to inspect one. For older runs without an ID, add `--unassigned` to either history command. Outside the sandbox, pass `--space <folder> --space-id <id>`. Reopen with `herdr-pool run --resume --session-id <run-id> --no-prompt` and the same Space flags. To send a follow-up immediately, replace `--no-prompt` with `--task "..."`.
-  - The same Space and harness also restore the model and reasoning preference saved by the native picker. The preferences follow the Space when an orchestrator changes accounts. Profile settings and credentials are loaded afresh, and worker launches do not inherit an orchestrator's preferences.
+  - The same Space and harness also restore the model and reasoning preference saved by the native picker. The preferences follow the Space when an orchestrator changes accounts. ZCode restores a saved preference only when the current account and Space allow it. Profile settings and credentials are loaded afresh, and worker launches do not inherit an orchestrator's preferences.
   - The profile's `system_prompt` is loaded at launch. System orchestrators get the mandatory Pool worker-routing and worktree lifecycle instructions before the editable profile prompt. Developer and reviewer profiles include role-specific handoff instructions, including with a custom prompt. Relaunch the agent to pick up changed launch instructions.
   - From the CLI, `herdr-pool run --orchestrator <harness> --space-id <id> --resume` uses that Space's history. Without `--space-id`, CLI launches use the resolved Space path instead. Only one orchestrator of a given harness can use a Space's store at a time, so concurrent launches cannot overwrite each other's staged account credentials.
   - Orchestrator skill: [skills/herdr-pool-orchestrator/SKILL.md](skills/herdr-pool-orchestrator/SKILL.md).
@@ -75,6 +75,57 @@ initialization copies only missing files and leaves existing settings intact.
 The AGY, Codex, OpenCode, and ZCode defaults come from the local `developer`
 profiles. Kimi uses its starter config. New profiles have no MCP servers
 configured.
+
+### Space folders and policies
+
+Open **⚙ → Space folder → Edit** beside the Space name. Enter an absolute
+directory on the selected machine, or use **Browse** for local folders.
+Choose **Save** and reopen the orchestrating harness. Its next launch uses
+the saved directory as both `--space` and `--cwd`. Existing terminals keep
+their working directories. Workers keep their assigned worktrees.
+**Use Space folder** clears the override and restores the folder from Herdr.
+**Reset to defaults** clears policy overrides and leaves the folder alone.
+
+Each machine stores settings under the Herdr Space ID. Spaces with the same
+directory have separate policies and histories. Moving a Space keeps its
+account list, enabled profiles, model rules and history. Recreating it as
+a new ID creates a separate Space. A Space with a custom account or profile
+list can include a native ZCode account or profile that is disabled globally.
+API key pool modes still enforce their global limits.
+
+On upgrade, choose **Adopt folder rules** to copy existing rules for the
+exact original folder into a Space with no policy overrides. This is a
+one-time copy. Other Spaces using the same folder keep their own settings.
+To do this from the CLI, supply the existing policy path and the target ID.
+
+```bash
+herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --adopt-folder-policy
+herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --folder="/projects/new folder"
+herdr-pool space get /projects/example --space-id="$HERDR_POOL_SPACE_ID"
+```
+
+Outside a Pool orchestrator, replace `$HERDR_POOL_SPACE_ID` with the actual
+Herdr ID. CLI calls without an explicit or inherited ID continue to use
+folder policies. For a remote Space, update Pool on that machine before
+editing ID-based settings.
+
+### ZCode CLI
+
+Use the [official ZCode CLI](https://github.com/zai-org/ZCode/blob/main/apps/zcode-cli/docs/usage/01-quickstart.md)
+and put its executable on the host's PATH. Pool supports the standalone
+Linux executable built from the [upstream sources](https://github.com/zai-org/ZCode).
+The desktop app and terminal have different entry points.
+
+With ZCode CLI 0.18.4, the Z.AI and BigModel Coding Plan templates offer
+`GLM-5.3-Flash`, `GLM-5.3` and `GLM-5.4`, each with `low`, `high` and `max`.
+The account API may list additional models. JEV uses only the native choices
+permitted by the account and Space. With only Flash enabled, a stale default
+of GLM-5.4 cannot select that model. A saved session tied to a disabled
+model may require a new conversation or a handoff.
+
+To test a Pool build with the installed CLI, run
+`python3 tests/zcode-native.e2e.py /path/to/herdr-pool`. It uses a temporary
+home and a local provider fixture. No account login is needed.
 
 ### Herdr Machines
 
@@ -322,8 +373,7 @@ Studio, OpenRouter, and each custom OpenAI-compatible provider have their own
 mode in this Space, including keys temporarily waiting for a quota reset.
 The same key can be in **Pool** in one Space and **Separate** or **Off** in
 another. The launch menus and JEV use the Space's permissions. Hindsight
-continues to use its own global settings. Policies belong to the Space folder.
-Two Spaces pointing to the same folder share the policy.
+continues to use its own global settings. See [Space folders and policies](#space-folders-and-policies).
 
 Spaces inherit the global mode by default. A global **Separate** key can
 only be **Separate** or **Off** in a Space. A global **Off** key stays off.
@@ -337,10 +387,10 @@ includes the key in that list. **Off** and **Inherit** leave membership intact.
 
 ```bash
 # Reserve this key for manual launches in the example Space.
-herdr-pool space set /projects/example --api-key-mode=gai-1=separate
+herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --api-key-mode=gai-1=separate
 
 # Restore the previous list and global permissions for this key.
-herdr-pool space set /projects/example --api-key-mode=gai-1=inherit
+herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --api-key-mode=gai-1=inherit
 ```
 
 The CLI also accepts `pool` and `off`. Machines with an older Pool CLI

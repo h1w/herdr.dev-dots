@@ -24,7 +24,7 @@
 │                     herdr-pool (~/.local/bin/herdr-pool)                │
 │  1. Quota & OAuth Pool (existing hardened Podman usage-streamer-<N>)    │
 │  2. Profiles Registry (~/.config/herdr-pool/harnesses/<h>/<profile>/)   │
-│  3. Space Policies (keyed by canonical repo/folder path)                │
+│  3. Space Policies (per machine and Herdr Space ID)                     │
 │  4. Account Selection Engine (Smallest/Largest + Active Leases)         │
 │  5. Split-Proxy Router (pure Go HTTP CONNECT + SOCKS5h, ephemeral)      │
 │  6. Sandbox Launcher (Bubblewrap `bwrap` + optional `pasta`)            │
@@ -128,8 +128,9 @@ Backward-compatible extension of the existing `Registry` struct in [cmd/herdr-po
 - `defaults.network_mode`: `"host"` (default) | `"isolated"` | `"offline"`
 - `defaults.sandbox_proxy`: `"same_as_account"` (default) | `"direct"` | `"<proxy-id>"`
 - `defaults.min_quota_pct`: integer `0..100` (default `2`; accounts with `5h <= min_quota_pct` OR `weekly <= min_quota_pct` are considered exhausted)
-- `spaces[canonicalPath]`:
-  - **Key:** Normalized canonical path of the main repository root (via `git rev-parse --git-common-dir`, stripping trailing `/.git`) or folder path if not a git repo. **Never keyed solely by ephemeral Herdr `space.id`**, so closing and reopening a folder preserves its policy!
+- `spaces["id:<Herdr Space ID>"]` holds one policy per machine and Space.
+  - `folder` is an optional absolute launch directory. A save validates the directory. A fresh orchestrator rechecks it and uses it for both Space and working directory. Running harnesses retain the active path. Clearing the folder leaves the policy intact. Resetting policy leaves the saved folder intact.
+  - A CLI call without an explicit or inherited ID uses `spaces[canonicalPath]`. An ID never inherits another ID's rules or a path policy. `--adopt-folder-policy` copies an exact path policy into an ID with no existing policy overrides. It leaves the original rule available to path-based CLI callers.
   - `account_strategy`: `"inherit"` | `"smallest_first"` | `"largest_first"`
   - `network_mode`: `"inherit"` | `"host"` | `"isolated"` | `"offline"`
   - `sandbox_proxy`: `"inherit"` | `"same_as_account"` | `"direct"` | `"<proxy-id>"`
@@ -238,7 +239,7 @@ Therefore, `herdr-pool run` MUST automatically resolve workspace mounts from `--
    - If `repoWorktreesDir` exists (or if `<cwd>` is inside it, ensure parent dir exists): `--bind <repoWorktreesDir> <repoWorktreesDir>`
    - If `--cwd` is somehow outside both (e.g., manual `git worktree add /tmp/custom-wt`): `--bind <cwd> <cwd>` as well.
    - If not a git repo: `--bind <spaceDir> <spaceDir>` (and `<cwd>` if different).
-3. Use the selected Space folder as the policy key when `--space` is present. Resolve Git mounts separately using `--cwd`. Space overrides win over machine defaults. Direct CLI invocations without an explicit Space still infer the main repository from a linked worktree.
+3. Use the supplied or inherited `--space-id` for policy. A worker launched through Core carries the active `--space` folder and its own `--cwd` even when a new folder has been saved for the next orchestrator. Resolve Git mounts using `--cwd`. Space overrides win over machine defaults. Direct CLI invocations without an explicit Space still infer the main repository from a linked worktree.
 
 ### 4.2 Filesystem Isolation Map inside `bwrap`
 Every `bwrap` invocation uses:
@@ -329,7 +330,8 @@ to share matching blocks and rebuilds the index. Both modes skip busy stores.
 |---|---|
 | Codex | `codex/plugins/cache/openai-curated-remote/` |
 | AGY | `agy-cli/builtin/`, `agy-cli/cache/marketplaces/`, `agy-cli/mcp/<server>/<tool>.json` |
-| OpenCode, Kimi, ZCode | None. OpenCode data includes databases and snapshots. Both Kimi home paths use one directory. ZCode keeps credentials and history in its runtime tree. |
+| ZCode | Official versioned plugins under `zcode/cli/plugins/cache/zcode-plugins-official/`, hashed bundled skills and versioned Linux x64 searches (`rg`, `ugrep`, `bfs`) under `zcode/cache/runtime_tools/`. Sessions, provider state and credentials stay private to each store. |
+| OpenCode, Kimi | None. OpenCode data includes databases and snapshots. Both Kimi home paths use one directory. |
 
 Pool considers single-link regular files from 4 KiB through 16 MiB. It skips
 symlinks and sensitive filenames. It limits each walk to 16,384 entries and
@@ -472,8 +474,8 @@ herdr-pool config set [--account-strategy=smallest_first|largest_first] \
                       [--extra-ro=/a,/b]
 
 herdr-pool space list
-herdr-pool space get <folder-or-repo-path>
-herdr-pool space set <folder-or-repo-path> \
+herdr-pool space get <folder> [--space-id=<id>]
+herdr-pool space set <folder> [--space-id=<id>] [--folder=/new/path|--folder=] [--adopt-folder-policy] \
                      [--label "..."] \
                      [--account-strategy=inherit|smallest_first|largest_first] \
                      [--network-mode=inherit|host|isolated|offline] \
@@ -482,24 +484,24 @@ herdr-pool space set <folder-or-repo-path> \
                      [--allowed-profiles=agy/backend,codex/reviewer] \
                      [--use-default-accounts=true|false] \
                      [--allowed-accounts=agy-1,codex-1]
-herdr-pool space reset <folder-or-repo-path>
+herdr-pool space reset <folder> [--space-id=<id>]
 ```
 
 ### 7.3 Orchestrator Discovery, Execution & Handoff
 ```sh
 # Returns resolved Space policy, allowed profiles (with descriptions),
 # eligible accounts ranked in selection order, active leases, and earliest reset_time.
-herdr-pool available [--cwd <path>] [--space <path>] [--harness <agy|codex>]
+herdr-pool available [--cwd <path>] [--space <path>] [--space-id <id>] [--harness <agy|codex>]
 
 # Picks best account respecting Space policy, strategy, leases, and exclusions.
-herdr-pool pick <agy|codex> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
+herdr-pool pick <agy|codex> [--cwd <path>] [--space <path>] [--space-id <id>] [--exclude-account id1,id2]
 
 # Launches sandboxed harness interactively inside bwrap (designed to be wrapped by `hc run --bg`).
 herdr-pool run --profile <harness/name> \
                [--account auto|<account-id>] \
                [--exclude-account id1,id2] \
                [--cwd <path>] \
-               [--space <path>] \
+               [--space <path>] [--space-id <id>] \
                [--session-id <run-id>] \
                [--resume] \
                [--edit-profile] \
@@ -557,8 +559,8 @@ Upgrade `renderSettingsDialog()` to a **3-tab modal** with a segmented tab switc
   - Show a tiny accent dot on the `⚙` icon when the Space has custom overrides (different from global defaults).
   - Clicking `⚙` calls `cx.stop_propagation()` and opens an overlay dialog (`mod: "usage-bar", props: { view: "space-policy", space: { id: w.id, name: w.name, folder: resolvedFolder } }`).
 - **Space Policy Dialog (`view: "space-policy"` in `usage-bar`):**
-  - Resolves canonical repo/folder key via `herdr-pool space get <folder>`.
-  - Shows header: `Space Policy · <name>` + resolved path subtitle + `Reset to defaults` button.
+  - Reads the active machine’s `herdr-pool space get <folder> --space-id=<id>` and confirms the returned ID before allowing edits.
+  - Shows the effective folder, accepts absolute paths on the selected machine and provides a native local folder picker. Saving applies the new folder on the next launch of the orchestrating harness.
   - Controls:
     1. `Account strategy`: `Default (<global>)` | `Smallest first` | `Largest first`
     2. `Sandbox network`: `Default (<global>)` | `Host` | `Isolated (pasta)` | `Offline`
@@ -594,7 +596,7 @@ Ship a dedicated skill file in this repository (e.g., `skills/herdr-pool-orchest
 | 3 | **Parallel `--account auto` stampede** | `usage-streamer` polls every 10–60s; 3 simultaneous spawns all see 100% on account #1. | PID-tracked lease files in `~/.local/share/herdr-pool/leases/` checked and created atomically under `flock`. Free accounts always preferred over leased ones. |
 | 4 | **SQLite locks & daemon collisions between parallel agents** | `agy` (`conversation_summaries.db`, `daemon/`) and `codex` (`state_5.sqlite`, `logs_2.sqlite`, `app-server-daemon/`) lock files in their config dirs. | Every launch gets a unique `<session>/state/` directory mounted as its writable CLI state dir; `codex` always runs with `--no-daemon`. |
 | 5 | **Host binaries & MCP servers living under `$HOME`** | `agy` lives at `~/.local/bin/agy`; dev tools (`go`, `cargo`, `nvm`, `uv`, `mise`) and custom MCP servers often live in `~`. | Explicitly `--ro-bind-try` `agy` binary + standard user toolchain dirs + configurable `extra_ro_paths` (global, space, and profile levels). |
-| 6 | **Space policy lost after closing/reopening Space** | Herdr `space.id` is ephemeral when a Space is closed and reopened. | Key Space policies by canonical repo root / folder path, NOT `space.id`. Worktrees resolve to parent repo root automatically. |
+| 6 | **Two Spaces share a directory** | Their account rules and history can differ. | Use the Herdr Space ID on each machine. Only adopt the legacy folder policy on explicit request. |
 | 7 | **Herdr updates overwrite customized sidebar** | Herdr overwrites `~/.config/herdr-app/mods/sheet-side` on app update. | Ship custom `herdr/mods/pool-side/` in this repo and point `main-usage.json` to `pool-side`. |
 | 8 | **Worker spawns rogue subagents or messes with Herdr UI** | Inheriting `HC_SOCKET` / `herdr-app.sock` allows workers to call `hc` / `herdr-app`. | Never mount Herdr sockets into `bwrap` and strip `HC_SOCKET`/`HC_SESSION`/`HERDR_APP_HOME` from sandbox env. |
 | 9 | **Zombie MCP servers / dev servers after `hc kill`** | Detached child processes survive parent shell exit. | `bwrap --unshare-pid --die-with-parent` kills the entire PID namespace immediately on exit. |
