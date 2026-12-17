@@ -58,7 +58,7 @@ func (r Registry) setSpaceAPIKeyMode(sp *SpacePolicy, arg string) error {
 			sp.AllowedAccounts = append(sp.AllowedAccounts, accountID)
 		}
 	}
-	if previousMode == "separate" && configuredSpaceAPIKeyMode(*sp, *account) != "separate" {
+	if previousMode == "separate" && (mode == "pool" || mode == "off") {
 		if sp.APISeparateHerdrEnabled == nil {
 			sp.APISeparateHerdrEnabled = map[string]bool{}
 		}
