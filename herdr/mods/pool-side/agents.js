@@ -41,6 +41,18 @@ function openActivityMonitor(address, activity, agentName, machine) {
       agentName, model: activity.model || "Model unavailable" } });
 }
 
+function poolEntry(t, address, action, compact = false) {
+  if (!action) return null;
+  return h_flex().id(`pool-activity-${address}`).h(20).px(6).flex_none().items_center().justify_center()
+    .rounded(5).cursor_pointer().text_size(10.5).font_medium().text_color(t.accent ?? t.working ?? t.dim)
+    .hover(s => s.text_color(t.foreground).bg(t.hover))
+    .tooltip("Open Pool activity")
+    .on_click((_e, cx) => {
+      cx.stop_propagation();
+      action(cx);
+    }).child(compact ? "P" : "Pool");
+}
+
 // Keep the same title rules as the shipped Agents list.
 const clean = s => (s ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
 
@@ -299,6 +311,7 @@ export class AgentList {
           .on_click(toggle).tooltip(folded ? "Show helpers" : "Hide helpers"))
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11))
         .when(folded, btn => btn.child(String(members.length)))))
+      .when(Boolean(monitor), el => el.child(poolEntry(t, a.address, monitor)))
       .when(this.hovered === a.address, el => el.child(
         div().id(`pin-${a.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -329,6 +342,7 @@ export class AgentList {
       .child(div().flex_1().min_w(0).flex().flex_col()
         .child(div().min_w(0).truncate().text_color(k.address === shown ? t.foreground : t.muted).child(title))
         .when(Boolean(metadata), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(metadata))))
+      .when(Boolean(monitor), el => el.child(poolEntry(t, k.address, monitor)))
       .child(mark(t, status, byPriority));
   }
 
@@ -383,13 +397,16 @@ export class AgentList {
     if (rail) return ordered.map(({ agent: a }, i) => {
       const activity = activityFor(a.address);
       const bareId = a.address.slice(a.address.indexOf("/") + 1);
-      const monitor = activity && (() => openActivityMonitor(a.address, activity, a.space_name || a.tab_name || a.program?.name || bareId, machine));
+      const title = a.space_name || a.tab_name || a.program?.name || bareId;
+      const monitor = activity && (() => openActivityMonitor(a.address, activity, title, machine));
       return h_flex().flex_none().justify_center().child(h_flex().id(`agent-${a.address}`).w(36).h(26).px(1).gap(3)
         .rounded(6).flex_none().items_center().when(a.focused, el => el.bg(t.selected)).hover(s => s.bg(t.hover))
         .tooltip([a.space_name, metadata(a.address) ?? a.tab_name, monitor && "Right-click to monitor pool activity"].filter(Boolean).join(" · "))
         .when(Boolean(monitor), el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); monitor(); }))
         .on_click(() => run("pane.focus", { pane: a.pane }))
-        .child(h_flex().flex_1().min_w(0).justify_end().child(appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
+        .child(h_flex().flex_1().min_w(0).justify_end().child(monitor
+          ? poolEntry(t, a.address, monitor, true).w(16).tooltip("Open Pool activity")
+          : appIcon(a.program, 15, t) ?? div().text_color(a.focused ? t.foreground : t.muted).child(String(i + 1))))
         .child(mark(t, a.status, true)));
     });
 
