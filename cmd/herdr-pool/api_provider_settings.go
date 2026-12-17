@@ -108,7 +108,7 @@ func cmdAddAPIProvider(p Paths, args []string) {
 		result.Provider = provider
 		result.Config = APIKeyConfigView{
 			Keys: apiKeyAccountViews(cfg.Keys, nil), OverrideKeys: []APIKeyAccountsView{},
-			SupportsPoolModes: true, ShareModels: boolPtr(true), Added: added, Path: keyPath,
+			SupportsPoolModes: true, SupportsBulkPoolModes: true, ShareModels: boolPtr(true), Added: added, Path: keyPath,
 		}
 		return nil
 	})
