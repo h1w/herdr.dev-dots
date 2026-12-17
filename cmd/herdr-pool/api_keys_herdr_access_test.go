@@ -224,6 +224,70 @@ func TestAPIKeyHerdrCLIRejectsInvalidCombinations(t *testing.T) {
 	}
 }
 
+func TestAPIKeySetExpectedPoolModeGuard(t *testing.T) {
+	config, data := t.TempDir(), t.TempDir()
+	t.Setenv("HERDR_POOL_CONFIG_DIR", config)
+	t.Setenv("HERDR_POOL_DATA_DIR", data)
+	t.Setenv("HERDR_POOL_TEST_API_KEYS_HELPER", "1")
+	t.Setenv("OPENROUTER_API_KEY", "")
+	p, err := resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(p.ConfigDir, "openrouter.json")
+	if err := os.WriteFile(path, []byte(`{"keys":[{"id":"or-1","api_key":"fixture-secret-123456","enabled":true,"allow_herdr":true}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := func(args ...string) ([]byte, error) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAPIKeysCommandHelper$", "--"}, args...)...)
+		return cmd.CombinedOutput()
+	}
+	assertNoWrite := func(args ...string) {
+		t.Helper()
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents := mustReadFile(t, path)
+		out, err := call(args...)
+		if err == nil || !strings.Contains(string(out), "Herdr mode changed") || !strings.Contains(string(out), "Refresh") {
+			t.Fatalf("expected a refresh error, got %v: %s", err, out)
+		}
+		after, statErr := os.Stat(path)
+		if statErr != nil || !os.SameFile(before, after) || string(mustReadFile(t, path)) != string(contents) {
+			t.Fatalf("stale mode action wrote config: %v", statErr)
+		}
+	}
+	assertNoWrite("openrouter", "set", "or-1", "--pool-mode=separate", "--expect-pool-mode=off")
+	raw, err := call("openrouter", "set", "or-1", "--pool-mode=separate", "--expect-pool-mode=pool")
+	if err != nil {
+		t.Fatalf("guarded mode update failed: %v: %s", err, raw)
+	}
+	var view APIKeyConfigView
+	if err := json.Unmarshal(raw, &view); err != nil || view.Keys[0].PoolMode != "separate" {
+		t.Fatalf("guarded mode update returned wrong mode: %v: %s", err, raw)
+	}
+	assertNoWrite("openrouter", "set", "or-1", "--pool-mode=off", "--expect-pool-mode=pool")
+}
+
+func TestAPIKeySetExpectedPoolModeRejectsInvalidCombinations(t *testing.T) {
+	t.Setenv("HERDR_POOL_CONFIG_DIR", t.TempDir())
+	t.Setenv("HERDR_POOL_DATA_DIR", t.TempDir())
+	t.Setenv("HERDR_POOL_TEST_API_KEYS_HELPER", "1")
+	for _, args := range [][]string{
+		{"openrouter", "set", "or-1", "--pool-mode=off", "--expect-pool-mode="},
+		{"openrouter", "set", "or-1", "--pool-mode=off", "--expect-pool-mode=typo"},
+		{"openrouter", "set", "or-1", "--expect-pool-mode=pool"},
+		{"openrouter", "set", "or-1", "--override", "--pool-mode=off", "--expect-pool-mode=pool"},
+	} {
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAPIKeysCommandHelper$", "--"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("accepted invalid command %q: %s", strings.Join(args, " "), out)
+		}
+	}
+}
+
 func mustReadFile(t *testing.T, path string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(path)
