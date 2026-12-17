@@ -9132,8 +9132,11 @@ export default class UsageBar extends View {
 
     const allowedProfSet = new Set(this.policy?.allowed_profiles ?? []);
     const hasSpaceAPIKeyModes = Object.hasOwn(this.policy ?? {}, "effective_api_key_modes");
+    // Pausing Herdr must not remove keys from the list when switching from
+    // inherited to custom accounts. The global access check still applies.
     const globalBaseAccountIDs = [...new Set(
-      this.accounts.filter((account) => account.allow_herdr === true && !account.pending).map((account) => account.id)
+      this.accounts.filter((account) => !account.pending &&
+        (account.allow_herdr === true || account.herdr_paused === true)).map((account) => account.id)
     )];
     const allowedAccSet = new Set(raw.use_default_accounts === false
       ? raw.allowed_accounts ?? []
@@ -9818,6 +9821,7 @@ export default class UsageBar extends View {
                           const globalAPIKeyMode = apiKeyAccount ? apiKeyPoolMode(acc) : null;
                           const globallyOff = globalAPIKeyMode === "off";
                           const globallySeparate = globalAPIKeyMode === "separate";
+                          const paused = globallyOff && acc.herdr_paused === true;
                           const localAPIKeyMode = rawAPIKeyModes[acc.id];
                           const effectiveAPIKeyMode = effectiveAPIKeyModes[acc.id];
                           const inCustomList = raw.use_default_accounts !== true && allowedAccSet.has(acc.id);
@@ -9878,9 +9882,13 @@ export default class UsageBar extends View {
                                     .when(globallyOff || globallySeparate, (row) =>
                                       row.child(div().id(`sp-api-global-${acc.id}`).px(5).py(2).flex_none().rounded(4)
                                         .bg(globallyOff ? t.blocked : t.raised).text_size(9).text_color(globallyOff ? t.solid_foreground : t.muted)
-                                        .tooltip(globallyOff ? "Global API key settings disable Herdr access for this key."
+                                        .tooltip(paused ? (acc.manual_only
+                                          ? "Turn on Herdr for this Separate key in Accounts to use it here."
+                                          : "Turn on Herdr for this provider’s pool in Accounts to use it here.")
+                                          : globallyOff ? "Global API key settings disable Herdr access for this key."
                                           : "Global Separate keeps this key manual-only, even if Space is set to Pool.")
-                                        .child(globallyOff ? "Global Off" : "Global Separate")))
+                                        .child(paused ? (acc.manual_only ? "Separate paused" : "Pool paused")
+                                          : globallyOff ? "Global Off" : "Global Separate")))
                                 )
                                 .when(modernKey && raw.use_default_accounts === false, (el) =>
                                   el.child(h_flex().id(`sp-api-key-list-${acc.id}`).h(22).px(6).items_center().rounded(4)

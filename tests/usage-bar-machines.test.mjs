@@ -2888,6 +2888,34 @@ test("clicking an active effective Space key mode does not pin or replace a loca
   assert.deepEqual(writes, []);
 });
 
+test("a Space keeps paused members when switching to a custom account list, without granting access", async () => {
+  const { view, cx } = await fixture({ view: "space-policy" });
+  const key = { provider: "openrouter", harness: "opencode", allow_herdr: false, herdr_paused: true };
+  view.spLoading = false;
+  view.accounts = [
+    { ...key, id: "or-1", label: "Pool" },
+    { ...key, id: "or-2", label: "Separate", manual_only: true },
+    { ...key, id: "or-3", label: "Off", herdr_paused: false },
+    { ...key, id: "or-4", label: "Pending", pending: true },
+  ];
+  view.policy = {
+    effective_api_key_modes: Object.fromEntries(view.accounts.map(a => [a.id, "off"])),
+    raw_policy: { use_default_accounts: true, api_key_modes: { "or-1": "separate" } },
+    allowed_accounts: [],
+  };
+  const writes = [];
+  view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
+  const tree = view.render(cx);
+  assert.ok(hasText(findNode(tree, "sp-api-global-or-1"), "Pool paused"));
+  assert.ok(hasText(findNode(tree, "sp-api-global-or-2"), "Separate paused"));
+  assert.ok(hasText(findNode(tree, "sp-api-global-or-3"), "Global Off"));
+  assert.equal(findNode(tree, "sp-api-key-mode-or-1-pool").events.on_click, undefined);
+  assert.equal(findNode(tree, "sp-api-key-mode-or-2-separate").events.on_click, undefined);
+  assert.deepEqual([...view.orchestratorAccounts("opencode")], []);
+  eventFor(tree, "sp-def-accs", "on_click")(null, cx);
+  assert.deepEqual(writes, [["--use-default-accounts=false", "--allowed-accounts=or-1,or-2"]]);
+});
+
 test("older Space policy responses omit API key mode controls", async () => {
   const f = await fixture({ view: "space-policy" });
   f.view.spLoading = false;
