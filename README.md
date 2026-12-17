@@ -327,8 +327,13 @@ systemctl --user enable --now podman-restart.service
 
 ## Shared API Keys
 
-**Accounts → API Keys** holds built-in and custom provider keys. Existing
-OpenRouter keys stay in the shared list. The legacy JEV TypeSafe settings key
+**Accounts → API Keys** holds built-in and custom provider keys. Each provider
+starts collapsed here and in **Space Policy → Allowed Accounts**. Click its
+name or arrow to show or hide its keys. You can open several providers at
+once. Saving a setting keeps the groups open until you close the dialog.
+**Herdr for Pool** stays accessible on the header when the pool has members.
+
+Existing OpenRouter keys stay in the shared list. The legacy JEV TypeSafe settings key
 is moved into that list for TypeSafe when it is first opened or edited. Key
 files (`openrouter.json` and `typesafe.json` under `~/.config/herdr-pool/`) are
 written with mode `0600`. The app and status commands show only masked keys.
@@ -481,19 +486,26 @@ The next launch gets full monitoring.
 
 ### API keys in one Space
 
-Open **⚙** beside the Space name and scroll to **Allowed Accounts**. Google AI
-Studio, OpenRouter, and each custom OpenAI-compatible provider have their own
-**All / Pool / Separate / Off** filters. Counts show the
-mode in this Space, including keys temporarily waiting for a quota reset.
-The same key can be in **Pool** in one Space and **Separate** or **Off** in
-another. The launch menus and JEV use the Space's permissions. Hindsight
-continues to use its own global settings. See [Space folders and policies](#space-folders-and-policies).
+Open **⚙** beside the Space name and scroll to **Allowed Accounts**.
+Clear **Herdr for Pool** to pause that provider's pool in this Space.
+Expand Google AI Studio, OpenRouter or a custom provider to change key
+modes. Each **Separate** key has its own **Herdr** checkbox for manual
+launches. **Off** keys have none. The **All / Pool / Separate / Off**
+counts keep paused and cooling keys in their configured groups.
+
+These settings follow the [Space ID](#space-folders-and-policies), even
+when two Spaces use the same folder. Launch menus, JEV and the OpenCode
+gateway check the Space's permissions. Other Spaces, global Accounts and
+Hindsight are unchanged. A Space can only use keys allowed globally.
+If a global pause ends, any local pause still applies.
 
 Spaces inherit the global mode by default. A global **Separate** key can
 only be **Separate** or **Off** in a Space. A global **Off** key stays off.
 A paused key stays unavailable and keeps its place in a custom Space list.
-Use **Inherit** on a key to remove its local restriction. This keeps the
-Space's other settings, including its account list and model choices.
+Use **Inherit** on a key to remove its local mode restriction. This keeps
+the account list, checkbox preferences and model choices. As in global
+Accounts, a first move directly from a paused pool to **Separate** starts
+unchecked. Returning to **Separate** restores the last personal choice.
 
 Leave **Use global account list** checked to include new keys automatically,
 even when you restrict individual keys. In a custom list, click **Listed**
@@ -504,12 +516,21 @@ includes the key in that list. **Off** and **Inherit** leave membership intact.
 # Reserve this key for manual launches in the example Space.
 herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --api-key-mode=gai-1=separate
 
-# Restore the previous list and global permissions for this key.
+# Pause the rest of the Google pool in just this Space.
+herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --api-pool-herdr=google-ai-studio=false
+
+# Pause manual access to the Separate key as well.
+herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --api-separate-herdr=gai-1=false
+
+# Clear both access preferences, then remove the key's local mode restriction.
+herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --api-pool-herdr=google-ai-studio=inherit --api-separate-herdr=gai-1=inherit
 herdr-pool space set /projects/example --space-id="$HERDR_POOL_SPACE_ID" --api-key-mode=gai-1=inherit
 ```
 
-The CLI also accepts `pool` and `off`. Machines with an older Pool CLI
-keep the account checkboxes until their CLI is updated.
+Both access flags accept `true`, `false` and `inherit`. The mode flag also
+accepts `pool` and `off`. In `space get`, `configured_api_key_modes` shows
+membership and `effective_api_key_modes` applies all access switches.
+Older Pool CLIs retain their existing controls until updated.
 
 ### OpenRouter and custom API routing
 
