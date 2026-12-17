@@ -65,3 +65,25 @@ func TestQuotaErrorInsideStreamIsRecordedWithoutChangingFrames(t *testing.T) {
 		t.Fatalf("quota missing: %+v", v)
 	}
 }
+
+func TestQuotaAfterUnavailableFrameIsStillRecordedOnceWithoutCallback(t *testing.T) {
+	const payload = "data: " + `{"error":{"code":503,"status":"UNAVAILABLE","message":"retry"}}` + "\n\n" +
+		"data: " + `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 25s."}}` + "\n\n" +
+		"data: " + `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 90s."}}` + "\n\n"
+	store := Store{DataDir: t.TempDir()}
+	key := Key{ID: "gai-1"}
+	resp := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(iotest.OneByteReader(strings.NewReader(payload)))}
+	started := time.Now()
+	store.TrackResponse(resp, key, "gemini-text")
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || string(data) != payload {
+		t.Fatal("stream changed")
+	}
+	state, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := state.Blocked(key, "gemini-text", started); v.Window != "unknown" || v.Until.Before(started.Add(25*time.Second)) || v.Until.After(started.Add(60*time.Second)) {
+		t.Fatalf("expected the first 429 quota to be recorded once after the 503 frame: %+v", v)
+	}
+}

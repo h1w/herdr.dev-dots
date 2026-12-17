@@ -1,10 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 )
+
+const apiStreamFrameLimit = 64 << 10
+
+var apiSSEErrorField = []byte(`"error"`)
 
 // apiEvent is a value snapshot of one gateway transition. Keep reasons fixed
 // and human-readable; provider text and request data must never enter events.
@@ -70,15 +77,27 @@ func (a *apiActivity) transportFailure(r *http.Request, account string) {
 }
 
 func (a *apiActivity) stream(w http.ResponseWriter, r *http.Request, resp *http.Response, account string, knownFailure func() bool) {
+	frameFailure := false
+	if a.gateway.route.activity != nil && a.gateway.route.provider.ID != googleStudioKeys.ID &&
+		strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		resp.Body = &apiErrorStreamBody{ReadCloser: resp.Body, onError: func(status int) {
+			if frameFailure {
+				return
+			}
+			frameFailure = true
+			a.emit("error", account, status, "Provider reported an error during streaming", time.Time{})
+		}}
+	}
 	a.emit("streaming", account, resp.StatusCode, "", time.Time{})
 	streamAPIResponse(w, resp, func(err error, upstream bool) {
+		failed := frameFailure || knownFailure != nil && knownFailure()
 		if err == nil {
-			if knownFailure == nil || !knownFailure() {
+			if !failed {
 				a.emit("success", account, resp.StatusCode, "", time.Time{})
 			}
 			return
 		}
-		if knownFailure != nil && knownFailure() {
+		if failed {
 			return
 		}
 		if r.Context().Err() != nil {
@@ -91,6 +110,118 @@ func (a *apiActivity) stream(w http.ResponseWriter, r *http.Request, resp *http.
 		}
 		a.emit("error", account, resp.StatusCode, "Provider stream truncated", time.Time{})
 	})
+}
+
+// apiErrorStreamBody observes one bounded SSE data frame at a time and returns
+// every byte to the caller unchanged.
+type apiErrorStreamBody struct {
+	io.ReadCloser
+	frame     []byte
+	lineSize  int
+	lineLast  byte
+	oversized bool
+	finished  bool
+	onError   func(int)
+}
+
+func (b *apiErrorStreamBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if n > 0 {
+		b.observe(p[:n])
+	}
+	if err == io.EOF && !b.finished {
+		b.finished = true
+		b.finishFrame()
+	}
+	return n, err
+}
+
+func (b *apiErrorStreamBody) observe(data []byte) {
+	for len(data) > 0 {
+		i := bytes.IndexByte(data, '\n')
+		if i < 0 {
+			b.appendLine(data)
+			return
+		}
+		b.appendLine(data[:i])
+		if b.lineSize == 0 || b.lineSize == 1 && b.lineLast == '\r' {
+			b.finishFrame()
+		} else {
+			b.appendFrame([]byte{'\n'})
+		}
+		b.lineSize, b.lineLast = 0, 0
+		data = data[i+1:]
+	}
+}
+
+func (b *apiErrorStreamBody) appendLine(part []byte) {
+	if len(part) > 0 {
+		b.lineSize = min(2, b.lineSize+len(part))
+		b.lineLast = part[len(part)-1]
+	}
+	b.appendFrame(part)
+}
+
+func (b *apiErrorStreamBody) appendFrame(part []byte) {
+	if b.oversized {
+		return
+	}
+	if len(b.frame)+len(part) > apiStreamFrameLimit {
+		clear(b.frame)
+		b.frame = b.frame[:0]
+		b.oversized = true
+		return
+	}
+	b.frame = append(b.frame, part...)
+}
+
+func (b *apiErrorStreamBody) finishFrame() {
+	if !b.oversized && len(b.frame) > 0 {
+		data := apiSSEData(b.frame)
+		var envelope struct {
+			Error *struct {
+				Code json.RawMessage `json:"code"`
+			} `json:"error"`
+		}
+		if bytes.Contains(data, apiSSEErrorField) && json.Unmarshal(data, &envelope) == nil && envelope.Error != nil {
+			var status int
+			if json.Unmarshal(envelope.Error.Code, &status) != nil || status < 400 || status > 599 {
+				status = 0
+			}
+			if b.onError != nil {
+				b.onError(status)
+			}
+		}
+	}
+	clear(b.frame)
+	b.frame = b.frame[:0]
+	b.lineSize, b.lineLast = 0, 0
+	b.oversized = false
+}
+
+func apiSSEData(frame []byte) []byte {
+	data := frame
+	write, hasData := 0, false
+	for len(frame) > 0 {
+		i := bytes.IndexByte(frame, '\n')
+		line, rest := frame, []byte(nil)
+		if i >= 0 {
+			line, rest = frame[:i], frame[i+1:]
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		if bytes.HasPrefix(line, []byte("data:")) {
+			value := bytes.TrimPrefix(line, []byte("data:"))
+			value = bytes.TrimPrefix(value, []byte{' '})
+			if hasData {
+				data[write] = '\n'
+				write++
+			}
+			write += copy(data[write:], value)
+			hasData = true
+		}
+		frame = rest
+	}
+	return data[:write]
 }
 
 func safeAPIAccountID(id string) bool {

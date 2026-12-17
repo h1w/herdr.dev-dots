@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -111,10 +110,7 @@ func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) 
 			}
 		}
 		keys = append(keys, id)
-		label := k.Label
-		if label == k.APIKey || strings.Contains(label, k.APIKey) {
-			label = ""
-		}
+		label := safeCatalogText(k.Label, k.APIKey)
 		creds[id] = apiCredential{secret: k.APIKey, project: k.QuotaProject, label: label, proxy: proxy}
 	}
 	return keys, creds, nil

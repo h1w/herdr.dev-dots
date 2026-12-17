@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"herdr-pool/internal/apipool"
+	"herdr-pool/internal/geminiquota"
 )
 
 func TestAPIActivityConcurrentRequestsAreUniqueAndSanitized(t *testing.T) {
@@ -128,6 +129,21 @@ func (r *errorAfterPayload) Read(p []byte) (int, error) {
 
 func (*errorAfterPayload) Close() error { return nil }
 
+type fragmentedReader struct {
+	data  []byte
+	chunk int
+}
+
+func (r *fragmentedReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, io.EOF
+	}
+	n := min(r.chunk, len(p), len(r.data))
+	copy(p, r.data[:n])
+	r.data = r.data[n:]
+	return n, nil
+}
+
 func TestGoogleSSEQuotaErrorSuppressesSuccessAndDuplicateTruncation(t *testing.T) {
 	route, _, _ := newGoogleRouteFixture(t)
 	var events []apiEvent
@@ -164,14 +180,16 @@ func TestGoogleSSEQuotaErrorSuppressesSuccessAndDuplicateTruncation(t *testing.T
 	}
 }
 
-func TestGoogleSSEUnavailableIsReportedWithoutChangingResponse(t *testing.T) {
+func TestGoogleSSEUnavailableThenQuotaReportsOnce(t *testing.T) {
 	route, _, _ := newGoogleRouteFixture(t)
 	var events []apiEvent
 	route.activity = func(e apiEvent) { events = append(events, e) }
-	const payload = `data: {"error":{"code":503,"status":"UNAVAILABLE","message":"private provider detail"}}` + "\n\n"
+	const payload = `data: {"error":{"code":503,"status":"UNAVAILABLE","message":"private provider detail"}}` + "\n\n" +
+		`data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Please retry in 35s."}}` + "\n\n"
 	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
 	})}}
+	started := time.Now()
 	w := callGoogleGateway(&g, googleTestPath, "token")
 	if w.Code != 200 || w.Body.String() != payload {
 		t.Fatalf("changed SSE response: %d %q", w.Code, w.Body.String())
@@ -182,6 +200,70 @@ func TestGoogleSSEUnavailableIsReportedWithoutChangingResponse(t *testing.T) {
 	raw, _ := json.Marshal(events)
 	if strings.Contains(string(raw), "private provider detail") {
 		t.Fatalf("event leaked SSE content: %s", raw)
+	}
+	state, err := (geminiquota.Store{DataDir: route.paths.DataDir}).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v := state.Blocked(geminiquota.Key{ID: "gai-1", Project: "a"}, "gemini-4-hydrogen", started); v.Window != "unknown" || v.Until.Before(started.Add(35*time.Second)) {
+		t.Fatalf("429 quota after 503 was not recorded: %+v", v)
+	}
+}
+
+func TestCompatibleSSEProviderErrorFramePreventsFalseSuccess(t *testing.T) {
+	route, _, _ := compatibleFixture(t, "fixture", "")
+	var events []apiEvent
+	route.activity = func(e apiEvent) { events = append(events, e) }
+	const payload = "data: {\"error\": {\"code\": 503,\r\n" +
+		"data: \"message\": \"private provider detail\"}}\r\n\r\n"
+	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		resp := fixtureReply(200, "")
+		resp.Body = io.NopCloser(&fragmentedReader{data: []byte(payload), chunk: 1})
+		return resp, nil
+	})}}
+	w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
+	if w.Code != 200 || w.Body.String() != payload {
+		t.Fatalf("changed provider stream: %d %q", w.Code, w.Body.String())
+	}
+	if len(events) != 3 || events[0].Kind != "attempt" || events[1].Kind != "streaming" || events[2].Kind != "error" || events[2].Status != 503 || strings.Contains(events[2].Reason, "private") {
+		t.Fatalf("provider SSE error was not safely reported: %+v", events)
+	}
+}
+
+func TestCompatibleSSEErrorWithNonnumericCodeOmitsStatus(t *testing.T) {
+	route, _, _ := compatibleFixture(t, "fixture", "")
+	var events []apiEvent
+	route.activity = func(e apiEvent) { events = append(events, e) }
+	const payload = `data: {"error":{"code":"server_error","message":"private"}}` + "\n\n"
+	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		return fixtureReply(200, payload), nil
+	})}}
+	w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
+	if w.Code != 200 || w.Body.String() != payload || len(events) != 3 || events[2].Kind != "error" || events[2].Status != 0 {
+		t.Fatalf("nonnumeric SSE error was not safely classified: %d %+v", w.Code, events)
+	}
+	raw, _ := json.Marshal(events[2])
+	if strings.Contains(string(raw), "status") || strings.Contains(string(raw), "private") {
+		t.Fatalf("unsafe status or message emitted: %s", raw)
+	}
+}
+
+func TestCompatibleSSELiteralErrorAndOversizedFrameDoNotFail(t *testing.T) {
+	route, _, _ := compatibleFixture(t, "fixture", "")
+	var events []apiEvent
+	route.activity = func(e apiEvent) { events = append(events, e) }
+	oversized := `data: {"error":{"code":503,"padding":"` + strings.Repeat("x", apiStreamFrameLimit) + `"}}` + "\n\n"
+	literal := `data: {"choices":[{"delta":{"content":"the word error is ordinary text"}}]}` + "\n\n"
+	payload := oversized + literal
+	g := apiGateway{route: route, token: "token", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		return fixtureReply(200, payload), nil
+	})}}
+	w := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
+	if w.Code != 200 || w.Body.String() != payload {
+		t.Fatal("oversized or literal error frame changed the response")
+	}
+	if len(events) != 3 || events[0].Kind != "attempt" || events[1].Kind != "streaming" || events[2].Kind != "success" {
+		t.Fatalf("normal stream marked failed: %+v", events)
 	}
 }
 
@@ -198,6 +280,14 @@ func TestAPICredentialsExposeOnlySafeConfiguredLabels(t *testing.T) {
 	}
 	if credentials[cfg.Keys[0].ID].label != "Friendly key" || credentials[cfg.Keys[1].ID].label != "" {
 		t.Fatalf("unsafe label projection: %q, %q", credentials[cfg.Keys[0].ID].label, credentials[cfg.Keys[1].ID].label)
+	}
+	cfg.Keys[1].Label = "{env:API_SECRET}"
+	if err := saveAPIKeyConfig(route.paths, route.provider, cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, credentials, err = route.credentials()
+	if err != nil || credentials[cfg.Keys[1].ID].label != "" {
+		t.Fatalf("template label was not suppressed: %q, %v", credentials[cfg.Keys[1].ID].label, err)
 	}
 }
 

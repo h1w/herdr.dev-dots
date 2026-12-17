@@ -21,6 +21,7 @@ func (s Store) TrackResponseWithProviderError(resp *http.Response, key Key, mode
 	stream := strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream")
 	started := time.Now()
 	s.markAvailable(model, started)
+	quotaRecorded, errorReported := false, false
 	resp.Body = &usageBody{ReadCloser: resp.Body, stream: stream, record: func(n int64) {
 		// Once streaming has begun the response must remain usable even if
 		// the local volume becomes temporarily unwritable.
@@ -30,12 +31,14 @@ func (s Store) TrackResponseWithProviderError(resp *http.Response, key Key, mode
 		// the stream intact and never replay this request.
 		now := time.Now()
 		var violations []Violation
-		if status == 429 {
+		if status == 429 && !quotaRecorded {
 			violations = Parse429(now, nil, raw)
 			_ = s.Observe(key, model, now, violations)
+			quotaRecorded = true
 		}
-		if onError != nil {
+		if onError != nil && !errorReported {
 			onError(status, violations)
+			errorReported = true
 		}
 	}}
 }
@@ -105,7 +108,6 @@ func (b *usageBody) consume() {
 		b.tokens = max(b.tokens, reply.UsageMetadata.PromptTokenCount, reply.Usage.PromptTokens)
 		if b.providerError != nil && reply.Error != nil && (reply.Error.Code == 429 && reply.Error.Status == "RESOURCE_EXHAUSTED" || reply.Error.Code == 503 && reply.Error.Status == "UNAVAILABLE") {
 			b.providerError(reply.Error.Code, line)
-			b.providerError = nil
 		}
 	}
 }
