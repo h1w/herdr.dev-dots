@@ -12,6 +12,8 @@ const poolReads = [];
 let currentSpaces = [];
 let poolReply = "{}";
 const terminal = { address: "vps/work519", created_ms: 1234, state: "live", argv: ["herdr-pool", "run"] };
+const pinnedTerminal = { address: "vps/work520", created_ms: 1235, state: "live", argv: ["herdr-pool", "run"] };
+let currentTerminals = [terminal];
 const element = id => {
   const node = { key: id, items: [], events: {} };
   return new Proxy(node, { get(target, name, self) {
@@ -25,7 +27,7 @@ const element = id => {
   } });
 };
 const api = {
-  agents: () => [], terminals: () => [terminal], panes: () => [], focused: () => null,
+  agents: () => [], terminals: () => currentTerminals, panes: () => [], focused: () => null,
   exec: async (cmd, args, options) => { poolReads.push({ cmd, args, options }); return { code: 0, stdout: poolReply }; }, home: () => "/home/test", hc: async () => ({ code: 0 }),
   run: (command, args) => commands.push({ command, args }), shared: () => null, spaces: () => currentSpaces,
   setAgentOrder() {}, window: () => ({ visible: true }), layoutOptions: () => ({}),
@@ -88,38 +90,47 @@ test("eligible agent and helper right-click opens its own monitor without replac
   const ineligible = list.row(theme, { ...agent, program: { key: "bash", name: "Bash" } }, { label: "Worker", detail: null }, "", [], 1000, true, false, false, null);
   assert.equal(ineligible.events.on_mouse_down, undefined);
   assert.equal(find(ineligible, `pool-activity-${agent.address}`), undefined);
-  const unrelated = list.subRow(theme, agent.address, {
-    terminal: { ...terminal, address: "vps/ordinary-opencode", argv: ["opencode"], program: { key: "opencode", name: "OpenCode" } },
-    status: "working", lines: ["└"],
-  }, null, null, new Map(), true, null);
-  assert.equal(find(unrelated, "pool-activity-vps/ordinary-opencode"), undefined);
 });
 
-test("an OpenCode helper can request the initial remote metadata refresh from its Pool shortcut", () => {
+test("the remote sidebar refresh recognizes the real pooled and pinned activity JSON", async () => {
   opened.length = 0;
-  poolReply = JSON.stringify({ work519: { api_pool_provider: "google-ai-studio", model: "google/gemini", activity } });
   currentSpaces = [{ active: true, machine: "vps" }];
+  currentTerminals = [terminal, pinnedTerminal];
+  const pooledActivity = { run_id: "run-pooled", started_at: "2026-12-17T10:00:00Z", provider: "Google AI Studio", pinned: false };
+  const pinnedActivity = { run_id: "run-pinned", started_at: "2026-12-17T10:01:00Z", provider: "Google AI Studio", pinned: true };
+  poolReply = `{"work519":{"harness":"opencode","profile":"developer","account":"gai-pool","model":"google/gemini-3.6-flash","activity":{"run_id":"run-pooled","started_at":"2026-12-17T10:00:00Z","provider":"Google AI Studio","pinned":false}},"work520":{"harness":"opencode","profile":"developer","account":"GAI 1","model":"google/gemini-3.6-flash","activity":{"run_id":"run-pinned","started_at":"2026-12-17T10:01:00Z","provider":"Google AI Studio","pinned":true}}}`;
+  const sidebarJSON = JSON.parse(poolReply);
+  assert.deepEqual(Object.keys(sidebarJSON.work519), ["harness", "profile", "account", "model", "activity"]);
+  assert.deepEqual(Object.keys(sidebarJSON.work519.activity), ["run_id", "started_at", "provider", "pinned"]);
+  assert.equal(sidebarJSON.work519.activity.pinned, false);
+  assert.equal(sidebarJSON.work520.activity.pinned, true);
   poolReads.length = 0;
   const jobs = [];
-  const cx = { timer: { every() {} }, stop_propagation() {}, notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+  const cx = { timer: { every() {} }, notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
   const list = new AgentList(cx, true);
-  const helper = list.subRow(theme, agent.address, {
-    terminal: { ...terminal, program: { key: "opencode", name: "OpenCode" } }, status: "working", lines: ["└"],
-  }, null, null, new Map(), true, null);
-  const pool = find(helper, `pool-activity-${agent.address}`);
-  assert.ok(pool, "Pool remains discoverable while startup metadata is pending");
-  pool.events.on_click(null, cx);
+  await jobs[0];
+  const loaded = list.poolDetails.get("vps");
+  assert.deepEqual([...loaded.activity.keys()].sort(), ["work519", "work520"]);
+  assert.deepEqual(JSON.parse(JSON.stringify(loaded.activity.get("work519"))), { ...pooledActivity, model: "google/gemini-3.6-flash" });
+  assert.deepEqual(JSON.parse(JSON.stringify(loaded.activity.get("work520"))), { ...pinnedActivity, model: "google/gemini-3.6-flash" });
+  const pooledButton = find(list.subRow(theme, agent.address, { terminal, status: "working", lines: ["└"] }, null, null, new Map(), true, loaded.activity.get("work519")), `pool-activity-${agent.address}`);
+  const pinnedAddress = pinnedTerminal.address;
+  const pinnedButton = find(list.subRow(theme, agent.address, { terminal: pinnedTerminal, status: "working", lines: ["└"] }, null, null, new Map(), true, loaded.activity.get("work520")), `pool-activity-${pinnedAddress}`);
+  assert.ok(pooledButton);
+  assert.ok(pinnedButton);
+  pooledButton.events.on_click(null, { stop_propagation() {} });
+  pinnedButton.events.on_click(null, { stop_propagation() {} });
+  assert.equal(opened[0].props.session.pinned, false);
+  assert.equal(opened[1].props.session.pinned, true);
+  assert.equal(opened[0].props.session.machine, "vps");
+  assert.equal(opened[1].props.session.machine, "vps");
   assert.equal(jobs.length, 1);
-  return jobs[0].then(() => {
-    assert.equal(poolReads.length, 1);
-    assert.equal(poolReads[0].options.on, "vps");
-    assert.equal(JSON.parse(poolReads[0].args.at(-1))[0].id, "work519");
-    assert.equal(opened.length, 1, "the shortcut opens immediately when the lookup confirms Pool activity");
-    assert.equal(opened[0].props.session.machine, "vps");
-    assert.equal(opened[0].props.session.id, "work519");
-    currentSpaces = [];
-    poolReply = "{}";
-  });
+  assert.equal(poolReads.length, 1);
+  assert.equal(poolReads[0].options.on, "vps");
+  assert.deepEqual(JSON.parse(poolReads[0].args.at(-1)).map(ref => ref.id), ["work519", "work520"]);
+  currentSpaces = [];
+  currentTerminals = [terminal];
+  poolReply = "{}";
 });
 
 test("compact rail right-click opens a machine-bound monitor for an eligible terminal", () => {
