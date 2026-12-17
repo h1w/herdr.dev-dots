@@ -133,6 +133,36 @@ test("the remote sidebar refresh recognizes the real pooled and pinned activity 
   poolReply = "{}";
 });
 
+test("nested helpers with a wrapped command use exact session identity without exposing arguments", async () => {
+  opened.length = 0;
+  poolReads.length = 0;
+  currentSpaces = [{ active: true, machine: "vps" }];
+  const wrapped = { ...terminal, parent: "vps/lead", program: { key: "opencode" }, argv: ["env", "private-argument", "wrapper"] };
+  currentTerminals = [
+    wrapped,
+    { ...wrapped, address: "vps/shell", program: { key: "bash" }, argv: ["bash"] },
+    { ...wrapped, address: "vps/stopped", state: "finished" },
+    { ...wrapped, address: "other/remote" },
+    { ...wrapped, address: "vps/unrelated", parent: null },
+  ];
+  poolReply = JSON.stringify({ work519: { harness: "opencode", profile: "developer", account: "gai-pool", model: "fixed-model", activity } });
+  const jobs = [];
+  const cx = { timer: { every() {} }, notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+  const list = new AgentList(cx, true);
+  await Promise.all(jobs);
+  assert.deepEqual(JSON.parse(poolReads[0].args.at(-1)), [{ id: "work519", created_ms: 1234 }]);
+  const data = list.poolDetails.get("vps");
+  assert.deepEqual([...data.activity.keys()], ["work519"]);
+  const row = list.subRow(theme, "vps/lead", { terminal: wrapped, status: "working", lines: ["└"] },
+    data.labels.get("work519"), null, new Map(), true, data.activity.get("work519"));
+  row.events.on_mouse_down("right", contextEvent);
+  assert.equal(opened[0].props.session.run_id, activity.run_id);
+  assert.equal(opened[0].props.session.id, "work519");
+  currentSpaces = [];
+  currentTerminals = [terminal];
+  poolReply = "{}";
+});
+
 test("compact rail right-click opens a machine-bound monitor for an eligible terminal", () => {
   opened.length = 0;
   commands.length = 0;

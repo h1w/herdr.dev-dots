@@ -12,7 +12,11 @@ export const groupedBySpace = () => shared("agents.sort") === "grouped";
 function terminalRef(terminal, knownAgent) {
   const argv = Array.isArray(terminal.argv) ? terminal.argv : [];
   const pool = argv.findIndex((arg, i) => /(?:^|\/)herdr-pool$/.test(arg) && argv[i + 1] === "run");
-  if (pool < 0 && !knownAgent) return null;
+  // Nested helpers appear in terminals() even when agents() only lists
+  // their parent and a wrapper hides the launcher. Pool matches the exact
+  // terminal ID and start time before returning any activity for the row.
+  const helper = terminal.parent && (terminal.program?.agent || terminal.program?.key === "opencode");
+  if (pool < 0 && !knownAgent && !helper) return null;
   const args = pool < 0 ? [] : argv.slice(pool + 2);
   const option = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
   const orchestrator = option("--orchestrator");
