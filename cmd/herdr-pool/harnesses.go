@@ -62,6 +62,7 @@ type SandboxBuildCtx struct {
 	BinPath               string
 	TrustedPaths          []string
 	HindsightBankID       string
+	DisableHindsight      bool
 	NetworkMode           string
 }
 

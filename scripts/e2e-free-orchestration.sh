@@ -12,6 +12,7 @@ set -euo pipefail
 
 MODEL="${E2E_MODEL:-opencode/big-pickle}"
 MODEL_SHORT="${MODEL#opencode/}"
+export HERDR_POOL_DISABLE_HINDSIGHT=1
 TIMEOUT="${E2E_TIMEOUT:-180}"
 RUN_TAG="e2e$$"
 

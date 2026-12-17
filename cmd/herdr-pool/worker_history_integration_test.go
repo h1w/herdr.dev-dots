@@ -65,7 +65,8 @@ func TestWorkerHistoryRoundTrip(t *testing.T) {
 		t.Helper()
 		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestWorkerHistoryRoundTrip$", "--"}, args...)...)
 		cmd.Env = []string{"HERDR_TEST_WORKER_ROUNDTRIP=1", "HOME=" + home, "PATH=" + home,
-			"HERDR_POOL_CONFIG_DIR=" + p.ConfigDir, "HERDR_POOL_DATA_DIR=" + p.DataDir}
+			"HERDR_POOL_CONFIG_DIR=" + p.ConfigDir, "HERDR_POOL_DATA_DIR=" + p.DataDir,
+			disableHindsightEnv + "=1"}
 		out, err := cmd.CombinedOutput()
 		if (err != nil) != wantErr {
 			t.Fatalf("%v: %v: %s", args, err, out)

@@ -158,6 +158,7 @@ IFS= read -r -t 10 release || :
 	cmd.Env = []string{
 		"HOME=" + root, "PATH=" + binDir + ":/usr/bin:/bin", "HERDR_TEST_ACTIVITY_LAUNCH=1",
 		"HERDR_POOL_CONFIG_DIR=" + p.ConfigDir, "HERDR_POOL_DATA_DIR=" + p.DataDir,
+		disableHindsightEnv + "=1",
 		"HC_TERMINAL_ID=" + terminal, "HERDR_TEST_ACTIVITY_SOCKET=" + socket,
 		"HERDR_TEST_SESSION_STATE=" + sessionState,
 	}
