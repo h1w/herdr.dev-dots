@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,26 +70,28 @@ type GlobalDefaults struct {
 func boolPtr(v bool) *bool { return &v }
 
 type SpacePolicy struct {
-	Label                 string                        `json:"label,omitempty"`
-	Folder                string                        `json:"folder,omitempty"` // ID-scoped effective folder override; not a policy restriction.
-	GPUAccess             *bool                         `json:"gpu_access,omitempty"`
-	AccountStrategy       string                        `json:"account_strategy,omitempty"`         // "inherit" | "smallest_first" | "largest_first"
-	NetworkMode           string                        `json:"network_mode,omitempty"`             // "inherit" | "host" | "isolated" | "offline"
-	SandboxProxy          string                        `json:"sandbox_proxy,omitempty"`            // legacy space-wide override: "inherit" | "same_as_account" | "direct" | "<proxy-id>"
-	ProfileProxies        map[string]string             `json:"profile_proxies,omitempty"`          // per-profile override: profileID -> "same_as_account" | "direct" | "<proxy-id>"
-	KeepFreeModelAccounts string                        `json:"keep_free_model_accounts,omitempty"` // "inherit" | "true" | "false"
-	JevAutoSelect         string                        `json:"jev_auto_select,omitempty"`          // "inherit" | "true" | "false"
-	UseDefaultProfiles    bool                          `json:"use_default_profiles"`               // true => all globally enabled profiles
-	AllowedProfiles       []string                      `json:"allowed_profiles,omitempty"`         // used when UseDefaultProfiles == false
-	UseDefaultAccounts    bool                          `json:"use_default_accounts"`               // true => all allow_herdr accounts
-	AllowedAccounts       []string                      `json:"allowed_accounts,omitempty"`         // used when UseDefaultAccounts == false
-	APIKeyModes           map[string]string             `json:"api_key_modes,omitempty"`            // per-key restrictions: separate | off
-	AccountModelOverrides map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`  // per-account model enable/disable overrides
-	APIModelSharing       map[string]bool               `json:"api_model_sharing,omitempty"`        // provider -> shared/separate; absent inherits
-	APIModelOverrides     map[string]AccountModelPolicy `json:"api_model_overrides,omitempty"`      // provider model overrides in shared mode
-	ModelNotes            map[string]string             `json:"model_notes,omitempty"`              // per-Space model routing notes (<harness>:<model-id> -> note or "__clear__")
-	ExtraROPaths          []string                      `json:"extra_ro_paths,omitempty"`
-	ExtraRWPaths          []string                      `json:"extra_rw_paths,omitempty"`
+	Label                   string                        `json:"label,omitempty"`
+	Folder                  string                        `json:"folder,omitempty"` // ID-scoped effective folder override; not a policy restriction.
+	GPUAccess               *bool                         `json:"gpu_access,omitempty"`
+	AccountStrategy         string                        `json:"account_strategy,omitempty"`           // "inherit" | "smallest_first" | "largest_first"
+	NetworkMode             string                        `json:"network_mode,omitempty"`               // "inherit" | "host" | "isolated" | "offline"
+	SandboxProxy            string                        `json:"sandbox_proxy,omitempty"`              // legacy space-wide override: "inherit" | "same_as_account" | "direct" | "<proxy-id>"
+	ProfileProxies          map[string]string             `json:"profile_proxies,omitempty"`            // per-profile override: profileID -> "same_as_account" | "direct" | "<proxy-id>"
+	KeepFreeModelAccounts   string                        `json:"keep_free_model_accounts,omitempty"`   // "inherit" | "true" | "false"
+	JevAutoSelect           string                        `json:"jev_auto_select,omitempty"`            // "inherit" | "true" | "false"
+	UseDefaultProfiles      bool                          `json:"use_default_profiles"`                 // true => all globally enabled profiles
+	AllowedProfiles         []string                      `json:"allowed_profiles,omitempty"`           // used when UseDefaultProfiles == false
+	UseDefaultAccounts      bool                          `json:"use_default_accounts"`                 // true => all allow_herdr accounts
+	AllowedAccounts         []string                      `json:"allowed_accounts,omitempty"`           // used when UseDefaultAccounts == false
+	APIKeyModes             map[string]string             `json:"api_key_modes,omitempty"`              // per-key restrictions: separate | off
+	APIPoolHerdrEnabled     map[string]bool               `json:"api_pool_herdr_enabled,omitempty"`     // provider -> local Pool Herdr access; absent means enabled
+	APISeparateHerdrEnabled map[string]bool               `json:"api_separate_herdr_enabled,omitempty"` // account -> local Separate Herdr access; absent means enabled
+	AccountModelOverrides   map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`    // per-account model enable/disable overrides
+	APIModelSharing         map[string]bool               `json:"api_model_sharing,omitempty"`          // provider -> shared/separate; absent inherits
+	APIModelOverrides       map[string]AccountModelPolicy `json:"api_model_overrides,omitempty"`        // provider model overrides in shared mode
+	ModelNotes              map[string]string             `json:"model_notes,omitempty"`                // per-Space model routing notes (<harness>:<model-id> -> note or "__clear__")
+	ExtraROPaths            []string                      `json:"extra_ro_paths,omitempty"`
+	ExtraRWPaths            []string                      `json:"extra_rw_paths,omitempty"`
 }
 
 type WorkspaceResolution struct {
@@ -124,6 +127,7 @@ type ResolvedSpacePolicy struct {
 	AllowedProfiles            []string                       `json:"allowed_profiles"`
 	UseDefaultAccounts         bool                           `json:"use_default_accounts"`
 	AllowedAccounts            []string                       `json:"allowed_accounts"`
+	ConfiguredAPIKeyModes      map[string]string              `json:"configured_api_key_modes"`
 	EffectiveAPIKeyModes       map[string]string              `json:"effective_api_key_modes"`
 	EffectiveEnabledModels     map[string][]string            `json:"effective_enabled_models,omitempty"`
 	EffectiveDisabledModels    map[string][]string            `json:"effective_disabled_models,omitempty"`
@@ -641,6 +645,9 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 	if len(sp.APIKeyModes) > 0 {
 		return true
 	}
+	if len(sp.APIPoolHerdrEnabled) > 0 || len(sp.APISeparateHerdrEnabled) > 0 {
+		return true
+	}
 	if len(cleanModelNotesMap(sp.ModelNotes, true)) > 0 {
 		return true
 	}
@@ -1053,12 +1060,13 @@ func resolveSpacePolicyEntry(reg Registry, profiles []ProfileInfo, registryKey, 
 	accountExists := map[string]bool{}
 	for _, a := range allAccounts {
 		_, isAPIKeyAccount := reg.apiKeyProvider(a.Provider)
-		accountExists[a.ID] = !a.Pending && (!isAPIKeyAccount || a.AllowHerdr)
+		accountExists[a.ID] = !a.Pending && (!isAPIKeyAccount || configuredAPIKeyMode(a) != "off")
 	}
 	var allowedAccounts []string
 	if sp.UseDefaultAccounts {
 		for _, a := range allAccounts {
-			if !a.Pending && a.AllowHerdr {
+			_, isAPIKey := reg.apiKeyProvider(a.Provider)
+			if !a.Pending && (a.AllowHerdr || isAPIKey && configuredAPIKeyMode(a) != "off") {
 				allowedAccounts = append(allowedAccounts, a.ID)
 			}
 		}
@@ -1073,6 +1081,10 @@ func resolveSpacePolicyEntry(reg Registry, profiles []ProfileInfo, registryKey, 
 	}
 	if allowedAccounts == nil {
 		allowedAccounts = []string{}
+	}
+	baseAllowedAccounts := make(map[string]bool, len(allowedAccounts))
+	for _, accountID := range allowedAccounts {
+		baseAllowedAccounts[accountID] = true
 	}
 
 	extraRO := append([]string(nil), defs.ExtraROPaths...)
@@ -1102,37 +1114,24 @@ func resolveSpacePolicyEntry(reg Registry, profiles []ProfileInfo, registryKey, 
 		gpuAccess = *sp.GPUAccess
 	}
 
+	configuredAPIKeyModes := make(map[string]string)
 	effectiveAPIKeyModes := make(map[string]string)
-	baseAllowedAccounts := map[string]bool{}
-	for _, id := range allowedAccounts {
-		baseAllowedAccounts[id] = true
-	}
 	for _, account := range allAccounts {
 		if !isOpencodeAPIAccount(account.Harness, account.Provider) {
 			continue
 		}
-		mode := "off"
-		if account.AllowHerdr && !account.Pending {
-			mode = "pool"
-			if account.ManualOnly {
-				mode = "separate"
-			}
-		}
-		if !baseAllowedAccounts[account.ID] {
+		mode := configuredSpaceAPIKeyModeForMembership(sp, account, baseAllowedAccounts[account.ID])
+		configuredAPIKeyModes[account.ID] = mode
+		if mode != "off" && (!account.AllowHerdr || account.Pending) {
 			mode = "off"
 		}
-		if restriction, exists := sp.APIKeyModes[account.ID]; exists {
-			switch restriction {
-			case "off":
-				mode = "off"
-			case "separate":
-				if mode == "pool" {
-					mode = "separate"
-				}
-			default:
-				// An invalid persisted restriction must never broaden access.
-				mode = "off"
-			}
+		poolHerdrEnabled, hasLocalPoolPreference := sp.APIPoolHerdrEnabled[account.Provider]
+		if mode == "pool" && hasLocalPoolPreference && !poolHerdrEnabled {
+			mode = "off"
+		}
+		separateHerdrEnabled, hasLocalSeparatePreference := sp.APISeparateHerdrEnabled[account.ID]
+		if mode == "separate" && hasLocalSeparatePreference && !separateHerdrEnabled {
+			mode = "off"
 		}
 		effectiveAPIKeyModes[account.ID] = mode
 	}
@@ -1171,6 +1170,7 @@ func resolveSpacePolicyEntry(reg Registry, profiles []ProfileInfo, registryKey, 
 		AllowedProfiles:            allowedProfiles,
 		UseDefaultAccounts:         sp.UseDefaultAccounts,
 		AllowedAccounts:            allowedAccounts,
+		ConfiguredAPIKeyModes:      configuredAPIKeyModes,
 		EffectiveAPIKeyModes:       effectiveAPIKeyModes,
 		EffectiveEnabledModels:     effectiveEnabledModels,
 		EffectiveDisabledModels:    effDisabledModels,
@@ -1662,6 +1662,8 @@ func cmdSpaceSet(p Paths, args []string) {
 	accountModelFlag := fs.String("account-model", "", "comma-separated per-account model overrides: <account-id>:<model-id>=<inherit|enabled|disabled>")
 	apiSharingFlag := fs.String("api-model-sharing", "", "API key model selection: <provider>=<inherit|shared|separate>")
 	apiKeyModeFlag := fs.String("api-key-mode", "", "per-Space API key mode: <account-id>=<pool|separate|off|inherit>")
+	apiPoolHerdrFlag := fs.String("api-pool-herdr", "", "per-Space Pool Herdr access: <provider-id>=<true|false|inherit>")
+	apiSeparateHerdrFlag := fs.String("api-separate-herdr", "", "per-Space Separate Herdr access: <account-id>=<true|false|inherit>")
 	accountEffortFlag := fs.String("account-effort", "", "comma-separated per-account reasoning effort overrides: <account-id>:<model-id>:<effort>=<inherit|enabled|disabled>")
 	resetAccountModelsFlag := fs.String("reset-account-models", "", "comma-separated account IDs whose per-Space model/effort overrides to reset (or 'all')")
 	useDefProfStr := fs.String("use-default-profiles", "", "true or false")
@@ -1675,6 +1677,8 @@ func cmdSpaceSet(p Paths, args []string) {
 	allowedProfSet := false
 	allowedAccSet := false
 	apiKeyModeSet := false
+	apiPoolHerdrSet := false
+	apiSeparateHerdrSet := false
 	folderSet := false
 	extraROSet := false
 	extraRWSet := false
@@ -1686,6 +1690,10 @@ func cmdSpaceSet(p Paths, args []string) {
 			allowedAccSet = true
 		case "api-key-mode":
 			apiKeyModeSet = true
+		case "api-pool-herdr":
+			apiPoolHerdrSet = true
+		case "api-separate-herdr":
+			apiSeparateHerdrSet = true
 		case "folder":
 			folderSet = true
 		case "extra-ro":
@@ -1736,6 +1744,9 @@ func cmdSpaceSet(p Paths, args []string) {
 			folder := sp.Folder
 			sp = legacy
 			sp.Folder = folder
+			sp.APIKeyModes = maps.Clone(sp.APIKeyModes)
+			sp.APIPoolHerdrEnabled = maps.Clone(sp.APIPoolHerdrEnabled)
+			sp.APISeparateHerdrEnabled = maps.Clone(sp.APISeparateHerdrEnabled)
 		}
 		if spaceID != "" {
 			if !keepContextFolder {
@@ -2026,8 +2037,18 @@ func cmdSpaceSet(p Paths, args []string) {
 				sp.AllowedAccounts = splitCSV(raw)
 			}
 		}
+		if apiPoolHerdrSet {
+			if err := reg.setSpaceAPIPoolHerdr(&sp, *apiPoolHerdrFlag); err != nil {
+				return err
+			}
+		}
 		if apiKeyModeSet {
 			if err := reg.setSpaceAPIKeyMode(&sp, *apiKeyModeFlag); err != nil {
+				return err
+			}
+		}
+		if apiSeparateHerdrSet {
+			if err := reg.setSpaceAPISeparateHerdr(&sp, *apiSeparateHerdrFlag); err != nil {
 				return err
 			}
 		}
@@ -2070,6 +2091,7 @@ func cmdSpaceSet(p Paths, args []string) {
 		"policy":    resolved,
 		"spaces":    st.Spaces,
 		"defaults":  st.Defaults,
+		"accounts":  st.Accounts,
 	})
 }
 
@@ -2124,6 +2146,7 @@ func cmdSpaceReset(p Paths, args []string) {
 		"policy":    resolved,
 		"spaces":    st.Spaces,
 		"defaults":  st.Defaults,
+		"accounts":  st.Accounts,
 	})
 }
 

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"herdr-pool/internal/hindroute"
 )
 
 func TestSpaceAPIKeyModesResolveAndBoundGlobalPolicy(t *testing.T) {
@@ -52,6 +54,57 @@ func TestSpaceAPIKeyModesResolveAndBoundGlobalPolicy(t *testing.T) {
 	}
 	if _, ok := wire["effective_api_key_modes"]; !ok {
 		t.Fatalf("resolved policy omitted capability signal: %s", raw)
+	}
+	if _, ok := wire["configured_api_key_modes"]; !ok {
+		t.Fatalf("resolved policy omitted configured mode state: %s", raw)
+	}
+}
+
+func TestConfiguredSpaceAPIKeyModeIncludesMembershipAndRestrictions(t *testing.T) {
+	provider := apiKeyProvider{ID: "fixture", OpenCode: true}
+	reg := defaultRegistry()
+	reg.APIKeyProviders = map[string]apiKeyProvider{"fixture": provider}
+	accounts := []Account{
+		{ID: "global-pool", Provider: "fixture", Harness: "opencode", AllowHerdr: true},
+		{ID: "global-separate", Provider: "fixture", Harness: "opencode", AllowHerdr: true, ManualOnly: true},
+		{ID: "global-off", Provider: "fixture", Harness: "opencode"},
+		{ID: "pending", Provider: "fixture", Harness: "opencode", Pending: true, AllowHerdr: true},
+	}
+	reg.OpenCodeAPIAccounts = accounts
+	sp := defaultSpacePolicy("fixture")
+	sp.APIKeyModes = map[string]string{"global-pool": "off", "global-separate": "off", "global-off": "separate", "pending": "separate"}
+	want := map[string]string{"global-pool": "off", "global-separate": "off", "global-off": "off", "pending": "off"}
+	for _, account := range accounts {
+		if got := configuredSpaceAPIKeyMode(sp, account); got != want[account.ID] {
+			t.Errorf("configured mode for %s = %q, want %q", account.ID, got, want[account.ID])
+		}
+	}
+	sp.APIKeyModes = map[string]string{"global-pool": "separate"}
+	if got := configuredSpaceAPIKeyMode(sp, accounts[0]); got != "separate" {
+		t.Fatalf("local Separate should narrow a global Pool key, got %q", got)
+	}
+	sp.UseDefaultAccounts = false
+	sp.AllowedAccounts = []string{"global-pool"}
+	if got := configuredSpaceAPIKeyMode(sp, accounts[1]); got != "off" {
+		t.Fatalf("custom base membership exclusion should force Off, got %q", got)
+	}
+	sp.AllowedAccounts = []string{"global-pool", "global-separate"}
+	sp.APIKeyModes = map[string]string{"global-separate": "off"}
+	if got := configuredSpaceAPIKeyMode(sp, accounts[1]); got != "off" {
+		t.Fatalf("local Off should bound a globally Separate key, got %q", got)
+	}
+	if err := reg.setSpaceAPISeparateHerdr(&sp, "global-separate=false"); err == nil {
+		t.Fatal("Separate Herdr checkbox accepted a key with a local Off restriction")
+	}
+	sp.APIKeyModes = nil
+	if err := reg.setSpaceAPISeparateHerdr(&sp, "global-separate=false"); err != nil {
+		t.Fatalf("globally Separate key should accept a local checkbox: %v", err)
+	}
+	if err := reg.setSpaceAPISeparateHerdr(&sp, "global-off=false"); err == nil {
+		t.Fatal("Separate Herdr checkbox accepted a globally Off key")
+	}
+	if err := reg.setSpaceAPISeparateHerdr(&sp, "pending=false"); err == nil {
+		t.Fatal("Separate Herdr checkbox accepted a pending key")
 	}
 }
 
@@ -199,6 +252,200 @@ func TestSpaceAPIKeyModeCommandPersistenceAndValidation(t *testing.T) {
 	policy = read()
 	if policy.HasOverrides || policy.EffectiveAPIKeyModes["or-1"] != "pool" {
 		t.Fatalf("reset retained local API mode: %+v", policy)
+	}
+}
+
+func TestSpaceLocalAPIHerdrFlagsPersistAndResolve(t *testing.T) {
+	t.Setenv("HERDR_POOL_CONFIG_DIR", t.TempDir())
+	t.Setenv("HERDR_POOL_DATA_DIR", t.TempDir())
+	t.Setenv("HERDR_POOL_TEST_API_KEYS_HELPER", "1")
+	paths, err := resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := hindroute.APIProvider{ID: "fixture-compatible", Label: "Fixture", BaseURL: "https://fixture.invalid/v1"}
+	emptyProvider := hindroute.APIProvider{ID: "fixture-empty", Label: "Empty Fixture", BaseURL: "https://empty.fixture.invalid/v1"}
+	if err := saveAPIProviders(paths.ConfigDir, []hindroute.APIProvider{provider, emptyProvider}); err != nil {
+		t.Fatal(err)
+	}
+	reg := defaultRegistry()
+	reg.Accounts = []Account{{ID: "oauth-1", Harness: "opencode", Number: 1, Label: "OAuth", AllowHerdr: true}}
+	if err := saveRegistry(paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAPIKeyConfig(paths, registeredAPIKeyProviderFrom(provider), APIKeyConfig{Keys: []APIKeyEntry{
+		{ID: "api-fixture-compatible-1", APIKey: "fixture-secret-compatible", Enabled: true, AllowHerdr: true},
+		{ID: "api-fixture-compatible-2", APIKey: "fixture-secret-compatible-two", Enabled: true, AllowHerdr: true},
+		{ID: "api-fixture-compatible-3", APIKey: "fixture-secret-compatible-three", Enabled: true, AllowHerdr: true, ManualOnly: true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAPIKeyConfig(paths, openRouterKeys, APIKeyConfig{
+		Keys:             []APIKeyEntry{{ID: "or-global-pause", APIKey: "fixture-secret-global", Enabled: true, AllowHerdr: false, PoolMode: "pool"}},
+		PoolHerdrEnabled: boolPtr(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacySpaceID := "space-herdr-legacy"
+	legacyPolicy := defaultSpacePolicy("legacy")
+	legacyPolicy.APIKeyModes = map[string]string{"api-fixture-compatible-1": "separate"}
+	reg.Spaces[spaceIDPolicyKey(legacySpaceID)] = legacyPolicy
+	if err := saveRegistry(paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	call := func(args ...string) ([]byte, error) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAPIKeysCommandHelper$", "--", "space"}, args...)...)
+		return cmd.CombinedOutput()
+	}
+	fallback := t.TempDir()
+	const spaceID = "space-herdr-local"
+	set := func(args ...string) {
+		t.Helper()
+		out, err := call(append([]string{"set", fallback, "--space-id=" + spaceID}, args...)...)
+		if err != nil {
+			t.Fatalf("space set %v: %v: %s", args, err, out)
+		}
+		var response map[string]json.RawMessage
+		if err := json.Unmarshal(out, &response); err != nil {
+			t.Fatalf("decode space set response: %v: %s", err, out)
+		}
+		if _, ok := response["accounts"]; !ok {
+			t.Fatalf("space set response omitted current account status: %s", out)
+		}
+	}
+	get := func(id string) ResolvedSpacePolicy {
+		t.Helper()
+		out, err := call("get", fallback, "--space-id="+id)
+		if err != nil {
+			t.Fatalf("space get %s: %v: %s", id, err, out)
+		}
+		var result struct{ Policy ResolvedSpacePolicy }
+		if err := json.Unmarshal(out, &result); err != nil {
+			t.Fatalf("decode policy: %v: %s", err, out)
+		}
+		return result.Policy
+	}
+	set("--api-pool-herdr=fixture-compatible=false", "--api-model-sharing=fixture-compatible=separate")
+	policy := get(spaceID)
+	if policy.RawPolicy.APIPoolHerdrEnabled["fixture-compatible"] || policy.ConfiguredAPIKeyModes["api-fixture-compatible-1"] != "pool" ||
+		policy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "off" {
+		t.Fatalf("local provider pause should preserve configured Pool while disabling effective access: %+v", policy)
+	}
+	if !policy.RawPolicy.UseDefaultAccounts || policy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "off" {
+		t.Fatal("checkbox change must preserve base membership while effective accounts honor the pause")
+	}
+	if policy.ConfiguredAPIKeyModes["or-global-pause"] != "pool" || policy.EffectiveAPIKeyModes["or-global-pause"] != "off" {
+		t.Fatalf("global Pool pause should retain configured mode and disable effective access: configured=%v effective=%v", policy.ConfiguredAPIKeyModes, policy.EffectiveAPIKeyModes)
+	}
+	if policy.RawPolicy.APIModelSharing["fixture-compatible"] {
+		t.Fatalf("Herdr checkbox changes must preserve model-sharing policy: %v", policy.RawPolicy.APIModelSharing)
+	}
+	set("--api-key-mode=api-fixture-compatible-3=inherit")
+	policy = get(spaceID)
+	if _, exists := policy.RawPolicy.APISeparateHerdrEnabled["api-fixture-compatible-3"]; exists {
+		t.Fatalf("no-op inherit on a globally Separate key should not create a preference: %v", policy.RawPolicy.APISeparateHerdrEnabled)
+	}
+	legacy := get(legacySpaceID)
+	if legacy.ConfiguredAPIKeyModes["api-fixture-compatible-1"] != "separate" || legacy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "separate" ||
+		legacy.RawPolicy.APIPoolHerdrEnabled != nil || legacy.RawPolicy.APISeparateHerdrEnabled != nil {
+		t.Fatalf("legacy Space config without Herdr maps should preserve behavior: %+v", legacy)
+	}
+	set("--api-key-mode=api-fixture-compatible-1=separate")
+	policy = get(spaceID)
+	if policy.ConfiguredAPIKeyModes["api-fixture-compatible-1"] != "separate" || policy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "off" ||
+		policy.RawPolicy.APISeparateHerdrEnabled["api-fixture-compatible-1"] {
+		t.Fatalf("Pool to Separate under a local provider pause should start unchecked: raw=%+v configured=%v effective=%v", policy.RawPolicy, policy.ConfiguredAPIKeyModes, policy.EffectiveAPIKeyModes)
+	}
+	set("--api-pool-herdr=fixture-compatible=inherit", "--api-separate-herdr=api-fixture-compatible-1=true")
+	policy = get(spaceID)
+	if policy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "separate" || !policy.RawPolicy.APISeparateHerdrEnabled["api-fixture-compatible-1"] {
+		t.Fatalf("explicit Separate choice should enable and persist: raw=%+v effective=%v", policy.RawPolicy, policy.EffectiveAPIKeyModes)
+	}
+	set("--api-pool-herdr=fixture-compatible=inherit", "--api-key-mode=api-fixture-compatible-2=separate")
+	policy = get(spaceID)
+	if _, exists := policy.RawPolicy.APISeparateHerdrEnabled["api-fixture-compatible-2"]; exists {
+		t.Fatal("a first Separate transition with an active provider should retain the implicit enabled default")
+	}
+	set("--api-key-mode=api-fixture-compatible-2=pool")
+	set("--api-pool-herdr=fixture-compatible=false")
+	set("--api-key-mode=api-fixture-compatible-2=separate")
+	policy = get(spaceID)
+	if !policy.RawPolicy.APISeparateHerdrEnabled["api-fixture-compatible-2"] || policy.EffectiveAPIKeyModes["api-fixture-compatible-2"] != "separate" {
+		t.Fatalf("implicit enabled Separate preference should be snapshotted across mode changes: raw=%v effective=%v", policy.RawPolicy.APISeparateHerdrEnabled, policy.EffectiveAPIKeyModes)
+	}
+	set("--api-key-mode=api-fixture-compatible-1=off")
+	set("--api-key-mode=api-fixture-compatible-1=separate")
+	policy = get(spaceID)
+	if policy.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "separate" || !policy.RawPolicy.APISeparateHerdrEnabled["api-fixture-compatible-1"] {
+		t.Fatalf("mode changes should preserve explicit Separate enablement: raw=%+v effective=%v", policy.RawPolicy, policy.EffectiveAPIKeyModes)
+	}
+	otherSpace := get("another-space")
+	if _, exists := otherSpace.RawPolicy.APIPoolHerdrEnabled["fixture-compatible"]; exists || otherSpace.EffectiveAPIKeyModes["api-fixture-compatible-1"] != "pool" {
+		t.Fatalf("local provider preference leaked across Space IDs: raw=%v effective=%v", otherSpace.RawPolicy.APIPoolHerdrEnabled, otherSpace.EffectiveAPIKeyModes)
+	}
+	legacyFolder := t.TempDir()
+	if out, err := call("set", legacyFolder, "--api-pool-herdr=fixture-compatible=false", "--api-key-mode=api-fixture-compatible-1=separate"); err != nil {
+		t.Fatalf("seed folder policy for adoption: %v: %s", err, out)
+	}
+	if out, err := call("set", legacyFolder, "--space-id=adopted-space", "--adopt-folder-policy", "--api-pool-herdr=fixture-compatible=inherit", "--api-key-mode=api-fixture-compatible-1=off"); err != nil {
+		t.Fatalf("adopt and clear cloned provider preference: %v: %s", err, out)
+	}
+	pathPolicy := func() ResolvedSpacePolicy {
+		t.Helper()
+		out, err := call("get", legacyFolder)
+		if err != nil {
+			t.Fatalf("read folder policy: %v: %s", err, out)
+		}
+		var result struct{ Policy ResolvedSpacePolicy }
+		if err := json.Unmarshal(out, &result); err != nil {
+			t.Fatalf("decode folder policy: %v: %s", err, out)
+		}
+		return result.Policy
+	}
+	adoptSourcePolicy := pathPolicy()
+	if paused, exists := adoptSourcePolicy.RawPolicy.APIPoolHerdrEnabled["fixture-compatible"]; !exists || paused != false || adoptSourcePolicy.RawPolicy.APIKeyModes["api-fixture-compatible-1"] != "separate" {
+		t.Fatal("adopting a Space policy and editing its cloned maps mutated the source folder policy")
+	}
+	defaultID := "space-herdr-default"
+	out, err := call("set", fallback, "--space-id="+defaultID, "--api-pool-herdr=fixture-empty=false")
+	if err != nil {
+		t.Fatalf("pause provider with no current keys: %v: %s", err, out)
+	}
+	emptyProviderPolicy := get(defaultID)
+	if paused, exists := emptyProviderPolicy.RawPolicy.APIPoolHerdrEnabled["fixture-empty"]; !exists || paused != false {
+		t.Fatalf("provider pause should persist even before it has keys: %v", emptyProviderPolicy.RawPolicy.APIPoolHerdrEnabled)
+	}
+	if out, err := call("set", fallback, "--space-id="+defaultID, "--api-pool-herdr=fixture-empty=true"); err != nil {
+		t.Fatalf("clear empty provider pause: %v: %s", err, out)
+	}
+	for _, value := range []string{"false", "true"} {
+		out, err := call("set", fallback, "--space-id="+defaultID, "--api-pool-herdr=fixture-compatible="+value)
+		if err != nil {
+			t.Fatalf("set Pool preference %s: %v: %s", value, err, out)
+		}
+	}
+	if policy := get(defaultID); policy.HasOverrides || len(policy.RawPolicy.APIPoolHerdrEnabled) != 0 {
+		t.Fatalf("Pool true should clear the local override for an otherwise default Space: %+v", policy)
+	}
+	for _, args := range [][]string{{"--api-pool-herdr=missing-provider=false"}, {"--api-separate-herdr=missing-account=false"}, {"--api-separate-herdr=api-fixture-compatible-2=nope"}} {
+		if out, err := call(append([]string{"set", fallback, "--space-id=" + spaceID}, args...)...); err == nil {
+			t.Fatalf("invalid local Herdr flag %v succeeded: %s", args, out)
+		}
+	}
+	out, err = call("reset", fallback, "--space-id="+spaceID)
+	if err != nil {
+		t.Fatalf("reset local Herdr policy: %v: %s", err, out)
+	}
+	var resetResponse map[string]json.RawMessage
+	if err := json.Unmarshal(out, &resetResponse); err != nil {
+		t.Fatalf("decode space reset response: %v: %s", err, out)
+	}
+	if _, ok := resetResponse["accounts"]; !ok {
+		t.Fatalf("space reset response omitted current account status: %s", out)
+	}
+	if policy := get(spaceID); policy.HasOverrides || len(policy.RawPolicy.APIPoolHerdrEnabled) != 0 || len(policy.RawPolicy.APISeparateHerdrEnabled) != 0 {
+		t.Fatalf("Space reset retained local Herdr preferences: %+v", policy)
 	}
 }
 
