@@ -5,11 +5,12 @@ package main
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"syscall"
 	"unsafe"
 )
 
-const fideduperange = 0xc0189436
+const fideduperange = 0xc0189436 // Linux UAPI: _IOWR(0x94, 54, struct file_dedupe_range).
 
 type fileDedupeRange struct {
 	SrcOffset uint64
@@ -40,7 +41,8 @@ func dedupeFilePair(src, dst *os.File, size int64) (shared int64, err error) {
 	if size == 0 {
 		return 0, nil
 	}
-	info := fileDedupeRangeInfo{DestFd: int64(dst.Fd())}
+	srcFD, dstFD := src.Fd(), dst.Fd()
+	info := fileDedupeRangeInfo{DestFd: int64(dstFD)}
 	req := struct {
 		Range fileDedupeRange
 		Info  fileDedupeRangeInfo
@@ -48,7 +50,9 @@ func dedupeFilePair(src, dst *os.File, size int64) (shared int64, err error) {
 		Range: fileDedupeRange{SrcLength: uint64(size), DestCount: 1},
 		Info:  info,
 	}
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, src.Fd(), uintptr(fideduperange), uintptr(unsafe.Pointer(&req)))
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, srcFD, uintptr(fideduperange), uintptr(unsafe.Pointer(&req)))
+	runtime.KeepAlive(src)
+	runtime.KeepAlive(dst)
 	if errno != 0 {
 		return 0, errno
 	}
