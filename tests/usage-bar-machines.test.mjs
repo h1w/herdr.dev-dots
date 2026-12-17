@@ -377,6 +377,25 @@ test("launcher key modes follow Space ID when two Spaces share the same folder",
   assert.equal(f.view.orchestratorAccounts("opencode")[0].manual_only, true);
 });
 
+test("the ZCode launcher follows an explicit Space allowlist without changing other native accounts", async () => {
+  const f = await fixture();
+  f.view.spaceIdPolicies = true;
+  f.setSpace("space-z", "/projects/shared");
+  f.view.accounts = [
+    { id: "zcode-1", harness: "zcode", allow_herdr: false },
+    { id: "zcode-2", harness: "zcode", allow_herdr: true },
+    { id: "agy-1", harness: "agy", allow_herdr: false },
+  ];
+  f.view.updateLaunchModes({ "id:space-z": { allowed_accounts: ["zcode-1"] } });
+  assert.deepEqual([...f.view.orchestratorAccounts("zcode")].map((account) => account.id), ["zcode-1"]);
+  assert.deepEqual([...f.view.orchestratorAccounts("agy")].map((account) => account.id), ["agy-1"],
+    "other native launchers keep their existing behavior");
+
+  f.view.updateLaunchModes({ "id:space-z": {} });
+  assert.deepEqual([...f.view.orchestratorAccounts("zcode")].map((account) => account.id), ["zcode-2"],
+    "without an explicit Space list ZCode follows account.allow_herdr");
+});
+
 test("Separate Google keys allow a pinned orchestrator and do not enable Auto", async () => {
   const key = { id: "gai-2", label: "Reserved", provider: "google-ai-studio", harness: "opencode",
     allow_herdr: true, manual_only: true, enabled_models: ["google/example"], catalog_models: [{ id: "google/example" }] };
@@ -914,7 +933,13 @@ test("launchers follow the selected pane and keep orchestrator Space routing sep
 test("saved Space folder overrides fresh orchestrator args and worker history scans", async () => {
   const launcher = await fixture();
   launcher.view.spaceIdPolicies = true;
-  launcher.view.spaceStatus = { "id:local-space": { folder: "/saved/project" } };
+  launcher.view.updateLaunchModes({ "id:local-space": {
+    folder: "/saved/project", allowed_accounts: ["zcode-1"],
+    effective_enabled_models: { "key-1": ["private/model"] }, effective_model_notes: { codex: { model: "private note" } },
+  } });
+  assert.deepEqual(JSON.parse(JSON.stringify(launcher.view.spaceStatus)), {
+    "id:local-space": { folder: "/saved/project", allowed_accounts: ["zcode-1"] },
+  }, "launcher props keep only folder and native account launch decisions");
   launcher.setPaneCwd("/tmp/live-pane");
   launcher.view.openOrchestratorInTab("codex");
   const launch = launcher.commands.at(-1).args;
@@ -994,7 +1019,8 @@ test("folder Browse uses the native picker locally and stays manual on remote ma
   assert.ok(findNode(tree, "sp-folder-cancel"));
   assert.ok(findNode(tree, "sp-folder-browse"));
   assert.ok(findTooltip(tree, "Use Space folder: /projects/repo"));
-  await eventFor(tree, "sp-folder-browse", "on_click")(null, local.cx);
+  eventFor(tree, "sp-folder-browse", "on_click")(null, local.cx);
+  await local.tasks.at(-1);
   assert.equal(pickerPrompt, "Select folder");
   assert.equal(local.view.spFolderInput.value(), "/picked/folder");
   let focused = false;
@@ -1005,6 +1031,28 @@ test("folder Browse uses the native picker locally and stays manual on remote ma
   });
   assert.equal(local.view.spFolderEditing, false);
   assert.equal(focused, true, "Escape cancels editing and returns focus to the dialog");
+
+  const stale = await fixture({ view: "space-policy", space: { id: "local-space", folder: "/projects/repo" } });
+  stale.view.spFolderEditing = true;
+  stale.view.handle = { focus() {} };
+  let resolveFolder;
+  stale.stubs.pickFolder = () => new Promise((resolve) => { resolveFolder = resolve; });
+  stale.view.browseSpaceFolder(stale.cx);
+  stale.view.cancelEditSpaceFolder(stale.cx);
+  resolveFolder("/stale/result");
+  await stale.tasks.at(-1);
+  assert.equal(stale.view.spFolderInput.value(), "", "a canceled edit ignores the picker result");
+
+  const closed = await fixture({ view: "space-policy", space: { id: "local-space", folder: "/projects/repo" } });
+  closed.view.spFolderEditing = true;
+  let resolveClosedFolder;
+  closed.stubs.pickFolder = () => new Promise((resolve) => { resolveClosedFolder = resolve; });
+  closed.view.browseSpaceFolder(closed.cx);
+  const pendingPicker = closed.tasks.at(-1);
+  await closed.view.close();
+  resolveClosedFolder("/closed/result");
+  await pendingPicker;
+  assert.equal(closed.view.spFolderInput.value(), "", "a closed dialog ignores the picker result");
 
   const remote = await fixture({ view: "space-policy", machine: "vps", space: { id: "vps/space", machine: "vps", folder: "/projects/repo" } });
   remote.view.spFolderEditing = true;

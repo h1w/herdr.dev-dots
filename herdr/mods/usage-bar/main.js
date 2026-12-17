@@ -68,6 +68,17 @@ function launchKeyModes(spacesMap, accounts) {
   return bySpace;
 }
 
+function launchSpacePolicies(spacesMap) {
+  const result = Object.create(null);
+  for (const [key, policy] of Object.entries(spacesMap ?? {})) {
+    const launchPolicy = {};
+    if (typeof policy?.folder === "string" && policy.folder) launchPolicy.folder = policy.folder;
+    if (Array.isArray(policy?.allowed_accounts)) launchPolicy.allowed_accounts = [...policy.allowed_accounts];
+    if (Object.keys(launchPolicy).length) result[key] = launchPolicy;
+  }
+  return result;
+}
+
 function publishSpaceOverrides(spacesMap, machine) {
   try {
     const out = Object.create(null);
@@ -1126,6 +1137,7 @@ export default class UsageBar extends View {
       this.spFolderEditing = false;
       this.spFolderValue = "";
       this.legacyPolicyAvailable = false;
+      this.spFolderBrowseRequest = 0;
       this.spFolderInput = InputState.new({ placeholder: "/absolute/path/on/this/machine" });
       this.spFolderInput.on("change", (_e, cx) => {
         this.spFolderValue = this.spFolderInput.value();
@@ -1641,6 +1653,7 @@ export default class UsageBar extends View {
   }
 
   async close() {
+    this.spFolderBrowseRequest = (this.spFolderBrowseRequest ?? 0) + 1;
     this.hsPanel?.close();
     if (this.barScrollHandle) {
       try {
@@ -2163,21 +2176,32 @@ export default class UsageBar extends View {
   }
 
   updateLaunchModes(spacesMap) {
-    this.replacePolled("spaceStatus", spacesMap ?? {});
+    let changed = this.replacePolled("spaceStatus", launchSpacePolicies(spacesMap));
     publishSpaceOverrides(spacesMap, this.target.machine);
-    return this.replacePolled("launchModes", launchKeyModes(spacesMap, this.accounts));
+    changed = this.replacePolled("launchModes", launchKeyModes(spacesMap, this.accounts)) || changed;
+    return changed;
   }
 
   orchestratorAccounts(harness) {
     const space = activeSpace();
     const folder = space?.folder || activeSpaceFolder(space);
+    const policyKey = this.spaceIdPolicies && space?.id
+      ? `id:${space.id}`
+      : folder.replace(/\/+$/, "") || "/";
+    const policy = this.spaceStatus?.[policyKey];
     const modes = this.spaceIdPolicies && space?.id
       ? this.launchModes[`id:${space.id}`]
-      : this.launchModes[folder.replace(/\/+$/, "") || "/"];
+      : this.launchModes[policyKey];
     const result = [];
     for (const account of this.accounts) {
       if (account.harness !== harness) continue;
       if (!isAPIKeyAccount(account)) {
+        if (account.harness === "zcode") {
+          const allowed = this.spaceIdPolicies && Array.isArray(policy?.allowed_accounts)
+            ? policy.allowed_accounts.includes(account.id)
+            : account.allow_herdr === true;
+          if (!allowed) continue;
+        }
         result.push(account);
         continue;
       }
@@ -2193,7 +2217,6 @@ export default class UsageBar extends View {
   applyPoolTopology(st, accounts, containers) {
     let changed = this.replacePolled("accounts", accounts);
     changed = this.replacePolled("containers", containers) || changed;
-    changed = this.replacePolled("spaceStatus", st.spaces ?? {}) || changed;
     changed = this.replacePolled("spaceIdPolicies", st.space_id_policies === true) || changed;
     for (const key of ["harnesses", "proxies", "profiles", "orchestrators"]) {
       if (Array.isArray(st[key]) && (key !== "harnesses" || st[key].length > 0)) {
@@ -2201,7 +2224,7 @@ export default class UsageBar extends View {
       }
     }
     if (st.defaults) changed = this.replacePolled("defaults", st.defaults) || changed;
-    if (st.spaces) changed = this.updateLaunchModes(st.spaces) || changed;
+    changed = this.updateLaunchModes(st.spaces ?? {}) || changed;
     return changed;
   }
 
@@ -4152,32 +4175,39 @@ export default class UsageBar extends View {
   startEditSpaceFolder(cx) {
     if (this.spBusy || !this.workspace?.space_id || this.workspace.space_id !== this.spaceInfo?.id) return;
     this.spFolderEditing = true;
+    this.spFolderBrowseRequest++;
     this.spFolderValue = this.policy?.folder || this.workspace.space_key || "";
     this.spFolderInput?.set_value(this.spFolderValue);
     cx.notify();
-    cx.timer.after(30, () => this.spFolderInput?.focus());
+    cx.timer.after(30, () => { if (this.spFolderEditing) this.spFolderInput?.focus(); });
   }
 
   cancelEditSpaceFolder(cx) {
     this.spFolderEditing = false;
+    this.spFolderBrowseRequest++;
     this.spFolderValue = "";
     this.handle?.focus();
     cx.notify();
   }
 
-  async browseSpaceFolder(cx) {
-    if (this.target.machine) return;
-    try {
-      const folder = await pickFolder({ prompt: "Select folder" });
-      if (!folder) return;
-      this.spFolderValue = folder;
-      this.spFolderInput?.set_value(folder);
-      cx.notify();
-      this.spFolderInput?.focus();
-    } catch (err) {
-      this.spError = String(err?.message || err);
-      cx.notify();
-    }
+  browseSpaceFolder(clickCx) {
+    if (this.target.machine || !this.spFolderEditing) return;
+    const request = ++this.spFolderBrowseRequest;
+    clickCx.spawn(async (cx) => {
+      try {
+        const folder = await pickFolder({ prompt: "Select folder" });
+        if (request !== this.spFolderBrowseRequest || !this.spFolderEditing || !folder) return;
+        this.spFolderValue = folder;
+        this.spFolderInput?.set_value(folder);
+        this.spError = "";
+        this.spFolderInput?.focus();
+      } catch (err) {
+        if (request !== this.spFolderBrowseRequest || !this.spFolderEditing) return;
+        this.spError = String(err?.message || err);
+      } finally {
+        if (request === this.spFolderBrowseRequest && this.spFolderEditing) cx.notify();
+      }
+    });
   }
 
   saveSpaceFolder(cx, { clear = false, adopt = false } = {}) {
@@ -4189,6 +4219,7 @@ export default class UsageBar extends View {
       return;
     }
     this.spBusy = true;
+    this.spFolderBrowseRequest++;
     this.spError = "";
     cx.notify();
     const fallback = this.spaceInfo?.folder || (this.target.machine ? "." : home());
