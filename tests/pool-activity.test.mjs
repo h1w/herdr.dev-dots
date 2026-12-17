@@ -198,6 +198,36 @@ test("hidden monitors wait before polling and terminal identity changes discard 
   execImpl = async () => ({ code: 0, stdout: JSON.stringify(response) });
 });
 
+test("attempt history retains key changes and expands to every event", () => {
+  const monitor = new PoolActivity();
+  monitor.session = { id: "worker", provider: "Google AI Studio" };
+  monitor.state = "live";
+  monitor.snapshot = {
+    accounts: [{ id: "a", label: "Google AI Studio 12" }, { id: "b", label: "Google AI Studio 14" }],
+    events: [
+      { request: 1, attempt: 1, kind: "attempt", account: "a" },
+      { request: 1, attempt: 1, kind: "error", status: 429, account: "a" },
+      { request: 1, attempt: 2, kind: "attempt", account: "b" },
+      { request: 1, attempt: 2, kind: "streaming", account: "b" },
+      { request: 2, attempt: 0, kind: "blocked", status: 503 },
+      { request: 1, attempt: 2, kind: "success", account: "b" },
+    ],
+  };
+  const find = (node, id) => node?.key === id ? node : node?.items?.map(child => find(child, id)).find(Boolean);
+  const text = node => typeof node === "string" ? node : (node?.items ?? []).map(text).join(" ");
+  const tree = monitor.render();
+  const rows = find(tree, "pool-activity-attempts").items;
+  assert.equal(rows.length, 3);
+  assert.match(text(rows[0]), /#1 · retry 1 Succeeded GAI 14\s+From GAI 12/);
+  assert.match(rows[0].tooltipText, /Google AI Studio 14 · From Google AI Studio 12/);
+  assert.match(text(rows[1]), /#2 Blocked · HTTP 503/);
+  assert.match(text(rows[2]), /#1 Failed · HTTP 429 GAI 12/);
+  find(tree, "pool-activity-mode-1").events.on_click(null, { notify() {} });
+  const allEvents = find(monitor.render(), "pool-activity-events").items;
+  assert.equal(allEvents.length, 6);
+  assert.match(text(allEvents[3]), /Started GAI 14\s+From GAI 12/);
+});
+
 test("activity view shows provider state, usage, attempt sequence and legacy limits", () => {
   const monitor = new PoolActivity();
   monitor.session = { id: "work519", provider: "Google AI Studio" };
@@ -244,6 +274,7 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   };
   const inFlight = monitor.render();
   const activeText = text(inFlight);
+  assert.match(activeText, /1 streaming · 1 pending/);
   assert.match(activeText, /ACTIVE NOW/);
   assert.match(activeText, /GAI 4, GAI 5/);
   assert.match(activeText, /Active · Streaming · 2s/);
@@ -251,7 +282,9 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   assert.match(activeText, /#1 · retry 1 Started GAI 5\s+From GAI 4/);
   const ids = [];
   const visit = node => { if (typeof node?.key === "string" && node.key.startsWith("pool-activity-event-")) ids.push(node.key); for (const child of node?.items ?? []) visit(child); };
-  visit(inFlight);
+  monitor.allEvents = true;
+  visit(monitor.render());
+  assert.equal(ids.length, monitor.snapshot.events.length);
   assert.equal(new Set(ids).size, ids.length, "same-millisecond request events have unique timeline IDs");
 
   monitor.state = "legacy";

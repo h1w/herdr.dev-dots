@@ -352,6 +352,13 @@ arrow beside the button lets you choose **Separate** or **Off** first.
 Existing keys keep their permissions. Use the counts above the list to
 filter keys by mode. A key in cooldown still counts toward its chosen mode.
 
+For providers with multiple keys, use **Set all N** in **Accounts** to
+choose **Pool**, **Separate**, or **Off**. Check how many keys will change
+and click **Apply**. The update includes keys hidden by the current filter
+and pending keys. It saves the provider once and leaves model choices,
+proxies, notes, Hindsight and Space restrictions in place. The equivalent
+CLI command is `herdr-pool api-keys google-ai-studio set-all --pool-mode=pool`.
+
 | Herdr mode | JEV, automatic launch and retries | Explicit account selection |
 |---|---|---|
 | Pool | Eligible | Allowed |
@@ -394,6 +401,9 @@ API-key gateway to open **Pool activity**. The window shows the selected
 model, accounts serving requests right now, and the most recent 96 events
 for this launch. When idle, the last account used is shown separately.
 An explicit handoff to a different model also shows the previous model.
+**Attempts** groups each attempt into one row and shows the previous key
+on a retry. **All events** shows each transition, newest first. Hover over
+a row for the full account name and details.
 
 - A new request gets a new number. **Retries** counts additional upstream
   attempts for that same number, such as a switch after HTTP 429. OpenCode

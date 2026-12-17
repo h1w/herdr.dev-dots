@@ -56,6 +56,27 @@ function shortReason(reason) {
     .replace(/temporarily unavailable \(503\)/i, "Temporarily unavailable");
 }
 
+// Keep account numbers visible in narrow columns. The row tooltip and the
+// accounts list always retain the original label.
+function shortAccount(label) {
+  const compact = (label || "—").replace(/^Google AI Studio (\d+)$/i, "GAI $1").replace(/^OpenRouter (\d+)$/i, "OR $1");
+  const chars = [...compact];
+  return chars.length <= 12 ? compact : chars.slice(0, 6).join("") + "…" + chars.slice(-4).join("");
+}
+
+// Events arrive newest first here. Keep the latest state of each attempt,
+// including in-flight requests, and preserve local refusals as their own rows.
+function recentAttempts(events) {
+  const seen = new Set();
+  return events.filter(event => {
+    if (event.kind === "blocked" || !event.attempt) return true;
+    const key = `${event.request}/${event.attempt}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 export function eventText(event) {
   const labels = {
     attempt: "Attempt", streaming: "Streaming", success: "Succeeded", error: "Failed",
@@ -94,6 +115,11 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
     return { compact: "Blocked", detail: blocked.reason || "Request blocked", tone: "bad" };
   }
   const streaming = active.filter(item => item.kind === "streaming");
+  if (active.length > 1) {
+    const pending = active.length - streaming.length;
+    const compact = [streaming.length && `${streaming.length} streaming`, pending && `${pending} pending`].filter(Boolean).join(" · ");
+    return { compact, detail: compact, tone: "good" };
+  }
   if (streaming.length) {
     const names = [...new Set(streaming.map(item => accounts.get(item.account)?.label ?? item.account).filter(Boolean))];
     const compact = `Streaming${names.length ? ` · ${names.join(", ")}` : ""}`;
@@ -110,7 +136,7 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
   const label = account?.label ?? latest.account;
   if (latest.kind === "blocked") {
     const wait = latest.until_ms > now ? ` · until ${deadline(latest.until_ms)}` : "";
-    const compact = [`Last request blocked`, latest.status, shortReason(latest.reason)].filter(Boolean).join(" · ") + wait;
+    const compact = [latest.attempt ? "No further retry" : "Last request blocked", latest.status, shortReason(latest.reason)].filter(Boolean).join(" · ") + wait;
     return { compact, detail: compact, tone: "bad" };
   }
   if (latest.kind === "error") {
@@ -171,28 +197,29 @@ function accountRow(t, account, state, now, activeEvents = []) {
       .child(statusLabel));
 }
 
-function timelineRow(t, event, accounts, index, events) {
+function timelineRow(t, event, accounts, index, events, allEvents) {
   const failed = event.kind === "error" || event.kind === "blocked";
   const account = accounts.get(event.account)?.label ?? event.account;
   const reason = event.reason || "";
   const request = Number.isFinite(event.request) ? `#${event.request}` : "—";
   const attempt = event.attempt > 1 ? ` · retry ${event.attempt - 1}` : "";
   const kind = { attempt: "Started", streaming: "Streaming", success: "Succeeded", error: "Failed", blocked: "Blocked", canceled: "Canceled" }[event.kind] ?? "Event";
-  const status = event.status >= 400 ? `${kind} · HTTP ${event.status}` : kind;
+  const status = event.kind === "blocked" && event.attempt ? "No further retry"
+    : event.status >= 400 ? `${kind} · HTTP ${event.status}` : kind;
   const duration = Number.isFinite(event.duration_ms) ? elapsed(event.duration_ms) : "";
   const rawReason = reason || (event.status === 429 ? "Rate limited" : event.status === 503 ? "Temporarily unavailable" : "");
-  const previous = event.kind === "attempt" && event.attempt > 1
+  const previous = (event.kind === "attempt" || !allEvents && event.account) && event.attempt > 1
     ? events.find(e => e.request === event.request && e.kind === "error" && e.attempt === event.attempt - 1) : null;
   const previousLabel = previous && (accounts.get(previous.account)?.label || previous.account);
-  const note = previousLabel ? `From ${previousLabel}` : shortReason(rawReason);
-  const details = [eventText(event), account, previousLabel && note, reason, event.until_ms && `until ${deadline(event.until_ms)}`].filter(Boolean).join(" · ");
+  const note = [previousLabel && `From ${shortAccount(previousLabel)}`, shortReason(rawReason)].filter(Boolean).join(" · ");
+  const details = [eventText(event), account, previousLabel && `From ${previousLabel}`, reason, event.until_ms && `until ${deadline(event.until_ms)}`].filter(Boolean).join(" · ");
   return h_flex().id(`pool-activity-event-${event.request ?? "x"}-${event.kind}-${event.attempt ?? 0}-${event.at_ms ?? "x"}-${index}`).h(27).px(8).gap(8).flex_none().items_center().rounded(5)
     .hover(s => s.bg(t.hover))
     .tooltip(details)
     .child(div().w(60).flex_none().text_size(11).text_color(t.muted).child(time(event.at_ms)))
     .child(div().w(86).flex_none().truncate().text_size(11.5).text_color(attempt ? t.accent : t.muted).child(request + attempt))
     .child(div().w(114).flex_none().truncate().text_size(11.5).font_medium().text_color(failed ? t.bad : event.kind === "success" ? t.good : t.fg).child(status))
-    .child(div().w(80).flex_none().truncate().text_size(11.5).text_color(t.fg).child(account || "—"))
+    .child(div().w(86).flex_none().truncate().text_size(11.5).text_color(t.fg).child(shortAccount(account)))
     .child(div().w(52).flex_none().truncate().text_size(11).text_color(t.muted).child(duration))
     .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(previousLabel ? t.accent : t.muted).child(note));
 }
@@ -209,6 +236,7 @@ export default class PoolActivity {
     this.error = null;
     this.revision = undefined;
     this.retryRequested = false;
+    this.allEvents = false;
     this.receivedAt = Date.now();
     this.start(cx);
     this.clock = cx.timer.every(1000, cx => {
@@ -323,6 +351,7 @@ export default class PoolActivity {
     const accounts = this.state === "ended" ? [] : observed;
     const accountMap = new Map(observed.map(account => [account.id, account]));
     const events = Array.isArray(data.events) ? [...data.events].reverse() : [];
+    const timeline = this.allEvents ? events : recentAttempts(events);
     const active = this.state === "legacy" ? [] : Array.isArray(data.active) ? data.active : [];
     const activeByAccount = new Map();
     for (const item of active) if (item.account) {
@@ -332,8 +361,9 @@ export default class PoolActivity {
     }
     const legacy = this.state === "legacy" || this.session.legacy;
     const last = events.find(item => item.account);
-    const activeLabels = [...activeByAccount.keys()].map(id => accountMap.get(id)?.label || id).join(", ");
-    const accountLabel = activeLabels || (last ? accountMap.get(last.account)?.label || last.account : "None yet");
+    const activeLabels = [...activeByAccount.keys()].map(id => accountMap.get(id)?.label || id);
+    const lastLabel = last ? accountMap.get(last.account)?.label || last.account : "None yet";
+    const accountLabel = activeLabels.length > 1 ? activeLabels.map(shortAccount).join(", ") : activeLabels[0] || lastLabel;
     const signal = activityStatus(this.state, active, data.events || [], accountMap, now, data.shared_pause, this.error);
     const statusColor = signal.tone === "bad" ? t.bad : signal.tone === "good" ? t.good : t.muted;
     const cooling = accounts.filter(account => account.until_ms > now).length;
@@ -374,7 +404,7 @@ export default class PoolActivity {
         .child(v_flex().flex_none().max_w(190).gap(3)
           .child(div().text_size(10).text_color(t.muted).child(legacy ? "ACTIVE ACCOUNT" : active.length ? "ACTIVE NOW" : "LAST USED"))
           .child(div().min_w(0).truncate().text_size(12).text_color(active.length ? t.accent : t.fg)
-            .tooltip(legacy ? "Earlier launches do not report the active account." : accountLabel)
+            .tooltip(legacy ? "Earlier launches do not report the active account." : activeLabels.join(", ") || lastLabel)
             .child(legacy ? "Unknown" : accountLabel))))
       .child(legacy
         ? v_flex().h(54).px(16).justify_center().gap(2).flex_none().border_b(1).border_color(t.border)
@@ -400,9 +430,16 @@ export default class PoolActivity {
         .when(!legacy, el => el.child(h_flex().h(27).px(8).flex_none().items_center().justify_between()
           .border_t(1).border_color(t.border)
           .child(div().text_size(12).font_medium().child("Recent activity"))
-          .child(div().text_size(11).text_color(t.muted).child("Newest first")))
-          .child(v_flex().id("pool-activity-events").flex_1().min_h(0).overflow_y_scrollbar().mode("hover").children(events.length
-            ? events.map((event, index) => timelineRow(t, event, accountMap, index, events))
+          .child(h_flex().gap(4).items_center().children(["Attempts", "All events"].map((label, index) => {
+            const selected = Boolean(index) === Boolean(this.allEvents);
+            return div().id(`pool-activity-mode-${index}`).px(7).py(2).rounded(4).text_size(10.5)
+              .bg(selected ? t.selected : t.bg).text_color(selected ? t.fg : t.muted)
+              .tooltip(index ? "Show all recorded events, newest first" : "One row per attempt, newest first")
+              .when(!selected, el => el.cursor_pointer().hover(s => s.bg(t.hover))
+                .on_click((_e, cx) => { this.allEvents = Boolean(index); cx.notify(); })).child(label);
+          }))))
+          .child(v_flex().id(this.allEvents ? "pool-activity-events" : "pool-activity-attempts").flex_1().min_h(0).overflow_y_scrollbar().mode("hover").children(timeline.length
+            ? timeline.map((event, index) => timelineRow(t, event, accountMap, index, events, this.allEvents))
             : [div().px(9).py(6).text_size(11.5).text_color(t.muted).child("No requests recorded for this run.")]))))
       .when(retry, el => el.child(h_flex().h(42).flex_none().px(16).items_center().justify_between().border_t(1).border_color(t.border)
         .child(div().text_size(11.5).text_color(t.muted).child(this.error || "Activity could not be loaded."))
