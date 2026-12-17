@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,7 +30,11 @@ type apiRoute struct {
 	model    ModelInfoSnap
 	effort   string
 	pinned   bool
+	// allowed is the immutable launch snapshot. It gates gateway startup and
+	// preserves the original selected account's preference in live snapshots.
 	allowed  []string
+	selected string
+	exclude  map[string]bool
 	activity func(apiEvent)
 }
 
@@ -43,9 +48,9 @@ func allowsAPIModel(policy ResolvedSpacePolicy, account string, model ModelInfoS
 }
 
 func newAPIRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedSpacePolicy, provider apiKeyProvider, selected string, pinned bool, exclude map[string]bool, model ModelInfoSnap, effort string) apiRoute {
-	route := apiRoute{provider: provider, paths: p, ws: ws, model: model, effort: effort, pinned: pinned}
+	route := apiRoute{provider: provider, paths: p, ws: ws, model: model, effort: effort, pinned: pinned, selected: selected, exclude: maps.Clone(exclude)}
 	for _, a := range reg.OpenCodeAPIAccounts {
-		if a.Provider != provider.ID || exclude[a.ID] ||
+		if a.Provider != provider.ID || route.exclude[a.ID] ||
 			(pinned && a.ID != selected) ||
 			!apiKeyModeAllows(policy, a.ID, pinned, a.AllowHerdr, a.ManualOnly) ||
 			!allowsAPIModel(policy, a.ID, model, effort) {
@@ -66,38 +71,91 @@ type apiCredential struct {
 }
 
 func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) {
+	ids, creds, _, err := route.resolveCredentials()
+	return ids, creds, err
+}
+
+func (route apiRoute) resolveCredentials() ([]string, map[string]apiCredential, int, error) {
 	reg, err := loadRegistry(route.paths)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	// Do not send a new credential to an old endpoint if a registered
 	// provider is removed or reconfigured during an OpenCode session.
 	provider, ok := reg.apiKeyProvider(route.provider.ID)
 	if !ok || provider.BaseURL != route.provider.BaseURL || provider.Env != route.provider.Env {
-		return nil, nil, errors.New("API provider changed")
+		return nil, nil, 0, errors.New("API provider changed")
 	}
 	cfg, err := loadAPIKeyConfig(route.paths, provider, "")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 	// Recompute with the same snapshot used for credentials, even when keys
 	// are being edited while OpenCode is running.
 	reg.setOpenCodeAPIAccounts(provider, cfg)
 	policy := resolveWorkspacePolicy(reg, nil, route.ws)
+	ids, creds, err := route.credentialsFromSnapshot(reg, cfg, policy)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	spaceExcluded := 0
+	if !route.pinned {
+		spaceExcluded = spaceExcludedPoolKeys(reg, policy, route.provider.ID)
+	}
+	return ids, creds, spaceExcluded, nil
+}
+
+// spaceExcludedPoolKeys reports current provider Pool keys excluded by a
+// custom Space membership list. It uses the same registry/policy snapshot as
+// credential resolution and deliberately does not count pinned-only keys.
+func spaceExcludedPoolKeys(reg Registry, policy ResolvedSpacePolicy, providerID string) int {
+	if policy.RawPolicy.UseDefaultAccounts {
+		return 0
+	}
+	allowed := make(map[string]bool, len(policy.RawPolicy.AllowedAccounts))
+	for _, id := range policy.RawPolicy.AllowedAccounts {
+		allowed[id] = true
+	}
+	seen := make(map[string]bool)
+	count := 0
+	for _, account := range reg.OpenCodeAPIAccounts {
+		if account.Provider != providerID || seen[account.ID] || allowed[account.ID] ||
+			configuredAPIKeyMode(account) != "pool" {
+			continue
+		}
+		seen[account.ID] = true
+		count++
+	}
+	return count
+}
+
+// credentialsFromSnapshot evaluates one coherent registry, key config and
+// policy snapshot. Callers that already loaded these can share the exact same
+// live eligibility rules without a second registry read.
+func (route apiRoute) credentialsFromSnapshot(reg Registry, cfg APIKeyConfig, policy ResolvedSpacePolicy) ([]string, map[string]apiCredential, error) {
+	creds := map[string]apiCredential{}
 	if policy.NetworkMode == NetModeOffline {
 		return nil, nil, errors.New("offline Space")
 	}
-	creds := map[string]apiCredential{}
-	keys := make([]string, 0, len(route.allowed))
-	for _, id := range route.allowed {
+	// An empty launch grant cannot be repaired by a later policy change: no
+	// gateway should have started with this route in the first place.
+	if len(route.allowed) == 0 {
+		return []string{}, map[string]apiCredential{}, nil
+	}
+	keys := make([]string, 0, len(cfg.Keys))
+	seen := make(map[string]bool, len(cfg.Keys))
+	for _, k := range cfg.Keys {
+		id := k.ID
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if route.exclude[id] || (route.pinned && id != route.selected) {
+			continue
+		}
 		if !allowsAPIModel(policy, id, route.model, route.effort) {
 			continue
 		}
-		i := slices.IndexFunc(cfg.Keys, func(k APIKeyEntry) bool { return k.ID == id })
-		if i < 0 {
-			continue
-		}
-		k := cfg.Keys[i]
 		if !apiKeyModeAllows(policy, id, route.pinned, k.AllowHerdr, k.ManualOnly) || !validAPIKey(k.APIKey) {
 			continue
 		}
@@ -107,7 +165,8 @@ func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) 
 			if !ok {
 				continue
 			}
-			proxy, err = url.Parse(pr.URL)
+			parsed, err := url.Parse(pr.URL)
+			proxy = parsed
 			if err != nil || proxy.Hostname() == "" || (proxy.Scheme != "socks5" && proxy.Scheme != "socks5h") {
 				continue // A missing or malformed proxy must never silently become direct.
 			}
@@ -115,6 +174,10 @@ func (route apiRoute) credentials() ([]string, map[string]apiCredential, error) 
 		keys = append(keys, id)
 		label := safeCatalogText(k.Label, k.APIKey)
 		creds[id] = apiCredential{secret: k.APIKey, project: k.QuotaProject, label: label, proxy: proxy}
+	}
+	if index := slices.Index(keys, route.selected); index > 0 {
+		keys = slices.Delete(keys, index, index+1)
+		keys = append([]string{route.selected}, keys...)
 	}
 	return keys, creds, nil
 }

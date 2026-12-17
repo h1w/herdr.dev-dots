@@ -177,7 +177,8 @@ func TestGoogleGatewayAuthorizationAndLivePolicy(t *testing.T) {
 	cfg.Keys[0].AllowHerdr = false
 	cfg.Keys[1].AllowHerdr = false
 	cfg.Keys[2].ProxyID = "missing"
-	cfg.Keys[3].AllowHerdr = true // Newly enabled keys can't broaden a running session.
+	// gai-4 remains disabled; it is in this Space's custom list, so enabling it
+	// here would correctly make it eligible on the running route.
 	if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -224,8 +225,8 @@ func TestSpaceKeyModeNarrowsEstablishedAndPinnedGatewayRoutes(t *testing.T) {
 			t.Fatalf("refreshed credentials %v, want %v, err=%v", ids, want, err)
 		}
 	}
-	// The established automatic route originally included gai-2, but the live
-	// Space restriction immediately removes it from refresh and failover.
+	// The live Space restriction immediately removes gai-2 from refresh and
+	// failover, even though its launch snapshot included it.
 	checkCredentials(route, "gai-3")
 	checkCredentials(pinned, "gai-2")
 	// Both routes and the activity panel must agree when a Space pauses a
@@ -238,9 +239,8 @@ func TestSpaceKeyModeNarrowsEstablishedAndPinnedGatewayRoutes(t *testing.T) {
 	}
 	checkCredentials(route)
 	checkCredentials(pinned, "gai-2")
-	if rows := monitor.snapshot(nil, nil).Accounts; len(rows) != len(route.allowed) ||
-		slices.ContainsFunc(rows, func(row activityAccount) bool { return row.Reason != "No longer eligible" }) {
-		t.Fatalf("paused Space still shows an eligible Google key: %+v", rows)
+	if rows := monitor.snapshot(nil, nil).Accounts; len(rows) != 0 {
+		t.Fatalf("fully paused Space still shows eligible Google keys: %+v", rows)
 	}
 	sp.APIPoolHerdrEnabled = nil
 	sp.APISeparateHerdrEnabled = map[string]bool{"gai-2": false}
@@ -250,7 +250,7 @@ func TestSpaceKeyModeNarrowsEstablishedAndPinnedGatewayRoutes(t *testing.T) {
 	}
 	checkCredentials(route, "gai-3")
 	checkCredentials(pinned)
-	if rows := monitor.snapshot(nil, nil).Accounts; len(rows) != 3 || rows[2].ID != "gai-3" || rows[2].Reason != "" {
+	if rows := monitor.snapshot(nil, nil).Accounts; len(rows) != 1 || rows[0].ID != "gai-3" || rows[0].Reason != "" {
 		t.Fatalf("resumed Space did not restore the eligible Google key: %+v", rows)
 	}
 	sp.APISeparateHerdrEnabled = nil
@@ -306,8 +306,128 @@ func TestGooglePoolMembershipAndPinnedRoutes(t *testing.T) {
 	if err := saveAPIKeyConfig(running.paths, googleStudioKeys, cfg); err != nil {
 		t.Fatal(err)
 	}
-	check(pooled, "gai-1", "gai-3") // Rejoining the pool cannot expand an earlier grant.
+	check(pooled, "gai-1", "gai-2", "gai-3")
 	check(pinned, "gai-2")
+}
+
+func TestGoogleLivePoolMembershipUsesCurrentSpaceGrantAndLaunchExclusions(t *testing.T) {
+	route, reg, cfg := newGoogleRouteFixture(t)
+	policy := resolveWorkspacePolicy(reg, nil, route.ws)
+	if got := spaceExcludedPoolKeys(reg, policy, googleStudioKeys.ID); got != 1 {
+		t.Fatalf("custom Space excluded Pool key count = %d, want 1", got)
+	}
+	// The UI indicator follows configured Pool mode while global access is
+	// paused. HerdrPaused keeps that configured mode visible in the registry.
+	for i := range reg.OpenCodeAPIAccounts {
+		if reg.OpenCodeAPIAccounts[i].ID == "gai-5" {
+			reg.OpenCodeAPIAccounts[i].AllowHerdr = false
+			reg.OpenCodeAPIAccounts[i].HerdrPaused = true
+		}
+	}
+	if got := spaceExcludedPoolKeys(reg, policy, googleStudioKeys.ID); got != 1 {
+		t.Fatalf("paused configured Pool key count = %d, want 1", got)
+	}
+	exclude := map[string]bool{"gai-3": true, "gai-6": true}
+	pooled := newAPIRoute(route.paths, route.ws, reg, policy, googleStudioKeys, "gai-1", false, exclude, route.model, "")
+	pinned := newAPIRoute(route.paths, route.ws, reg, policy, googleStudioKeys, "gai-2", true, nil, route.model, "")
+	// The caller may reuse its exclusion map after route construction.
+	exclude["gai-3"] = false
+
+	check := func(got apiRoute, want ...string) {
+		t.Helper()
+		ids, _, err := got.credentials()
+		if err != nil || !slices.Equal(ids, want) {
+			t.Fatalf("credentials %v, want %v, err=%v", ids, want, err)
+		}
+	}
+	check(pooled, "gai-1", "gai-2") // Exclusions persist; separate is not a pool grant.
+	check(pinned, "gai-2")
+	if ids, _, excluded, err := pinned.resolveCredentials(); err != nil || len(ids) != 1 || ids[0] != "gai-2" || excluded != 0 {
+		t.Fatalf("pinned credential resolution = %v, excluded=%d, err=%v", ids, excluded, err)
+	}
+
+	// A key newly enabled and explicitly present in the custom Space list joins
+	// this existing pool route. The same key remains excluded until that list is
+	// explicitly amended.
+	cfg.Keys[4].AllowHerdr = false
+	if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(pooled, "gai-1", "gai-2")
+	cfg.Keys[4].AllowHerdr = true
+	if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(pooled, "gai-1", "gai-2")
+	sp := reg.Spaces[route.ws.SpaceKey]
+	sp.AllowedAccounts = append(sp.AllowedAccounts, "gai-5")
+	cfg.Keys = append(cfg.Keys, APIKeyEntry{ID: "gai-7", APIKey: "private-7", AllowHerdr: true})
+	reg.Spaces[route.ws.SpaceKey] = sp
+	if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	check(pooled, "gai-1", "gai-2", "gai-5")
+	check(pinned, "gai-2")
+	sp.AllowedAccounts = append(sp.AllowedAccounts, "gai-7")
+	reg.Spaces[route.ws.SpaceKey] = sp
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	check(pooled, "gai-1", "gai-2", "gai-5", "gai-7")
+
+	// Revocation is immediate; restoring the current grant and key permission
+	// makes the key eligible again without changing the route's launch snapshot.
+	cfg.Keys[4].AllowHerdr = false
+	if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(pooled, "gai-1", "gai-2", "gai-7")
+	cfg.Keys[4].AllowHerdr = true
+	if err := saveAPIKeyConfig(route.paths, googleStudioKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(pooled, "gai-1", "gai-2", "gai-5", "gai-7")
+	if len(pooled.allowed) != 2 || !slices.Equal(pooled.allowed, []string{"gai-1", "gai-2"}) {
+		t.Fatalf("live membership mutated launch grant: %v", pooled.allowed)
+	}
+	invalidLaunch := pooled
+	invalidLaunch.allowed = nil
+	if ids, _, err := invalidLaunch.credentials(); err != nil || len(ids) != 0 {
+		t.Fatalf("empty launch grant was repaired by live membership: ids=%v err=%v", ids, err)
+	}
+}
+
+func TestGoogleLivePoolMembershipUsesExactSpaceIDPolicy(t *testing.T) {
+	route, reg, _ := newGoogleRouteFixture(t)
+	route.ws.SpaceID = "space-router-exact"
+	sp := defaultSpacePolicy("ID policy")
+	sp.UseDefaultAccounts = false
+	sp.AllowedAccounts = []string{"gai-1", "gai-3"}
+	reg.Spaces[spaceIDPolicyKey(route.ws.SpaceID)] = sp
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	policy := resolveWorkspacePolicy(reg, nil, route.ws)
+	route = newAPIRoute(route.paths, route.ws, reg, policy, googleStudioKeys, "gai-1", false, nil, route.model, "")
+	if !slices.Equal(route.allowed, []string{"gai-1", "gai-3"}) {
+		t.Fatalf("initial ID policy grant = %v", route.allowed)
+	}
+
+	sp.AllowedAccounts = []string{"gai-1"}
+	reg.Spaces[spaceIDPolicyKey(route.ws.SpaceID)] = sp
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	ids, _, err := route.credentials()
+	if err != nil || !slices.Equal(ids, []string{"gai-1"}) {
+		t.Fatalf("live ID policy credentials = %v, err=%v", ids, err)
+	}
+	if got := spaceExcludedPoolKeys(reg, resolveWorkspacePolicy(reg, nil, route.ws), googleStudioKeys.ID); got != 4 {
+		t.Fatalf("ID policy excluded Pool key count = %d, want 4", got)
+	}
 }
 
 func TestGoogleDefaultIndependentProjectsAndRevocationDuringFailover(t *testing.T) {
