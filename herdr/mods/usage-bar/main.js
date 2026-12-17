@@ -202,6 +202,15 @@ function formatClock(iso) {
   return `${hh}:${mm}:${ss}`;
 }
 
+function formatWorkerHistoryDate(iso) {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString(undefined, {
+    month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
+  });
+}
+
 function formatRelativeReset(iso) {
   const seconds = Math.max(1, Math.ceil((Date.parse(iso) - Date.now()) / 1000));
   return `${seconds < 60 ? `${seconds}s` : formatReset(iso)} (${formatClock(iso)})`;
@@ -1440,6 +1449,21 @@ export default class UsageBar extends View {
       this.snapshots = p.snapshots ?? {};
       this.orchLoading = false;
       this.orchError = "";
+      this.workerHistoryOpen = false;
+      this.workerHistoryLoading = false;
+      this.workerHistoryLoaded = false;
+      this.workerHistoryError = "";
+      this.workerHistorySessions = [];
+      this.workerHistoryProfiles = [];
+      this.workerHistoryTotal = 0;
+      this.workerHistoryProfile = "";
+      this.workerHistoryProfilePickerOpen = false;
+      this.workerHistoryDetailsId = "";
+      this.workerHistoryDetails = null;
+      this.workerHistoryDetailsLoading = false;
+      this.workerHistoryRequest = 0;
+      this.workerHistoryDetailsRequest = 0;
+      this.workerHistoryContextKey = null;
       if (!checking()) {
         this.reloadOrchestratorLauncher(cx);
       }
@@ -1751,6 +1775,184 @@ export default class UsageBar extends View {
         cx.notify();
       }
     });
+  }
+
+  workerHistoryContext() {
+    const machine = selectedMachine(spaces());
+    const space = activeSpace();
+    const folder = space?.folder || activeSpaceFolder(space);
+    return { machine, space, folder, key: JSON.stringify([machine, space?.id ?? "", folder]) };
+  }
+
+  syncWorkerHistoryContext() {
+    const context = this.workerHistoryContext();
+    if (this.workerHistoryContextKey === null) {
+      this.workerHistoryContextKey = context.key;
+      return;
+    }
+    if (this.workerHistoryContextKey === context.key) return;
+    this.workerHistoryContextKey = context.key;
+    this.workerHistoryRequest++;
+    this.workerHistoryDetailsRequest++;
+    this.workerHistoryOpen = false;
+    this.workerHistoryLoaded = false;
+    this.workerHistoryLoading = false;
+    this.workerHistoryError = "";
+    this.workerHistorySessions = [];
+    this.workerHistoryProfiles = [];
+    this.workerHistoryTotal = 0;
+    this.workerHistoryProfile = "";
+    this.workerHistoryProfilePickerOpen = false;
+    this.workerHistoryDetailsId = "";
+    this.workerHistoryDetails = null;
+    this.workerHistoryDetailsLoading = false;
+  }
+
+  workerHistoryContextIsCurrent(context) {
+    const current = this.workerHistoryContext();
+    return context.key === current.key && context.machine === this.target.machine &&
+      current.machine === this.target.machine && this.workerHistoryContextKey === context.key;
+  }
+
+  workerHistoryEventIsCurrent(contextKey, request = null) {
+    const context = this.workerHistoryContext();
+    return contextKey === this.workerHistoryContextKey && context.key === contextKey && context.machine === this.target.machine &&
+      (request == null || request === this.workerHistoryRequest);
+  }
+
+  toggleWorkerHistory(cx, contextKey, request) {
+    if (!this.workerHistoryEventIsCurrent(contextKey, request)) return;
+    this.syncWorkerHistoryContext();
+    this.workerHistoryOpen = !this.workerHistoryOpen;
+    if (this.workerHistoryOpen && !this.workerHistoryLoaded) this.loadWorkerHistory(cx, false, contextKey, request);
+    if (!this.workerHistoryOpen) {
+      this.workerHistoryRequest++;
+      this.workerHistoryDetailsRequest++;
+      this.workerHistoryLoading = false;
+      this.workerHistoryLoaded = false;
+      this.workerHistorySessions = [];
+      this.workerHistoryDetailsId = "";
+      this.workerHistoryDetails = null;
+      this.workerHistoryDetailsLoading = false;
+      this.workerHistoryProfilePickerOpen = false;
+    }
+    cx.notify();
+  }
+
+  selectWorkerHistoryProfile(cx, profile, contextKey, request) {
+    if (!this.workerHistoryEventIsCurrent(contextKey, request) || !this.workerHistoryOpen ||
+        (!(this.workerHistoryProfiles ?? []).includes(profile) && profile !== "")) return;
+    this.workerHistoryProfile = profile;
+    this.workerHistoryProfilePickerOpen = false;
+    this.workerHistoryDetailsId = "";
+    this.workerHistoryDetails = null;
+    this.workerHistorySessions = [];
+    this.workerHistoryLoaded = false;
+    this.loadWorkerHistory(cx, false, contextKey, request);
+  }
+
+  loadWorkerHistory(cx, append = false, contextKey = this.workerHistoryContextKey, expectedRequest = this.workerHistoryRequest) {
+    if (!this.workerHistoryEventIsCurrent(contextKey, expectedRequest) || !this.workerHistoryOpen || append && this.workerHistoryLoading) return;
+    this.syncWorkerHistoryContext();
+    const context = this.workerHistoryContext();
+    if (!this.workerHistoryOpen || context.machine !== this.target.machine || !context.space) {
+      this.workerHistoryError = "Select a Space on this machine to view worker history.";
+      cx.notify();
+      return;
+    }
+    const request = ++this.workerHistoryRequest;
+    const offset = append ? this.workerHistorySessions.length : 0;
+    const args = ["history", "--space", context.folder];
+    if (context.space.id) args.push("--space-id", context.space.id);
+    args.push("--limit", "30", "--offset", String(offset));
+    if (this.workerHistoryProfile) args.push("--profile", this.workerHistoryProfile);
+    this.workerHistoryLoading = true;
+    this.workerHistoryError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const result = await this.target.pool(args);
+        if (request !== this.workerHistoryRequest || !this.workerHistoryContextIsCurrent(context) || !this.workerHistoryOpen) return;
+        const sessions = Array.isArray(result?.sessions) ? result.sessions : [];
+        if (append) {
+          const byId = new Map(this.workerHistorySessions.map((session) => [session.run_id, session]));
+          for (const session of sessions) byId.set(session.run_id, session);
+          this.workerHistorySessions = [...byId.values()];
+        } else {
+          this.workerHistorySessions = sessions;
+        }
+        this.workerHistoryTotal = Number.isFinite(result?.total) ? result.total : this.workerHistorySessions.length;
+        this.workerHistoryProfiles = Array.isArray(result?.profiles) ? result.profiles : [];
+        this.workerHistoryLoaded = true;
+      } catch (err) {
+        if (request !== this.workerHistoryRequest || !this.workerHistoryContextIsCurrent(context)) return;
+        this.workerHistoryError = String(err?.message || err);
+      } finally {
+        if (request === this.workerHistoryRequest && this.workerHistoryContextIsCurrent(context)) {
+          this.workerHistoryLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  toggleWorkerHistoryDetails(cx, session, contextKey, request) {
+    if (!this.workerHistoryEventIsCurrent(contextKey, request) || !this.workerHistoryOpen || !session?.run_id ||
+        !this.workerHistorySessions.some((row) => row.run_id === session.run_id)) return;
+    if (this.workerHistoryDetailsId === session.run_id && this.workerHistoryDetails) {
+      this.workerHistoryDetailsRequest++;
+      this.workerHistoryDetailsId = "";
+      this.workerHistoryDetails = null;
+      this.workerHistoryDetailsLoading = false;
+      cx.notify();
+      return;
+    }
+    this.syncWorkerHistoryContext();
+    const context = this.workerHistoryContext();
+    if (context.machine !== this.target.machine || !context.space) return;
+    const detailsRequest = ++this.workerHistoryDetailsRequest;
+    this.workerHistoryDetailsId = session.run_id;
+    this.workerHistoryDetails = null;
+    this.workerHistoryDetailsLoading = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const args = ["history", "--space", context.folder];
+        if (context.space.id) args.push("--space-id", context.space.id);
+        args.push("--session-id", session.run_id);
+        const details = await this.target.pool(args);
+        if (detailsRequest !== this.workerHistoryDetailsRequest || !this.workerHistoryContextIsCurrent(context) || !this.workerHistoryOpen) return;
+        const bounded = (value) => typeof value === "string" ? value.slice(0, 5000) : "";
+        this.workerHistoryDetails = { task: bounded(details?.task), summary: bounded(details?.summary) };
+      } catch (err) {
+        if (detailsRequest !== this.workerHistoryDetailsRequest || !this.workerHistoryContextIsCurrent(context)) return;
+        this.workerHistoryDetails = { error: String(err?.message || err).slice(0, 1000) };
+      } finally {
+        if (detailsRequest === this.workerHistoryDetailsRequest && this.workerHistoryContextIsCurrent(context)) {
+          this.workerHistoryDetailsLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  resumeWorkerHistorySession(session, contextKey, request) {
+    if (!this.workerHistoryEventIsCurrent(contextKey, request) || !this.workerHistoryOpen || !session?.can_resume || !session.run_id ||
+        !this.workerHistorySessions.some((row) => row.run_id === session.run_id && row.can_resume)) return;
+    this.syncWorkerHistoryContext();
+    const context = this.workerHistoryContext();
+    if (context.machine !== this.target.machine || !context.space) return;
+    const args = ["run", "--resume", "--session-id", session.run_id, "--no-prompt", "--account", "auto",
+      "--autonomous", "--space", context.folder];
+    if (context.space.id) args.push("--space-id", context.space.id);
+    run("tab.new", {
+      name: `${harnessBadgeLabel(session.harness)} · ${session.title || "Worker"}`,
+      folder: context.folder,
+      ...(context.space.id ? { space: context.space.id } : {}),
+      argv: this.target.programArgs("herdr-pool", args),
+      focus: true,
+    });
+    if (this.overlayId) closeOverlay(this.overlayId);
   }
 
   reloadLimits(cx, forceRefresh = false, { background = false } = {}) {
@@ -12762,6 +12964,9 @@ export default class UsageBar extends View {
 
   renderOrchestratorLauncher(cx) {
     const t = theme();
+    this.syncWorkerHistoryContext();
+    const historyContextKey = this.workerHistoryContextKey;
+    const historyListRequest = this.workerHistoryRequest;
     const folder = activeSpaceFolder();
     const orchs =
       Array.isArray(this.orchestrators) && this.orchestrators.length > 0
@@ -12899,6 +13104,164 @@ export default class UsageBar extends View {
           .tooltip(folder)
           .child(`Active Space: ${folder} · Isolated from host harnesses, full hc & herdr-pool access`)
       )
+      .child(
+        h_flex()
+          .id("worker-history-toggle")
+          .w_full()
+          .h(30)
+          .px(9)
+          .items_center()
+          .justify_between()
+          .rounded(6)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .text_size(11)
+          .text_color(t.foreground)
+          .cursor_pointer()
+          .hover((s) => s.border_color(t.accent).bg(t.hover))
+          .on_click((_e, cx) => this.toggleWorkerHistory(cx, historyContextKey, historyListRequest))
+          .child(this.workerHistoryOpen ? "← Back to launchers" : "▸ Worker history")
+          .child(div().text_size(10).text_color(t.dim).child(this.workerHistoryLoaded
+            ? `${this.workerHistorySessions.length} of ${this.workerHistoryTotal}`
+            : "Open to browse saved chats"))
+      )
+      .when(this.workerHistoryOpen, (el) => el.child(
+        v_flex()
+          .id("worker-history-panel")
+          .w_full()
+          .flex_1()
+          .min_h(0)
+          .gap(5)
+          .overflow_y_scroll()
+          .p(7)
+          .rounded(6)
+          .bg(t.background)
+          .border_1()
+          .border_color(t.border)
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .child(div().text_size(10).text_color(t.dim).child("Saved Pool worker chats"))
+              .child(h_flex().gap(4).items_center()
+                .child(Popover.new("worker-history-profile-menu")
+                  .anchor("bottom_right")
+                  .open(this.workerHistoryProfilePickerOpen)
+                  .overlay_closable(true)
+                  .on_open_change((open, cx) => {
+                    if (!this.workerHistoryEventIsCurrent(historyContextKey, historyListRequest)) return;
+                    this.workerHistoryProfilePickerOpen = open;
+                    cx.notify();
+                  })
+                  .trigger(h_flex().id("worker-history-filter").h(22).px(7).max_w(260).items_center()
+                    .rounded(4).bg(t.surface).border_1().border_color(t.border).text_size(10).text_color(t.muted)
+                    .cursor_pointer().tooltip(this.workerHistoryProfile || "Filter history by full worker profile ID")
+                    .child(this.workerHistoryProfile || "All profiles · Filter ▾"))
+                  .content(this.workerHistoryProfilePickerOpen
+                    ? v_flex().w(235).max_h(220).overflow_y_scroll().p(5).gap(2).rounded(6).bg(t.popover)
+                      .border_1().border_color(t.border).shadow_lg()
+                      .children(["", ...(this.workerHistoryProfiles ?? [])].map((profile) => h_flex()
+                        .id(`worker-history-profile-${profile || "all"}`).px(7).py(5).rounded(4).text_size(10)
+                        .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+                        .on_click((_e, cx) => this.selectWorkerHistoryProfile(cx, profile, historyContextKey, historyListRequest))
+                        .child(profile || "All profiles")))
+                    : div()))
+                .when(this.workerHistoryError, (actions) => actions.child(
+                  h_flex().id("worker-history-retry").h(22).px(7).items_center().rounded(4)
+                    .bg(t.raised).border_1().border_color(t.border).text_size(9.5).text_color(t.muted)
+                    .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.loadWorkerHistory(cx, false, historyContextKey, historyListRequest)).child("Retry"))))
+          )
+          .when(Boolean(this.workerHistoryError), (panel) => panel.child(
+            div().text_size(10.5).text_color(t.blocked).child(this.workerHistoryError)
+          ))
+          .when(this.workerHistoryLoading && this.workerHistorySessions.length === 0, (panel) => panel.child(
+            div().py(9).text_size(10.5).text_color(t.dim).child("Loading worker history…")
+          ))
+          .when(!this.workerHistoryLoading && this.workerHistoryLoaded && this.workerHistorySessions.length === 0, (panel) => panel.child(
+            v_flex().py(7).gap(2)
+              .child(div().text_size(11).text_color(t.muted).child(this.workerHistoryProfile
+                ? `No saved worker chats for ${this.workerHistoryProfile}`
+                : "No saved worker chats in this Space yet"))
+              .child(div().text_size(10).text_color(t.dim).child(this.workerHistoryProfile
+                ? "Try another profile or choose All profiles."
+                : "Completed Pool worker runs will appear here."))
+          ))
+          .children(this.workerHistorySessions.map((session) => {
+            const detailsOpen = this.workerHistoryDetailsId === session.run_id;
+            const details = this.workerHistoryDetails;
+            const meta = [session.profile, session.model, formatWorkerHistoryDate(session.started_at), session.branch ? `⎇ ${session.branch}` : ""]
+              .filter(Boolean).join(" · ");
+            const status = session.can_resume && session.worktree === "restorable"
+              ? "Will restore worktree"
+              : session.worktree === "missing"
+                ? `Worktree missing · ${session.reason || (session.can_resume ? "Resume may be unsupported" : "Resume unavailable")}`
+                : session.can_resume
+                  ? session.worktree === "present" ? "Ready" : "Resumable"
+                  : session.reason || "Resume unavailable";
+            return v_flex()
+              .id(`worker-history-row-${session.run_id}`)
+              .w_full()
+              .gap(4)
+              .px(7)
+              .py(6)
+              .rounded(5)
+              .bg(t.surface)
+              .border_1()
+              .border_color(t.border)
+              .child(
+                h_flex()
+                  .w_full()
+                  .items_center()
+                  .justify_between()
+                  .gap(8)
+                  .child(v_flex().min_w(0).flex_1().gap(2)
+                    .child(div().text_size(11).font_medium().text_color(t.foreground).truncate()
+                      .tooltip(session.title || session.run_id).child(session.title || "Untitled worker chat"))
+                    .child(div().text_size(9.5).text_color(t.dim).truncate().tooltip(meta).child(meta || session.harness || "Pool worker")))
+                  .child(h_flex().gap(5).items_center().flex_none()
+                    .when(session.active, (actions) => actions.child(div().text_size(9).text_color(t.accent).child("Active")))
+                    .when(session.can_resume, (actions) => actions.child(
+                      h_flex().id(`worker-history-resume-${session.run_id}`).h(22).px(7).items_center()
+                        .rounded(4).bg(t.solid).text_color(t.solid_foreground).text_size(9.5).font_medium()
+                        .cursor_pointer().hover((s) => s.opacity(0.88))
+                        .tooltip(session.worktree === "restorable" ? "Resume and restore this worktree" : "Resume this worker chat")
+                        .on_click((_e, cx) => this.resumeWorkerHistorySession(session, historyContextKey, historyListRequest)).child("Resume")
+                    ))
+                    .child(h_flex().id(`worker-history-details-${session.run_id}`).h(22).px(7).items_center()
+                      .rounded(4).bg(t.raised).border_1().border_color(t.border).text_color(t.muted).text_size(9.5)
+                      .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .on_click((_e, cx) => this.toggleWorkerHistoryDetails(cx, session, historyContextKey, historyListRequest)).child(detailsOpen ? "Hide" : "Details")))
+              )
+              .child(div().text_size(9.5).text_color(session.can_resume ? t.dim : t.blocked).truncate().tooltip(status).child(status))
+              .when(detailsOpen, (row) => row.child(
+                v_flex().gap(4).pt(3).border_t(1).border_color(t.border)
+                  .when(this.workerHistoryDetailsLoading, (content) => content.child(
+                    div().text_size(10).text_color(t.dim).child("Loading session details…")))
+                  .when(Boolean(details?.error), (content) => content.child(
+                    div().text_size(10).text_color(t.blocked).child(details.error)))
+                  .when(Boolean(details?.task), (content) => content.child(
+                    v_flex().gap(2).child(div().text_size(9).font_semibold().text_color(t.dim).child("Task"))
+                      .child(div().text_size(10).text_color(t.muted).child(details.task))))
+                  .when(Boolean(details?.summary), (content) => content.child(
+                    v_flex().gap(2).child(div().text_size(9).font_semibold().text_color(t.dim).child("Summary"))
+                      .child(div().text_size(10).text_color(t.muted).child(details.summary))))
+                  .when(!this.workerHistoryDetailsLoading && details && !details.error && !details.task && !details.summary, (content) => content.child(
+                    div().text_size(10).text_color(t.dim).child("No additional details were saved.")))
+              ));
+          }))
+          .when(this.workerHistorySessions.length < this.workerHistoryTotal && !this.workerHistoryLoading, (panel) => panel.child(
+            h_flex().id("worker-history-load-more").h(23).px(8).items_center().self_start()
+              .rounded(4).bg(t.raised).border_1().border_color(t.border).text_size(10).text_color(t.muted)
+              .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.loadWorkerHistory(cx, true, historyContextKey, historyListRequest)).child("Load more")
+          ))
+          .when(this.workerHistoryLoading && this.workerHistorySessions.length > 0, (panel) => panel.child(
+            div().text_size(9.5).text_color(t.dim).child("Loading…")
+          ))
+      ))
       .when(Boolean(this.orchError), (el) =>
         el.child(
           div()
@@ -12913,7 +13276,7 @@ export default class UsageBar extends View {
             .child(this.orchError)
         )
       )
-      .child(
+      .when(!this.workerHistoryOpen, (el) => el.child(
         v_flex()
           .id("orch-launcher-list")
           .flex_1()
@@ -13050,7 +13413,7 @@ export default class UsageBar extends View {
                 );
             })
           )
-      )
+      ))
       .child(
         h_flex()
           .pt(8)
@@ -13088,6 +13451,7 @@ export default class UsageBar extends View {
   }
 
   render(cx) {
+    if (this.view === "orchestrator-launcher") this.syncWorkerHistoryContext();
     if (this.view !== "space-policy" && this.target.machine !== selectedMachine(spaces())) {
       const t = theme();
       return div().size_full().p(8).text_size(11).text_color(t.dim)
