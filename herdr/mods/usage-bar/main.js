@@ -614,6 +614,15 @@ function modelSelection(account, models) {
   return { models, disabled, enabled };
 }
 
+function spacePolicyModelDetailDeps(account, snapshot, policy) {
+  return [
+    account, snapshot, account.catalog_models ?? snapshot?.models, account.harness, policy,
+    policy?.effective_disabled_models?.[account.id], policy?.effective_enabled_models?.[account.id],
+    account.enabled_models, account.disabled_models,
+    policy?.effective_disabled_efforts?.[account.id], account.disabled_efforts,
+  ];
+}
+
 const EMPTY_MODEL_SELECTION = { models: EMPTY_MODEL_CATALOG, disabled: new Set(), enabled: 0 };
 
 function getDisabledEffortsForModel(disabledEffortsMap, harness, m, fid) {
@@ -3878,6 +3887,7 @@ export default class UsageBar extends View {
             .map((a) => [a.id, a.catalog_models]));
           const update = (a) => catalogs.has(a?.id) ? { ...a, catalog_models: catalogs.get(a.id) } : a;
           if (this.accounts) this.accounts = this.accounts.map(update);
+          if (this.view === "space-policy") this.prepareSpacePolicyModelSummaries(cx);
           if (this.view === "popup") this.account = update(this.account);
           if (this.apiKeyErrors) this.apiKeyErrors[acc.provider] = "";
           if (this.view === "settings") this.refreshHindsightStatus(cx, true);
@@ -3896,6 +3906,7 @@ export default class UsageBar extends View {
             this.snapshot = update(this.snapshot);
           } else {
             this.snapshots = { ...this.snapshots, [acc.id]: update(this.snapshots[acc.id]) };
+            if (this.view === "space-policy") this.prepareSpacePolicyModelSummaries(cx);
           }
         }
         run("usage-bar.sync");
@@ -4043,11 +4054,97 @@ export default class UsageBar extends View {
 
   // --- Space Policy actions ---
 
-  applySpacePolicyResponse(res) {
+  spacePolicyModelDetails(account, snapshot) {
+    const policy = this.policy;
+    const deps = spacePolicyModelDetailDeps(account, snapshot, policy);
+    this.spModelDetailsCache ??= new Map();
+    const cached = this.spModelDetailsCache.get(account.id);
+    if (cached?.deps.every((value, index) => value === deps[index])) return cached.details;
+
+    const models = catalogModelsForAccount(account, snapshot);
+    const effectiveDisabled = makeDisabledModelSet(policy?.effective_disabled_models?.[account.id]);
+    const allowlist = policy?.effective_enabled_models?.[account.id] ?? account.enabled_models;
+    if (Array.isArray(allowlist)) {
+      const allowlistDisabled = globalDisabledModelSet({ enabled_models: allowlist }, models);
+      for (const id of allowlistDisabled) effectiveDisabled.add(id);
+    }
+    const details = {
+      models,
+      effectiveDisabled,
+      globalDisabled: globalDisabledModelSet(account, models),
+      effectiveDisabledEfforts: policy?.effective_disabled_efforts?.[account.id] ?? {},
+      globalDisabledEfforts: account.disabled_efforts ?? {},
+      enabledCount: 0,
+      freeCount: 0,
+      filterOptions: null,
+      filteredModels: new Map(),
+    };
+    for (const model of models) {
+      if (!isModelDisabledInSet(effectiveDisabled, account.harness, model, model._fid)) details.enabledCount++;
+      if (model?.is_free === true) details.freeCount++;
+    }
+    const entry = { deps, details };
+    this.spModelDetailsCache.set(account.id, entry);
+    return details;
+  }
+
+  spacePolicyCachedModelDetails(account, snapshot) {
+    const entry = this.spModelDetailsCache?.get(account.id);
+    const deps = spacePolicyModelDetailDeps(account, snapshot, this.policy);
+    return entry?.deps.every((value, index) => value === deps[index]) ? entry.details : null;
+  }
+
+  prepareSpacePolicyModelSummaries(cx) {
+    const accounts = this.accounts ?? [];
+    const snapshots = this.snapshots ?? {};
+    const policy = this.policy;
+    const previous = this.spModelSummaryDeps;
+    if (previous?.accounts === accounts && previous.snapshots === snapshots && previous.policy === policy) return;
+    const request = (this.spModelSummaryRequest ?? 0) + 1;
+    this.spModelSummaryRequest = request;
+    this.spModelSummaryDeps = { accounts, snapshots, policy };
+    this.spModelDetailsCache = new Map();
+    this.spModelSummaryPending = true;
+    cx.spawn(async (taskCx) => {
+      const isCurrent = () => this.spModelSummaryRequest === request &&
+        this.accounts === accounts && this.snapshots === snapshots && this.policy === policy;
+      let modelsSinceYield = 0;
+      const priorityId = this.spExpandedAccountModelsId;
+      const priorityAccount = accounts.find((account) => account.id === priorityId);
+      const orderedAccounts = priorityAccount
+        ? [priorityAccount, ...accounts.filter((account) => account !== priorityAccount)]
+        : accounts;
+      for (const account of orderedAccounts) {
+        const snapshot = snapshots[account.id];
+        const details = this.spacePolicyModelDetails(account, snapshot);
+        modelsSinceYield += details.models.length;
+        if (account === priorityAccount) {
+          taskCx.notify();
+          await taskCx.sleep(1);
+          if (!isCurrent()) return;
+          modelsSinceYield = 0;
+        }
+        if (modelsSinceYield >= 384) {
+          await taskCx.sleep(1);
+          if (!isCurrent()) return;
+          modelsSinceYield = 0;
+        }
+      }
+      if (isCurrent()) {
+        this.spModelSummaryPending = false;
+        taskCx.notify();
+      }
+    });
+  }
+
+  applySpacePolicyResponse(res, cx = null) {
     if (res.workspace) this.workspace = res.workspace;
     if (res.policy) this.policy = res.policy;
     if (res.defaults) this.defaults = res.defaults;
     if (res.spaces) this.updateLaunchModes(res.spaces);
+    if (cx && this.accounts?.length && this.policy !== this.spModelSummaryDeps?.policy) {
+      this.prepareSpacePolicyModelSummaries(cx);
+    }
     if (Object.hasOwn(res, "legacy_policy_available") || Object.hasOwn(res.policy ?? {}, "legacy_policy_available")) {
       this.legacyPolicyAvailable = Boolean(res.legacy_policy_available ?? res.policy?.legacy_policy_available);
     }
@@ -4121,7 +4218,7 @@ export default class UsageBar extends View {
           args.push(`--note=${note}`);
         }
         const res = await this.target.pool(args);
-        this.applySpacePolicyResponse(res);
+        this.applySpacePolicyResponse(res, cx);
         this.editingModelNoteKey = null;
         this.editingModelNoteTarget = null;
         this.modelNoteValue = "";
@@ -4154,7 +4251,7 @@ export default class UsageBar extends View {
         if (this.spaceInfo?.id && res.workspace?.space_id !== this.spaceInfo.id) {
           throw new Error("This Pool version does not support Space ID policies. Update Pool before editing this Space.");
         }
-        this.applySpacePolicyResponse(res);
+        this.applySpacePolicyResponse(res, cx);
         this.workspace = res.workspace ?? { space_key: folder, cwd: folder };
         this.profiles = Array.isArray(res.profiles) ? res.profiles : [];
         this.accounts = Array.isArray(res.accounts) ? res.accounts : [];
@@ -4163,6 +4260,7 @@ export default class UsageBar extends View {
         this.spError = "";
         this.spLoading = false;
         this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
+        this.prepareSpacePolicyModelSummaries(cx);
         cx.notify();
       } catch (err) {
         this.spError = String(err?.message || err);
@@ -4193,7 +4291,7 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await this.target.pool(args);
-        this.applySpacePolicyResponse(res);
+        this.applySpacePolicyResponse(res, cx);
         run("usage-bar.sync");
       } catch (err) {
         this.spError = String(err?.message || err);
@@ -4222,7 +4320,7 @@ export default class UsageBar extends View {
         const args = ["space", "reset", key];
         if (this.spaceInfo?.id) args.push(`--space-id=${this.spaceInfo.id}`);
         const res = await this.target.pool(args);
-        this.applySpacePolicyResponse(res);
+        this.applySpacePolicyResponse(res, cx);
         run("usage-bar.sync");
       } catch (err) {
         this.spError = String(err?.message || err);
@@ -4294,7 +4392,7 @@ export default class UsageBar extends View {
         if (res.workspace?.space_id !== this.spaceInfo.id) {
           throw new Error("Pool did not confirm this Space ID. The folder was not changed.");
         }
-        this.applySpacePolicyResponse(res);
+        this.applySpacePolicyResponse(res, cx);
         this.spFolderEditing = false;
         this.spFolderValue = "";
         run("usage-bar.sync");
@@ -9671,7 +9769,10 @@ export default class UsageBar extends View {
                                   const active = filter === item.key;
                                   return this.renderAPIKeyModeFilter(t, `sp-api-filter-${provider}-${item.key}`,
                                     item.label, counts[item.key], active, item.color,
-                                    (_e, cx) => { this.spAPIKeyProviderFilters[provider] = item.key; cx.notify(); },
+                                    (_e, cx) => {
+                                      this.spAPIKeyProviderFilters[provider] = item.key;
+                                      cx.notify();
+                                    },
                                     `Show ${item.key === "all" ? "all" : item.key} keys for ${label}.`, item.key !== "all");
                                 }))
                                 .child(this.renderSpaceAPIModelSharing(t, segBtn, provider)))
@@ -9684,19 +9785,16 @@ export default class UsageBar extends View {
                           const modernKey = hasSpaceAPIKeyModes && apiKeyAccount;
                           const snap = this.snapshots[acc.id];
                           const lim = primaryLimits(snap);
-                          const accModels = catalogModelsForAccount(acc, snap);
-                          const freeCount = accModels.filter((m) => m?.is_free === true).length;
-                          const effDisSet = makeDisabledModelSet(this.policy?.effective_disabled_models?.[acc.id]);
-                          const globDisSet = globalDisabledModelSet(acc, accModels);
-                          const effAllowlist = this.policy?.effective_enabled_models?.[acc.id];
-                          if (Array.isArray(effAllowlist ?? acc.enabled_models)) {
-                            const allowlistDisSet = globalDisabledModelSet(
-                              { enabled_models: effAllowlist ?? acc.enabled_models }, accModels
-                            );
-                            for (const id of allowlistDisSet) effDisSet.add(id);
-                          }
-                          const effDisEffortsMap = this.policy?.effective_disabled_efforts?.[acc.id] ?? {};
-                          const globDisEffortsMap = acc.disabled_efforts ?? {};
+                          const isModelsOpen = this.spExpandedAccountModelsId === acc.id;
+                          const cachedModelDetails = this.spacePolicyCachedModelDetails(acc, snap);
+                          const modelDetails = isModelsOpen && !cachedModelDetails && !this.spModelSummaryPending
+                            ? this.spacePolicyModelDetails(acc, snap)
+                            : cachedModelDetails;
+                          const accModels = modelDetails?.models ?? EMPTY_MODEL_CATALOG;
+                          const effDisSet = modelDetails?.effectiveDisabled;
+                          const globDisSet = modelDetails?.globalDisabled;
+                          const effDisEffortsMap = modelDetails?.effectiveDisabledEfforts ?? {};
+                          const globDisEffortsMap = modelDetails?.globalDisabledEfforts ?? {};
                           const accOv = raw.account_model_overrides?.[acc.id];
                           const sharesModels = this.policy?.effective_api_model_sharing?.[acc.provider] === true;
                           const modelOv = sharesModels ? this.policy?.effective_api_model_overrides?.[acc.provider] : accOv;
@@ -9709,14 +9807,13 @@ export default class UsageBar extends View {
                             (modelOv?.enabled_models?.length || 0) > 0 ||
                             hasEffortOv
                           );
-                          const enabledCount = accModels.filter((m) => !isModelDisabledInSet(effDisSet, acc.harness, m, m._fid)).length;
-                          const isModelsOpen = this.spExpandedAccountModelsId === acc.id;
+                          const enabledCount = modelDetails?.enabledCount ?? null;
 
                           const qParts = [];
                           if (lim?.five_hour) qParts.push(`5h ${lim.five_hour.remaining_percent}%`);
                           if (lim?.weekly) qParts.push(`W ${lim.weekly.remaining_percent}%`);
                           if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
-                          if (freeCount > 0) qParts.push(`${freeCount} free`);
+                          if (modelDetails?.freeCount > 0) qParts.push(`${modelDetails.freeCount} free`);
                           if (snap?.plan_type && !apiKeyAccount) qParts.push(snap.plan_type);
                           const globalAPIKeyMode = apiKeyAccount ? apiKeyPoolMode(acc) : null;
                           const globallyOff = globalAPIKeyMode === "off";
@@ -9822,7 +9919,7 @@ export default class UsageBar extends View {
                                         this.catalogPageIndex = 0;
                                         cx.notify();
                                       })
-                                      .child(`Models${accModels.length ? ` ${enabledCount}/${accModels.length}` : ""}${hasModelOv ? " *" : ""}`)
+                                      .child(`Models${accModels.length > 0 && modelDetails ? ` ${enabledCount}/${accModels.length}` : ""}${hasModelOv ? " *" : ""}`)
                                       .child(div().text_size(8.5).text_color(t.dim).child(isModelsOpen ? "▴" : "▾"))
                                   )
                                 )
@@ -9831,13 +9928,16 @@ export default class UsageBar extends View {
                               el.child(div().id(`sp-api-quota-${acc.id}`).w_full().pl(152).truncate()
                                 .text_size(9.5).text_color(t.dim).tooltip(apiQuotaLines.join("\n"))
                                 .child(apiQuotaLines[0] + (apiQuotaLines.length > 1 ? ` · +${apiQuotaLines.length - 1} more` : ""))))
-                            .when(isModelsOpen, (el) => {
+                            .when(isModelsOpen && modelDetails, (el) => {
                               const providerLabel = this.apiKeyProviderLabel(acc.provider);
-                              const spFilterOpts = modelFilterOptions(acc, accModels);
+                              const spFilterOpts = modelDetails.filterOptions ??= modelFilterOptions(acc, accModels);
                               const spActiveFilter = spFilterOpts.some((o) => o.key === this.spModelsFilter)
                                 ? this.spModelsFilter
                                 : "all";
-                              const spVisibleModels = filterModelsByKey(acc, accModels, spActiveFilter);
+                              if (!modelDetails.filteredModels.has(spActiveFilter)) {
+                                modelDetails.filteredModels.set(spActiveFilter, filterModelsByKey(acc, accModels, spActiveFilter));
+                              }
+                              const spVisibleModels = modelDetails.filteredModels.get(spActiveFilter);
                               const page = this.catalogPage(spVisibleModels.length);
                               return el.child(
                                 v_flex()
@@ -10130,7 +10230,10 @@ export default class UsageBar extends View {
                                     )
                                   )
                               );
-                            });
+                            })
+                            .when(isModelsOpen && !modelDetails, (el) => el.child(
+                              div().id(`sp-acc-models-loading-${acc.id}`).px(10).py(7).text_size(10).text_color(t.dim)
+                                .child("Preparing model settings…")));
                         })
                       )
                   )
