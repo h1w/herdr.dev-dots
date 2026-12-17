@@ -97,6 +97,12 @@ a new ID creates a separate Space. A Space with a custom account or profile
 list can include a native ZCode account or profile that is disabled globally.
 API key pool modes still enforce their global limits.
 
+An open orchestrator reads the current Space settings when it checks
+capacity and launches a worker. You can change allowed accounts, providers
+and profiles without restarting it. Existing workers keep their launch
+profile, provider and model. A running OpenCode pool picks up changes to
+eligible keys for that provider and model before each request or retry.
+
 On upgrade, choose **Adopt folder rules** to copy existing rules for the
 exact original folder into a Space with no policy overrides. This is a
 one-time copy. Other Spaces using the same folder keep their own settings.
@@ -215,9 +221,9 @@ for this workload and respect the [Google APIs terms](https://developers.google.
 
 With automatic account selection, Pool rotates requests across eligible projects
 for the selected model. A local gateway keeps the actual keys outside the
-OpenCode sandbox and uses each key's configured proxy. The original Space,
-model, effort, key permissions and exclusions bound the session. Revoking a
-key affects subsequent requests. Explicit account selection pins one key.
+OpenCode sandbox and uses each key's configured proxy. The Space, model,
+effort and explicit launch exclusions stay fixed. Added or revoked Pool keys
+take effect on the next attempt. Explicit account selection pins one key.
 Hindsight keeps its own key permissions and model priority. Antigravity OAuth
 accounts do not participate.
 
@@ -453,6 +459,10 @@ an API-key gateway, or click **Pool** on its row. **Pool activity** shows the
 model, accounts serving requests right now, and the most recent 96 events
 for this launch. When idle, the last account used is shown separately.
 An explicit handoff to a different model also shows the previous model.
+The account list refreshes on activity and about every three seconds while
+idle. An older gateway can only rotate among the keys it started with.
+If the monitor reports that limitation, resume or relaunch that worker once
+to pick up new keys.
 **Attempts** groups each attempt into one row and shows the previous key
 on a retry. **All events** shows each transition, newest first. Hover over
 a row for the full account name and details.
@@ -512,6 +522,12 @@ Leave **Use global account list** checked to include new keys automatically,
 even when you restrict individual keys. In a custom list, click **Listed**
 or **Excluded** to change membership. Choosing **Pool** or **Separate** also
 includes the key in that list. **Off** and **Inherit** leave membership intact.
+
+For example, adding a third key in global Accounts can leave two accounts
+in **Pool activity** if this Space lists only the first two. The provider
+header and the monitor show how many Pool keys the custom list excludes.
+Expand the provider in the Space settings and choose **Pool** on the third
+key to include it. Other Spaces keep their own lists.
 
 ```bash
 # Reserve this key for manual launches in the example Space.
