@@ -821,10 +821,11 @@ test("worker history loads only on demand and resumes a local session in its Spa
     assert.equal(JSON.stringify(args), JSON.stringify(["history", "--space", "/projects/repo", "--space-id", "local-space",
       "--limit", "30", "--offset", "0"]));
     return { sessions: [{ run_id: "run-1", harness: "codex", profile: "codex/developer", model: "gpt-test",
-      title: "Inspect the launch flow", started_at: "2026-12-17T10:00:00Z", active: false,
+      title: "Inspect the launch flow", started_at: "2026-12-17T10:00:00Z", active: true,
       worktree: "present", branch: "feature/history", can_resume: true }], total: 1, profiles: ["codex/developer"] };
   };
 
+  f.setPaneCwd("/projects/other-pane");
   let tree = f.view.render(f.cx);
   assert.equal(historyCalls, 0, "opening the launcher does not request history");
   eventFor(tree, "worker-history-toggle", "on_click")(null, f.cx);
@@ -834,10 +835,20 @@ test("worker history loads only on demand and resumes a local session in its Spa
     open: f.view.workerHistoryOpen, loaded: f.view.workerHistoryLoaded, error: f.view.workerHistoryError,
     key: f.view.workerHistoryContextKey, machine: f.view.target.machine,
   }));
+  f.view.orchError = "Orchestrator status is unavailable";
   tree = f.view.render(f.cx);
   assert.equal(findNode(tree, "orch-launcher-list"), undefined, "history replaces the launch list in the main scroll area");
   assert.ok(findNode(tree, "worker-history-panel").styles.has("flex_1"));
+  assert.ok(hasText(tree, "Worker history"));
+  assert.ok(!containsText(tree, "Launch Team Lead Orchestrator"));
+  assert.ok(containsText(tree, "Space folder: /projects/repo"));
+  assert.ok(!containsText(tree, "/projects/other-pane"), "history labels the Space folder used by its request");
+  assert.ok(!containsText(tree, "SANDBOXED"));
+  assert.ok(!containsText(tree, "Click Launch Auto"));
+  assert.ok(!containsText(tree, "Orchestrator status is unavailable"));
+  assert.ok(containsText(tree, "Resume opens the saved chat as-is; it won't send a task."));
   assert.ok(hasText(tree, "Inspect the launch flow"));
+  assert.ok(hasText(findNode(tree, "worker-history-row-run-1"), "Active"));
   assert.ok(containsText(tree, "feature/history"));
   assert.ok(containsText(tree, "Dec"), "older sessions show a date as well as a time");
   eventFor(tree, "worker-history-resume-run-1", "on_click")(null, f.cx);
@@ -851,6 +862,9 @@ test("worker history loads only on demand and resumes a local session in its Spa
     "--autonomous", "--space", "/projects/repo", "--space-id", "local-space"]));
   assert.equal(argv.includes("--cwd"), false);
   assert.equal(argv.includes("--prompt"), false);
+  assert.equal(command.args.name, "codex/developer · run-1");
+  eventFor(tree, "worker-history-resume-run-1", "on_click")(null, f.cx);
+  assert.equal(f.commands.length, 1, "repeated clicks cannot open duplicate resume tabs");
 });
 
 test("worker history requests carry remote routing, exact profile filters, and no refresh polling", async () => {
@@ -902,14 +916,16 @@ test("worker history details remain available for locked sessions without exposi
     return args.includes("--session-id")
       ? { task: "Review this saved task", summary: "The task stopped because its checkout is gone." }
       : { sessions: [{ run_id: "locked-1", title: "Missing checkout", profile: "opencode/reviewer", can_resume: false,
-          worktree: "missing", reason: "The saved worktree is missing." }], total: 1, profiles: ["opencode/reviewer"] };
+          worktree: "missing", reason: "worktree is unavailable" }], total: 1, profiles: ["opencode/reviewer"] };
   };
   let tree = f.view.render(f.cx);
   eventFor(tree, "worker-history-toggle", "on_click")(null, f.cx);
   await f.tasks.at(-1);
   tree = f.view.render(f.cx);
   assert.equal(findNode(tree, "worker-history-resume-locked-1"), undefined);
-  assert.ok(containsText(tree, "The saved worktree is missing."));
+  const lockedRow = findNode(tree, "worker-history-row-locked-1");
+  assert.ok(containsText(lockedRow, "Worktree unavailable"));
+  assert.ok(!containsText(lockedRow, "Worktree unavailable · worktree is unavailable"));
   eventFor(tree, "worker-history-details-locked-1", "on_click")(null, f.cx);
   await f.tasks.at(-1);
   tree = f.view.render(f.cx);
@@ -967,7 +983,7 @@ test("worker history retries errors and closes without applying a pending page",
   await f.tasks.at(-1);
   tree = f.view.render(f.cx);
   assert.ok(hasText(tree, "History temporarily unavailable"));
-  eventFor(tree, "worker-history-retry", "on_click")(null, f.cx);
+  eventFor(tree, "worker-history-refresh", "on_click")(null, f.cx);
   await f.tasks.at(-1);
   tree = f.view.render(f.cx);
   eventFor(tree, "worker-history-load-more", "on_click")(null, f.cx);
@@ -1009,6 +1025,48 @@ test("worker history de-duplicates overlapping pages and replaces rows after dir
   await f.tasks.at(-1);
   assert.equal(f.view.workerHistorySessions.length, 1);
   assert.equal(f.view.workerHistorySessions[0].run_id, "filtered");
+});
+
+test("worker history filter and refresh invalidate pending or displayed session details", async () => {
+  const f = await fixture({ view: "orchestrator-launcher" });
+  let staleDetails;
+  let listCalls = 0;
+  f.view.target.pool = async (args) => {
+    if (args.includes("--session-id")) {
+      if (args.at(-1) === "old-session") return new Promise((resolve) => { staleDetails = resolve; });
+      return { task: "Current details", summary: "Current summary" };
+    }
+    listCalls++;
+    const filtered = args.includes("--profile");
+    return { sessions: [{ run_id: filtered ? "new-session" : "old-session", title: filtered ? "New" : "Old",
+      profile: filtered ? "opencode/reviewer" : "codex/developer", can_resume: true }], total: 1,
+      profiles: ["codex/developer", "opencode/reviewer"] };
+  };
+  let tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-toggle", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-details-old-session", "on_click")(null, f.cx);
+  const pendingDetails = f.tasks.at(-1);
+
+  tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-profile-menu", "on_open_change")(true, f.cx);
+  tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-profile-opencode/reviewer", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  staleDetails({ task: "Old details", summary: "Stale" });
+  await pendingDetails;
+  assert.equal(f.view.workerHistoryDetails, null, "filtering discards details from the prior session list");
+
+  tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-details-new-session", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.ok(f.view.workerHistoryDetails?.task);
+  tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-refresh", "on_click")(null, f.cx);
+  assert.equal(f.view.workerHistoryDetails, null, "refresh clears the previously displayed details immediately");
+  await f.tasks.at(-1);
+  assert.equal(listCalls, 3);
 });
 
 test("worker history omits an unavailable Space ID", async () => {

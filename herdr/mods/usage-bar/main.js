@@ -202,6 +202,7 @@ function formatClock(iso) {
   return `${hh}:${mm}:${ss}`;
 }
 
+/** @param {string | undefined} iso */
 function formatWorkerHistoryDate(iso) {
   if (!iso) return "";
   const date = new Date(iso);
@@ -209,6 +210,19 @@ function formatWorkerHistoryDate(iso) {
   return date.toLocaleString(undefined, {
     month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit",
   });
+}
+
+/** @param {{ can_resume?: boolean, worktree?: string, reason?: string }} session */
+function workerHistoryStatus(session) {
+  const reason = typeof session.reason === "string" ? session.reason.replace(/\s+/g, " ").trim() : "";
+  if (session.can_resume && session.worktree === "restorable") return "Will restore worktree";
+  if (session.worktree === "missing") {
+    const detail = reason.replace(/^.*worktree\s+(?:is\s+)?(?:missing|unavailable)\b[\s:·,-]*/i, "")
+      .replace(/^[\s.:·,-]+/, "").trim();
+    return detail ? `Worktree unavailable · ${detail}` : "Worktree unavailable";
+  }
+  if (!session.can_resume) return reason || "Resume unavailable";
+  return session.worktree === "present" ? "Ready" : "Resumable";
 }
 
 function formatRelativeReset(iso) {
@@ -1461,6 +1475,7 @@ export default class UsageBar extends View {
       this.workerHistoryDetailsId = "";
       this.workerHistoryDetails = null;
       this.workerHistoryDetailsLoading = false;
+      this.workerHistoryLaunchingId = "";
       this.workerHistoryRequest = 0;
       this.workerHistoryDetailsRequest = 0;
       this.workerHistoryContextKey = null;
@@ -1806,6 +1821,7 @@ export default class UsageBar extends View {
     this.workerHistoryDetailsId = "";
     this.workerHistoryDetails = null;
     this.workerHistoryDetailsLoading = false;
+    this.workerHistoryLaunchingId = "";
   }
 
   workerHistoryContextIsCurrent(context) {
@@ -1835,6 +1851,7 @@ export default class UsageBar extends View {
       this.workerHistoryDetails = null;
       this.workerHistoryDetailsLoading = false;
       this.workerHistoryProfilePickerOpen = false;
+      this.workerHistoryLaunchingId = "";
     }
     cx.notify();
   }
@@ -1861,6 +1878,12 @@ export default class UsageBar extends View {
       return;
     }
     const request = ++this.workerHistoryRequest;
+    if (!append) {
+      this.workerHistoryDetailsRequest++;
+      this.workerHistoryDetailsId = "";
+      this.workerHistoryDetails = null;
+      this.workerHistoryDetailsLoading = false;
+    }
     const offset = append ? this.workerHistorySessions.length : 0;
     const args = ["history", "--space", context.folder];
     if (context.space.id) args.push("--space-id", context.space.id);
@@ -1938,6 +1961,7 @@ export default class UsageBar extends View {
 
   resumeWorkerHistorySession(session, contextKey, request) {
     if (!this.workerHistoryEventIsCurrent(contextKey, request) || !this.workerHistoryOpen || !session?.can_resume || !session.run_id ||
+        this.workerHistoryLaunchingId === session.run_id ||
         !this.workerHistorySessions.some((row) => row.run_id === session.run_id && row.can_resume)) return;
     this.syncWorkerHistoryContext();
     const context = this.workerHistoryContext();
@@ -1945,13 +1969,19 @@ export default class UsageBar extends View {
     const args = ["run", "--resume", "--session-id", session.run_id, "--no-prompt", "--account", "auto",
       "--autonomous", "--space", context.folder];
     if (context.space.id) args.push("--space-id", context.space.id);
-    run("tab.new", {
-      name: `${harnessBadgeLabel(session.harness)} · ${session.title || "Worker"}`,
-      folder: context.folder,
-      ...(context.space.id ? { space: context.space.id } : {}),
-      argv: this.target.programArgs("herdr-pool", args),
-      focus: true,
-    });
+    this.workerHistoryLaunchingId = session.run_id;
+    try {
+      run("tab.new", {
+        name: `${session.profile || harnessBadgeLabel(session.harness)} · ${session.run_id.slice(0, 8)}`,
+        folder: context.folder,
+        ...(context.space.id ? { space: context.space.id } : {}),
+        argv: this.target.programArgs("herdr-pool", args),
+        focus: true,
+      });
+    } catch (err) {
+      this.workerHistoryLaunchingId = "";
+      throw err;
+    }
     if (this.overlayId) closeOverlay(this.overlayId);
   }
 
@@ -12967,7 +12997,8 @@ export default class UsageBar extends View {
     this.syncWorkerHistoryContext();
     const historyContextKey = this.workerHistoryContextKey;
     const historyListRequest = this.workerHistoryRequest;
-    const folder = activeSpaceFolder();
+    const historyContext = this.workerHistoryContext();
+    const folder = this.workerHistoryOpen ? historyContext.folder : activeSpaceFolder();
     const orchs =
       Array.isArray(this.orchestrators) && this.orchestrators.length > 0
         ? this.orchestrators
@@ -13054,9 +13085,11 @@ export default class UsageBar extends View {
             h_flex()
               .gap(8)
               .items_center()
-              .child(div().text_size(14.5).font_semibold().child("⚡ Launch Team Lead Orchestrator"))
-              .child(
+              .child(div().id("worker-history-title").text_size(14.5).font_semibold()
+                .child(this.workerHistoryOpen ? "Worker history" : "⚡ Launch Team Lead Orchestrator"))
+              .when(!this.workerHistoryOpen, (el) => el.child(
                 div()
+                  .id("orch-launch-sandboxed")
                   .px(6)
                   .py(1)
                   .rounded(4)
@@ -13067,7 +13100,7 @@ export default class UsageBar extends View {
                   .font_semibold()
                   .text_color(t.accent)
                   .child("SANDBOXED")
-              )
+              ))
           )
           .child(
             h_flex()
@@ -13098,11 +13131,14 @@ export default class UsageBar extends View {
       )
       .child(
         div()
+          .id("worker-history-space-label")
           .text_size(11)
           .text_color(t.dim)
           .truncate()
           .tooltip(folder)
-          .child(`Active Space: ${folder} · Isolated from host harnesses, full hc & herdr-pool access`)
+          .child(this.workerHistoryOpen
+            ? `Space folder: ${folder}`
+            : `Active Space: ${folder} · Isolated from host harnesses, full hc & herdr-pool access`)
       )
       .child(
         h_flex()
@@ -13122,9 +13158,9 @@ export default class UsageBar extends View {
           .hover((s) => s.border_color(t.accent).bg(t.hover))
           .on_click((_e, cx) => this.toggleWorkerHistory(cx, historyContextKey, historyListRequest))
           .child(this.workerHistoryOpen ? "← Back to launchers" : "▸ Worker history")
-          .child(div().text_size(10).text_color(t.dim).child(this.workerHistoryLoaded
-            ? `${this.workerHistorySessions.length} of ${this.workerHistoryTotal}`
-            : "Open to browse saved chats"))
+          .child(div().text_size(10).text_color(t.dim).child(this.workerHistoryOpen
+            ? this.workerHistoryLoading ? "Loading…" : `${this.workerHistorySessions.length} saved`
+            : this.workerHistoryLoaded ? `${this.workerHistorySessions.length} of ${this.workerHistoryTotal}` : "Open to browse saved chats"))
       )
       .when(this.workerHistoryOpen, (el) => el.child(
         v_flex()
@@ -13168,11 +13204,12 @@ export default class UsageBar extends View {
                         .on_click((_e, cx) => this.selectWorkerHistoryProfile(cx, profile, historyContextKey, historyListRequest))
                         .child(profile || "All profiles")))
                     : div()))
-                .when(this.workerHistoryError, (actions) => actions.child(
-                  h_flex().id("worker-history-retry").h(22).px(7).items_center().rounded(4)
-                    .bg(t.raised).border_1().border_color(t.border).text_size(9.5).text_color(t.muted)
-                    .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
-                    .on_click((_e, cx) => this.loadWorkerHistory(cx, false, historyContextKey, historyListRequest)).child("Retry"))))
+                .child(h_flex().id("worker-history-refresh").h(22).px(7).items_center().rounded(4)
+                  .bg(t.raised).border_1().border_color(t.border).text_size(9.5).text_color(t.muted)
+                  .when(!this.workerHistoryLoading, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                    .on_click((_e, cx) => this.loadWorkerHistory(cx, false, historyContextKey, historyListRequest)))
+                  .when(this.workerHistoryLoading, (el) => el.opacity(0.55).disabled(true))
+                  .child(this.workerHistoryError ? "Retry" : "Refresh")))
           )
           .when(Boolean(this.workerHistoryError), (panel) => panel.child(
             div().text_size(10.5).text_color(t.blocked).child(this.workerHistoryError)
@@ -13194,13 +13231,7 @@ export default class UsageBar extends View {
             const details = this.workerHistoryDetails;
             const meta = [session.profile, session.model, formatWorkerHistoryDate(session.started_at), session.branch ? `⎇ ${session.branch}` : ""]
               .filter(Boolean).join(" · ");
-            const status = session.can_resume && session.worktree === "restorable"
-              ? "Will restore worktree"
-              : session.worktree === "missing"
-                ? `Worktree missing · ${session.reason || (session.can_resume ? "Resume may be unsupported" : "Resume unavailable")}`
-                : session.can_resume
-                  ? session.worktree === "present" ? "Ready" : "Resumable"
-                  : session.reason || "Resume unavailable";
+            const status = workerHistoryStatus(session);
             return v_flex()
               .id(`worker-history-row-${session.run_id}`)
               .w_full()
@@ -13222,7 +13253,8 @@ export default class UsageBar extends View {
                       .tooltip(session.title || session.run_id).child(session.title || "Untitled worker chat"))
                     .child(div().text_size(9.5).text_color(t.dim).truncate().tooltip(meta).child(meta || session.harness || "Pool worker")))
                   .child(h_flex().gap(5).items_center().flex_none()
-                    .when(session.active, (actions) => actions.child(div().text_size(9).text_color(t.accent).child("Active")))
+                    .when(session.active, (actions) => actions.child(div().px(5).py(1).rounded(4)
+                      .bg(t.selected).text_size(10).font_medium().text_color(t.accent).child("Active")))
                     .when(session.can_resume, (actions) => actions.child(
                       h_flex().id(`worker-history-resume-${session.run_id}`).h(22).px(7).items_center()
                         .rounded(4).bg(t.solid).text_color(t.solid_foreground).text_size(9.5).font_medium()
@@ -13262,7 +13294,7 @@ export default class UsageBar extends View {
             div().text_size(9.5).text_color(t.dim).child("Loading…")
           ))
       ))
-      .when(Boolean(this.orchError), (el) =>
+      .when(Boolean(this.orchError) && !this.workerHistoryOpen, (el) =>
         el.child(
           div()
             .px(10)
@@ -13425,7 +13457,9 @@ export default class UsageBar extends View {
             div()
               .text_size(10.5)
               .text_color(t.dim)
-              .child("Click Launch Auto for best quota, or pick any account chip directly.")
+              .child(this.workerHistoryOpen
+                ? "Resume opens the saved chat as-is; it won't send a task."
+                : "Click Launch Auto for best quota, or pick any account chip directly.")
           )
           .child(
             h_flex()
