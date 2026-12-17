@@ -1045,6 +1045,7 @@ func cmdRun(p Paths, args []string) {
 
 	sessionDir := p.SessionDir(runID)
 	var sessionLock *os.File
+	var leaseLock *os.File
 
 	exclude := map[string]bool{}
 	for _, id := range splitCSV(*excludeFlag) {
@@ -1515,7 +1516,7 @@ func cmdRun(p Paths, args []string) {
 
 		// Record active lease (for normal agent runs)
 		if !*editProfileFlag {
-			_ = writeLease(p, LeaseEntry{
+			leaseLock, err = writeLease(p, LeaseEntry{
 				RunID:     runID,
 				PID:       os.Getpid(),
 				AccountID: chosenAcc.ID,
@@ -1524,11 +1525,20 @@ func cmdRun(p Paths, args []string) {
 				SpaceKey:  ws.SpaceKey,
 				Cwd:       ws.Cwd,
 			})
+			if err != nil {
+				return fmt.Errorf("write active lease: %w", err)
+			}
 		}
 		return nil
 	})
 	if err != nil {
+		if leaseLock != nil {
+			_ = leaseLock.Close()
+		}
 		fatal("%v", err)
+	}
+	if leaseLock != nil {
+		defer leaseLock.Close()
 	}
 	if sessionLock != nil {
 		defer sessionLock.Close()
