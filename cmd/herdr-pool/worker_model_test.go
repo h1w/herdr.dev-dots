@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -12,11 +13,15 @@ func TestWorkerModelPolicyForEveryHarness(t *testing.T) {
 	for _, spec := range harnessSpecs {
 		t.Run(spec.Meta.ID, func(t *testing.T) {
 			account := spec.Meta.ID + "-1"
+			deniedID, selectedID := "previous", "selected"
+			if spec.Meta.ID == "zcode" {
+				deniedID, selectedID = "GLM-5.3", "glm-5.3-flash"
+			}
 			catalog := AccountQuotaSnap{
 				Status: "ok",
 				Models: []ModelInfoSnap{
-					{ID: "previous", IsFree: boolPtr(true)},
-					{ID: "selected", IsFree: boolPtr(true), ReasoningLevels: []string{"low", "high"}, ReasoningDefault: "low"},
+					{ID: deniedID, IsFree: boolPtr(true)},
+					{ID: selectedID, IsFree: boolPtr(true), ReasoningLevels: []string{"low", "high"}, ReasoningDefault: "low"},
 				},
 			}
 			denied := formatAccountModelID(spec.Meta.ID, catalog.Models[0])
@@ -40,6 +45,159 @@ func TestWorkerModelPolicyForEveryHarness(t *testing.T) {
 				t.Fatal("accepted a selected model without a catalog")
 			}
 		})
+	}
+}
+
+func TestZcodeFallbackInheritsProfileEffortAndHonorsEffortPolicy(t *testing.T) {
+	account := "zcode-lite"
+	snap := AccountQuotaSnap{Status: "ok", Models: []ModelInfoSnap{{ID: "glm-5.3-flash", IsFree: boolPtr(true)}}}
+	profile := ProfileInfo{Harness: "zcode", DefaultModel: "zai/GLM-5.3", ReasoningEffort: "low"}
+	policy := ResolvedSpacePolicy{EffectiveEnabledModels: map[string][]string{account: {"glm-5.3-flash"}}}
+	model, effort, err := resolveWorkerLaunchModel(profile, account, snap, nil, policy, "", "")
+	if err != nil || model != "GLM-5.3-Flash" || effort != "low" {
+		t.Fatalf("fallback did not retain the supported profile effort: %q, %q, %v", model, effort, err)
+	}
+	policy.EffectiveDisabledEfforts = map[string]map[string][]string{account: {"GLM-5.3-Flash": {"low"}}}
+	model, effort, err = resolveWorkerLaunchModel(profile, account, snap, nil, policy, "", "")
+	if err != nil || model != "GLM-5.3-Flash" || effort != "max" {
+		t.Fatalf("fallback did not skip the disabled profile effort: %q, %q, %v", model, effort, err)
+	}
+	if _, _, err := resolveWorkerLaunchModel(profile, account, snap, nil, policy, "GLM-5.3-Flash", "ultra"); err == nil {
+		t.Fatal("accepted an unsupported pinned effort")
+	}
+	snap.Models = append(snap.Models, ModelInfoSnap{ID: "GLM-5.2", IsFree: boolPtr(true)})
+	if _, _, err := resolveWorkerLaunchModel(profile, account, snap, nil, ResolvedSpacePolicy{}, "GLM-5.2", ""); err == nil || !strings.Contains(err.Error(), "native ZCode Coding Plan catalog") {
+		t.Fatalf("unsupported native model did not return a useful error: %v", err)
+	}
+}
+
+func TestSavedZcodePreviewIsUsedOnlyWhenAccountAndEffortPolicyPermitIt(t *testing.T) {
+	account := "zcode-lite"
+	snap := AccountQuotaSnap{Status: "ok", Models: []ModelInfoSnap{{ID: "glm-5.3-flash", IsFree: boolPtr(true)}}}
+	policy := ResolvedSpacePolicy{
+		EffectiveEnabledModels:   map[string][]string{account: {"glm-5.3-flash"}},
+		EffectiveDisabledEfforts: map[string]map[string][]string{account: {"GLM-5.3-Flash": {"low"}}},
+	}
+	pref := zcodeModelPreference{ProviderID: "zai-api", ModelID: "GLM-5.3-Flash", Options: &struct {
+		ReasoningLevel string `json:"reasoningLevel,omitempty"`
+	}{ReasoningLevel: "low"}}
+	model, effort := permittedSavedZcodePreference(account, snap, policy, pref)
+	if model != "GLM-5.3-Flash" || effort != "" {
+		t.Fatalf("saved preview ignored current model/effort policy incorrectly: %q, %q", model, effort)
+	}
+	pref.ModelID = "GLM-5.3"
+	if model, effort = permittedSavedZcodePreference(account, snap, policy, pref); model != "" || effort != "" {
+		t.Fatalf("disallowed saved model survived account policy: %q, %q", model, effort)
+	}
+}
+
+func TestZcodeOrchestratorsCannotBypassAccountPolicyFallback(t *testing.T) {
+	if canUseUnrankedAccountFallback("zcode", true, false) {
+		t.Fatal("ZCode orchestrator can fall back to an unranked account")
+	}
+	if !canUseUnrankedAccountFallback("codex", true, false) || !canUseUnrankedAccountFallback("zcode", false, true) {
+		t.Fatal("legacy non-ZCode orchestrator or edit-profile fallback changed")
+	}
+	policy := ResolvedSpacePolicy{AllowedAccounts: []string{"zcode-allowed"}}
+	if !isZcodeAccountAllowed(policy, "zcode-allowed") || isZcodeAccountAllowed(policy, "zcode-denied") {
+		t.Fatal("ZCode final account policy check does not match allowed accounts")
+	}
+}
+
+func TestZcodeStagingPinsEffortAndRestrictsNativeCodingPlanModels(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "provider_config.json")
+	if err := stageZcodeV2ProviderConfig("", dir, path, "offline-fixture-key", "https://localhost/mock", "glm-5.3-flash", "low", []string{"glm-5.3-flash"}, true, zcodeModelPreference{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := readJSONMapFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := cfg["config"].(map[string]any)["defaultModelSelection"].(map[string]any)
+	if stringValue(selection, "providerId") != "zai-api" || stringValue(selection, "modelId") != "GLM-5.3-Flash" || stringValue(selection, "options.reasoningLevel") != "low" {
+		t.Fatalf("native selection is not exact: %#v", selection)
+	}
+	rules := cfg["config"].(map[string]any)["modelConfigRules"].(map[string]any)["providerModelRules"].([]any)
+	got := map[string]bool{}
+	for _, item := range rules {
+		rule := item.(map[string]any)
+		if stringValue(rule, "providerId") != "zai-api" {
+			continue
+		}
+		got[stringValue(rule, "modelId")] = rule["config"].(map[string]any)["enabled"].(bool)
+	}
+	want := map[string]bool{"GLM-5.4": false, "GLM-5.3": false, "GLM-5.3-Flash": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("native Coding Plan model allowlist = %#v, want %#v", got, want)
+	}
+	profileConfig := filepath.Join(dir, "profile-provider.json")
+	if err := os.WriteFile(profileConfig, []byte(`{"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[]},"modelConfigRules":{"providerModelRules":[{"providerId":"zai-api","modelId":"GLM-5.3","config":{"enabled":false,"maxOutputTokens":2048}}]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	multiPath := filepath.Join(dir, "multi.json")
+	if err := stageZcodeV2ProviderConfig(profileConfig, dir, multiPath, "", "", "GLM-5.3-Flash", "low", []string{"GLM-5.3", "GLM-5.3-Flash"}, true, zcodeModelPreference{}); err != nil {
+		t.Fatal(err)
+	}
+	multi, err := readJSONMapFile(multiPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiRules := multi["config"].(map[string]any)["modelConfigRules"].(map[string]any)["providerModelRules"].([]any)
+	for _, item := range multiRules {
+		rule := item.(map[string]any)
+		if stringValue(rule, "modelId") == "GLM-5.3" {
+			settings := rule["config"].(map[string]any)
+			if settings["enabled"] != true || settings["maxOutputTokens"] != float64(2048) {
+				t.Fatalf("staging lost existing per-model settings: %#v", settings)
+			}
+		}
+	}
+	editPath := filepath.Join(dir, "edit.json")
+	if err := stageZcodeV2ProviderConfig("", dir, editPath, "", "", "GLM-5.3-Flash", "low", nil, false, zcodeModelPreference{}); err != nil {
+		t.Fatal(err)
+	}
+	editConfig, err := readJSONMapFile(editPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	editRules := editConfig["config"].(map[string]any)["modelConfigRules"].(map[string]any)["providerModelRules"].([]any)
+	if len(editRules) != 0 {
+		t.Fatalf("edit-profile staging added synthetic provider disables: %#v", editRules)
+	}
+	duplicateConfig := filepath.Join(dir, "duplicate-provider.json")
+	duplicateJSON := `{"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[]},"modelConfigRules":{"providerModelRules":[{"providerId":"zai-api","modelId":"glm-5.3","config":{"enabled":true}},{"providerId":"ZAI-API","modelId":"GLM-5.3","config":{"enabled":true,"maxOutputTokens":2048}}]}}}`
+	if err := os.WriteFile(duplicateConfig, []byte(duplicateJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	duplicatePath := filepath.Join(dir, "duplicate.json")
+	if err := stageZcodeV2ProviderConfig(duplicateConfig, dir, duplicatePath, "", "", "GLM-5.3-Flash", "low", []string{"GLM-5.3-Flash"}, true, zcodeModelPreference{}); err != nil {
+		t.Fatal(err)
+	}
+	duplicate, err := readJSONMapFile(duplicatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicateModelConfig := duplicate["config"].(map[string]any)["modelConfigRules"].(map[string]any)
+	if rules, ok := duplicateModelConfig["manualProviderModelRules"].([]any); !ok || len(rules) != 0 {
+		t.Fatalf("partial profile did not receive an empty manualProviderModelRules array: %#v", duplicateModelConfig)
+	}
+	duplicateRules := duplicateModelConfig["providerModelRules"].([]any)
+	glm53Count := 0
+	for _, item := range duplicateRules {
+		rule := item.(map[string]any)
+		if strings.EqualFold(stringValue(rule, "providerId"), "zai-api") && strings.EqualFold(stringValue(rule, "modelId"), "GLM-5.3") {
+			glm53Count++
+			if rule["config"].(map[string]any)["enabled"] != false || rule["config"].(map[string]any)["maxOutputTokens"] != float64(2048) {
+				t.Fatalf("duplicate model rule enabled a disallowed model or lost its settings: %#v", rule)
+			}
+		}
+	}
+	if glm53Count != 1 {
+		t.Fatalf("case-variant duplicate built-in rules were not collapsed: count=%d rules=%#v", glm53Count, duplicateRules)
+	}
+	if err := stageZcodeV2ProviderConfig("", dir, filepath.Join(dir, "unsupported.json"), "", "", "glm-5.2", "", nil, true, zcodeModelPreference{}); err == nil || !strings.Contains(err.Error(), "unavailable in the native ZCode Coding Plan catalog") {
+		t.Fatalf("unsupported native model did not fail clearly: %v", err)
 	}
 }
 
@@ -99,6 +257,7 @@ func TestRoutedWorkerLaunchBindings(t *testing.T) {
 			layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
 				RealHome: root, ProfileDir: profile, VaultPath: filepath.Join(root, "vault"),
 				SessionDir: filepath.Join(root, "run"), Model: tc.model, Effort: tc.effort, BinPath: tc.harness,
+				AllowedModels: []string{"GLM-5.3-Flash"},
 			})
 			if err != nil {
 				t.Fatal(err)

@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"herdr-pool/shared/zcodecatalog"
 )
 
 func isUnderHostSysRoot(p string) bool {
@@ -303,36 +305,8 @@ func normalizeZcodeModelID(modelID string) string {
 	if s == "" {
 		return defaultZcodeModelID
 	}
-	lower := strings.ToLower(s)
-	if !strings.HasPrefix(lower, "glm-") {
-		return s
-	}
-	// ZCode v0.18 official GLM catalog uses case-sensitive IDs like GLM-5.3-Flash, GLM-5.3-FlashX,
-	// GLM-5-Turbo, GLM-4.5-Air, GLM-5.1-Highspeed, GLM-5.4, etc.
-	parts := strings.Split(lower, "-")
-	parts[0] = "GLM"
-	for i := 1; i < len(parts); i++ {
-		switch parts[i] {
-		case "flash":
-			parts[i] = "Flash"
-		case "flashx":
-			parts[i] = "FlashX"
-		case "turbo":
-			parts[i] = "Turbo"
-		case "air":
-			parts[i] = "Air"
-		case "highspeed":
-			parts[i] = "Highspeed"
-		case "thinking":
-			parts[i] = "Thinking"
-		default:
-			// Uppercase trailing 'v' in vision versions like 4.6v -> 4.6V, 5v -> 5V
-			if strings.HasSuffix(parts[i], "v") && len(parts[i]) > 1 {
-				parts[i] = parts[i][:len(parts[i])-1] + "V"
-			}
-		}
-	}
-	return strings.Join(parts, "-")
+	id, _, _ := zcodecatalog.Apply(s, "", nil, "")
+	return id
 }
 
 func parseZcodeModelSelection(rawModel, defaultProviderID string) (providerID, modelID string) {
@@ -416,7 +390,7 @@ func ensureZcodeCredentialSecret(vaultSecretPath, runSecretPath string) error {
 // stageZcodeV2ProviderConfig writes ~/.zcode/v2/provider_config.json (schemaVersion 1)
 // using ZCode v0.18+'s built-in "zai-api" / "bigmodel-api" Coding Plan template so ZCode
 // boots authenticated with GLM-5.3 / GLM-5.3-Flash without requiring an OS keyring or /login.
-func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgPath, apiKey, baseURL, modelOverride, effortOverride string, previous zcodeModelPreference) error {
+func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgPath, apiKey, baseURL, modelOverride, effortOverride string, allowedModels []string, restrictModels bool, previous zcodeModelPreference) error {
 	tmplID := zcodeTemplateIDForBaseURL(baseURL)
 	var doc map[string]any
 
@@ -457,11 +431,16 @@ func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgP
 	if rules == nil {
 		rules = []any{}
 	}
-	if _, ok := cfg["modelConfigRules"]; !ok {
-		cfg["modelConfigRules"] = map[string]any{
-			"providerModelRules":       []any{},
-			"manualProviderModelRules": []any{},
-		}
+	modelConfigRules, _ := cfg["modelConfigRules"].(map[string]any)
+	if modelConfigRules == nil {
+		modelConfigRules = map[string]any{}
+		cfg["modelConfigRules"] = modelConfigRules
+	}
+	if _, ok := modelConfigRules["providerModelRules"].([]any); !ok {
+		modelConfigRules["providerModelRules"] = []any{}
+	}
+	if _, ok := modelConfigRules["manualProviderModelRules"].([]any); !ok {
+		modelConfigRules["manualProviderModelRules"] = []any{}
 	}
 
 	// Upsert the built-in Coding Plan template rule with the vault's API key
@@ -512,20 +491,11 @@ func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgP
 			"providerId": provID,
 			"modelId":    modID,
 		}
-		if previous.ModelID != "" && effortOverride == "" {
-			savedProvider, savedModel := parseZcodeModelSelection(previous.model(), tmplID)
-			if savedProvider == provID && savedModel == modID {
-				effortOverride = previous.effort()
-			}
-		}
 	} else if previous.ModelID != "" {
 		provID, modID := parseZcodeModelSelection(previous.model(), tmplID)
 		cfg["defaultModelSelection"] = map[string]any{
 			"providerId": provID,
 			"modelId":    modID,
-		}
-		if effortOverride == "" {
-			effortOverride = previous.effort()
 		}
 	} else {
 		sel, _ := cfg["defaultModelSelection"].(map[string]any)
@@ -534,6 +504,9 @@ func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgP
 		normProv := strings.ToLower(strings.TrimSpace(curProv))
 		if normProv == "" || strings.TrimSpace(curMod) == "" || normProv == "zai" || normProv == "account:zai-individual-coding-plan" || normProv == "account:bigmodel-individual-coding-plan" {
 			profModel, _ := readZcodeProfileModel(profileDir)
+			if strings.TrimSpace(profModel) == "" {
+				return fmt.Errorf("ZCode profile has no configured model; refusing to launch with a native fallback")
+			}
 			provID, modID := parseZcodeModelSelection(profModel, tmplID)
 			cfg["defaultModelSelection"] = map[string]any{
 				"providerId": provID,
@@ -541,10 +514,88 @@ func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgP
 			}
 		}
 	}
-	if effortOverride != "" {
-		if sel, ok := cfg["defaultModelSelection"].(map[string]any); ok {
-			sel["options"] = map[string]any{"reasoningLevel": effortOverride}
+	sel, _ := cfg["defaultModelSelection"].(map[string]any)
+	if sel == nil {
+		return fmt.Errorf("ZCode native model selection is unavailable; refusing to launch with an implicit model")
+	}
+	modelID, _ := sel["modelId"].(string)
+	providerID, _ := sel["providerId"].(string)
+	if strings.TrimSpace(providerID) == "" || strings.TrimSpace(modelID) == "" {
+		return fmt.Errorf("ZCode native model selection is incomplete; refusing to launch with an implicit model")
+	}
+	modelID = normalizeZcodeModelID(modelID)
+	codingPlanProvider := strings.EqualFold(providerID, zcodeTemplateZaiID) || strings.EqualFold(providerID, zcodeTemplateBigModelID)
+	if strings.HasPrefix(strings.ToLower(modelID), "glm-") {
+		if codingPlanProvider && !zcodecatalog.IsCodingPlanModel(modelID) {
+			return fmt.Errorf("GLM model %q is unavailable in the native ZCode Coding Plan catalog (supported: GLM-5.4, GLM-5.3, GLM-5.3-Flash)", modelID)
 		}
+		if !codingPlanProvider && !zcodecatalog.IsNativeGLM(modelID) {
+			return fmt.Errorf("GLM model %q is unavailable in the native ZCode model catalog", modelID)
+		}
+	}
+	sel["modelId"] = modelID
+	if codingPlanProvider && restrictModels {
+		allowed := make(map[string]bool, len(allowedModels))
+		for _, model := range allowedModels {
+			modelID, _, _ := zcodecatalog.Apply(model, "", nil, "")
+			if zcodecatalog.IsCodingPlanModel(modelID) {
+				allowed[strings.ToLower(modelID)] = true
+			}
+		}
+		if len(allowed) == 0 {
+			return fmt.Errorf("no native ZCode Coding Plan models are enabled for this account and Space")
+		}
+		if !allowed[strings.ToLower(modelID)] {
+			return fmt.Errorf("native ZCode model %q is not enabled for this account and Space", modelID)
+		}
+		modelConfigRules, _ := cfg["modelConfigRules"].(map[string]any)
+		if modelConfigRules == nil {
+			modelConfigRules = map[string]any{}
+			cfg["modelConfigRules"] = modelConfigRules
+		}
+		providerModelRules, _ := modelConfigRules["providerModelRules"].([]any)
+		modelConfigRules["providerModelRules"] = mergeZcodeCodingPlanProviderRules(providerModelRules, providerID, allowed)
+	}
+	_, nativeLevels, nativeDefault := zcodecatalog.Apply(modelID, "", nil, "")
+	selectedEffort := strings.TrimSpace(effortOverride)
+	if selectedEffort == "" {
+		if options, ok := sel["options"].(map[string]any); ok {
+			selectedEffort, _ = options["reasoningLevel"].(string)
+		}
+	}
+	selectedEffort = zcodecatalog.NormalizeEffort(selectedEffort)
+	if selectedEffort != "" {
+		valid := false
+		for _, level := range nativeLevels {
+			if level == selectedEffort {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return fmt.Errorf("reasoning effort %q is unsupported for native ZCode model %q", selectedEffort, modelID)
+		}
+	} else {
+		if previous.ModelID != "" {
+			savedProvider, savedModel := parseZcodeModelSelection(previous.model(), tmplID)
+			if savedProvider == providerID && strings.EqualFold(savedModel, modelID) {
+				candidate := zcodecatalog.NormalizeEffort(previous.effort())
+				for _, level := range nativeLevels {
+					if candidate != "" && candidate == level {
+						selectedEffort = candidate
+						break
+					}
+				}
+			}
+		}
+		if selectedEffort == "" {
+			selectedEffort = nativeDefault
+		}
+	}
+	if selectedEffort != "" {
+		sel["options"] = map[string]any{"reasoningLevel": selectedEffort}
+	} else {
+		delete(sel, "options")
 	}
 
 	if err := os.MkdirAll(filepath.Dir(runProviderCfgPath), 0o700); err != nil {
@@ -555,6 +606,70 @@ func stageZcodeV2ProviderConfig(profProviderCfgPath, profileDir, runProviderCfgP
 		return err
 	}
 	return writeTextFileAtomic(runProviderCfgPath, string(out)+"\n", 0o600)
+}
+
+func mergeZcodeCodingPlanProviderRules(existingRules []any, providerID string, allowed map[string]bool) []any {
+	codingPlanModels := zcodecatalog.CodingPlanModels()
+	canonicalModel := func(id string) string {
+		for _, model := range codingPlanModels {
+			if strings.EqualFold(strings.TrimSpace(id), model) {
+				return model
+			}
+		}
+		return ""
+	}
+	merged := make(map[string]map[string]any, len(codingPlanModels))
+	mergedConfig := make(map[string]map[string]any, len(codingPlanModels))
+	otherRules := make([]any, 0, len(existingRules)+len(codingPlanModels))
+	for _, item := range existingRules {
+		existing, ok := item.(map[string]any)
+		if !ok {
+			otherRules = append(otherRules, item)
+			continue
+		}
+		existingProvider, _ := existing["providerId"].(string)
+		existingModel, _ := existing["modelId"].(string)
+		canonical := canonicalModel(existingModel)
+		if !strings.EqualFold(existingProvider, providerID) || canonical == "" {
+			otherRules = append(otherRules, item)
+			continue
+		}
+		if merged[canonical] == nil {
+			merged[canonical] = make(map[string]any, len(existing)+1)
+			for key, value := range existing {
+				merged[canonical][key] = value
+			}
+			mergedConfig[canonical] = make(map[string]any)
+		}
+		for key, value := range existing {
+			if _, present := merged[canonical][key]; !present {
+				merged[canonical][key] = value
+			}
+		}
+		if config, ok := existing["config"].(map[string]any); ok {
+			for key, value := range config {
+				if _, present := mergedConfig[canonical][key]; !present {
+					mergedConfig[canonical][key] = value
+				}
+			}
+		}
+	}
+	for _, model := range codingPlanModels {
+		rule := merged[model]
+		if rule == nil {
+			rule = map[string]any{}
+		}
+		rule["providerId"] = providerID
+		rule["modelId"] = model
+		config := mergedConfig[model]
+		if config == nil {
+			config = map[string]any{}
+		}
+		config["enabled"] = allowed[strings.ToLower(model)]
+		rule["config"] = config
+		otherRules = append(otherRules, rule)
+	}
+	return otherRules
 }
 
 // stripZcodeSecrets removes any apiKey / token fields before syncing config.json back to a profile.
@@ -765,7 +880,7 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Stage v2/provider_config.json (schemaVersion 1) for ZCode v0.18+ Coding Plan API key & model selection
 	profProviderCfg := filepath.Join(ctx.ProfileDir, "provider_config.json")
 	runProviderCfg := filepath.Join(stateDir, "v2", "provider_config.json")
-	if err := stageZcodeV2ProviderConfig(profProviderCfg, ctx.ProfileDir, runProviderCfg, apiKey, baseURL, ctx.Model, ctx.Effort, previous); err != nil {
+	if err := stageZcodeV2ProviderConfig(profProviderCfg, ctx.ProfileDir, runProviderCfg, apiKey, baseURL, ctx.Model, ctx.Effort, ctx.AllowedModels, strings.TrimSpace(ctx.Model) != "" && !ctx.EditProfile, previous); err != nil {
 		return nil, fmt.Errorf("stage zcode v2 provider config: %w", err)
 	}
 	if ctx.EditProfile {

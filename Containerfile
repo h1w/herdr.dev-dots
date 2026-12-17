@@ -12,7 +12,10 @@ RUN mkdir -p /tmp/codex-dl \
     && chmod 0755 /codex \
     && rm -rf /tmp/codex-dl
 
-COPY daemon/go.mod daemon/*.go ./
+COPY go.mod go.sum ./
+COPY shared ./shared
+COPY daemon/go.mod daemon/*.go ./daemon/
+WORKDIR /src/daemon
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="-s -w" -o /usage-streamer-daemon .
 

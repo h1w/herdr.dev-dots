@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -307,7 +308,8 @@ func TestModelParsersAllHarnesses(t *testing.T) {
 	// 3. ZCode
 	zcodeRaw := `{"data":[{"id":"glm-4.5","display_name":"GLM-4.5"},{"id":"glm-5.3","display_name":"GLM-5.3"}]}`
 	zcodeModels, err := parseZcodeModelsPayload([]byte(zcodeRaw))
-	if err != nil || len(zcodeModels) != 2 || zcodeModels[0].ID != "glm-5.3" {
+	if err != nil || len(zcodeModels) != 2 || zcodeModels[0].ID != "GLM-5.3" ||
+		!reflect.DeepEqual(zcodeModels[0].ReasoningLevels, []string{"low", "high", "max"}) {
 		t.Fatalf("unexpected zcode models (newest first): %+v err=%v", zcodeModels, err)
 	}
 

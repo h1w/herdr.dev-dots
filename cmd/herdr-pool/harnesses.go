@@ -58,6 +58,7 @@ type SandboxBuildCtx struct {
 	Autonomous            bool
 	Model                 string
 	Effort                string
+	AllowedModels         []string
 	BinPath               string
 	TrustedPaths          []string
 	HindsightBankID       string
