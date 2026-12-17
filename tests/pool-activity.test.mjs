@@ -65,8 +65,10 @@ test("signals distinguish streaming, blocked, and an error with an account coold
   const failed = activityStatus("live", [], [{ kind: "error", status: 503, account: "key-1", reason: "Google 503" }], account, 0);
   assert.match(failed.compact, /Failed · HTTP 503 · Google key 1 · 1m 31s/);
   assert.match(failed.detail, /Google 503 · Google key 1 cooling down 1m 31s/);
-  assert.equal(activityStatus("live", [], [], account, 0, { status: 503, until_ms: 38_000 }).compact, "Model paused · 503 · all accounts · 38s");
-  assert.equal(activityStatus("legacy", [], [], account, 0, { status: 429, until_ms: 38_000 }).compact, "Shared rate limit · 429 · 38s");
+  assert.match(activityStatus("live", [], [], account, 0, { status: 503, until_ms: 38_000 }).compact,
+    /^Model paused · 503 · all accounts · 38s · until \d\d:\d\d:38$/);
+  assert.match(activityStatus("legacy", [], [], account, 0, { status: 429, until_ms: 37_100 }).compact,
+    /^Shared rate limit · 429 · 38s · until \d\d:\d\d:38$/);
   assert.equal(countdown(1_049 * 60_000 + 47_000), "17h 29m");
   assert.match(eventText({ request: 8, attempt: 2, kind: "error", status: 503 }), /Request 8 · Failed · Retry 1 \(attempt 2\) · HTTP 503/);
   assert.match(eventText({ request: 8, attempt: 1, kind: "attempt" }), /Request 8 · Attempt 1/);
@@ -120,26 +122,48 @@ test("closing during a pending poll ignores its late active response and retry n
   execImpl = async () => ({ code: 0, stdout: JSON.stringify(response) });
 });
 
+test("overlay disposal cancels the activity reader and countdown exactly once", async () => {
+  const canceled = [];
+  const monitor = new PoolActivity();
+  monitor.init({ session: { id: "work519", created_ms: 1234, machine: "vps" } }, {
+    spawn: () => ({ cancel: () => canceled.push("reader") }),
+    timer: { every: () => ({ cancel: () => canceled.push("timer") }) },
+  });
+  monitor.dispose();
+  monitor.dispose();
+  assert.deepEqual(canceled.sort(), ["reader", "timer"]);
+  assert.equal(monitor.closed, true);
+});
+
 test("failed polls back off, clear stale account activity, and recover without overlap", async () => {
   calls.length = 0;
   let polls = 0;
-  let sleeps = 0;
+  let backoff = 0;
   execImpl = async () => {
     polls++;
-    return polls === 1 ? { code: 1, stdout: "" } : { code: 0, stdout: JSON.stringify({ state: "unavailable" }) };
+    if (polls === 1) return { code: 1, stdout: "" };
+    const reply = polls === 2 ? { state: "unavailable" } : polls === 3
+      ? { state: "live", revision: 41, active: [], accounts: [], events: [] }
+      : { state: "ended" };
+    return { code: 0, stdout: JSON.stringify(reply) };
   };
   const monitor = new PoolActivity();
   monitor.session = { run_id: "run-7", started_at: "start", id: "work519", created_ms: 1234, machine: "vps" };
   monitor.state = "live";
   monitor.snapshot = { active: [{ kind: "streaming", account: "key-1" }], accounts: [{ id: "key-1" }] };
   const task = [];
-  const cx = { spawn: callback => task.push(callback(cx)), sleep: async () => { sleeps++; }, notify() {} };
+  const cx = { spawn: callback => task.push(callback(cx)), sleep: async (ms) => {
+    backoff += ms;
+    assert.equal(monitor.snapshot.active.length, 0);
+    assert.equal(monitor.snapshot.accounts.length, 0);
+  }, notify() {} };
   monitor.start(cx);
   await task[0];
-  assert.equal(polls, 2);
-  assert.ok(sleeps >= 1, "a failed request waits before retrying");
-  assert.equal(monitor.state, "unavailable");
-  assert.deepEqual(calls.map(call => call.options?.timeout), [8000, 8000]);
+  assert.equal(polls, 4);
+  assert.equal(backoff, 1200 + 2400);
+  assert.equal(monitor.state, "ended");
+  assert.deepEqual(calls.map(call => call.options?.timeout), [8000, 8000, 8000, 8000]);
+  assert.deepEqual(calls.map(call => JSON.parse(call.args.at(-1)).after), [undefined, undefined, undefined, 41]);
   execImpl = async () => ({ code: 0, stdout: JSON.stringify(response) });
 });
 
@@ -184,9 +208,9 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   monitor.model = "fixed-model";
   monitor.state = "live";
   monitor.snapshot = {
-    now_ms: Date.now(), requests: 3, attempts: 4, retries: 1, errors: 1,
+    now_ms: Date.now(), requests: 4, attempts: 4, retries: 1, errors: 1, blocked: 1,
     accounts: [{ id: "key-1", label: "Key one", usage: { rpd: 13, rpd_limit: 20, rpm: 1 } }],
-    events: [{ at_ms: Date.now(), request: 3, attempt: 2, kind: "error", account: "key-1", status: 503, reason: "Google 503", duration_ms: 842 }],
+    events: [{ at_ms: Date.now(), request: 3, attempt: 2, kind: "error", account: "key-1", status: 503, reason: "Google AI Studio temporarily unavailable (503)", duration_ms: 842 }],
     active: [],
   };
   const tree = monitor.render();
@@ -197,14 +221,15 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   assert.match(allText, /Ready/);
   assert.match(allText, /#3 · retry 1 Failed · HTTP 503 Key one 842ms/);
   assert.match(allText, /LAST USED/);
+  assert.match(allText, /Blocked 1/);
   assert.match(allText, /Pool activity · Worker/);
   assert.match(allText, /Temporarily unavailable/);
   assert.ok(tree.items);
   const tooltips = [];
   const collectTooltips = node => { if (node?.tooltipText) tooltips.push(node.tooltipText); for (const child of node?.items ?? []) collectTooltips(child); };
   collectTooltips(tree);
-  assert.ok(tooltips.some(value => String(value).includes("Google 503")), "the timeline keeps its full failure reason in a tooltip");
-  assert.ok(tooltips.some(value => String(value).includes("not the provider's exact remaining quota")), "usage explains its local scope");
+  assert.ok(tooltips.some(value => String(value).includes("Google AI Studio temporarily unavailable (503)")), "the timeline keeps its full failure reason in a tooltip");
+  assert.ok(tooltips.some(value => String(value).includes("Local requests for this Google project · 1 in the last minute")), "usage explains its local scope");
 
   monitor.snapshot = {
     now_ms: Date.now(), requests: 4, attempts: 4, retries: 0, errors: 0,
@@ -216,6 +241,8 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
     events: [
       { at_ms: 5000, request: 1, attempt: 1, kind: "error", account: "key-4", status: 503 },
       { at_ms: 5000, request: 1, attempt: 1, kind: "error", account: "key-4", status: 503 },
+      { at_ms: 5001, request: 2, attempt: 1, kind: "error", account: "key-5", status: 429 },
+      { at_ms: 5002, request: 1, attempt: 2, kind: "attempt", account: "key-5" },
     ],
   };
   const inFlight = monitor.render();
@@ -224,6 +251,7 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   assert.match(activeText, /GAI 4, GAI 5/);
   assert.match(activeText, /Active · Streaming · 2s/);
   assert.match(activeText, /Active · Pending · 1s/);
+  assert.match(activeText, /#1 · retry 1 Started GAI 5\s+From GAI 4/);
   const ids = [];
   const visit = node => { if (typeof node?.key === "string" && node.key.startsWith("pool-activity-event-")) ids.push(node.key); for (const child of node?.items ?? []) visit(child); };
   visit(inFlight);
@@ -234,8 +262,9 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
     shared_pause: { status: 429, until_ms: Date.now() + 38_000 },
     accounts: [{ id: "pool-key", label: "Shared key", usage: { rpd: 13, rpd_limit: 20 } }], events: [] };
   const legacyView = monitor.render();
-  assert.match(text(legacyView), /key identity and history unknown/);
+  assert.match(text(legacyView), /This agent started before live tracking was available/);
+  assert.match(text(legacyView), /ACTIVE ACCOUNT Unknown/);
   assert.doesNotMatch(text(legacyView), /Ready/);
   assert.match(text(legacyView), /Shared rate limit · 429/);
-  assert.match(text(legacyView), /Requests — Attempts — Retries — Errors —/);
+  assert.doesNotMatch(text(legacyView), /Requests|Retries/);
 });

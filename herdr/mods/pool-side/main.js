@@ -11,7 +11,11 @@ import { SIDEBAR, DEFAULT_SIDEBAR_WIDTH, expanded, findNode, sidebarMode, rememb
 export default class SheetSide extends View {
   init(_props, cx) {
     const options = props();
-    if (options?.activityMonitor) { this.activity = new PoolActivity(options, cx); return; }
+    if (options?.activityMonitor) {
+      this.activity = new PoolActivity();
+      this.activity.init(options, cx);
+      return;
+    }
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
     this.part = options?.part ?? "spaces";
     const persist = !checking();
@@ -21,6 +25,10 @@ export default class SheetSide extends View {
     } else if (this.part === "agents") {
       this.agents = new AgentList(cx, persist);
     }
+  }
+
+  close() {
+    this.activity?.dispose();
   }
 
   button(t, id, glyph, label, action) {
