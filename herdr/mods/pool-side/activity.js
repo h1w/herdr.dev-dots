@@ -15,6 +15,7 @@ export function activityArgs(session, after) {
     started_at: activity.started_at,
     id: session.id,
     created_ms: session.created_ms,
+    client_status: true,
   };
   if (Number.isFinite(after)) identity.after = after;
   return ["sessions", "--activity", JSON.stringify(identity)];
@@ -51,6 +52,32 @@ function time(at) {
 // Show the first complete second after a fractional reset time.
 function deadline(until) {
   return time(Math.ceil(until / 1000) * 1000);
+}
+
+function gatewayStatus(data, active, now) {
+  const known = Number.isFinite(data.initial_timeout_ms) && data.initial_timeout_ms > 0;
+  const connect = data.connect_timeout_ms > 0 ? `Connect ≤ ${elapsed(data.connect_timeout_ms)}` : "";
+  const info = known
+    ? [connect, `Initial timeout · ${elapsed(data.initial_timeout_ms)} total`].filter(Boolean).join(" · ")
+    : "Older gateway · relaunch this worker for updated retries";
+  const detail = known
+    ? "The time to start a response includes connecting and switching keys. A stream can continue past this limit."
+    : "This process does not report its timeouts. Resume the worker in a new process to apply the latest retry policy.";
+  const retry = data.client_retry;
+  if (Number.isSafeInteger(retry?.attempt) && retry.attempt > 0) {
+    const when = retry.until_ms > now ? `retry in ${countdown(retry.until_ms - now)}` : "retry due";
+    return {
+      label: `OpenCode · attempt ${retry.attempt} · ${when}`,
+      extra: known ? info : "Older gateway · relaunch worker",
+      detail: `Retry shown by the OpenCode terminal. Pool retries are counted separately. ${detail}`,
+      warn: true,
+    };
+  }
+  const pending = active.filter(item => item.kind === "attempt" && Number.isFinite(item.deadline_ms));
+  const remaining = pending.slice(0, 2).map(item =>
+    `#${item.request} · ${item.deadline_ms > now ? countdown(item.deadline_ms - now) + " left" : "deadline reached"}`);
+  if (pending.length > 2) remaining.push(`+${pending.length - 2}`);
+  return { label: info, extra: remaining.join("   "), detail, warn: !known };
 }
 
 function shortReason(reason) {
@@ -282,7 +309,7 @@ export default class PoolActivity {
     this.clock = cx.timer.every(1000, cx => {
       if (this.closed || this.state === "ended" || !window()?.visible) return;
       if (!this.validIdentity()) return this.end(cx);
-      if (this.snapshot?.active?.length || this.snapshot?.accounts?.some(a => a.until_ms)) cx.notify();
+      if (this.snapshot?.active?.length || this.snapshot?.client_retry || this.snapshot?.accounts?.some(a => a.until_ms)) cx.notify();
     });
   }
 
@@ -348,7 +375,7 @@ export default class PoolActivity {
           } catch {
             if (this.closed || this.state === "ended") return;
             this.revision = undefined;
-            this.snapshot = this.snapshot ? { ...this.snapshot, active: [], accounts: [], shared_pause: null } : null;
+            this.snapshot = this.snapshot ? { ...this.snapshot, active: [], accounts: [], shared_pause: null, client_retry: null } : null;
             this.error = "Could not refresh activity. Retrying shortly.";
             cx.notify();
             delay = Math.min(delay ? delay * 2 : 1200, 12000);
@@ -403,7 +430,7 @@ export default class PoolActivity {
     for (const item of active) activeByAttempt.set(`${item.request ?? "x"}/${item.attempt ?? 0}`, item);
     const legacy = this.state === "legacy" || this.session.legacy;
     const showGatewayInfo = this.state === "live" && !this.error;
-    const hasInitialTimeout = Number.isFinite(data.initial_timeout_ms) && data.initial_timeout_ms >= 0;
+    const gateway = gatewayStatus(data, active, now);
     const last = events.find(item => item.account);
     const activeLabels = [...activeByAccount.keys()].map(id => accountMap.get(id)?.label || id);
     const lastLabel = last ? accountMap.get(last.account)?.label || last.account : "None yet";
@@ -462,14 +489,10 @@ export default class PoolActivity {
             v_flex().flex_1().gap(3).tooltip(help)
               .child(div().text_size(11).text_color(t.muted).child(label))
               .child(div().text_size(15).font_semibold().child(Number.isFinite(count) ? String(count) : "—")))))
-      .when(!legacy && showGatewayInfo, el => el.child(h_flex().h(27).px(16).flex_none().items_center().border_b(1).border_color(t.border)
-        .child(div().min_w(0).truncate().text_size(11).text_color(hasInitialTimeout ? t.muted : t.bad)
-          .tooltip(hasInitialTimeout
-            ? "Initial timeout reported by this gateway."
-            : "Older gateway. Relaunch this worker for updated retries.")
-          .child(hasInitialTimeout
-            ? `Initial timeout · ${elapsed(data.initial_timeout_ms)}`
-            : "Older gateway · relaunch this worker for updated retries"))))
+      .when(!legacy && showGatewayInfo, el => el.child(h_flex().h(27).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
+        .tooltip(gateway.detail)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(gateway.warn ? t.bad : t.muted).child(gateway.label))
+        .when(Boolean(gateway.extra), row => row.child(div().max_w(300).truncate().text_size(11).text_color(t.muted).child(gateway.extra)))))
       .child(v_flex().flex_1().min_h(0).overflow_hidden().px(12).py(10).gap(6)
         .child(h_flex().h(22).px(8).flex_none().items_center().justify_between()
           .child(div().text_size(12).font_medium().child(`${legacy ? "Current pool for this Space" : "Accounts"} · ${accounts.length}`))

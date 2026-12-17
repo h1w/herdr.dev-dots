@@ -46,12 +46,12 @@ test("activity reads are tied to the exact sidebar launch and optional revision"
     activity: { run_id: "run-7", started_at: "2026-12-17T10:00:00Z" },
     id: "work519", created_ms: 1234,
   }, 8))), ["sessions", "--activity", JSON.stringify({
-    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234, after: 8,
+    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234, client_status: true, after: 8,
   })]);
   assert.deepEqual(JSON.parse(JSON.stringify(activityArgs({
     activity: { run_id: "run-7", started_at: "2026-12-17T10:00:00Z" }, id: "work519", created_ms: 1234,
   }))), ["sessions", "--activity", JSON.stringify({
-    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234,
+    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234, client_status: true,
   })]);
 });
 
@@ -150,11 +150,38 @@ test("monitor binds polling to its captured machine and closes its overlay", asy
   assert.equal(calls[0].options.on, "vps");
   assert.equal(calls[0].options.timeout, 8000);
   assert.deepEqual(JSON.parse(calls[0].args.at(-1)), {
-    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234,
+    run_id: "run-7", started_at: "2026-12-17T10:00:00Z", id: "work519", created_ms: 1234, client_status: true,
   });
   assert.equal(monitor.state, "ended");
   monitor.close();
   assert.deepEqual(calls.at(-1), { close: "overlay-7" });
+});
+
+test("the OpenCode retry notice and the gateway deadline are independent of Pool retry counts", () => {
+  const monitor = new PoolActivity();
+  monitor.state = "live";
+  monitor.session = { id: "helper" };
+  const now = monitor.receivedAt = Date.now();
+  const text = node => typeof node === "string" ? node : (node?.items ?? []).map(text).join(" ");
+  monitor.snapshot = {
+    now_ms: now, requests: 55, attempts: 53, retries: 0, errors: 26, blocked: 2,
+    accounts: [{ id: "key" }], active: [], events: [{ kind: "blocked", status: 503, request: 54 }],
+    client_retry: { attempt: 5, until_ms: now + 13000 },
+  };
+  assert.match(text(monitor.render()), /Pool retries 0 .*OpenCode · attempt 5 · retry in 13s Older gateway/);
+  monitor.snapshot.now_ms += 14000;
+  assert.match(text(monitor.render()), /OpenCode · attempt 5 · retry due/);
+  monitor.snapshot.client_retry = null;
+  monitor.snapshot.initial_timeout_ms = 60000;
+  monitor.snapshot.connect_timeout_ms = 15000;
+  monitor.snapshot.active = [{ kind: "attempt", request: 55, attempt: 3, at_ms: now + 12_000, deadline_ms: now + 33000, account: "key" }];
+  const fresh = text(monitor.render());
+  assert.match(fresh, /Connect ≤ 15s · Initial timeout · 1m 00s total #55 · 19s left/);
+  assert.doesNotMatch(fresh, /retry due|Older gateway/);
+  monitor.snapshot.active[0].kind = "streaming";
+  assert.doesNotMatch(text(monitor.render()), /19s left|deadline reached/);
+  monitor.state = "ended";
+  assert.doesNotMatch(text(monitor.render()), /Initial timeout|Older gateway/);
 });
 
 test("closing during a pending poll ignores its late active response and retry never overlaps", async () => {

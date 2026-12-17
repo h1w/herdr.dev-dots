@@ -12,11 +12,12 @@ import (
 // A resume can reuse a run directory. Match the precise terminal launch
 // before waiting, and again in the process that owns the activity.
 type activityQuery struct {
-	RunID     string  `json:"run_id"`
-	StartedAt string  `json:"started_at"`
-	ID        string  `json:"id"`
-	CreatedMS int64   `json:"created_ms"`
-	After     *uint64 `json:"after,omitempty"`
+	RunID        string  `json:"run_id"`
+	StartedAt    string  `json:"started_at"`
+	ID           string  `json:"id"`
+	CreatedMS    int64   `json:"created_ms"`
+	After        *uint64 `json:"after,omitempty"`
+	ClientStatus bool    `json:"client_status,omitempty"`
 }
 
 func (q activityQuery) matches(meta SessionMeta) bool {
@@ -106,6 +107,9 @@ func sessionActivity(p Paths, q activityQuery) activitySnapshot {
 	var snapshot activitySnapshot
 	if json.NewEncoder(conn).Encode(q) != nil || json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&snapshot) != nil {
 		return unavailable
+	}
+	if q.ClientStatus && snapshot.mayHaveClientRetry() {
+		snapshot.ClientRetry = readOpenCodeRetry(q, snapshot.NowMS)
 	}
 	return snapshot
 }

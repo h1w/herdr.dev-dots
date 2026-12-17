@@ -41,6 +41,7 @@ type activitySnapshot struct {
 	Events      []apiEvent        `json:"events"`
 	Accounts    []activityAccount `json:"accounts"`
 	SharedPause *activityPause    `json:"shared_pause,omitempty"`
+	ClientRetry *activityRetry    `json:"client_retry,omitempty"`
 
 	// Report the serving process's own deadlines. A newer CLI reading an
 	// older live socket must not substitute its own retry policy.
