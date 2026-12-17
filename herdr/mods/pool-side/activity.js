@@ -95,7 +95,7 @@ export function eventText(event) {
 
 export function activityStatus(state, active, events, accounts, now, pause, networkError = null) {
   if (networkError) return { compact: "Reconnecting", detail: networkError, tone: "bad" };
-  if ((state === "live" || state === "legacy") && pause && pause.until_ms > now) {
+  if ((state === "live" || state === "legacy") && !active.length && pause && pause.until_ms > now) {
     const remaining = `${countdown(pause.until_ms - now)} · until ${deadline(pause.until_ms)}`;
     const compact = pause.status === 429
       ? `Shared rate limit · 429 · ${remaining}`
@@ -127,7 +127,8 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
   }
   if (active.length) {
     const names = [...new Set(active.map(item => accounts.get(item.account)?.label ?? item.account).filter(Boolean))];
-    const compact = `In progress${names.length ? ` · ${names.join(", ")}` : ""}`;
+    const attempt = active[0].attempt;
+    const compact = [attempt > 1 ? `Pool retry ${attempt - 1}` : "In progress", ...names].join(" · ");
     return { compact, detail: compact, tone: "good" };
   }
   const latest = [...events].reverse().find(item => ["error", "blocked", "success", "canceled"].includes(item.kind));
@@ -135,8 +136,12 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
   const account = accounts.get(latest.account);
   const label = account?.label ?? latest.account;
   if (latest.kind === "blocked") {
-    const wait = latest.until_ms > now ? ` · until ${deadline(latest.until_ms)}` : "";
-    const compact = [latest.attempt ? "No further retry" : "Last request blocked", latest.status, shortReason(latest.reason)].filter(Boolean).join(" · ") + wait;
+    const rows = [...accounts.values()];
+    const exhausted = rows.length > 0 && rows.every(row => row.until_ms > now ||
+      (!Number.isFinite(row.until_ms) && row.reason));
+    const title = exhausted ? "No keys ready" : latest.attempt ? "Last request stopped" : "Last request blocked";
+    const wait = latest.until_ms > now ? `until ${deadline(latest.until_ms)}` : "";
+    const compact = [title, wait, latest.status, shortReason(latest.reason)].filter(Boolean).join(" · ");
     return { compact, detail: compact, tone: "bad" };
   }
   if (latest.kind === "error") {
@@ -156,8 +161,9 @@ function accountState(account, state, now) {
   if (account.until_ms > now) {
     const reason = account.reason || "";
     const quota = reason.match(/\b(RPD|RPM|TPD|TPM)\b/);
-    const kind = /\b503\b/.test(reason) ? "503 cooldown" : /\b429\b/.test(reason) ? "429 quota"
-      : quota ? `${quota[1]} limit` : /rate limit/i.test(reason) ? "Rate limit" : "Cooling down";
+    const code = reason.match(/\b(4\d\d|5\d\d)\b/);
+    const kind = quota ? `${quota[1]} limit` : code ? (code[1] === "429" ? "429 quota" : `${code[1]} cooldown`)
+      : /rate limit/i.test(reason) ? "Rate limit" : "Cooling down";
     return `${kind} · ${countdown(account.until_ms - now)}`;
   }
   if (!Number.isFinite(account.until_ms) && account.reason) return account.reason;
@@ -371,12 +377,14 @@ export default class PoolActivity {
     const ready = accounts.length - cooling - unavailable;
     const counts = [`${ready} ${legacy ? "without cooldown" : "ready"}`, `${cooling} cooling`, unavailable && `${unavailable} unavailable`]
       .filter(Boolean).join(" · ");
-    const priority = account => activeByAccount.has(account.id) ? 0 : account.until_ms > now ? 1 : 2;
+    const priority = account => activeByAccount.has(account.id) ? 0
+      : account.until_ms > now ? account.until_ms
+      : !Number.isFinite(account.until_ms) && account.reason ? Number.MAX_SAFE_INTEGER : 1;
     const orderedAccounts = [...accounts].sort((a, b) => priority(a) - priority(b));
     const metrics = [
-      ["Requests", data.requests, "Requests received from OpenCode"],
+      ["OpenCode requests", data.requests, "Requests received from OpenCode, including its own retries"],
       ["Attempts", data.attempts, "All attempts sent to the provider, including retries"],
-      ["Retries", data.retries, "Extra attempts within one request. An OpenCode retry starts a new request."],
+      ["Pool retries", data.retries, "Extra attempts within one request. An OpenCode retry starts a new request."],
       ["Errors", data.errors, "Failed upstream attempts, including those followed by a successful retry"],
       ["Blocked", data.blocked, "Requests stopped locally before contacting the provider"],
     ];

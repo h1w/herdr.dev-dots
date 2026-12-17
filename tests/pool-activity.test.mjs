@@ -244,6 +244,8 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   const text = node => typeof node === "string" ? node : (node?.items ?? []).flatMap(child => [text(child)]).join(" ");
   const allText = text(tree);
   assert.match(allText, /Google AI Studio/);
+  assert.match(allText, /OpenCode requests 4/);
+  assert.match(allText, /Pool retries 1/);
   assert.match(allText, /13\/20 today/);
   assert.match(allText, /Ready/);
   assert.match(allText, /#3 · retry 1 Failed · HTTP 503 Key one 842ms/);
@@ -257,6 +259,27 @@ test("activity view shows provider state, usage, attempt sequence and legacy lim
   collectTooltips(tree);
   assert.ok(tooltips.some(value => String(value).includes("Google AI Studio temporarily unavailable (503)")), "the timeline keeps its full failure reason in a tooltip");
   assert.ok(tooltips.some(value => String(value).includes("Local requests for this Google project · 1 in the last minute")), "usage explains its local scope");
+
+  const now = Date.now();
+  monitor.snapshot = {
+    now_ms: now, accounts: [
+      { id: "red", label: "Daily", reason: "RPD limit", until_ms: now + 9000000 },
+      { id: "slow", label: "Timed out", reason: "Provider timeout (504)", until_ms: now + 15000 },
+      { id: "ok", label: "Next key" },
+      { id: "active", label: "Current" },
+    ],
+    active: [{ kind: "attempt", request: 5, attempt: 2, account: "active", at_ms: now }],
+    events: [],
+  };
+  const switching = text(monitor.render());
+  assert.match(switching, /Pool retry 1 · Current/);
+  assert.match(switching, /Current Active .*Next key Ready .*Timed out 504 cooldown .*Daily RPD limit/);
+  monitor.snapshot.accounts.length = 2;
+  monitor.snapshot.active = [];
+  monitor.snapshot.events.push({ request: 5, attempt: 2, kind: "blocked", status: 504, until_ms: now + 15000 });
+  assert.match(text(monitor.render()), /No keys ready · until \d\d:\d\d:\d\d · 504/);
+  monitor.snapshot.now_ms += 16000;
+  assert.match(text(monitor.render()), /Last request stopped · 504/);
 
   monitor.snapshot = {
     now_ms: Date.now(), requests: 4, attempts: 4, retries: 0, errors: 0,
