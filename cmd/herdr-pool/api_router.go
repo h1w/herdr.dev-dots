@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -123,6 +124,9 @@ type apiGateway struct {
 	token    string
 	client   *http.Client
 	requests atomic.Uint64
+	// Test-injectable ceiling for the initial upstream response. Zero keeps
+	// the production default from api_initial_response.go.
+	initialResponseTimeoutOverride time.Duration
 }
 
 // No system-wide listener and no provider credentials inside the sandbox.
@@ -152,7 +156,6 @@ func startAPIGateway(route apiRoute, network string) (baseURL, token string, clo
 		proxy, _ := req.Context().Value(apiProxyContextKey{}).(*url.URL)
 		return proxy, nil
 	}
-	transport.ResponseHeaderTimeout = 2 * time.Minute
 	gateway := &apiGateway{route: route, token: token, client: &http.Client{
 		Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -175,9 +178,17 @@ func (g *apiGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (g *apiGateway) request(r *http.Request, target string, body []byte, cred apiCredential) (*http.Response, error) {
-	ctx := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
+	parent := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
+	timeout := g.initialResponseTimeout()
+	// The timer cancels only this attempt, so the retry loop can still use the
+	// parent request after a timeout. Stopping it once a successful response
+	// starts is what keeps an ongoing stream alive.
+	ctx, cancel := context.WithCancelCause(parent)
+	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
+		timer.Stop()
+		cancel(err)
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -193,7 +204,49 @@ func (g *apiGateway) request(r *http.Request, target string, body []byte, cred a
 	if accept := r.Header.Get("Accept"); accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-	return g.client.Do(req)
+	resp, err := g.client.Do(req)
+	if err != nil {
+		timedOut := apiInitialResponseTimedOut(ctx)
+		timer.Stop()
+		cancel(context.Canceled)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if timedOut {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, err
+	}
+	if resp.Body == nil {
+		resp.Body = http.NoBody
+	}
+	buffered := bufio.NewReaderSize(resp.Body, apiInitialResponseBuffer)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// The error body stays under the same ceiling so a stalled body cannot
+		// hold the retry loop; the caller drains or closes it.
+		resp.Body = &apiInitialResponseBody{reader: buffered, closer: resp.Body, ctx: ctx, cancel: cancel, timer: timer}
+		return resp, nil
+	}
+	// Wait for the first byte, not just the headers: a 2xx with an empty or
+	// stuck body has not produced a usable response. Peek leaves the byte (and
+	// any error returned with it) in the buffer, so the stream is never
+	// truncated by this probe, buffered beyond one read, or replayed.
+	if _, err := buffered.Peek(1); err != nil {
+		timedOut := apiInitialResponseTimedOut(ctx)
+		timer.Stop()
+		cancel(context.Canceled)
+		_ = resp.Body.Close()
+		if timedOut {
+			return nil, context.DeadlineExceeded
+		}
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("upstream response ended before any content: %w", err)
+	}
+	timer.Stop()
+	resp.Body = &apiInitialResponseBody{reader: buffered, closer: resp.Body, ctx: ctx, cancel: cancel, timer: timer}
+	return resp, nil
 }
 
 func streamAPIResponse(w http.ResponseWriter, resp *http.Response, onEnd func(error, bool)) {
