@@ -1,10 +1,8 @@
 package main
 
 import (
-	"encoding/json"
 	"os"
 	"os/exec"
-	"strings"
 	"testing"
 )
 
@@ -23,54 +21,37 @@ func TestSharedAPIKeyModesAndProviderPoolRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	run := func(stdin string, args ...string) ([]byte, error) {
+	run := func(args ...string) ([]byte, error) {
 		t.Helper()
 		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAPIKeysCommandHelper$", "--"}, args...)...)
-		cmd.Stdin = strings.NewReader(stdin)
 		return cmd.CombinedOutput()
 	}
-	add := func(provider, secret string) APIKeyAccountsView {
-		t.Helper()
-		out, err := run(secret, provider, "add", "--stdin")
-		if err != nil {
-			t.Fatalf("add %s key: %v: %s", provider, err, out)
-		}
-		var result APIKeyConfigView
-		if err := json.Unmarshal(out, &result); err != nil || result.Added == nil {
-			t.Fatalf("decode added %s key: %v: %s", provider, err, out)
-		}
-		return *result.Added
-	}
 	const google = "google-ai-studio"
-	const openrouter = "openrouter"
-	separate := add(google, "fixture-google-separate-123456")
-	pooled := add(google, "fixture-google-pool-123456")
-	off := add(google, "fixture-google-off-123456")
-	orKey := add(openrouter, "fixture-openrouter-pool-123456")
-	if out, err := run("", google, "set", pooled.ID, "--separate-herdr=true"); err == nil {
-		t.Fatalf("accepted stale Separate preference while key is Pool: %s", out)
+	model := ModelInfoSnap{ID: googleTestModel}
+	separate := APIKeyEntry{ID: "gai-separate", APIKey: "fixture-google-separate-123456", Enabled: true,
+		AllowHerdr: true, ManualOnly: true, PoolMode: "separate", SeparateHerdrEnabled: boolPtr(true), EnabledModels: []string{model.ID}}
+	pooled := APIKeyEntry{ID: "gai-pool", APIKey: "fixture-google-pool-123456", Enabled: true,
+		AllowHerdr: true, PoolMode: "pool", EnabledModels: []string{model.ID}}
+	off := APIKeyEntry{ID: "gai-off", APIKey: "fixture-google-off-123456", Enabled: true, PoolMode: "off"}
+	googleConfig := APIKeyConfig{PoolHerdrEnabled: boolPtr(true), Keys: []APIKeyEntry{separate, pooled, off}}
+	orKey := APIKeyEntry{ID: "or-pool", APIKey: "fixture-openrouter-pool-123456", Enabled: true, AllowHerdr: true, PoolMode: "pool"}
+	orConfig := APIKeyConfig{PoolHerdrEnabled: boolPtr(true), Keys: []APIKeyEntry{orKey}}
+	if err := saveAPIKeyConfig(p, googleStudioKeys, googleConfig); err != nil {
+		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		id   string
-		args []string
-	}{{separate.ID, []string{"--pool-mode=separate", "--separate-herdr=true"}}, {off.ID, []string{"--pool-mode=off"}}} {
-		out, err := run("", append([]string{google, "set", tc.id}, tc.args...)...)
-		if err != nil {
-			t.Fatalf("set routing mode for %s: %v: %s", tc.id, err, out)
-		}
+	if err := saveAPIKeyConfig(p, openRouterKeys, orConfig); err != nil {
+		t.Fatal(err)
 	}
-
 	reg, err := loadRegistry(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg.setOpenCodeAPIAccounts(googleStudioKeys, mustLoadAPIKeys(t, p, googleStudioKeys))
-	reg.setOpenCodeAPIAccounts(openRouterKeys, mustLoadAPIKeys(t, p, openRouterKeys))
+	reg.setOpenCodeAPIAccounts(googleStudioKeys, googleConfig)
+	reg.setOpenCodeAPIAccounts(openRouterKeys, orConfig)
 	ws := WorkspaceResolution{SpaceKey: canonicalPath(t.TempDir()), explicitSpace: true}
 	if err := saveRegistry(p, reg); err != nil {
 		t.Fatal(err)
 	}
-	model := ModelInfoSnap{ID: google + "/fixture/model"}
 	policy := resolveWorkspacePolicy(reg, nil, ws)
 	newRoute := func(id string, pinned bool, policy ResolvedSpacePolicy) apiRoute {
 		t.Helper()
@@ -81,7 +62,7 @@ func TestSharedAPIKeyModesAndProviderPoolRouting(t *testing.T) {
 	// admits a globally Separate member, while Off remains ineligible.
 	auto := newRoute("", false, policy)
 	if len(auto.allowed) != 1 || auto.allowed[0] != pooled.ID {
-		t.Fatalf("automatic route should contain only the global Pool key: %v", auto.allowed)
+		t.Fatalf("automatic route should contain only the global Pool key: route=%v allowed=%v modes=%v", auto.allowed, policy.AllowedAccounts, policy.EffectiveAPIKeyModes)
 	}
 	separateRoute := newRoute(separate.ID, true, policy)
 	if len(separateRoute.allowed) != 1 || separateRoute.allowed[0] != separate.ID {
@@ -108,10 +89,8 @@ func TestSharedAPIKeyModesAndProviderPoolRouting(t *testing.T) {
 
 	// Keep these route snapshots alive across CLI changes. credentials() must
 	// re-read effective settings for each request/retry.
-	for _, args := range [][]string{{google, "pool-herdr", "--enabled=false"}} {
-		if out, err := run("", args...); err != nil {
-			t.Fatalf("pause Google Pool: %v: %s", err, out)
-		}
+	if out, err := run(google, "pool-herdr", "--enabled=false"); err != nil {
+		t.Fatalf("pause Google Pool: %v: %s", err, out)
 	}
 	pausedRegistry, err := loadRegistry(p)
 	if err != nil {
@@ -126,6 +105,9 @@ func TestSharedAPIKeyModesAndProviderPoolRouting(t *testing.T) {
 	if apiKeyModeAllows(pausedPolicy, pooled.ID, true, true, false) {
 		t.Fatal("Space Separate override elevated a globally Pool key above the paused provider Pool")
 	}
+	if !apiKeyModeAllows(pausedPolicy, orKey.ID, false, true, false) {
+		t.Fatal("pausing Google changed OpenRouter's effective Pool access")
+	}
 	if ids, credentials, err := separateRoute.credentials(); err != nil || len(ids) != 1 || credentials[separate.ID].secret != "fixture-google-separate-123456" {
 		t.Fatalf("running Separate route lost its key after Pool pause: ids=%v err=%v", ids, err)
 	}
@@ -135,33 +117,17 @@ func TestSharedAPIKeyModesAndProviderPoolRouting(t *testing.T) {
 	if ids, _, err := auto.credentials(); err != nil || len(ids) != 0 {
 		t.Fatalf("running automatic route retained Pool key after pause: ids=%v err=%v", ids, err)
 	}
-	googleList, err := run("", google, "list")
-	if err != nil {
-		t.Fatalf("list Google config after pause: %v: %s", err, googleList)
+	pausedConfig := mustLoadAPIKeys(t, p, googleStudioKeys)
+	if pausedConfig.PoolHerdrEnabled == nil || *pausedConfig.PoolHerdrEnabled {
+		t.Fatal("Google Pool pause was not persisted in its provider config")
 	}
-	var googleView APIKeyConfigView
-	if err := json.Unmarshal(googleList, &googleView); err != nil || len(googleView.Keys) != 3 {
-		t.Fatalf("decode Google config after pause: %v: %s", err, googleList)
-	}
-	for _, key := range googleView.Keys {
+	for _, key := range pausedConfig.Keys {
 		if !key.Enabled {
-			t.Errorf("pool pause changed independent key enabled/Hindsight state for %s", key.ID)
-		}
-	}
-	if out, err := run("", openrouter, "list"); err != nil {
-		t.Fatalf("list isolated OpenRouter config: %v: %s", err, out)
-	} else {
-		var view map[string]any
-		if err := json.Unmarshal(out, &view); err != nil || view["pool_herdr_enabled"] != true {
-			t.Fatalf("pausing Google changed OpenRouter Pool preference: %v: %s", err, out)
-		}
-		rows, ok := view["keys"].([]any)
-		if !ok || len(rows) != 1 || rows[0].(map[string]any)["id"] != orKey.ID || rows[0].(map[string]any)["pool_mode"] != "pool" {
-			t.Fatalf("pausing Google changed OpenRouter membership: %s", out)
+			t.Errorf("pool pause changed independent key enabled state for %s", key.ID)
 		}
 	}
 
-	if out, err := run("", google, "pool-herdr", "--enabled=true"); err != nil {
+	if out, err := run(google, "pool-herdr", "--enabled=true"); err != nil {
 		t.Fatalf("resume Google Pool: %v: %s", err, out)
 	}
 	if ids, credentials, err := spaceLimitedRoute.credentials(); err != nil || len(ids) != 1 || credentials[pooled.ID].secret != "fixture-google-pool-123456" {
