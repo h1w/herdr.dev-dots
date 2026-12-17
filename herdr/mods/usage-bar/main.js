@@ -215,6 +215,7 @@ function formatWorkerHistoryDate(iso) {
 /** @param {{ can_resume?: boolean, worktree?: string, reason?: string }} session */
 function workerHistoryStatus(session) {
   const reason = typeof session.reason === "string" ? session.reason.replace(/\s+/g, " ").trim() : "";
+  if (session.active) return "";
   if (session.can_resume && session.worktree === "restorable") return "Will restore worktree";
   if (session.worktree === "missing") {
     const detail = reason.replace(/^.*worktree\s+(?:is\s+)?(?:missing|unavailable)\b[\s:·,-]*/i, "")
@@ -1470,6 +1471,8 @@ export default class UsageBar extends View {
       this.workerHistorySessions = [];
       this.workerHistoryProfiles = [];
       this.workerHistoryTotal = 0;
+      this.workerHistoryUnassigned = false;
+      this.workerHistoryUnassignedTotal = 0;
       this.workerHistoryProfile = "";
       this.workerHistoryProfilePickerOpen = false;
       this.workerHistoryDetailsId = "";
@@ -1799,6 +1802,27 @@ export default class UsageBar extends View {
     return { machine, space, folder, key: JSON.stringify([machine, space?.id ?? "", folder]) };
   }
 
+  resetWorkerHistoryResults({ resetScope = false, resetFilter = false } = {}) {
+    this.workerHistoryRequest++;
+    this.workerHistoryDetailsRequest++;
+    this.workerHistoryLoading = false;
+    this.workerHistoryLoaded = false;
+    this.workerHistoryError = "";
+    this.workerHistorySessions = [];
+    this.workerHistoryProfiles = [];
+    this.workerHistoryTotal = 0;
+    this.workerHistoryProfilePickerOpen = false;
+    this.workerHistoryDetailsId = "";
+    this.workerHistoryDetails = null;
+    this.workerHistoryDetailsLoading = false;
+    this.workerHistoryLaunchingId = "";
+    if (resetFilter) this.workerHistoryProfile = "";
+    if (resetScope) {
+      this.workerHistoryUnassigned = false;
+      this.workerHistoryUnassignedTotal = 0;
+    }
+  }
+
   syncWorkerHistoryContext() {
     const context = this.workerHistoryContext();
     if (this.workerHistoryContextKey === null) {
@@ -1807,21 +1831,8 @@ export default class UsageBar extends View {
     }
     if (this.workerHistoryContextKey === context.key) return;
     this.workerHistoryContextKey = context.key;
-    this.workerHistoryRequest++;
-    this.workerHistoryDetailsRequest++;
     this.workerHistoryOpen = false;
-    this.workerHistoryLoaded = false;
-    this.workerHistoryLoading = false;
-    this.workerHistoryError = "";
-    this.workerHistorySessions = [];
-    this.workerHistoryProfiles = [];
-    this.workerHistoryTotal = 0;
-    this.workerHistoryProfile = "";
-    this.workerHistoryProfilePickerOpen = false;
-    this.workerHistoryDetailsId = "";
-    this.workerHistoryDetails = null;
-    this.workerHistoryDetailsLoading = false;
-    this.workerHistoryLaunchingId = "";
+    this.resetWorkerHistoryResults({ resetScope: true, resetFilter: true });
   }
 
   workerHistoryContextIsCurrent(context) {
@@ -1842,18 +1853,17 @@ export default class UsageBar extends View {
     this.workerHistoryOpen = !this.workerHistoryOpen;
     if (this.workerHistoryOpen && !this.workerHistoryLoaded) this.loadWorkerHistory(cx, false, contextKey, request);
     if (!this.workerHistoryOpen) {
-      this.workerHistoryRequest++;
-      this.workerHistoryDetailsRequest++;
-      this.workerHistoryLoading = false;
-      this.workerHistoryLoaded = false;
-      this.workerHistorySessions = [];
-      this.workerHistoryDetailsId = "";
-      this.workerHistoryDetails = null;
-      this.workerHistoryDetailsLoading = false;
-      this.workerHistoryProfilePickerOpen = false;
-      this.workerHistoryLaunchingId = "";
+      this.resetWorkerHistoryResults({ resetScope: true, resetFilter: true });
     }
     cx.notify();
+  }
+
+  selectWorkerHistoryScope(cx, unassigned, contextKey, request) {
+    if (!this.workerHistoryEventIsCurrent(contextKey, request) || !this.workerHistoryOpen ||
+        this.workerHistoryUnassigned === unassigned) return;
+    this.resetWorkerHistoryResults({ resetFilter: true });
+    this.workerHistoryUnassigned = unassigned;
+    this.loadWorkerHistory(cx, false, contextKey, this.workerHistoryRequest);
   }
 
   selectWorkerHistoryProfile(cx, profile, contextKey, request) {
@@ -1887,6 +1897,7 @@ export default class UsageBar extends View {
     const offset = append ? this.workerHistorySessions.length : 0;
     const args = ["history", "--space", context.folder];
     if (context.space.id) args.push("--space-id", context.space.id);
+    if (this.workerHistoryUnassigned) args.push("--unassigned");
     args.push("--limit", "30", "--offset", String(offset));
     if (this.workerHistoryProfile) args.push("--profile", this.workerHistoryProfile);
     this.workerHistoryLoading = true;
@@ -1906,6 +1917,7 @@ export default class UsageBar extends View {
         }
         this.workerHistoryTotal = Number.isFinite(result?.total) ? result.total : this.workerHistorySessions.length;
         this.workerHistoryProfiles = Array.isArray(result?.profiles) ? result.profiles : [];
+        this.workerHistoryUnassignedTotal = Number.isFinite(result?.unassigned_total) ? result.unassigned_total : 0;
         this.workerHistoryLoaded = true;
       } catch (err) {
         if (request !== this.workerHistoryRequest || !this.workerHistoryContextIsCurrent(context)) return;
@@ -1942,6 +1954,7 @@ export default class UsageBar extends View {
       try {
         const args = ["history", "--space", context.folder];
         if (context.space.id) args.push("--space-id", context.space.id);
+        if (this.workerHistoryUnassigned) args.push("--unassigned");
         args.push("--session-id", session.run_id);
         const details = await this.target.pool(args);
         if (detailsRequest !== this.workerHistoryDetailsRequest || !this.workerHistoryContextIsCurrent(context) || !this.workerHistoryOpen) return;
@@ -1960,9 +1973,10 @@ export default class UsageBar extends View {
   }
 
   resumeWorkerHistorySession(session, contextKey, request) {
-    if (!this.workerHistoryEventIsCurrent(contextKey, request) || !this.workerHistoryOpen || !session?.can_resume || !session.run_id ||
+    if (!this.workerHistoryEventIsCurrent(contextKey, request) || !this.workerHistoryOpen || session?.active ||
+        !session?.can_resume || !session.run_id ||
         this.workerHistoryLaunchingId === session.run_id ||
-        !this.workerHistorySessions.some((row) => row.run_id === session.run_id && row.can_resume)) return;
+        !this.workerHistorySessions.some((row) => row.run_id === session.run_id && row.can_resume && !row.active)) return;
     this.syncWorkerHistoryContext();
     const context = this.workerHistoryContext();
     if (context.machine !== this.target.machine || !context.space) return;
@@ -1972,7 +1986,7 @@ export default class UsageBar extends View {
     this.workerHistoryLaunchingId = session.run_id;
     try {
       run("tab.new", {
-        name: `${session.profile || harnessBadgeLabel(session.harness)} · ${session.run_id.slice(0, 8)}`,
+        name: `${session.profile || harnessBadgeLabel(session.harness)} · ${session.run_id.slice(-6)}`,
         folder: context.folder,
         ...(context.space.id ? { space: context.space.id } : {}),
         argv: this.target.programArgs("herdr-pool", args),
@@ -13159,7 +13173,7 @@ export default class UsageBar extends View {
           .on_click((_e, cx) => this.toggleWorkerHistory(cx, historyContextKey, historyListRequest))
           .child(this.workerHistoryOpen ? "← Back to launchers" : "▸ Worker history")
           .child(div().text_size(10).text_color(t.dim).child(this.workerHistoryOpen
-            ? this.workerHistoryLoading ? "Loading…" : `${this.workerHistorySessions.length} saved`
+            ? this.workerHistoryLoading ? "Loading…" : `${this.workerHistorySessions.length} of ${this.workerHistoryTotal}`
             : this.workerHistoryLoaded ? `${this.workerHistorySessions.length} of ${this.workerHistoryTotal}` : "Open to browse saved chats"))
       )
       .when(this.workerHistoryOpen, (el) => el.child(
@@ -13211,6 +13225,25 @@ export default class UsageBar extends View {
                   .when(this.workerHistoryLoading, (el) => el.opacity(0.55).disabled(true))
                   .child(this.workerHistoryError ? "Retry" : "Refresh")))
           )
+          .when(this.workerHistoryUnassignedTotal > 0 || this.workerHistoryUnassigned, (panel) => panel.child(
+            v_flex().w_full().gap(4)
+              .child(h_flex().id("worker-history-scope").gap(4).items_center()
+                .children([
+                  { id: "space", label: "This Space", unassigned: false },
+                  { id: "unassigned", label: `Older runs (${this.workerHistoryUnassignedTotal})`, unassigned: true },
+                ].map((scope) => h_flex().id(`worker-history-scope-${scope.id}`).h(22).px(7).items_center()
+                  .rounded(4).bg(this.workerHistoryUnassigned === scope.unassigned ? t.selected : t.surface)
+                  .border_1().border_color(this.workerHistoryUnassigned === scope.unassigned ? t.accent : t.border)
+                  .text_size(9.5).text_color(this.workerHistoryUnassigned === scope.unassigned ? t.accent : t.muted)
+                  .when(this.workerHistoryUnassigned !== scope.unassigned && !this.workerHistoryLoading,
+                    (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .on_click((_e, cx) => this.selectWorkerHistoryScope(cx, scope.unassigned, historyContextKey, historyListRequest)))
+                  .when(this.workerHistoryUnassigned === scope.unassigned || this.workerHistoryLoading, (el) => el.opacity(0.85))
+                  .child(scope.label))))
+              .when(this.workerHistoryUnassigned, (content) => content.child(
+                div().text_size(9.5).text_color(t.dim)
+                  .child("Older runs share this folder. Resume links a chat to this Space.")))
+          ))
           .when(Boolean(this.workerHistoryError), (panel) => panel.child(
             div().text_size(10.5).text_color(t.blocked).child(this.workerHistoryError)
           ))
@@ -13255,7 +13288,7 @@ export default class UsageBar extends View {
                   .child(h_flex().gap(5).items_center().flex_none()
                     .when(session.active, (actions) => actions.child(div().px(5).py(1).rounded(4)
                       .bg(t.selected).text_size(10).font_medium().text_color(t.accent).child("Active")))
-                    .when(session.can_resume, (actions) => actions.child(
+                    .when(session.can_resume && !session.active, (actions) => actions.child(
                       h_flex().id(`worker-history-resume-${session.run_id}`).h(22).px(7).items_center()
                         .rounded(4).bg(t.solid).text_color(t.solid_foreground).text_size(9.5).font_medium()
                         .cursor_pointer().hover((s) => s.opacity(0.88))
@@ -13267,7 +13300,9 @@ export default class UsageBar extends View {
                       .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
                       .on_click((_e, cx) => this.toggleWorkerHistoryDetails(cx, session, historyContextKey, historyListRequest)).child(detailsOpen ? "Hide" : "Details")))
               )
-              .child(div().text_size(9.5).text_color(session.can_resume ? t.dim : t.blocked).truncate().tooltip(status).child(status))
+              .when(Boolean(status), (row) => row.child(
+                div().text_size(9.5).text_color(session.can_resume && !session.active ? t.dim : t.blocked)
+                  .truncate().tooltip(status).child(status)))
               .when(detailsOpen, (row) => row.child(
                 v_flex().gap(4).pt(3).border_t(1).border_color(t.border)
                   .when(this.workerHistoryDetailsLoading, (content) => content.child(
@@ -13458,7 +13493,7 @@ export default class UsageBar extends View {
               .text_size(10.5)
               .text_color(t.dim)
               .child(this.workerHistoryOpen
-                ? "Resume opens the saved chat as-is; it won't send a task."
+                ? "Resume opens the saved chat without sending a message."
                 : "Click Launch Auto for best quota, or pick any account chip directly.")
           )
           .child(

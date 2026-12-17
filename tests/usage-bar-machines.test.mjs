@@ -821,7 +821,7 @@ test("worker history loads only on demand and resumes a local session in its Spa
     assert.equal(JSON.stringify(args), JSON.stringify(["history", "--space", "/projects/repo", "--space-id", "local-space",
       "--limit", "30", "--offset", "0"]));
     return { sessions: [{ run_id: "run-1", harness: "codex", profile: "codex/developer", model: "gpt-test",
-      title: "Inspect the launch flow", started_at: "2026-12-17T10:00:00Z", active: true,
+      title: "Inspect the launch flow", started_at: "2026-12-17T10:00:00Z", active: false,
       worktree: "present", branch: "feature/history", can_resume: true }], total: 1, profiles: ["codex/developer"] };
   };
 
@@ -846,9 +846,8 @@ test("worker history loads only on demand and resumes a local session in its Spa
   assert.ok(!containsText(tree, "SANDBOXED"));
   assert.ok(!containsText(tree, "Click Launch Auto"));
   assert.ok(!containsText(tree, "Orchestrator status is unavailable"));
-  assert.ok(containsText(tree, "Resume opens the saved chat as-is; it won't send a task."));
+  assert.ok(containsText(tree, "Resume opens the saved chat without sending a message."));
   assert.ok(hasText(tree, "Inspect the launch flow"));
-  assert.ok(hasText(findNode(tree, "worker-history-row-run-1"), "Active"));
   assert.ok(containsText(tree, "feature/history"));
   assert.ok(containsText(tree, "Dec"), "older sessions show a date as well as a time");
   eventFor(tree, "worker-history-resume-run-1", "on_click")(null, f.cx);
@@ -874,9 +873,10 @@ test("worker history requests carry remote routing, exact profile filters, and n
   f.stubs.status = (on, args) => {
     if (args?.[0] === "history") {
       requests.push({ on, args: Array.from(args) });
-      return ok({ sessions: [{ run_id: "remote-1", harness: "codex", profile: "codex/developer", title: "Remote worker",
-        started_at: "2026-12-16T08:30:00Z", can_resume: true, worktree: "restorable", branch: "worker/fix" }],
-        total: 1, profiles: ["codex/developer", "opencode/reviewer"] });
+      return ok({ sessions: Array.from({ length: 10 }, (_, index) => ({
+        run_id: `remote-${index + 1}`, harness: "codex", profile: "codex/developer", title: "Remote worker",
+        started_at: "2026-12-16T08:30:00Z", can_resume: true, worktree: "restorable", branch: "worker/fix",
+      })), total: 17, profiles: ["codex/developer", "opencode/reviewer"] });
     }
     return ok(topology("VPS"));
   };
@@ -894,6 +894,7 @@ test("worker history requests carry remote routing, exact profile filters, and n
   assert.equal(JSON.stringify(requests[1].args), JSON.stringify(["history", "--space", "/projects/repo", "--space-id", "vps/space",
     "--limit", "30", "--offset", "0", "--profile", "codex/developer"]));
   tree = f.view.render(f.cx);
+  assert.ok(containsText(tree, "10 of 17"));
   assert.ok(hasText(tree, "Will restore worktree"));
   eventFor(tree, "worker-history-resume-remote-1", "on_click")(null, f.cx);
   const resume = f.commands.at(-1).args;
@@ -1081,6 +1082,122 @@ test("worker history omits an unavailable Space ID", async () => {
   eventFor(tree, "worker-history-toggle", "on_click")(null, f.cx);
   await f.tasks.at(-1);
   assert.equal(JSON.stringify(args), JSON.stringify(["history", "--space", "/projects/repo", "--limit", "30", "--offset", "0"]));
+});
+
+test("worker history separates unassigned older runs for Spaces sharing a folder", async () => {
+  const f = await fixture({ view: "orchestrator-launcher" });
+  f.setSpace("space-a", "/projects/shared");
+  const requests = [];
+  f.view.target.pool = async (args) => {
+    requests.push(Array.from(args));
+    if (args.includes("--session-id")) return { task: "Older task", summary: "Saved before Space assignment." };
+    if (args.includes("--unassigned")) {
+      if (args[args.indexOf("--offset") + 1] !== "0") {
+        return { sessions: [{ run_id: "older-page-2", title: "Second older run" }], total: 31,
+          profiles: ["codex/developer"], unassigned_total: 3 };
+      }
+      return { sessions: Array.from({ length: 30 }, (_, index) => ({
+        run_id: index === 0 ? "older-run" : `older-run-${index}`, title: index === 0 ? "Unassigned run" : "Older chat",
+        can_resume: true,
+      })), total: 31, profiles: ["codex/developer"], unassigned_total: 3 };
+    }
+    return { sessions: [{ run_id: "space-run", title: "This Space run", can_resume: true }], total: 1,
+      profiles: ["codex/developer"], unassigned_total: 3 };
+  };
+
+  let tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-toggle", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  tree = f.view.render(f.cx);
+  assert.ok(hasText(tree, "This Space"));
+  assert.ok(hasText(tree, "Older runs (3)"));
+  assert.equal(JSON.stringify(requests[0]), JSON.stringify(["history", "--space", "/projects/shared", "--space-id", "space-a",
+    "--limit", "30", "--offset", "0"]));
+
+  eventFor(tree, "worker-history-profile-menu", "on_open_change")(true, f.cx);
+  tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-profile-codex/developer", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  tree = f.view.render(f.cx);
+  assert.equal(requests[1].at(-1), "codex/developer", "profiles remain directly selectable in This Space");
+
+  eventFor(tree, "worker-history-scope-unassigned", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.equal(f.view.workerHistoryUnassigned, true);
+  tree = f.view.render(f.cx);
+  assert.ok(hasText(tree, "Older runs share this folder. Resume links a chat to this Space."));
+  assert.ok(hasText(tree, "Unassigned run"));
+  assert.equal(f.view.workerHistoryProfile, "", "switching scope resets the profile filter");
+  assert.equal(JSON.stringify(requests[2]), JSON.stringify(["history", "--space", "/projects/shared", "--space-id", "space-a",
+    "--unassigned", "--limit", "30", "--offset", "0"]));
+
+  eventFor(tree, "worker-history-load-more", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.equal(JSON.stringify(requests[3]), JSON.stringify(["history", "--space", "/projects/shared", "--space-id", "space-a",
+    "--unassigned", "--limit", "30", "--offset", "30"]));
+  tree = f.view.render(f.cx);
+
+  eventFor(tree, "worker-history-details-older-run", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  assert.equal(JSON.stringify(requests[4]), JSON.stringify(["history", "--space", "/projects/shared", "--space-id", "space-a",
+    "--unassigned", "--session-id", "older-run"]));
+  assert.ok(hasText(f.view.render(f.cx), "Older task"));
+
+  tree = f.view.render(f.cx);
+  const staleThisSpaceClick = eventFor(tree, "worker-history-scope-space", "on_click");
+  const staleDetailsClick = eventFor(tree, "worker-history-details-older-run", "on_click");
+  eventFor(tree, "worker-history-scope-space", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  const requestsAfterBack = requests.length;
+  staleThisSpaceClick(null, f.cx);
+  staleDetailsClick(null, f.cx);
+  assert.equal(requests.length, requestsAfterBack, "stale older controls cannot change scope or request details after returning to This Space");
+  tree = f.view.render(f.cx);
+  assert.ok(hasText(tree, "This Space run"));
+  assert.ok(!containsText(tree, "Unassigned run"), "switching scope clears older rows");
+  assert.equal(f.view.workerHistoryDetails, null, "switching scope clears older details");
+  assert.equal(JSON.stringify(requests[5]), JSON.stringify(["history", "--space", "/projects/shared", "--space-id", "space-a",
+    "--limit", "30", "--offset", "0"]));
+
+  f.setSpace("space-b", "/projects/shared");
+  f.view.render(f.cx);
+  assert.equal(f.view.workerHistoryOpen, false, "a different Space ID in the same folder resets the picker");
+  assert.equal(f.view.workerHistoryUnassigned, false);
+  assert.equal(f.view.workerHistoryUnassignedTotal, 0);
+  assert.equal(f.view.workerHistorySessions.length, 0);
+});
+
+test("worker history tab names use the unique suffix of realistic run IDs", async () => {
+  const f = await fixture({ view: "orchestrator-launcher" });
+  const runId = "run-20261217-070807-7e4a24";
+  f.view.target.pool = async () => ({ sessions: [{ run_id: runId, harness: "codex", profile: "codex/developer",
+    title: "Private task text", active: false, can_resume: true, worktree: "present" }], total: 1, profiles: [] });
+  let tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-toggle", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  tree = f.view.render(f.cx);
+  eventFor(tree, `worker-history-resume-${runId}`, "on_click")(null, f.cx);
+  assert.equal(f.commands.at(-1).args.name, "codex/developer · 7e4a24");
+  assert.ok(!f.commands.at(-1).args.name.includes("Private task text"));
+});
+
+test("active worker rows stay readable without a duplicate running reason or Resume action", async () => {
+  const f = await fixture({ view: "orchestrator-launcher" });
+  const active = { run_id: "active-run", harness: "codex", profile: "codex/developer", title: "Current worker",
+    active: true, can_resume: false, worktree: "present", reason: "worker is still running" };
+  f.view.target.pool = async () => ({ sessions: [active],
+    total: 1, profiles: [] });
+  let tree = f.view.render(f.cx);
+  eventFor(tree, "worker-history-toggle", "on_click")(null, f.cx);
+  await f.tasks.at(-1);
+  tree = f.view.render(f.cx);
+  const row = findNode(tree, "worker-history-row-active-run");
+  assert.ok(hasText(row, "Active"));
+  assert.ok(!containsText(row, "worker is still running"));
+  assert.equal(findNode(tree, "worker-history-resume-active-run"), undefined);
+  f.view.workerHistorySessions[0].can_resume = true;
+  f.view.resumeWorkerHistorySession({ ...active, can_resume: true }, f.view.workerHistoryContextKey, f.view.workerHistoryRequest);
+  assert.equal(f.commands.length, 0);
 });
 
 test("the sidebar gear opens the launch Space policy for regular and linked checkouts", async () => {
