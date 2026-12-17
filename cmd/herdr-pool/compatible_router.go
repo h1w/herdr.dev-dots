@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -115,7 +116,12 @@ func (g *apiGateway) serveOpenAI(w http.ResponseWriter, r *http.Request) {
 		if activity.stopBeforeAttempt(w, r) {
 			return
 		}
-		id, blocked, err := store.ReserveUntried(provider.ID, ids, model, time.Now(), tried)
+		ctx, cancel := context.WithDeadline(r.Context(), activity.deadline)
+		id, blocked, err := store.ReserveUntriedContext(ctx, provider.ID, ids, model, time.Now(), tried)
+		cancel()
+		if activity.stopBeforeAttempt(w, r) {
+			return
+		}
 		if err != nil {
 			activity.emit("blocked", "", 503, "API cooldown state unavailable", time.Time{})
 			compatibleError(w, 503, "API cooldown state unavailable")

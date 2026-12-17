@@ -70,10 +70,6 @@ func (a *apiActivity) stopForDeadline(w http.ResponseWriter) {
 // A nil response means either try the next key or the request has ended.
 func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target string, body []byte, id string, cred apiCredential) (resp *http.Response, retry bool) {
 	g := a.gateway
-	// The reservation may have waited for a concurrent writer.
-	if a.stopBeforeAttempt(w, r) {
-		return nil, false
-	}
 	a.beginAttempt(id)
 	resp, err := a.requestUpstream(r, target, body, cred)
 	if err == nil && !apipool.IsKeyFailure(resp.StatusCode) {

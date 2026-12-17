@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"io"
@@ -140,7 +141,12 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 		if activity.stopBeforeAttempt(w, r) {
 			return
 		}
-		key, block, err := store.Reserve(keys, model, time.Now())
+		ctx, cancel := context.WithDeadline(r.Context(), activity.deadline)
+		key, block, err := store.ReserveContext(ctx, keys, model, time.Now())
+		cancel()
+		if activity.stopBeforeAttempt(w, r) {
+			return
+		}
 		if err != nil {
 			activity.emit("blocked", "", 503, "Google AI Studio quota state unavailable", time.Time{})
 			googleError(w, 503, "Google AI Studio quota state unavailable")

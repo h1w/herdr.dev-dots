@@ -4,6 +4,7 @@
 package apipool
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -12,7 +13,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -133,6 +133,11 @@ func (s Store) Reserve(provider string, ids []string, model string, at time.Time
 // ReserveUntried limits a single request to one pass. Include previously
 // attempted keys when computing the earliest reset from the latest state.
 func (s Store) ReserveUntried(provider string, ids []string, model string, at time.Time, tried map[string]bool) (string, Block, error) {
+	return s.ReserveUntriedContext(context.Background(), provider, ids, model, at, tried)
+}
+
+// ReserveUntriedContext cancels a pending reservation with its request.
+func (s Store) ReserveUntriedContext(ctx context.Context, provider string, ids []string, model string, at time.Time, tried map[string]bool) (string, Block, error) {
 	if err := validScope(provider, model); err != nil {
 		return "", Block{}, err
 	}
@@ -143,7 +148,7 @@ func (s Store) ReserveUntried(provider string, ids []string, model string, at ti
 	}
 	selected := ""
 	var blocked Block
-	err := s.update(at, func(state *diskState) bool {
+	err := s.updateContext(ctx, at, func(state *diskState) bool {
 		ps := ensureProvider(state, provider)
 		var bestUse int64
 		var latestUse int64
@@ -309,6 +314,10 @@ func (s Store) Observe(provider, account, model string, at time.Time, status int
 }
 
 func (s Store) update(at time.Time, change func(*diskState) bool) error {
+	return s.updateContext(context.Background(), at, change)
+}
+
+func (s Store) updateContext(ctx context.Context, at time.Time, change func(*diskState) bool) error {
 	if s.DataDir == "" {
 		return errors.New("missing provider cooldown directory")
 	}
@@ -324,15 +333,17 @@ func (s Store) update(at time.Time, change func(*diskState) bool) error {
 	if err := lock.Chmod(0600); err != nil {
 		return err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := LockQuotaFile(ctx, lock); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	state, err := readState(s.path())
 	if err != nil {
 		return err
 	}
 	prune(&state, at)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !change(&state) {
 		return nil
 	}
@@ -348,6 +359,9 @@ func (s Store) update(at time.Time, change func(*diskState) bool) error {
 	}
 	encodeErr := json.NewEncoder(tmp).Encode(state)
 	if err := errors.Join(encodeErr, tmp.Close()); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return os.Rename(name, s.path())

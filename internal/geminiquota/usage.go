@@ -2,6 +2,7 @@ package geminiquota
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -122,12 +123,17 @@ func (s *Snapshot) ensure(id string) *bucket {
 // recently used key in it. The check, rotation and counters are atomic across
 // workers. No key means all candidates are blocked until the earliest reset.
 func (store Store) Reserve(keys []Key, model string, now time.Time) (Key, Violation, error) {
+	return store.ReserveContext(context.Background(), keys, model, now)
+}
+
+// ReserveContext cancels a pending reservation with its request.
+func (store Store) ReserveContext(ctx context.Context, keys []Key, model string, now time.Time) (Key, Violation, error) {
 	var chosen Key
 	var blocked Violation
 	if len(keys) == 0 || model == "" {
 		return chosen, blocked, errors.New("no Gemini route")
 	}
-	err := store.update(now, func(s *Snapshot) bool {
+	err := store.updateContext(ctx, now, func(s *Snapshot) bool {
 		var oldest, oldestKey uint64
 		for _, k := range keys {
 			if !k.valid() {

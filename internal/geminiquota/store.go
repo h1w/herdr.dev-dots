@@ -3,6 +3,7 @@
 package geminiquota
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,8 +11,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
+
+	"herdr-pool/internal/apipool"
 )
 
 // Key contains only local, non-secret identifiers. A project alias combines
@@ -120,6 +122,10 @@ func (s Store) Load() (Snapshot, error) {
 // Lock only the read/modify/write. In particular no upstream I/O or call into
 // the Pool registry is allowed while holding this file lock.
 func (s Store) update(now time.Time, change func(*Snapshot) bool) error {
+	return s.updateContext(context.Background(), now, change)
+}
+
+func (s Store) updateContext(ctx context.Context, now time.Time, change func(*Snapshot) bool) error {
 	if s.DataDir == "" {
 		return errors.New("missing Google AI Studio quota directory")
 	}
@@ -131,7 +137,7 @@ func (s Store) update(now time.Time, change func(*Snapshot) bool) error {
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+	if err := apipool.LockQuotaFile(ctx, lock); err != nil {
 		return err
 	}
 	state, err := s.Load()
@@ -151,6 +157,9 @@ func (s Store) update(now time.Time, change func(*Snapshot) bool) error {
 			delete(state.Availability, model)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !change(&state) {
 		return nil
 	}
@@ -161,6 +170,9 @@ func (s Store) update(now time.Time, change func(*Snapshot) bool) error {
 	defer os.Remove(tmp.Name())
 	encodeErr := json.NewEncoder(tmp).Encode(state)
 	if err := errors.Join(encodeErr, tmp.Close()); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), filepath.Join(s.dir(), "google-ai-studio.json"))
