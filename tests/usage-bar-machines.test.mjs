@@ -2470,6 +2470,90 @@ test("Google pool mode clicks update atomically without router reload, respect b
   assert.ok(hasText(findNode(card, "api-key-pool-google-ai-studio-gai-3-pool"), "✓"));
 });
 
+test("bulk shared pool mode confirms the provider-wide count and sends one stale-safe set-all request", async () => {
+  const f = await fixture({ view: "settings" });
+  const provider = "google-ai-studio";
+  const initialKeys = [
+    { id: "key-1", allow_herdr: true, manual_only: false, enabled: true, note: "keep", proxy_id: "px-1", models: ["model-a"] },
+    { id: "key-2", allow_herdr: true, manual_only: true, enabled: false },
+    { id: "key-3", allow_herdr: false, enabled: true },
+  ];
+  let keys = initialKeys;
+  f.view.extraAPIKeyProviders = [{ id: provider, label: "Google AI Studio" }];
+  f.view.ensureAPIKeyForm(provider, "shared", "Google AI Studio");
+  f.view.apiKeyConfigs[provider] = {
+    keys, supports_pool_modes: true, supports_bulk_pool_modes: true,
+  };
+  f.view.apiKeyPoolFilters[provider] = "off";
+  let reloads = 0;
+  f.view.hsPriority.readRuntime = async () => { reloads++; };
+  f.view.refreshHindsightStatus = () => {};
+  f.stubs.status = (_on, args) => {
+    if (args[0] === "api-keys" && args[1] === provider && args[2] === "set-all") {
+      assert.equal(Array.from(args.slice(3)).join(" "), "--pool-mode=pool");
+      keys = keys.map((key) => ({ ...key, allow_herdr: true, manual_only: false }));
+      return ok({ keys, supports_pool_modes: true, supports_bulk_pool_modes: true });
+    }
+    if (args[0] === "api-keys" && args[1] === provider && args[2] === "list") {
+      return ok({ keys, supports_pool_modes: true, supports_bulk_pool_modes: true });
+    }
+    if (args[0] === "api-keys" && args[1] === "providers") return ok({ providers: [{ id: provider }] });
+    if (args[0] === "status") return ok({ accounts: [], containers: [] });
+    return ok({ keys: [] });
+  };
+  const render = () => f.view.renderAPIKeyCard({}, (id) => element(id), provider, "shared");
+
+  let card = render();
+  assert.ok(findNode(card, `${provider}-bulk-pool-pool`));
+  assert.ok(hasText(findNode(card, `${provider}-pool-bulk`), "Set all 3"));
+  assert.equal(findNode(card, "api-key-google-ai-studio-shared-key-1"), undefined,
+    "the off filter hides pool keys while the bulk scope remains provider-wide");
+  eventFor(card, `${provider}-bulk-pool-off`, "on_click")(null, f.cx);
+  card = render();
+  assert.ok(hasText(findNode(card, `${provider}-bulk-pool-confirm`), "Change 2 of 3 keys to Off?"));
+  const writesBeforeCancel = f.calls.filter((call) => call.args?.[2] === "set-all").length;
+  eventFor(card, `${provider}-bulk-pool-cancel`, "on_click")(null, f.cx);
+  assert.equal(f.calls.filter((call) => call.args?.[2] === "set-all").length, writesBeforeCancel);
+
+  eventFor(render(), `${provider}-bulk-pool-separate`, "on_click")(null, f.cx);
+  // A changed key set invalidates the inline confirmation instead of applying stale scope.
+  f.view.apiKeyConfigs[provider].keys = [...keys, { id: "new-key", allow_herdr: true, manual_only: false }];
+  const callsBeforeStaleApply = f.calls.length;
+  eventFor(render(), `${provider}-bulk-pool-apply`, "on_click")(null, f.cx);
+  assert.equal(f.calls.length, callsBeforeStaleApply);
+  assert.equal(f.view.apiKeyBulkPoolConfirm, null);
+
+  // All keys are already Pool: no confirmation and no CLI write.
+  f.view.apiKeyConfigs[provider].keys = keys.map((key) => ({ ...key, allow_herdr: true, manual_only: false }));
+  eventFor(render(), `${provider}-bulk-pool-pool`, "on_click")(null, f.cx);
+  assert.equal(f.view.apiKeyBulkPoolConfirm, null);
+  assert.equal(f.calls.filter((call) => call.args?.[2] === "set-all").length, writesBeforeCancel);
+
+  keys = initialKeys;
+  f.view.apiKeyConfigs[provider].keys = keys;
+  f.view.apiKeyPoolFilters[provider] = "off";
+  eventFor(render(), `${provider}-bulk-pool-pool`, "on_click")(null, f.cx);
+  card = render();
+  assert.ok(hasText(findNode(card, `${provider}-bulk-pool-confirm`), "Change 2 of 3 keys to Pool?"));
+  const applyBulk = eventFor(card, `${provider}-bulk-pool-apply`, "on_click");
+  applyBulk(null, f.cx);
+  applyBulk(null, f.cx); // A rapid duplicate event is ignored while the first write is busy.
+  await f.tasks.at(-1);
+  assert.equal(f.calls.filter((call) => call.args?.[2] === "set-all").length, 1);
+  assert.ok(f.calls.some((call) => call.args?.join(" ") ===
+    `api-keys ${provider} set-all --pool-mode=pool`));
+  assert.equal(reloads, 0, "bulk pool mode does not reload the router");
+  assert.equal(f.view.apiKeyPoolFilters[provider], "all", "success restores the full key list");
+  assert.equal(f.view.apiKeyConfigs[provider].keys[0].enabled, true, "Hindsight stays unchanged");
+  assert.equal(f.view.apiKeyConfigs[provider].keys[0].note, "keep");
+  assert.equal(f.view.apiKeyConfigs[provider].keys[0].proxy_id, "px-1");
+  assert.deepEqual(Array.from(f.view.apiKeyConfigs[provider].keys[0].models), ["model-a"]);
+
+  f.view.apiKeyConfigs[provider].supports_bulk_pool_modes = false;
+  assert.equal(findNode(render(), `${provider}-pool-bulk`), undefined,
+    "older CLI capability responses keep the existing per-key controls only");
+});
+
 test("Google add menu saves the chosen mode with the key, Enter defaults to pool", async () => {
   const { view, cx, stubs, tasks, calls } = await fixture({ view: "settings" });
   const provider = "google-ai-studio";
