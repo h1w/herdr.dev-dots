@@ -280,7 +280,7 @@ export function settingsSyncPlan(source, destination) {
 
 // Keep the account payload explicit. Status contains local paths and runtime
 // details, and the provider list may include a masked key.
-export function createAccountRow(account, provider, key, override, sharing, poolModes = false) {
+export function createAccountRow(account, provider, key, override, sharing, poolModes = false, herdrSwitches = false) {
   const id = key?.id ?? account.id;
   const payload = {
     id, harness: provider ? "opencode" : account.harness,
@@ -300,14 +300,21 @@ export function createAccountRow(account, provider, key, override, sharing, pool
     // Both flags must come from the same API key read. Status can predate an edit.
     payload.allow_herdr = key.allow_herdr === true;
     if (key.manual_only === true) payload.manual_only = true;
+    if (herdrSwitches) {
+      payload.pool_mode = apiKeyPoolMode(key);
+      if (typeof key.separate_herdr_enabled === "boolean") {
+        payload.separate_herdr_enabled = key.separate_herdr_enabled;
+      }
+    }
   }
+  const paused = payload.pool_mode && payload.pool_mode !== "off" && !payload.allow_herdr;
   const blocked = Object.entries(payload.disabled_efforts).map(([m, levels]) => m + " · " + levels.join(", "));
   return {
     group: "Create missing accounts",
     label: `Create ${id} · ${payload.label}`,
     detail: [provider || payload.harness, "Local sign-in required",
       `Herdr ${modeAwareKey
-        ? apiKeyPoolMode(payload) : payload.allow_herdr ? "on" : "off"}`,
+        ? apiKeyPoolMode(payload) : payload.allow_herdr ? "on" : "off"}${paused ? " (paused)" : ""}`,
       provider ? `Service ${payload.enabled ? "on" : "off"}` : `Usage ${payload.show_usage ? "on" : "off"}`,
       "Models · " + (payload.enabled_models.join(", ") || "none"),
       blocked.length ? "Disabled reasoning · " + blocked.join(", ") : "", payload.note,

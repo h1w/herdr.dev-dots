@@ -3116,6 +3116,100 @@ test("Sync copies individual API settings without forwarding key material", asyn
   assert.ok(!JSON.stringify(rows).includes("private"));
 });
 
+test("Sync preserves paused memberships and Separate access without changing Hindsight or legacy mode flags", async () => {
+  const { view } = await syncFixture();
+  const source = [
+    { id: "or-1", pool_mode: "pool", enabled: true },
+    { id: "or-2", pool_mode: "separate", manual_only: true, separate_herdr_enabled: false, enabled: true },
+    { id: "or-3", pool_mode: "separate", manual_only: true, enabled: false, allow_herdr: true },
+    { id: "or-4", pool_mode: "off", enabled: true },
+  ];
+  const destination = [
+    { id: "or-1", pool_mode: "pool", enabled: true, allow_herdr: true },
+    { id: "or-2", pool_mode: "pool", enabled: true, allow_herdr: true, pending: true },
+    { id: "or-3", pool_mode: "separate", manual_only: true, separate_herdr_enabled: false, enabled: false },
+    source[3],
+  ];
+  const machine = (keys, pool_herdr_enabled) => ({ pool: async () => ({ keys, supports_pool_modes: true, pool_herdr_enabled }) });
+  const compare = (src, dst, warnings = new Set()) =>
+    view.readKeySettings(src, dst, "openrouter", new Set(), [], null, warnings);
+  const rows = await compare(machine(source, false), machine(destination, true));
+  assert.deepEqual(Array.from(rows, r => r.args.join(" ")), [
+    "api-keys openrouter pool-herdr --enabled=false",
+    "api-keys openrouter set or-2 --pool-mode=separate --separate-herdr=false",
+    "api-keys openrouter set or-3 --separate-herdr=true",
+  ]);
+  assert.equal((await compare(machine(source, false), machine(source, false))).length, 0);
+  const warnings = new Set();
+  const legacy = await compare(machine(source.slice(0, 2), false), machine([]), warnings);
+  assert.equal(legacy.length, 0);
+  assert.match([...warnings].join(), /paused/);
+  const created = await compare(machine(source.slice(1, 2), false), machine([], false));
+  const payload = JSON.parse(created[0].args[1].slice("--json=".length));
+  assert.equal(payload.pool_mode, "separate");
+  assert.equal(payload.allow_herdr, false);
+  assert.equal(payload.separate_herdr_enabled, false);
+});
+
+test("Sync applies a requested pool pause before importing a paused member and never selects it implicitly", async () => {
+  const { view, cx, click, stubs, writes } = await syncFixture();
+  const fallback = stubs.status;
+  const key = { id: "or-1", label: "Local", pool_mode: "pool", enabled: true, key_masked: "private" };
+  const source = { supports_pool_modes: true, pool_herdr_enabled: false, keys: [key] };
+  const dest = { supports_pool_modes: true, pool_herdr_enabled: true, keys: [] };
+  stubs.status = (on, args) => {
+    if (args[0] === "status") return ok({ accounts: [] });
+    if (args[0] === "api-keys" && args[1] === "openrouter") {
+      if (args[2] === "list") return ok(on ? dest : source);
+      assert.equal(on, "vps");
+      writes.push(args.join(" "));
+      dest.pool_herdr_enabled = false;
+      return ok(dest);
+    }
+    if (args[0] === "sync-account") {
+      const payload = JSON.parse(args[1].slice("--json=".length));
+      assert.equal(payload.pool_mode, "pool");
+      assert.equal(payload.allow_herdr, false);
+      assert.equal(dest.pool_herdr_enabled, false);
+      writes.push(args[0]);
+      dest.keys.push({ ...key, pending: true });
+      return ok({ id: key.id, created: true });
+    }
+    return fallback(on, args);
+  };
+  await click("sync-compare");
+  assert.ok(!JSON.stringify(view.syncPreview).includes("private"));
+  await click("sync-create-all");
+  assert.equal(findNode(view.render(cx), "sync-apply").events.on_click, undefined);
+  const switchIndex = view.syncPreview.rows.findIndex(row => row.args?.[2] === "pool-herdr");
+  assert.ok(!view.syncPreview.rows[switchIndex].checked);
+  await click(`sync-item-${switchIndex}`);
+  await click("sync-apply");
+  assert.deepEqual(writes, ["api-keys openrouter pool-herdr --enabled=false", "sync-account"]);
+  assert.equal(view.syncFailed, false);
+});
+
+test("Sync refuses stale Pool membership changes after the destination resumes its pool", async () => {
+  const { view, click, stubs, writes } = await syncFixture();
+  const fallback = stubs.status;
+  const key = { id: "or-1", label: "Local", pool_mode: "pool", enabled: true };
+  const dest = { supports_pool_modes: true, pool_herdr_enabled: false, keys: [{ ...key, pool_mode: "off" }] };
+  stubs.status = (on, args) => {
+    if (args[0] === "status") return ok({ accounts: [] });
+    if (args.join(" ") === "api-keys openrouter list") {
+      return ok(on ? dest : { supports_pool_modes: true, pool_herdr_enabled: false, keys: [key] });
+    }
+    return fallback(on, args);
+  };
+  await click("sync-compare");
+  assert.equal(view.syncPreview.rows.length, 1);
+  await click("sync-item-0");
+  dest.pool_herdr_enabled = true;
+  await click("sync-apply");
+  assert.match(view.syncMessage, /Settings changed/);
+  assert.equal(writes.length, 0);
+});
+
 test("Older Pool keeps Google access controls without promoting Separate keys on sync", async () => {
   const { view, cx, calls } = await fixture({ view: "settings" });
   const provider = "google-ai-studio";

@@ -10647,10 +10647,20 @@ export default class UsageBar extends View {
 
   async readKeySettings(from, to, provider, pendingIDs = new Set(), accounts = [], registration = null, warnings = new Set()) {
     const [source, destination] = await Promise.all([from, to].map(m => m === to && registration
-      ? { supports_pool_modes: registration.supports_pool_modes === true }
+      ? { supports_pool_modes: registration.supports_pool_modes === true,
+          pool_herdr_enabled: registration.supports_herdr_switches ? true : undefined }
       : m.pool(["api-keys", provider, "list"])));
     const rows = [];
     const group = "API key settings";
+    const switches = typeof source.pool_herdr_enabled === "boolean" &&
+      typeof destination.pool_herdr_enabled === "boolean";
+    const pausePool = switches && !source.pool_herdr_enabled && destination.pool_herdr_enabled;
+    if (switches && source.pool_herdr_enabled !== destination.pool_herdr_enabled) {
+      rows.push({ group, label: `${provider} · Herdr for Pool`,
+        detail: `${pausePool ? "On → Off" : "Off → On"} · Affects all Pool keys on the destination, including future keys.`,
+        args: ["api-keys", provider, "pool-herdr", `--enabled=${source.pool_herdr_enabled}`],
+        poolAccess: provider, pausePool, requires: registration ? provider : undefined });
+    }
     if (typeof source.share_models === "boolean" && destination.share_models === !source.share_models) {
       rows.push({ group, label: `${provider} · Share model selection across keys`,
         detail: `${destination.share_models} → ${source.share_models} · Compare again for individual models`,
@@ -10667,8 +10677,13 @@ export default class UsageBar extends View {
         const mode = supportsModes
           ? sourceModeAware ? apiKeyPoolMode(key) : key.allow_herdr === true ? "pool" : "off"
           : null;
-        const unsupported = mode === "separate" && !destination.supports_pool_modes;
-        if (unsupported) {
+        const herdrEnabled = key.allow_herdr === true;
+        const paused = mode && mode !== "off" && !herdrEnabled;
+        const unsupported = (paused && !switches) || (mode === "separate" && !destination.supports_pool_modes);
+        if (paused && !switches) {
+          warnings.add(`Update Herdr Pool on the destination to sync paused ${provider} keys. Their Herdr settings were skipped.`);
+          if (!current) continue;
+        } else if (unsupported) {
           warnings.add(provider === GOOGLE_STUDIO
             ? "Update Herdr Pool on the destination to sync Separate Google keys."
             : `Update Herdr Pool on the destination to sync Separate ${provider} keys.`);
@@ -10676,24 +10691,31 @@ export default class UsageBar extends View {
         }
         if (!current) {
           const account = accounts.find(a => a.provider === provider && a.id === key.id);
-          const row = createAccountRow(account, provider, key, override, source.share_models, sourceModeAware);
+          const row = createAccountRow(account, provider, key, override, source.share_models, sourceModeAware, switches);
           if (registration) row.requires = provider;
+          if (mode === "pool" && pausePool) row.requiresPoolPause = provider;
           rows.push(row);
           continue;
         }
         if (current.pending) pendingIDs.add(key.id);
         const title = `${provider} · ${override ? "override " : ""}${key.id}`;
         const labels = `${current.label} → ${key.label}`;
-        const add = (setting, detail, flag) => rows.push({
-          group, label: `${title} · ${setting}`, detail: `Labels ${labels} · ${detail}`,
-          args: ["api-keys", provider, "set", key.id, flag, ...(override ? ["--override"] : [])],
-        });
+        const add = (setting, detail, ...flags) => {
+          const row = { group, label: `${title} · ${setting}`, detail: `Labels ${labels} · ${detail}`,
+            args: ["api-keys", provider, "set", key.id, ...flags, ...(override ? ["--override"] : [])] };
+          rows.push(row);
+          return row;
+        };
         if (mode && supportsModes && !sourceModeAware && current.manual_only === true && key.allow_herdr === true) {
           warnings.add(`Source ${provider} keys cannot represent Separate mode; no change was applied.`);
         } else if (mode && !unsupported && mode !== apiKeyPoolMode(current)) {
-          const change = `${apiKeyPoolMode(current)} → ${mode}`;
+          const change = `${apiKeyPoolMode(current)} → ${mode}${paused ? " (paused)" : ""}`;
           if (destination.supports_pool_modes) {
-            add("Herdr mode", change, `--pool-mode=${mode}`);
+            // Move to Separate and set its access together, before a pending key can be filled.
+            const flags = mode === "separate" && switches ? [`--separate-herdr=${herdrEnabled}`] : [];
+            const row = add("Herdr mode", change, `--pool-mode=${mode}`, ...flags);
+            row.keyAccess = true;
+            if (mode === "pool" && pausePool) row.requiresPoolPause = provider;
           } else if (current.pending) {
             warnings.add(provider === GOOGLE_STUDIO
               ? "Update Herdr Pool on the destination to change access on pending Google keys."
@@ -10702,6 +10724,8 @@ export default class UsageBar extends View {
             rows.push({ group, label: `${title} · Herdr`, detail: `Labels ${labels} · ${change}`,
               args: ["set", key.id, `--allow-herdr=${mode === "pool"}`] });
           }
+        } else if (mode === "separate" && switches && (current.allow_herdr === true) !== herdrEnabled) {
+          add("Herdr for Separate", paused ? "On → Off" : "Off → On", `--separate-herdr=${herdrEnabled}`).keyAccess = true;
         }
         if (typeof key.enabled === "boolean" && current.enabled === !key.enabled) {
           add(provider === "typesafe" ? "JEV" : "Hindsight", `${current.enabled} → ${key.enabled}`, `--enabled=${key.enabled}`);
@@ -10750,6 +10774,7 @@ export default class UsageBar extends View {
         args: ["api-keys", "add-provider", `--sync-id=${p.id}`, `--label=${p.label}`, `--base-url=${p.base_url}`],
         registers: p.id,
         supports_pool_modes: dst.supports_pool_modes === true,
+        supports_herdr_switches: dst.supports_herdr_switches === true,
       };
       rows.push(registration);
       absent.set(p.id, registration);
@@ -10791,7 +10816,15 @@ export default class UsageBar extends View {
     if (this.syncBusy || this.busy || this.apiKeyBusy || from.machine === to.machine) return;
     const chosen = apply ? this.syncPreview.rows.filter(row => row.checked) : [];
     if (apply && !chosen.length) return;
-    const phase = row => row.registers ? 0 : row.accountID ? 1 : row.apiKeyTransfer ? 2 : 3;
+    // Apply a pause before creating or moving members. Only enable the pool
+    // once the selected per-key restrictions are in place.
+    const phase = row => {
+      if (row.registers) return 0;
+      if (row.poolAccess) return row.pausePool ? 1 : 6;
+      if (row.accountID) return 2;
+      if (row.keyAccess) return 3;
+      return row.apiKeyTransfer ? 4 : 5;
+    };
     const ordered = apply ? [...chosen].sort((a, b) => phase(a) - phase(b)) : [];
     this.syncFrom = from.machine;
     this.syncTo = to.machine;
@@ -10814,7 +10847,7 @@ export default class UsageBar extends View {
           return;
         }
         if (ordered.some(row => !preview.rows.some(next =>
-          next.label === row.label && next.detail === row.detail &&
+          next.label === row.label && next.detail === row.detail && next.requiresPoolPause === row.requiresPoolPause &&
           JSON.stringify(next.args ?? null) === JSON.stringify(row.args ?? null) &&
           JSON.stringify(next.apiKeyTransfer ?? null) === JSON.stringify(row.apiKeyTransfer ?? null)))) {
           throw new Error("Settings changed. Review the new comparison.");
@@ -10823,6 +10856,9 @@ export default class UsageBar extends View {
         if (dependency) throw new Error(`Also select provider registration for ${dependency.requires}.`);
         const missingCreate = ordered.find(row => row.requiresAccount && !ordered.some(r => r.accountID === row.requiresAccount));
         if (missingCreate) throw new Error(`Also select Create for ${missingCreate.requiresAccount}.`);
+        const missingPause = ordered.find(row => row.requiresPoolPause &&
+          !ordered.some(r => r.pausePool && r.poolAccess === row.requiresPoolPause));
+        if (missingPause) throw new Error(`Select Herdr for Pool to pause ${missingPause.requiresPoolPause} before copying its members.`);
         for (const row of ordered) {
           checkTarget();
           this.syncMessage = `Applying ${completed + 1} of ${ordered.length} · ${row.label}`;
@@ -10904,6 +10940,8 @@ export default class UsageBar extends View {
       !plan.rows.some(r => r.registers === row.requires && r.checked));
     const requiredAccount = plan?.rows.find(row => row.checked && row.requiresAccount &&
       !plan.rows.some(r => r.accountID === row.requiresAccount && r.checked));
+    const requiredPause = plan?.rows.find(row => row.checked && row.requiresPoolPause &&
+      !plan.rows.some(r => r.pausePool && r.poolAccess === row.requiresPoolPause && r.checked));
     const toggleKeyRow = (row, nextChecked) => {
       row.checked = nextChecked;
       if (!row.requiresAccount || !plan) return;
@@ -10986,6 +11024,8 @@ export default class UsageBar extends View {
       ? `Select Register for ${required.requires} before creating its accounts.`
       : requiredAccount
       ? `Select Create for ${requiredAccount.requiresAccount} before copying its API key.`
+      : requiredPause
+      ? `Select Herdr for Pool to pause ${requiredPause.requiresPoolPause} before copying its members.`
       : "";
     return panel
       .child(h_flex().w_full().gap(6).items_center()
