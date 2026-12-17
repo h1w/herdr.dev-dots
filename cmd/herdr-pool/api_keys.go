@@ -34,28 +34,31 @@ var (
 )
 
 type APIKeyEntry struct {
-	ID              string              `json:"id"`
-	Label           string              `json:"label,omitempty"`
-	Note            string              `json:"note,omitempty"` // Accounts display only.
-	QuotaProject    string              `json:"quota_project,omitempty"`
-	APIKey          string              `json:"api_key"`
-	ProxyID         string              `json:"proxy_id,omitempty"`
-	Enabled         bool                `json:"enabled"`
-	CreatedAt       string              `json:"created_at,omitempty"`
-	AllowHerdr      bool                `json:"allow_herdr,omitempty"`
-	ManualOnly      bool                `json:"manual_only,omitempty"` // Explicit Herdr account selection only.
-	EnabledModels   []string            `json:"enabled_models,omitempty"`
-	DisabledEfforts map[string][]string `json:"disabled_efforts,omitempty"`
+	ID                   string              `json:"id"`
+	Label                string              `json:"label,omitempty"`
+	Note                 string              `json:"note,omitempty"` // Accounts display only.
+	QuotaProject         string              `json:"quota_project,omitempty"`
+	APIKey               string              `json:"api_key"`
+	ProxyID              string              `json:"proxy_id,omitempty"`
+	Enabled              bool                `json:"enabled"`
+	CreatedAt            string              `json:"created_at,omitempty"`
+	AllowHerdr           bool                `json:"allow_herdr,omitempty"`
+	ManualOnly           bool                `json:"manual_only,omitempty"` // Explicit Herdr account selection only.
+	PoolMode             string              `json:"pool_mode,omitempty"`
+	SeparateHerdrEnabled *bool               `json:"separate_herdr_enabled,omitempty"`
+	EnabledModels        []string            `json:"enabled_models,omitempty"`
+	DisabledEfforts      map[string][]string `json:"disabled_efforts,omitempty"`
 }
 
 type APIKeyConfig struct {
-	Keys            []APIKeyEntry `json:"keys"`
-	OverrideKeys    []APIKeyEntry `json:"override_keys,omitempty"`
-	OverrideEnabled bool          `json:"override_enabled,omitempty"`
-	ShareModels     *bool         `json:"share_models,omitempty"`  // nil defaults to shared.
-	SharedModels    *[]string     `json:"shared_models,omitempty"` // nil seeds from the existing key lists.
-	NextID          int           `json:"next_id,omitempty"`
-	LegacyImported  bool          `json:"legacy_imported,omitempty"`
+	Keys             []APIKeyEntry `json:"keys"`
+	OverrideKeys     []APIKeyEntry `json:"override_keys,omitempty"`
+	OverrideEnabled  bool          `json:"override_enabled,omitempty"`
+	ShareModels      *bool         `json:"share_models,omitempty"`  // nil defaults to shared.
+	SharedModels     *[]string     `json:"shared_models,omitempty"` // nil seeds from the existing key lists.
+	NextID           int           `json:"next_id,omitempty"`
+	LegacyImported   bool          `json:"legacy_imported,omitempty"`
+	PoolHerdrEnabled *bool         `json:"pool_herdr_enabled,omitempty"`
 }
 
 type APIKeyView struct {
@@ -74,6 +77,7 @@ type APIKeyView struct {
 type APIKeyConfigView struct {
 	SupportsPoolModes     bool                 `json:"supports_pool_modes,omitempty"`
 	SupportsBulkPoolModes bool                 `json:"supports_bulk_pool_modes,omitempty"`
+	PoolHerdrEnabled      *bool                `json:"pool_herdr_enabled,omitempty"`
 	Keys                  []APIKeyAccountsView `json:"keys"`
 	OverrideKeys          []APIKeyAccountsView `json:"override_keys"`
 	OverrideEnabled       bool                 `json:"override_enabled"`
@@ -85,8 +89,10 @@ type APIKeyConfigView struct {
 // Keep personal notes out of the key views used by routing status and JEV.
 type APIKeyAccountsView struct {
 	APIKeyView
-	Note         string `json:"note,omitempty"`
-	QuotaProject string `json:"quota_project,omitempty"`
+	Note                 string `json:"note,omitempty"`
+	QuotaProject         string `json:"quota_project,omitempty"`
+	PoolMode             string `json:"pool_mode,omitempty"`
+	SeparateHerdrEnabled *bool  `json:"separate_herdr_enabled,omitempty"`
 }
 
 func maskSecretKey(raw string) string {
@@ -125,10 +131,11 @@ func loadAPIKeyConfig(p Paths, provider apiKeyProvider, legacy string) (APIKeyCo
 		}
 		cfg.LegacyImported = true
 	}
-	return cfg, nil
+	return normalizeSharedAPIKeyConfig(provider, cfg), nil
 }
 
 func saveAPIKeyConfig(p Paths, provider apiKeyProvider, cfg APIKeyConfig) error {
+	cfg = normalizeSharedAPIKeyConfig(provider, cfg)
 	if cfg.Keys == nil {
 		cfg.Keys = []APIKeyEntry{}
 	}
@@ -201,6 +208,122 @@ func apiKeyAccountViews(keys []APIKeyEntry, proxies []ProxyEntry) []APIKeyAccoun
 	return out
 }
 
+func sharedAPIKeyAccountView(k APIKeyEntry, proxies []ProxyEntry) APIKeyAccountsView {
+	view := APIKeyAccountsView{APIKeyView: apiKeyView(k, proxies), Note: k.Note, QuotaProject: k.QuotaProject}
+	view.PoolMode = k.configuredPoolMode()
+	view.SeparateHerdrEnabled = cloneBool(k.SeparateHerdrEnabled)
+	if view.PoolMode == "separate" && view.SeparateHerdrEnabled == nil && k.AllowHerdr {
+		view.SeparateHerdrEnabled = boolPtr(true)
+	}
+	return view
+}
+
+func (cfg APIKeyConfig) effectiveSharedKey(key APIKeyEntry) APIKeyEntry {
+	switch key.configuredPoolMode() {
+	case "pool":
+		key.AllowHerdr = cfg.poolHerdrEnabled()
+		if key.AllowHerdr {
+			key.PoolMode = ""
+		} else {
+			key.PoolMode = "pool"
+		}
+	case "separate":
+		if key.SeparateHerdrEnabled != nil {
+			key.AllowHerdr = *key.SeparateHerdrEnabled
+		}
+		key.ManualOnly = true
+		if key.AllowHerdr {
+			key.PoolMode = ""
+		} else {
+			key.PoolMode = "separate"
+		}
+	case "off":
+		if key.PoolMode == "off" {
+			key.AllowHerdr, key.ManualOnly = false, false
+		}
+	}
+	return key
+}
+
+func normalizeSharedAPIKeyConfig(provider apiKeyProvider, cfg APIKeyConfig) APIKeyConfig {
+	if !provider.OpenCode {
+		return cfg
+	}
+	cfg.Keys = slices.Clone(cfg.Keys)
+	for i := range cfg.Keys {
+		cfg.Keys[i] = cfg.effectiveSharedKey(cfg.Keys[i])
+	}
+	return cfg
+}
+
+func sharedAPIKeyAccountViews(keys []APIKeyEntry, proxies []ProxyEntry) []APIKeyAccountsView {
+	out := make([]APIKeyAccountsView, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, sharedAPIKeyAccountView(key, proxies))
+	}
+	return out
+}
+
+func cloneBool(value *bool) *bool {
+	if value == nil {
+		return nil
+	}
+	copy := *value
+	return &copy
+}
+
+func (k APIKeyEntry) configuredPoolMode() string {
+	switch k.PoolMode {
+	case "pool", "separate", "off":
+		return k.PoolMode
+	}
+	if k.AllowHerdr {
+		if k.ManualOnly {
+			return "separate"
+		}
+		return "pool"
+	}
+	return "off"
+}
+
+func (cfg APIKeyConfig) poolHerdrEnabled() bool { return boolDefaultTrue(cfg.PoolHerdrEnabled) }
+
+func transitionAPIKeyMode(k *APIKeyEntry, mode string, poolEnabled bool, separateEnabled *bool) {
+	mode = strings.TrimSpace(mode)
+	previousMode, previousAccess := k.configuredPoolMode(), k.AllowHerdr
+	if previousMode == "separate" && k.SeparateHerdrEnabled == nil {
+		k.SeparateHerdrEnabled = boolPtr(previousAccess)
+	}
+	switch mode {
+	case "pool":
+		k.ManualOnly = false
+		k.AllowHerdr = poolEnabled
+		if poolEnabled {
+			k.PoolMode = ""
+		} else {
+			k.PoolMode = "pool"
+		}
+	case "separate":
+		k.ManualOnly = true
+		if separateEnabled != nil {
+			k.SeparateHerdrEnabled = cloneBool(separateEnabled)
+		}
+		if separateEnabled == nil && k.SeparateHerdrEnabled == nil {
+			pref := !(previousMode == "pool" && !previousAccess)
+			k.SeparateHerdrEnabled = boolPtr(pref)
+		}
+		enabled := k.SeparateHerdrEnabled == nil || *k.SeparateHerdrEnabled
+		k.AllowHerdr = enabled
+		if enabled {
+			k.PoolMode = ""
+		} else {
+			k.PoolMode = "separate"
+		}
+	case "off":
+		k.AllowHerdr, k.ManualOnly, k.PoolMode = false, false, ""
+	}
+}
+
 func (cfg *APIKeyConfig) add(provider apiKeyProvider, override bool, raw, label, proxy string) APIKeyEntry {
 	// Never recycle an account ID used by the router's cooldowns and statistics.
 	id := max(cfg.NextID, 1)
@@ -221,6 +344,9 @@ func (cfg *APIKeyConfig) add(provider apiKeyProvider, override bool, raw, label,
 		ProxyID: proxy, Enabled: true, CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		AllowHerdr: provider.OpenCode && !override,
 	}
+	if provider.OpenCode && !override {
+		key.PoolMode = "pool"
+	}
 	if override {
 		cfg.OverrideKeys = append(cfg.OverrideKeys, key)
 	} else {
@@ -239,18 +365,6 @@ func registerPoolMode(fs *flag.FlagSet, mode *string) {
 			return errors.New("expected pool, separate or off")
 		}
 	})
-}
-
-// Apply validated key options in the same write as the other key settings.
-// Enabled belongs to Hindsight and is independent of the Herdr mode.
-func (k *APIKeyEntry) applyKeySettings(project *string, mode string) {
-	if project != nil {
-		k.QuotaProject = *project
-	}
-	if mode != "" {
-		k.AllowHerdr = mode != "off"
-		k.ManualOnly = mode == "separate"
-	}
 }
 
 func validAPIKey(raw string) bool {
@@ -303,7 +417,7 @@ func cmdAPIKeys(p Paths, args []string) {
 		}
 		// Sync needs to know whether a new provider on this machine can
 		// preserve Separate keys before its own key list exists.
-		result := map[string]any{"providers": views, "custom_model_discovery": true, "supports_pool_modes": true}
+		result := map[string]any{"providers": views, "custom_model_discovery": true, "supports_pool_modes": true, "supports_herdr_switches": true}
 		if err != nil {
 			result["warning"] = fmt.Sprintf("Could not load custom API providers: %v", err)
 		}
@@ -363,12 +477,15 @@ func cmdAPIKeys(p Paths, args []string) {
 			fatal("usage: herdr-pool api-keys <provider> set-all --pool-mode=pool|separate|off")
 		}
 	}
+	if action == "pool-herdr" && !provider.OpenCode {
+		fatal("usage: herdr-pool api-keys <provider> pool-herdr --enabled=true|false (OpenCode providers only)")
+	}
 	switch action {
 	case "ls":
 		action = "list"
 	case "rm", "delete":
 		action = "remove"
-	case "list", "add", "set", "set-all", "remove", "override", "reveal":
+	case "list", "add", "set", "set-all", "pool-herdr", "remove", "override", "reveal":
 	case "share-models":
 		if !provider.OpenCode {
 			fatal("%s has no OpenCode model selection to share", provider.Label)
@@ -381,7 +498,9 @@ func cmdAPIKeys(p Paths, args []string) {
 	var id, raw, label, proxy, enabled, filename, pendingID string
 	var override, stdin bool
 	var note, quotaProject *string
-	var poolMode string
+	var poolMode, separateHerdr string
+	var separateHerdrSet bool
+	var separateHerdrValue, poolHerdrValue *bool
 	switch action {
 	case "set", "remove", "reveal":
 		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
@@ -400,7 +519,7 @@ func cmdAPIKeys(p Paths, args []string) {
 		fs.BoolVar(&stdin, "stdin", false, "read the key from stdin")
 		fs.StringVar(&filename, "file", "", "read the key from a file")
 		fs.StringVar(&pendingID, "pending-id", "", "fill an existing pending account")
-	case "set", "override", "share-models":
+	case "set", "override", "share-models", "pool-herdr":
 		fs.StringVar(&enabled, "enabled", "", "true or false")
 	}
 	if action == "add" || action == "set" {
@@ -409,6 +528,12 @@ func cmdAPIKeys(p Paths, args []string) {
 	}
 	if (action == "add" || action == "set" || action == "set-all") && provider.OpenCode {
 		registerPoolMode(fs, &poolMode)
+	}
+	if action == "set" && provider.OpenCode {
+		fs.Func("separate-herdr", "enable Herdr access while in Separate mode", func(value string) error {
+			separateHerdr, separateHerdrSet = value, true
+			return nil
+		})
 	}
 	if action == "set" && (provider.OpenCode || provider.ID == typesafeKeys.ID) {
 		fs.Func("note", "personal Accounts note (empty to clear)", func(value string) error {
@@ -426,11 +551,39 @@ func cmdAPIKeys(p Paths, args []string) {
 		})
 	}
 	_ = fs.Parse(rest)
+	if action == "pool-herdr" && enabled != "" {
+		v, err := strconv.ParseBool(enabled)
+		if err != nil {
+			fatal("pool-herdr requires --enabled=true or --enabled=false")
+		}
+		poolHerdrValue = boolPtr(v)
+	}
+	if separateHerdrSet {
+		v, err := strconv.ParseBool(separateHerdr)
+		if err != nil {
+			fatal("--separate-herdr requires true or false")
+		}
+		separateHerdrValue = boolPtr(v)
+	}
 	if override && poolMode != "" {
 		fatal("--pool-mode is only valid for shared OpenCode keys")
 	}
 	if pendingID != "" && poolMode != "" {
 		fatal("--pending-id keeps the existing routing mode; use set to change it")
+	}
+	if action == "pool-herdr" {
+		if poolHerdrValue == nil {
+			fatal("pool-herdr requires --enabled=true or --enabled=false")
+		}
+	}
+	if separateHerdrSet && action != "set" {
+		fatal("--separate-herdr is only valid for a shared key set")
+	}
+	if separateHerdrSet && override {
+		fatal("--separate-herdr is only valid for a shared key set")
+	}
+	if separateHerdrSet && poolMode != "" && poolMode != "separate" {
+		fatal("--separate-herdr requires --pool-mode=separate")
 	}
 	if quotaProjectSet {
 		if provider.ID != googleStudioKeys.ID {
@@ -481,6 +634,7 @@ func cmdAPIKeys(p Paths, args []string) {
 	}
 
 	var view APIKeyConfigView
+	var addedID string
 	err := p.withLock(func() error {
 		reg, err := loadRegistry(p)
 		if err != nil {
@@ -510,10 +664,13 @@ func cmdAPIKeys(p Paths, args []string) {
 					return fmt.Errorf("%s API key %q is already occupied", provider.Label, pendingID)
 				}
 				(*keys)[i].APIKey = raw
+				if provider.OpenCode && !override && (*keys)[i].configuredPoolMode() == "pool" {
+					transitionAPIKeyMode(&(*keys)[i], "pool", cfg.poolHerdrEnabled(), nil)
+				}
 				if quotaProject != nil {
 					(*keys)[i].QuotaProject = *quotaProject
 				}
-				view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView((*keys)[i], reg.Proxies), QuotaProject: (*keys)[i].QuotaProject}
+				addedID = (*keys)[i].ID
 				break
 			}
 			proxyID, err := applyAPIKeyProxy(reg, proxy)
@@ -522,11 +679,20 @@ func cmdAPIKeys(p Paths, args []string) {
 			}
 			cfg.add(provider, override, raw, strings.TrimSpace(label), proxyID)
 			newKey := &(*keys)[len(*keys)-1]
-			newKey.applyKeySettings(quotaProject, poolMode)
+			if provider.OpenCode && !override {
+				mode := poolMode
+				if mode == "" {
+					mode = "pool"
+				}
+				transitionAPIKeyMode(newKey, mode, cfg.poolHerdrEnabled(), nil)
+			}
+			if quotaProject != nil {
+				newKey.QuotaProject = *quotaProject
+			}
 			if override {
 				cfg.OverrideEnabled = true
 			}
-			view.Added = &APIKeyAccountsView{APIKeyView: apiKeyView(*newKey, reg.Proxies), QuotaProject: newKey.QuotaProject}
+			addedID = newKey.ID
 		case "set", "remove":
 			i := slices.IndexFunc(*keys, func(k APIKeyEntry) bool { return k.ID == id })
 			if i < 0 {
@@ -541,7 +707,20 @@ func cmdAPIKeys(p Paths, args []string) {
 				break
 			}
 			k := &(*keys)[i]
-			k.applyKeySettings(quotaProject, poolMode)
+			oldMode := k.configuredPoolMode()
+			if separateHerdrSet && poolMode == "" && oldMode != "separate" {
+				return fmt.Errorf("API key %q is no longer in Separate mode; refresh and retry with --pool-mode=separate", id)
+			}
+			if poolMode != "" {
+				transitionAPIKeyMode(k, poolMode, cfg.poolHerdrEnabled(), separateHerdrValue)
+			} else if separateHerdrSet {
+				transitionAPIKeyMode(k, "separate", cfg.poolHerdrEnabled(), separateHerdrValue)
+			} else if oldMode == "pool" {
+				transitionAPIKeyMode(k, "pool", cfg.poolHerdrEnabled(), nil)
+			}
+			if quotaProject != nil {
+				k.QuotaProject = *quotaProject
+			}
 			if note != nil {
 				k.Note = *note
 			}
@@ -563,8 +742,21 @@ func cmdAPIKeys(p Paths, args []string) {
 		case "set-all":
 			for i := range cfg.Keys {
 				key := &cfg.Keys[i]
-				if key.AllowHerdr != (poolMode != "off") || key.ManualOnly != (poolMode == "separate") {
-					key.applyKeySettings(nil, poolMode)
+				if key.configuredPoolMode() != poolMode || (poolMode == "pool" && key.AllowHerdr != cfg.poolHerdrEnabled()) {
+					transitionAPIKeyMode(key, poolMode, cfg.poolHerdrEnabled(), nil)
+					changed = true
+				}
+			}
+		case "pool-herdr":
+			v := *poolHerdrValue
+			if cfg.poolHerdrEnabled() != v {
+				cfg.PoolHerdrEnabled = &v
+				changed = true
+			}
+			for i := range cfg.Keys {
+				key := &cfg.Keys[i]
+				if key.configuredPoolMode() == "pool" && (key.AllowHerdr != v || (v && key.PoolMode != "") || (!v && key.PoolMode != "pool")) {
+					transitionAPIKeyMode(key, "pool", v, nil)
 					changed = true
 				}
 			}
@@ -584,6 +776,9 @@ func cmdAPIKeys(p Paths, args []string) {
 		if bulkMode {
 			shouldSave = changed
 		}
+		if action == "pool-herdr" {
+			shouldSave = changed
+		}
 		if shouldSave {
 			if err := saveAPIKeyConfig(p, provider, cfg); err != nil {
 				return err
@@ -593,10 +788,30 @@ func cmdAPIKeys(p Paths, args []string) {
 			}
 		}
 		view.Keys = apiKeyAccountViews(cfg.Keys, reg.Proxies)
+		if provider.OpenCode {
+			view.Keys = sharedAPIKeyAccountViews(cfg.Keys, reg.Proxies)
+		}
 		view.SupportsPoolModes = provider.OpenCode
 		view.SupportsBulkPoolModes = provider.OpenCode
+		if provider.OpenCode {
+			view.PoolHerdrEnabled = boolPtr(cfg.poolHerdrEnabled())
+		}
 		view.OverrideKeys = apiKeyAccountViews(cfg.OverrideKeys, reg.Proxies)
 		view.OverrideEnabled = cfg.OverrideEnabled
+		if addedID != "" {
+			addedKeys := cfg.Keys
+			if override {
+				addedKeys = cfg.OverrideKeys
+			}
+			if i := slices.IndexFunc(addedKeys, func(key APIKeyEntry) bool { return key.ID == addedID }); i >= 0 {
+				entry := addedKeys[i]
+				added := APIKeyAccountsView{APIKeyView: apiKeyView(entry, reg.Proxies), Note: entry.Note, QuotaProject: entry.QuotaProject}
+				if provider.OpenCode && !override {
+					added = sharedAPIKeyAccountView(entry, reg.Proxies)
+				}
+				view.Added = &added
+			}
+		}
 		if provider.OpenCode {
 			view.ShareModels = boolPtr(boolDefaultTrue(cfg.ShareModels))
 		}

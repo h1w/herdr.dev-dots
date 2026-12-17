@@ -15,20 +15,22 @@ import (
 )
 
 type syncedAccount struct {
-	ID              string              `json:"id"`
-	Harness         string              `json:"harness"`
-	Number          int                 `json:"number"`
-	Label           string              `json:"label"`
-	ShowUsage       bool                `json:"show_usage"`
-	AllowHerdr      bool                `json:"allow_herdr"`
-	ManualOnly      bool                `json:"manual_only,omitempty"`
-	EnabledModels   []string            `json:"enabled_models"`
-	DisabledEfforts map[string][]string `json:"disabled_efforts"`
-	Provider        string              `json:"provider,omitempty"`
-	Enabled         *bool               `json:"enabled,omitempty"`
-	Note            string              `json:"note,omitempty"`
-	Override        *bool               `json:"override,omitempty"`
-	ShareModels     *bool               `json:"share_models,omitempty"`
+	ID                   string              `json:"id"`
+	Harness              string              `json:"harness"`
+	Number               int                 `json:"number"`
+	Label                string              `json:"label"`
+	ShowUsage            bool                `json:"show_usage"`
+	AllowHerdr           bool                `json:"allow_herdr"`
+	ManualOnly           bool                `json:"manual_only,omitempty"`
+	PoolMode             string              `json:"pool_mode,omitempty"`
+	SeparateHerdrEnabled *bool               `json:"separate_herdr_enabled,omitempty"`
+	EnabledModels        []string            `json:"enabled_models"`
+	DisabledEfforts      map[string][]string `json:"disabled_efforts"`
+	Provider             string              `json:"provider,omitempty"`
+	Enabled              *bool               `json:"enabled,omitempty"`
+	Note                 string              `json:"note,omitempty"`
+	Override             *bool               `json:"override,omitempty"`
+	ShareModels          *bool               `json:"share_models,omitempty"`
 }
 
 var syncAccountID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
@@ -69,7 +71,7 @@ func decodeSyncedAccount(configDir, raw string) (syncedAccount, error) {
 	a.EnabledModels = cleanModelIDList(a.EnabledModels)
 	a.DisabledEfforts = cleanEffortMap(a.DisabledEfforts)
 	if a.Provider == "" {
-		for _, key := range []string{"enabled", "note", "override", "share_models", "manual_only"} {
+		for _, key := range []string{"enabled", "note", "override", "share_models", "manual_only", "pool_mode", "separate_herdr_enabled"} {
 			if _, ok := fields[key]; ok {
 				return a, fmt.Errorf("%q is only valid for a registered API provider", key)
 			}
@@ -92,8 +94,13 @@ func decodeSyncedAccount(configDir, raw string) (syncedAccount, error) {
 	if a.Enabled == nil || a.Override == nil {
 		return a, errors.New("provider accounts require enabled and override")
 	}
-	if _, set := fields["manual_only"]; set && (!provider.OpenCode || *a.Override) {
-		return a, errors.New("manual_only requires a shared OpenCode key")
+	for _, key := range []string{"manual_only", "pool_mode", "separate_herdr_enabled"} {
+		if _, set := fields[key]; set && (!provider.OpenCode || *a.Override) {
+			return a, fmt.Errorf("%s requires a shared OpenCode key", key)
+		}
+	}
+	if a.PoolMode != "" && a.PoolMode != "pool" && a.PoolMode != "separate" && a.PoolMode != "off" {
+		return a, errors.New("pool_mode must be pool, separate, or off")
 	}
 	return a, nil
 }
@@ -211,6 +218,34 @@ func cmdSyncAccount(p Paths, args []string) {
 			ID: a.ID, Label: a.Label, Enabled: *a.Enabled, CreatedAt: time.Now().UTC().Format(time.RFC3339),
 			AllowHerdr: a.AllowHerdr, ManualOnly: a.ManualOnly, EnabledModels: a.EnabledModels,
 			DisabledEfforts: a.DisabledEfforts, Note: a.Note,
+		}
+		if provider.OpenCode && !*a.Override {
+			mode := a.PoolMode
+			if mode == "" {
+				switch {
+				case a.AllowHerdr && a.ManualOnly:
+					mode = "separate"
+				case a.AllowHerdr:
+					mode = "pool"
+				default:
+					mode = "off"
+				}
+			}
+			if mode == "pool" && !a.AllowHerdr && cfg.poolHerdrEnabled() {
+				return errors.New("paused Pool account cannot be synced while destination Pool access is enabled")
+			}
+			if mode == "off" && a.AllowHerdr {
+				return errors.New("Off account cannot have allow_herdr enabled")
+			}
+			if mode == "separate" && a.SeparateHerdrEnabled != nil && *a.SeparateHerdrEnabled != a.AllowHerdr {
+				return errors.New("Separate account access must match separate_herdr_enabled")
+			}
+			if mode == "separate" && a.SeparateHerdrEnabled == nil {
+				entry.SeparateHerdrEnabled = boolPtr(a.AllowHerdr)
+			} else if a.SeparateHerdrEnabled != nil {
+				entry.SeparateHerdrEnabled = cloneBool(a.SeparateHerdrEnabled)
+			}
+			transitionAPIKeyMode(&entry, mode, cfg.poolHerdrEnabled(), entry.SeparateHerdrEnabled)
 		}
 		*keys = append(*keys, entry)
 		return saveAPIKeyConfig(p, provider, cfg)

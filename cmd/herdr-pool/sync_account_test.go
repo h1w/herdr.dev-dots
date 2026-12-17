@@ -117,3 +117,42 @@ func TestSyncAccountAPIKeyPendingAndBinding(t *testing.T) {
 		t.Fatal("binding the Google key changed its Herdr or Hindsight permissions")
 	}
 }
+
+func TestSyncAccountPreservesDormantSeparatePreference(t *testing.T) {
+	config, data := t.TempDir(), t.TempDir()
+	cmd := func(args ...string) ([]byte, error) {
+		c := exec.Command(os.Args[0], append([]string{"-test.run=^TestSyncAccountCommandHelper$", "--"}, args...)...)
+		c.Env = append(os.Environ(), "HERDR_POOL_CONFIG_DIR="+config, "HERDR_POOL_DATA_DIR="+data, "HERDR_POOL_TEST_SYNC_HELPER=1")
+		return c.CombinedOutput()
+	}
+	p := Paths{ConfigDir: config, RegistryFile: filepath.Join(config, "accounts.json"), LockFile: filepath.Join(config, ".lock")}
+	if err := saveAPIKeyConfig(p, openRouterKeys, APIKeyConfig{Keys: []APIKeyEntry{}, PoolHerdrEnabled: boolPtr(false)}); err != nil {
+		t.Fatal(err)
+	}
+	base := `"harness":"opencode","show_usage":false,"enabled_models":[],"disabled_efforts":{},"provider":"openrouter","enabled":true,"override":false`
+	pool := `{"id":"or-3","number":3,"label":"Pool","allow_herdr":false,"pool_mode":"pool","separate_herdr_enabled":false,` + base + `}`
+	if _, err := cmd("--json=" + pool); err != nil {
+		t.Fatalf("sync paused Pool with dormant Separate preference: %v", err)
+	}
+	off := `{"id":"or-4","number":4,"label":"Off","allow_herdr":false,"pool_mode":"off","separate_herdr_enabled":true,` + base + `}`
+	if _, err := cmd("--json=" + off); err != nil {
+		t.Fatalf("sync Off with dormant Separate preference: %v", err)
+	}
+	inconsistent := `{"id":"or-5","number":5,"label":"Separate","allow_herdr":false,"pool_mode":"separate","separate_herdr_enabled":true,` + base + `}`
+	if _, err := cmd("--json=" + inconsistent); err == nil {
+		t.Fatal("sync accepted Separate access enabled while source allow_herdr was false")
+	}
+	cfg, err := loadAPIKeyConfig(p, openRouterKeys, "")
+	if err != nil || len(cfg.Keys) != 2 || cfg.Keys[0].PoolMode != "pool" || cfg.Keys[0].SeparateHerdrEnabled == nil || *cfg.Keys[0].SeparateHerdrEnabled || cfg.Keys[1].PoolMode != "" || cfg.Keys[1].SeparateHerdrEnabled == nil || !*cfg.Keys[1].SeparateHerdrEnabled {
+		t.Fatalf("dormant Separate preferences were lost: %+v, %v", cfg, err)
+	}
+	cfg.PoolHerdrEnabled = boolPtr(true)
+	if err := saveAPIKeyConfig(p, openRouterKeys, cfg); err != nil {
+		t.Fatal(err)
+	}
+	pausedSource := strings.Replace(pool, `"id":"or-3"`, `"id":"or-6"`, 1)
+	pausedSource = strings.Replace(pausedSource, `"number":3`, `"number":6`, 1)
+	if _, err := cmd("--json=" + pausedSource); err == nil {
+		t.Fatal("sync promoted a paused source Pool key into an active destination Pool")
+	}
+}

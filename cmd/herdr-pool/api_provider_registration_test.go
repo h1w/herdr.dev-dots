@@ -73,7 +73,7 @@ func TestAPIKeysCustomProviderCommands(t *testing.T) {
 	if !strings.HasPrefix(result.Provider.ID, "custom-") || result.Provider.Label != "My Example" || result.Provider.BaseURL != "https://api.example.test/v1" || result.Config.Added == nil || result.Config.Added.KeyMasked == secret {
 		t.Fatalf("unexpected provider result: %+v", result)
 	}
-	if !result.Config.SupportsPoolModes || !result.Config.SupportsBulkPoolModes || !result.Config.Added.AllowHerdr || result.Config.Added.ManualOnly || !result.Config.Added.Enabled {
+	if !result.Config.SupportsPoolModes || !result.Config.SupportsBulkPoolModes || result.Config.PoolHerdrEnabled == nil || !*result.Config.PoolHerdrEnabled || !result.Config.Added.AllowHerdr || result.Config.Added.ManualOnly || !result.Config.Added.Enabled {
 		t.Fatal("first registered key did not default to Pool")
 	}
 	if result.Config.ShareModels == nil || !*result.Config.ShareModels {
@@ -133,11 +133,14 @@ func TestAPIKeysCustomProviderCommands(t *testing.T) {
 		Config   APIKeyConfigView      `json:"config"`
 	}
 	if err != nil || json.Unmarshal(raw, &empty) != nil || empty.Provider.ID == "" ||
-		!empty.Config.SupportsPoolModes || empty.Config.Keys == nil || len(empty.Config.Keys) != 0 || empty.Config.Added != nil {
+		!empty.Config.SupportsPoolModes || empty.Config.PoolHerdrEnabled == nil || !*empty.Config.PoolHerdrEnabled || empty.Config.Keys == nil || len(empty.Config.Keys) != 0 || empty.Config.Added != nil {
 		t.Fatalf("keyless registration must return an empty card: %v: %s", err, raw)
 	}
-	if _, err := os.Stat(filepath.Join(p.ConfigDir, empty.Provider.ID+".json")); !os.IsNotExist(err) {
-		t.Fatalf("keyless registration unexpectedly created a key file: %v", err)
+	if raw, err := os.ReadFile(filepath.Join(p.ConfigDir, empty.Provider.ID+".json")); err != nil || !strings.Contains(string(raw), `"keys": []`) {
+		t.Fatalf("keyless registration did not persist provider Pool preference: %v: %s", err, raw)
+	}
+	if raw, err = cmd("", empty.Provider.ID, "pool-herdr", "--enabled=false"); err != nil {
+		t.Fatalf("could not pause a keyless provider: %v: %s", err, raw)
 	}
 	if raw, err = cmd("", empty.Provider.ID, "list"); err != nil || !strings.Contains(string(raw), `"keys": []`) {
 		t.Fatalf("new provider could not be listed without a key: %v: %s", err, raw)
@@ -145,6 +148,10 @@ func TestAPIKeysCustomProviderCommands(t *testing.T) {
 	if raw, err = cmd("later-key-fixture", empty.Provider.ID, "add", "--stdin"); err != nil ||
 		strings.Contains(string(raw), "later-key-fixture") || !strings.Contains(string(raw), `"added":`) {
 		t.Fatalf("could not add the first key later: %v: %s", err, raw)
+	}
+	var added APIKeyConfigView
+	if json.Unmarshal(raw, &added) != nil || added.PoolHerdrEnabled == nil || *added.PoolHerdrEnabled || added.Added == nil || added.Added.AllowHerdr || added.Added.PoolMode != "pool" {
+		t.Fatalf("new key did not follow the saved zero-member Pool preference: %s", raw)
 	}
 	if err := os.WriteFile(filepath.Join(p.ConfigDir, hindroute.ProvidersFile), []byte("{"), 0600); err != nil {
 		t.Fatal(err)
