@@ -7949,6 +7949,7 @@ export default class UsageBar extends View {
 
   renderAPIKeyDisclosureHeader(t, id, label, expanded, onToggle) {
     const action = `${expanded ? "Collapse" : "Expand"} ${label}`;
+    // GPUI's focusable button role routes Enter and Space through on_click.
     return h_flex().id(id).flex_1().min_w(0).h(28).px(3).gap(6).items_center().rounded(4)
       .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
       .role("button").tab_index(0).accessibility_label(`${action} API keys`).tooltip(`${action} API keys`)
