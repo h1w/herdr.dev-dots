@@ -39,6 +39,12 @@ func walkCacheAssets(root, harness string, writable bool, visit func(rel string,
 		roots = []string{"codex/plugins/cache/openai-curated-remote"}
 	case "agy":
 		roots = []string{"agy-cli/builtin", "agy-cli/cache/marketplaces", "agy-cli/mcp"}
+	case "zcode":
+		roots = []string{
+			"zcode/cli/plugins/cache/zcode-plugins-official",
+			"zcode/cache/runtime_tools/linux-x64",
+			"zcode/cli/bundled-skills",
+		}
 	}
 	for _, rel := range roots {
 		if remaining == 0 {
@@ -56,7 +62,7 @@ func walkCacheAssets(root, harness string, writable bool, visit func(rel string,
 }
 
 func openCacheAsset(root, rel string) (*os.File, error) {
-	if !allowedCacheAssetRel(rel, "codex") && !allowedCacheAssetRel(rel, "agy") {
+	if !allowedCacheAssetRel(rel, "codex") && !allowedCacheAssetRel(rel, "agy") && !allowedCacheAssetRel(rel, "zcode") {
 		return nil, syscall.EPERM
 	}
 	rootFD, err := openDirPath(root)
@@ -197,7 +203,9 @@ func openDirAtPath(fd int, rel string) (int, error) {
 	return cur, nil
 }
 
-func validCacheHarness(harness string) bool { return harness == "codex" || harness == "agy" }
+func validCacheHarness(harness string) bool {
+	return harness == "codex" || harness == "agy" || harness == "zcode"
+}
 
 func allowedCacheAssetRel(rel, harness string) bool {
 	if !validCacheHarness(harness) || path.IsAbs(rel) || strings.Contains(rel, "\\") {
@@ -226,6 +234,53 @@ func allowedCacheAssetRel(rel, harness string) bool {
 			return true
 		}
 		return len(parts) == 4 && parts[0] == "agy-cli" && parts[1] == "mcp" && strings.HasSuffix(rel, ".json")
+	case "zcode":
+		return allowedZcodeCacheAsset(parts)
 	}
 	return false
+}
+
+func allowedZcodeCacheAsset(parts []string) bool {
+	if len(parts) >= 8 && strings.Join(parts[:5], "/") == "zcode/cli/plugins/cache/zcode-plugins-official" {
+		// Official extensions are versioned independently. Only files within a
+		// plugin/version tree are eligible; directories and neighboring caches
+		// are never treated as official assets.
+		return parts[5] != "" && parts[6] != ""
+	}
+	if len(parts) == 7 && strings.Join(parts[:4], "/") == "zcode/cache/runtime_tools/linux-x64" {
+		tool, version, binary := parts[4], parts[5], parts[6]
+		if !isSHA256Version(version) {
+			return false
+		}
+		switch tool {
+		case "ripgrep":
+			return binary == "rg"
+		case "ugrep":
+			return binary == "ugrep"
+		case "bfs":
+			return binary == "bfs"
+		}
+		return false
+	}
+	if len(parts) >= 6 && strings.Join(parts[:3], "/") == "zcode/cli/bundled-skills" {
+		return isSHA256(parts[3])
+	}
+	return false
+}
+
+func isSHA256Version(version string) bool {
+	separator := strings.LastIndexByte(version, '-')
+	return separator > 0 && isSHA256(version[separator+1:])
+}
+
+func isSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
 }

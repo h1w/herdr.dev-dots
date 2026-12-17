@@ -51,7 +51,7 @@ type cachePass struct {
 
 func newCachePass(p Paths, apply bool) *cachePass {
 	return &cachePass{paths: p, apply: apply, refs: make(map[string]string), scratch: make([]byte, 128<<10),
-		reports: map[string]*cacheReport{"codex": {}, "agy": {}}}
+		reports: map[string]*cacheReport{"codex": {}, "agy": {}, "zcode": {}}}
 }
 
 // Derive every source from Pool paths. Never use a filesystem path from a
@@ -269,7 +269,7 @@ func (c *cachePass) scanIdle(id, harness string) error {
 	defer lock.Close()
 	if dir != root {
 		// Workers and profile editors have a per-run state subdirectory.
-		for _, name := range []string{"codex", "agy"} {
+		for _, name := range []string{"codex", "agy", "zcode"} {
 			if err := c.process(id, name); err != nil {
 				return err
 			}
@@ -299,7 +299,7 @@ func (c *cachePass) scan() error {
 		if !space.IsDir() {
 			continue
 		}
-		for _, name := range []string{"codex", "agy"} {
+		for _, name := range []string{"codex", "agy", "zcode"} {
 			if err := c.scanIdle("@"+space.Name(), name); err != nil {
 				return err
 			}

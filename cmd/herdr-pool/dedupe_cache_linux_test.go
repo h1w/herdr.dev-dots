@@ -7,12 +7,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
 )
 
 const sampleCodexAsset = "codex/plugins/cache/openai-curated-remote/pages/v1/assets/example.pptx"
+const sampleZcodeAsset = "zcode/cli/plugins/cache/zcode-plugins-official/feature/v1.2.3/assets/feature.js"
 
 // Exercise all registered layouts, including those without a native install.
 // The shared tools come from the profile or Pool, never from a previous run.
@@ -74,6 +76,8 @@ func cacheFixture(t *testing.T, p Paths, id, rel string, data []byte) string {
 	h := "codex"
 	if strings.HasPrefix(rel, "agy-cli/") {
 		h = "agy"
+	} else if strings.HasPrefix(rel, "zcode/") {
+		h = "zcode"
 	}
 	dir, root := cacheLocation(p, id, h)
 	path := filepath.Join(root, rel)
@@ -93,6 +97,8 @@ func TestCachePreviewSkipsBusyAndPrivateFiles(t *testing.T) {
 	blob := bytes.Repeat([]byte("X"), 8195)
 	for _, id := range []string{"worker-a", "worker-b", "active", "@" + strings.Repeat("a", 64)} {
 		cacheFixture(t, p, id, sampleCodexAsset, blob)
+		cacheFixture(t, p, id, sampleZcodeAsset, blob)
+		cacheFixture(t, p, id, "zcode/cache/runtime_tools/linux-x64/ripgrep/14.1.0-"+strings.Repeat("a", 64)+"/rg", blob)
 		cacheFixture(t, p, id, "agy-cli/builtin/plugins/widget/app.js", blob)
 		for _, path := range []string{
 			"codex/sessions/log.jsonl", "codex/auth.json", "codex/plugins/cache/custom/plugin.js",
@@ -116,19 +122,127 @@ func TestCachePreviewSkipsBusyAndPrivateFiles(t *testing.T) {
 	if c.busy != 1 {
 		t.Fatalf("busy = %d", c.busy)
 	}
-	for _, h := range []string{"agy", "codex"} {
+	for _, h := range []string{"agy", "codex", "zcode"} {
 		r := c.reports[h]
 		wantFiles := 3
 		if h == "codex" {
 			wantFiles = 4
+		} else if h == "zcode" {
+			wantFiles = 6
 		}
-		if r.Stores != wantFiles || r.Files != wantFiles || r.Matches != 2 || r.MatchingBytes != 2*int64(len(blob)) || r.SharedBytes != 0 || r.Errors != 0 {
+		wantStores, wantMatches := wantFiles, 2
+		if h == "zcode" {
+			wantStores, wantMatches = 3, 4
+		}
+		if r.Stores != wantStores || r.Files != wantFiles || r.Matches != wantMatches || r.MatchingBytes != int64(wantMatches*len(blob)) || r.SharedBytes != 0 || r.Errors != 0 {
 			t.Fatalf("%s report = %+v", h, r)
 		}
 	}
 	for _, name := range []string{cacheIndexFile, ".asset-index.lock"} {
 		if _, err := os.Lstat(filepath.Join(p.DataDir, name)); !os.IsNotExist(err) {
 			t.Fatalf("preview touched %s", name)
+		}
+	}
+}
+
+func TestZcodeCacheAssetAllowlist(t *testing.T) {
+	root := t.TempDir()
+	good := []string{
+		sampleZcodeAsset,
+		"zcode/cache/runtime_tools/linux-x64/ripgrep/14.1.0-rc.1-" + strings.Repeat("a", 64) + "/rg",
+		"zcode/cache/runtime_tools/linux-x64/ugrep/7.5.0-" + strings.Repeat("b", 64) + "/ugrep",
+		"zcode/cache/runtime_tools/linux-x64/bfs/4.0-" + strings.Repeat("c", 64) + "/bfs",
+		"zcode/cli/bundled-skills/" + strings.Repeat("d", 64) + "/skill/SKILL.md",
+	}
+	bad := []string{
+		"zcode/cli/plugins/cache/community/plugin/1.0/file.js",
+		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/file.js",
+		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/1.0/settings.json",
+		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/1.0/transcripts/chat.jsonl",
+		"zcode/cache/runtime_tools/linux-arm64/ripgrep/14.1.0-" + strings.Repeat("a", 64) + "/rg",
+		"zcode/cache/runtime_tools/linux-x64/other/1.0-" + strings.Repeat("a", 64) + "/other",
+		"zcode/cache/runtime_tools/linux-x64/ripgrep/14.1.0/rg",
+		"zcode/cache/runtime_tools/linux-x64/ripgrep/14.1.0-" + strings.Repeat("a", 64) + "/other",
+		"zcode/cli/bundled-skills/profile-name/SKILL.md",
+		"zcode/cli/skills/profile/skill.md",
+		"zcode/cli/config.json",
+		"zcode/cli/plugins/cache/zcode-plugins-official/plugin/1.0/credentials.pem",
+		"zcode/cache/runtime_tools/linux-x64/ripgrep/14.1.0-" + strings.Repeat("a", 64) + "/rg/../settings.json",
+	}
+	for _, rel := range good {
+		name := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, make([]byte, 4096), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range bad {
+		name := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, make([]byte, 4096), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	if err := walkCacheAssets(root, "zcode", false, func(rel string, _ *os.File, _ int64) error {
+		got = append(got, rel)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(got)
+	sort.Strings(good)
+	if strings.Join(got, "\n") != strings.Join(good, "\n") {
+		t.Fatalf("eligible ZCode assets = %v; want %v", got, good)
+	}
+	for _, rel := range good {
+		f, err := openCacheAsset(root, rel)
+		if err != nil {
+			t.Errorf("openCacheAsset(%q): %v", rel, err)
+			continue
+		}
+		f.Close()
+	}
+	for _, rel := range bad {
+		if f, err := openCacheAsset(root, rel); err == nil {
+			f.Close()
+			t.Errorf("openCacheAsset unexpectedly allowed %q", rel)
+		}
+	}
+}
+
+func TestZcodeOnExitIndexesWorkerAndOrchestratorAssets(t *testing.T) {
+	p, _ := testOrchestratorPaths(t)
+	workerData := bytes.Repeat([]byte("worker-zcode"), 600)
+	cacheFixture(t, p, "zcode-worker", sampleZcodeAsset, workerData)
+	shareCacheOnExit(p, SessionMeta{Harness: "zcode", RunID: "zcode-worker"}, "")
+
+	space := strings.Repeat("e", 64)
+	orchestratorID := "@" + space
+	orchestratorData := bytes.Repeat([]byte("orchestrator-zcode"), 500)
+	cacheFixture(t, p, orchestratorID, sampleZcodeAsset, orchestratorData)
+	_, orchestratorRoot := cacheLocation(p, orchestratorID, "zcode")
+	shareCacheOnExit(p, SessionMeta{Harness: "zcode", Orchestrator: true, RunID: "orchestrator"}, orchestratorRoot)
+
+	c := newCachePass(p, false)
+	c.loadIndex()
+	if len(c.refs) != 2 {
+		t.Fatalf("ZCode index refs = %v; want worker and orchestrator entries", c.refs)
+	}
+	seen := map[string]bool{}
+	for _, id := range c.refs {
+		seen[id] = true
+	}
+	if !seen["zcode-worker"] || !seen[orchestratorID] {
+		t.Fatalf("ZCode index donors = %v", seen)
+	}
+	for key := range c.refs {
+		if strings.Contains(key, "zcode") || strings.Contains(key, "/") {
+			t.Fatalf("cache index exposed a path in key %q", key)
 		}
 	}
 }
@@ -241,7 +355,7 @@ func TestCacheCoWAcrossLaunches(t *testing.T) {
 
 func TestCacheNonTargetExitAndLockContention(t *testing.T) {
 	p, _ := testOrchestratorPaths(t)
-	for _, h := range []string{"opencode", "zcode", "kimi"} {
+	for _, h := range []string{"opencode", "kimi"} {
 		shareCacheOnExit(p, SessionMeta{Harness: h, RunID: "worker"}, "")
 	}
 	if _, err := os.Lstat(filepath.Join(p.DataDir, ".asset-index.lock")); !os.IsNotExist(err) {
