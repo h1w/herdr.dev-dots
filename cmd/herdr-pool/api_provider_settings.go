@@ -96,8 +96,6 @@ func cmdAddAPIProvider(p Paths, args []string) {
 			}
 			view := sharedAPIKeyAccountView(cfg.Keys[0], nil)
 			added = &view
-		} else if err := saveAPIKeyConfig(p, keyProvider, cfg); err != nil {
-			return err
 		}
 		providers = append(providers, provider)
 		if err := saveAPIProviders(p.ConfigDir, providers); err != nil {

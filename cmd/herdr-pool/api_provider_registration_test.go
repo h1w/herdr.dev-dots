@@ -136,11 +136,17 @@ func TestAPIKeysCustomProviderCommands(t *testing.T) {
 		!empty.Config.SupportsPoolModes || empty.Config.PoolHerdrEnabled == nil || !*empty.Config.PoolHerdrEnabled || empty.Config.Keys == nil || len(empty.Config.Keys) != 0 || empty.Config.Added != nil {
 		t.Fatalf("keyless registration must return an empty card: %v: %s", err, raw)
 	}
-	if raw, err := os.ReadFile(filepath.Join(p.ConfigDir, empty.Provider.ID+".json")); err != nil || !strings.Contains(string(raw), `"keys": []`) {
-		t.Fatalf("keyless registration did not persist provider Pool preference: %v: %s", err, raw)
+	emptyPath := filepath.Join(p.ConfigDir, empty.Provider.ID+".json")
+	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
+		t.Fatalf("default keyless registration unexpectedly created a key file: %v", err)
 	}
 	if raw, err = cmd("", empty.Provider.ID, "pool-herdr", "--enabled=false"); err != nil {
 		t.Fatalf("could not pause a keyless provider: %v: %s", err, raw)
+	}
+	var paused APIKeyConfig
+	if raw, err := os.ReadFile(emptyPath); err != nil || json.Unmarshal(raw, &paused) != nil ||
+		paused.Keys == nil || len(paused.Keys) != 0 || paused.poolHerdrEnabled() {
+		t.Fatalf("keyless provider did not persist an explicit pause: %v: %s", err, raw)
 	}
 	if raw, err = cmd("", empty.Provider.ID, "list"); err != nil || !strings.Contains(string(raw), `"keys": []`) {
 		t.Fatalf("new provider could not be listed without a key: %v: %s", err, raw)

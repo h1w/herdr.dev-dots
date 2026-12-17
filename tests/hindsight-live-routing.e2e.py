@@ -189,10 +189,15 @@ def main(pool, router, check_opencode=False):
                     assert added["config"]["keys"] == [] and "added" not in added["config"]
                     assert not config.joinpath(f"{provider}.json").exists()
                     assert cli("api-keys", provider, "list")["keys"] == []
+                    assert added["config"]["pool_herdr_enabled"] is True
+                    cli("api-keys", provider, "pool-herdr", "--enabled=false")
+                    assert cli("api-keys", provider, "list")["pool_herdr_enabled"] is False
                     empty_catalog = next(p for p in cli("router", "models")["providers"] if p["id"] == provider)
                     assert not empty_catalog["available"]
                     first_key = cli("api-keys", provider, "add", "--stdin", stdin="fixture-manual-key\n")["added"]
-                    assert first_key["enabled"] and first_key["allow_herdr"] and not first_key.get("manual_only")
+                    assert first_key["enabled"] and first_key["pool_mode"] == "pool" and not first_key.get("allow_herdr")
+                    resumed = cli("api-keys", provider, "pool-herdr", "--enabled=true")["keys"][0]
+                    assert resumed["enabled"] and resumed["allow_herdr"] and not resumed.get("manual_only")
                     key = first_key["id"]
                     extra = cli("api-keys", provider, "add", "--stdin", stdin="fixture-extra-key\n")
                     extra_key = extra["added"]["id"]
