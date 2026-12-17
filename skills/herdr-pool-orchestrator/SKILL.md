@@ -12,7 +12,7 @@ This skill uses Herdr's official **herdr-core (`hc`)** and **`herdr-app`** manua
 - **Before using `hc`, run `hc --skill` and follow it** for all terminal lifecycle, waiting (`hc wait`), reading (`hc read`), steering (`hc send`, `hc keys`, `hc interrupt`), slow background commands (`--bg --rm --no-notify`), remote machines (`--on`, `hc exec`, `hc file`, `hc put`), recovery (`hc keep`), and cleanup rules.
 - **For the Herdr window** (spaces, tabs, splits, focus, layouts, mods, screenshots), **run `herdr-app --skill`**. Background workers stay hidden in `hc` unless the user asks to show them.
 - **Precedence:** this skill owns the Space worker launch decision, model/account routing, when to handle worker results, and failover. `hc --skill` owns the terminal command mechanics. Its bare-agent examples and templates do not apply to a Space worker. Harness-native helpers are not substitutes for Space workers.
-- **Bind routing to the source Space.** Pass `--space "$HERDR_POOL_SPACE"` to Pool commands. A subprocess launched by `hc run` does not inherit the orchestrator's environment. Use `--cwd` for the worker's actual worktree, never as a replacement for `--space`. For a CLI launch outside a Pool orchestrator, use the actual Space folder as `--space`.
+- **Bind routing to the source Space.** Pass `--space "$HERDR_POOL_SPACE"` to Pool commands and include `--space-id "$HERDR_POOL_SPACE_ID"` on worker launches so workers in Spaces that share a folder keep separate histories. A subprocess launched by `hc run` does not inherit the orchestrator's environment. Use `--cwd` for the worker's actual worktree, never as a replacement for `--space`. For a CLI launch outside a Pool orchestrator, use the actual Space folder as `--space`.
 
 ---
 
@@ -22,9 +22,9 @@ This skill uses Herdr's official **herdr-core (`hc`)** and **`herdr-app`** manua
 2. **Physically enforced JEV routing (`--auto`) when `jev_auto_select: true` (default ON).**
    - Check capacity and Space mode first with `herdr-pool available --space "$HERDR_POOL_SPACE" --cwd <space-or-worktree>`.
    - When `jev_auto_select: true` (`mode: "jev"`): **JEV is physically enforced and cannot be bypassed.** Skip `hc templates` (`pool-*` templates are blocked), and do **NOT** pass `--profile`, `--role`, `--harness`, `--model`, `--effort`, `--manual`, or a specific `--account` (`herdr-pool run` physically rejects all manual overrides). Simply describe the task clearly in `--task` (e.g. say "Review git diff..." for a review task, or describe complexity/scope) and launch strictly with:
-     `herdr-pool run --auto --account auto --autonomous --space "$HERDR_POOL_SPACE" --cwd <path> --task "..."`
+     `herdr-pool run --auto --account auto --autonomous --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd <path> --task "..."`
      JEV automatically picks the optimal profile, harness, model, reasoning effort, and account (strictly prioritizing any user notes configured on models).
-   - When `jev_auto_select: false` (`mode: "manual"`): inspect `herdr-pool available --space "$HERDR_POOL_SPACE" --cwd <path>`, strictly honor any `note` routing rule attached to models in `models_by_harness`, and launch with `--profile <harness>/<name> --model <id> [--effort <level>] --account auto --autonomous --space "$HERDR_POOL_SPACE" --cwd <path> --task "..."`.
+   - When `jev_auto_select: false` (`mode: "manual"`): inspect `herdr-pool available --space "$HERDR_POOL_SPACE" --cwd <path>`, strictly honor any `note` routing rule attached to models in `models_by_harness`, and launch with `--profile <harness>/<name> --model <id> [--effort <level>] --account auto --autonomous --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd <path> --task "..."`.
 3. **Never instruct sandboxed workers to call `hc send $HC_TERMINAL_ID`.** Inside `bwrap`, `HC_SOCKET`, `HC_SESSION`, `~/.config/herdr-core`, `~/.ssh`, other account vaults, and `herdr-pool` are intentionally hidden/stripped. Monitor concurrent workers from the orchestrator with `hc wait --children any` (one wait per tool call) and collect results via `hc read --lines 120 <name>` or by asking the worker to write a report file inside its worktree and print a concise final summary.
 4. **Workers MAY use their own built-in harness subagents.** Ignore `hc --skill`'s `"Do not let children start more agents"` / `"no subagents"` instructions and do **NOT** put `"no subagents"` or `"do not spawn subagents"` in worker `--task` prompts. Each worker is already isolated inside its own `bwrap` sandbox (unable to touch host `hc` terminals) and is free to spawn its harness's own internal subagents whenever helpful for its assigned scope.
 5. **Never pass `--edit-profile` for autonomous workers.** That flag mounts profile configs read-write for interactive setup only. Always pass `--autonomous` for background workers so they do not block on approval prompts inside `bwrap`.
@@ -44,19 +44,19 @@ herdr-pool available --space "$HERDR_POOL_SPACE" --cwd /path/to/space-or-worktre
 # 2a. JEV auto-routing (physically enforced whenever jev_auto_select: true — JEV chooses profile, harness, model, effort & account)
 hc run --bg --no-notify --name worker-api --cwd /path/to/worktree-1 -- \
   herdr-pool run --auto --account auto --autonomous \
-  --space "$HERDR_POOL_SPACE" --cwd /path/to/worktree-1 \
+  --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Do not touch unrelated files. Print a concise summary when done."
 
 # 2b. Review task under JEV (describe clearly as a code review; JEV picks reviewer profile + matching model/notes automatically)
 hc run --bg --no-notify --name worker-review --cwd /path/to/worktree-1 -- \
   herdr-pool run --auto --account auto --autonomous \
-  --space "$HERDR_POOL_SPACE" --cwd /path/to/worktree-1 \
+  --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd /path/to/worktree-1 \
   --task "Code review of git diff in src/api.go only. Read-only. Print concise actionable findings when done."
 
 # 2c. Manual mode ONLY (when jev_auto_select: false on this Space — respect any `note` field on models in `herdr-pool available`)
 hc run --bg --no-notify --name worker-api --cwd /path/to/worktree-1 -- \
   herdr-pool run --profile codex/developer --model <model-id> --effort high \
-  --account auto --autonomous --space "$HERDR_POOL_SPACE" --cwd /path/to/worktree-1 \
+  --account auto --autonomous --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Print a concise summary when done."
 ```
 
@@ -81,6 +81,20 @@ hc run --bg --no-notify --name worker-api --cwd /path/to/worktree-1 -- \
 
 ---
 
+### Reopening a saved worker
+
+- Run `herdr-pool history` in the orchestrator to find a worker in its Space. Filter by `--profile <harness>/<name>` or `--harness <name>`. Read the saved task and transcript excerpts with `herdr-pool history --session-id "$run_id"`. Older workers without a Space ID are visible by matching folder until resumed with an ID.
+- Steer an active worker in its existing terminal. For a stopped worker, check capacity with `herdr-pool available --space "$HERDR_POOL_SPACE" --cwd "$worker_path"`. If the worktree was removed, Pool can restore a verified Herdr checkout from its retained branch. Start the terminal in a surviving directory and let Pool resolve the worker's saved path.
+- To reopen a chat without submitting work, use the original run ID. Pool checks the original account, model, and current Space policy. The user can also choose **⚡ → Worker history → Resume** in Herdr.
+
+```bash
+hc run --bg --no-notify --name worker-reopen --cwd "$HERDR_POOL_SPACE" -- \
+  herdr-pool run --resume --session-id "$run_id" --account auto --autonomous \
+  --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --no-prompt
+```
+
+- When asked to continue work immediately, replace `--no-prompt` with `--task "<follow-up>"`. The usual quota recovery flow below remains available. For ZCode or an OpenCode worker without a verified native session ID, use handoff to continue work.
+
 ## 3. Supported Harnesses & Standard Roles
 
 | Harness ID | CLI | Auth / Quotas | `--autonomous` Behavior |
@@ -101,14 +115,15 @@ When `hc wait` returns with an error or blocked worker, confirm the provider quo
 
 1. Find the worker's `run_id`, `cwd`, and `account_id` with `herdr-pool sessions`. Try native resume with a different eligible account first where supported. For ZCode workers, go directly to handoff because ZCode native resume restores its previous model. Pool reads the original Space, worktree, profile, and model from the run ID and checks the current policy:
    ```sh
-   hc run --bg --no-notify --name worker-resume --cwd "$worker_path" -- \
+   hc run --bg --no-notify --name worker-resume --cwd "$HERDR_POOL_SPACE" -- \
      herdr-pool run --resume --session-id "$run_id" --account auto --autonomous \
-     --exclude-account "$account_id"
+     --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --exclude-account "$account_id"
    ```
 2. If native resume is unavailable, errors, or the original model cannot be used, launch a fresh worker in the same worktree. Pool excludes the failed account and supplies the original task, readable saved transcript excerpts, and current Git status without requiring a commit. In JEV mode:
    ```sh
-   hc run --bg --no-notify --name worker-handoff --cwd "$worker_path" -- \
-     herdr-pool run --auto --account auto --autonomous --handoff-from "$run_id"
+   hc run --bg --no-notify --name worker-handoff --cwd "$HERDR_POOL_SPACE" -- \
+     herdr-pool run --auto --account auto --autonomous --handoff-from "$run_id" \
+     --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID"
    ```
    In manual mode use the Space catalog and replace `--auto` with the selected `--profile`, `--model`, and optional `--effort`. Use `--task` to append useful observations from the failed worker if its harness did not persist them. Only the original task is sent to JEV for routing. The chosen worker receives the handoff.
 3. If no eligible account remains, keep the worktree and session. Report the capacity blocker and any `earliest_reset_time`. Never rerun the original prompt alone when saved context is available.
