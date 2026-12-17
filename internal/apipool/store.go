@@ -127,6 +127,12 @@ func (s Snapshot) Blocked(provider, account, model string, now time.Time) Block 
 // for this provider/model. When all accounts are blocked it returns no ID and
 // the earliest deadline, allowing the caller to wait or fail over.
 func (s Store) Reserve(provider string, ids []string, model string, at time.Time) (string, Block, error) {
+	return s.ReserveUntried(provider, ids, model, at, nil)
+}
+
+// ReserveUntried limits a single request to one pass. Include previously
+// attempted keys when computing the earliest reset from the latest state.
+func (s Store) ReserveUntried(provider string, ids []string, model string, at time.Time, tried map[string]bool) (string, Block, error) {
 	if err := validScope(provider, model); err != nil {
 		return "", Block{}, err
 	}
@@ -153,6 +159,9 @@ func (s Store) Reserve(provider string, ids []string, model string, at time.Time
 				if blocked.Until.IsZero() || b.Until.Before(blocked.Until) {
 					blocked = b
 				}
+				continue
+			}
+			if tried[id] {
 				continue
 			}
 			used := a.LastUsed[model]

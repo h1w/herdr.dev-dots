@@ -157,13 +157,17 @@ func TestFailoverLoopbackFifteenTransientFailuresThenRed(t *testing.T) {
 	var upstreamHits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != "POST" || r.URL.Path != "/chat/completions" || string(raw) != sampleAPIRequest {
+			t.Errorf("failover changed the endpoint, model or request body")
+		}
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer upstream.Close()
 
 	route, _ := failoverLoopbackFixture(t, upstream.URL, 15)
-	var events []apiEvent
-	route.activity = func(e apiEvent) { events = append(events, e) }
+	monitor := newActivityMonitor(route)
+	route.activity = monitor.record
 	g := &apiGateway{route: route, token: "fixture-token", client: &http.Client{}}
 
 	// First request: exactly one pass over all 15 keys, then a terminal error.
@@ -172,12 +176,23 @@ func TestFailoverLoopbackFifteenTransientFailuresThenRed(t *testing.T) {
 		t.Fatalf("terminal request panicked: %v", recovered)
 	}
 	if w.Code != http.StatusBadRequest || w.Header().Get("X-Should-Retry") != "false" ||
-		!strings.Contains(w.Body.String(), apiPoolExhaustedMessage) {
+		!strings.Contains(w.Body.String(), "Pool exhausted") {
 		t.Fatalf("terminal response = %d %q retry=%q", w.Code, w.Body.String(), w.Header().Get("X-Should-Retry"))
 	}
 	if got := upstreamHits.Load(); got != 15 {
 		t.Fatalf("upstream attempts = %d, want 15", got)
 	}
+	first := monitor.snapshot(nil, nil)
+	if first.Requests != 1 || first.Attempts != 15 || first.Retries != 14 || first.Errors != 15 || first.Blocked != 0 ||
+		len(first.Active) != 0 || len(first.Accounts) != 15 || first.SharedPause != nil {
+		t.Fatalf("unexpected first request counts: %+v", first)
+	}
+	for _, row := range first.Accounts {
+		if row.UntilMS <= first.NowMS || !strings.Contains(row.Reason, "503") {
+			t.Fatalf("account was not marked cooling: %+v", row)
+		}
+	}
+	events := first.Events
 	counts := map[string]int{}
 	attempted := map[string]bool{}
 	for _, e := range events {
@@ -209,7 +224,10 @@ func TestFailoverLoopbackFifteenTransientFailuresThenRed(t *testing.T) {
 	if got := upstreamHits.Load(); got != 15 {
 		t.Fatalf("second request reached upstream: %d attempts", got)
 	}
-	if len(events)-before != 1 || events[len(events)-1].Kind != "blocked" {
+	second := monitor.snapshot(nil, nil)
+	events = second.Events
+	if second.Requests != 2 || second.Blocked != 1 || second.Attempts != 15 || second.Retries != 14 ||
+		second.Errors != 15 || len(events)-before != 1 || events[len(events)-1].Kind != "blocked" {
 		t.Fatalf("second request activity = %+v", events[before:])
 	}
 }

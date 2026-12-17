@@ -2,17 +2,33 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
+	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 )
 
-const apiPoolExhaustedMessage = "Pool exhausted"
-const apiAccountUnavailableMessage = "Account unavailable"
+type apiCooldown struct {
+	status int
+	reason string
+	until  time.Time
+}
+
+func keyCooldown(b apipool.Block) apiCooldown {
+	return apiCooldown{b.Status, b.Reason(), b.Until}
+}
+
+func (c *apiCooldown) earliest(next apiCooldown) {
+	if !next.until.IsZero() && (c.until.IsZero() || next.until.Before(c.until)) {
+		*c = next
+	}
+}
 
 // apiTransportFailureStatus maps a pre-response transport error to the status
 // persisted with the account/model block; callers must first ensure the
@@ -28,19 +44,73 @@ func apiTransportFailureStatus(err error) int {
 	return http.StatusBadGateway
 }
 
-func apiExhaustionMessage(message, reason string, status int, until time.Time) string {
-	if message == "" {
-		message = apiPoolExhaustedMessage
+// tryKey handles pre-output failures shared by the Google and compatible
+// gateways. Each provider handles its own quota responses and stream format.
+// A nil response means either try the next key or the request has ended.
+func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target string, body []byte, id string, cred apiCredential) (resp *http.Response, retry bool) {
+	g := a.gateway
+	a.beginAttempt(id)
+	resp, err := g.request(r, target, body, cred)
+	if err == nil && !apipool.IsKeyFailure(resp.StatusCode) {
+		return resp, false
 	}
-	text := message
-	if reason != "" {
-		text += ". Cause: " + reason
+	var status int
+	var headers http.Header
+	if err != nil {
+		if r.Context().Err() != nil {
+			a.emit("canceled", id, 0, "Request canceled", time.Time{})
+			return nil, false
+		}
+		status = apiTransportFailureStatus(err)
+	} else {
+		status, headers = resp.StatusCode, resp.Header
+		_ = resp.Body.Close()
 	}
-	if status != 0 {
-		text += " (upstream status " + strconv.Itoa(status) + ")"
+	provider := g.route.provider
+	model := workerAPIModelID(provider, g.route.model.ID)
+	store := apipool.Store{DataDir: g.route.paths.DataDir}
+	block, err := store.ObserveKeyFailure(provider.ID, id, model, time.Now(), status, headers)
+	if err != nil {
+		a.emit("error", id, 503, "Could not record API cooldown", time.Time{})
+		if provider.ID == googleStudioKeys.ID {
+			googleError(w, 503, "API cooldown state unavailable")
+		} else {
+			compatibleError(w, 503, "API cooldown state unavailable")
+		}
+		return nil, false
 	}
-	if !until.IsZero() {
-		text += ". Earliest reset " + geminiquota.ResetTime(until)
+	a.emit("error", id, status, apiStatusReason(status), block.Until)
+	return nil, true
+}
+
+// The provider status belongs to the activity event. A terminal local
+// refusal must stop OpenCode from starting its own backoff and retry loop.
+func (a *apiActivity) exhausted(w http.ResponseWriter, c apiCooldown) {
+	a.emit("blocked", "", c.status, c.reason, c.until)
+	message := "Pool exhausted"
+	if a.gateway.route.pinned {
+		message = "Account unavailable"
 	}
-	return text
+	detail := map[string]any{"code": http.StatusBadRequest}
+	if c.reason != "" {
+		detail["cause"] = c.reason
+		message += ". " + c.reason
+	}
+	if c.status != 0 {
+		detail["upstream_status"] = c.status
+		code := " (" + strconv.Itoa(c.status) + ")"
+		if !strings.HasSuffix(message, code) {
+			message += code
+		}
+	}
+	if !c.until.IsZero() {
+		reset := geminiquota.ResetTime(c.until)
+		detail["earliest_reset"] = reset
+		message += ". Earliest reset " + reset
+	}
+	detail["message"] = message
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Should-Retry", "false")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": detail})
 }

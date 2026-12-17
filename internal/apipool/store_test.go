@@ -113,6 +113,29 @@ func TestKeyFailureDoesNotPauseAnotherRoute(t *testing.T) {
 	}
 }
 
+func TestReserveUntriedRechecksAllEligibleResetsWithoutCycling(t *testing.T) {
+	s := testStore(t)
+	at := time.Now().UTC()
+	ids := []string{"first", "second"}
+	tried := map[string]bool{"first": true}
+	first := mustObserve(t, s, "p", "first", "m", at, 429, http.Header{"Retry-After": {"5"}})
+	second := mustObserve(t, s, "p", "second", "m", at, 429, http.Header{"Retry-After": {"30"}})
+	check := func(at time.Time, wantID string, want Block) {
+		t.Helper()
+		id, blocked, err := s.ReserveUntried("p", ids, "m", at, tried)
+		if err != nil || id != wantID || blocked != want {
+			t.Fatalf("got %q, %+v, %v, want %q, %+v", id, blocked, err, wantID, want)
+		}
+	}
+	check(at, "", first)
+	// Another session extends the first key's cooldown while we are trying the second.
+	mustObserve(t, s, "p", "first", "m", at, 429, http.Header{"Retry-After": {"45"}})
+	check(at, "", second)
+	check(at.Add(time.Minute), "second", Block{})
+	tried["second"] = true
+	check(at.Add(time.Minute), "", Block{})
+}
+
 func TestKeyFailureAndQuotaKeepLongestDeadline(t *testing.T) {
 	s := testStore(t)
 	at := time.Now().UTC()

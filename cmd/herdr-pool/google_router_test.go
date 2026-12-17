@@ -413,7 +413,7 @@ func TestGoogleExhaustionUsesStrongestPerAccountReset(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	resetText := strings.TrimPrefix(response.Error.Message, "Pool exhausted. Cause: provider temporarily unavailable (503) (upstream status 503). Earliest reset ")
+	_, resetText, _ := strings.Cut(response.Error.Message, ". Earliest reset ")
 	reset, err := time.Parse(time.RFC3339, resetText)
 	if err != nil || reset.Sub(now) < 29*time.Minute || reset.Sub(now) > 31*time.Minute {
 		t.Fatalf("terminal reset does not reflect the earliest account-ready time: %q", response.Error.Message)

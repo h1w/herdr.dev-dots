@@ -187,9 +187,9 @@ func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 					break
 				}
 			}
-			until, reason := googleKeyCooldown(google, compatible, geminiquota.Key{ID: id, Project: cred.project}, model, now)
-			if !until.IsZero() {
-				row.UntilMS, row.Reason = until.UnixMilli(), reason
+			block := googleKeyCooldown(google, compatible, geminiquota.Key{ID: id, Project: cred.project}, model, now)
+			if !block.until.IsZero() {
+				row.UntilMS, row.Reason = block.until.UnixMilli(), block.reason
 			}
 		default:
 			block := compatible.Blocked(route.provider.ID, id, model, now)
