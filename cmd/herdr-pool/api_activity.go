@@ -35,6 +35,7 @@ type activitySnapshot struct {
 	Attempts    uint64            `json:"attempts"`
 	Retries     uint64            `json:"retries"`
 	Errors      uint64            `json:"errors"`
+	Blocked     uint64            `json:"blocked"`
 	Active      []apiEvent        `json:"active"`
 	Events      []apiEvent        `json:"events"`
 	Accounts    []activityAccount `json:"accounts"`
@@ -89,6 +90,10 @@ func (a *activityMonitor) record(event apiEvent) {
 		delete(a.active, event.Request)
 		if event.Kind == "error" {
 			s.Errors++
+		} else if event.Kind == "blocked" && event.Attempt == 0 {
+			// A client that retries during a pause can receive many local
+			// refusals without a single new provider failure.
+			s.Blocked++
 		}
 	}
 	if len(s.Events) == activityHistory {

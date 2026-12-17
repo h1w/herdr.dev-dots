@@ -2110,6 +2110,9 @@ func cmdRun(p Paths, args []string) {
 		cmd.Stderr = os.Stderr
 
 		if err := cmd.Start(); err != nil {
+			if stopActivity != nil {
+				stopActivity()
+			}
 			cleanupPrivateEnv()
 			fatal("start sandbox: %v", err)
 		}

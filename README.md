@@ -397,7 +397,9 @@ An explicit handoff to a different model also shows the previous model.
 
 - A new request gets a new number. **Retries** counts additional upstream
   attempts for that same number, such as a switch after HTTP 429. OpenCode
-  can also retry on its own, which starts a new request.
+  can also retry on its own, which starts a new request. **Blocked** counts
+  requests stopped locally before any upstream attempt. **Errors** counts
+  failed upstream attempts, even if a later retry succeeded.
 - HTTP 503 can temporarily pause one Google project or the model across
   projects. A shared pause has its own countdown. Google usage is observed
   locally per project, so keys on the same project can show the same counts.

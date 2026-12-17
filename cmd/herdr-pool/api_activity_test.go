@@ -203,7 +203,33 @@ func TestAPIActivityHistoryAndStop(t *testing.T) {
 		got.Active[0].Kind != "streaming" || got.Requests != 1+activityHistory || got.Requests != got.Attempts {
 		t.Fatalf("active request or totals lost during rollover: %+v", got)
 	}
+	// A pending long poll must wake on shutdown even in a completely idle
+	// session. Wait until it subscribed before closing the listener.
+	q.After = &got.Revision
+	pending := make(chan activitySnapshot, 1)
+	go func() { pending <- sessionActivity(p, q) }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		a.mu.Lock()
+		waiting := a.changed != nil
+		a.mu.Unlock()
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("monitor did not subscribe")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	stop()
+	select {
+	case stopped := <-pending:
+		if stopped.State != "ended" || len(stopped.Active) != 0 {
+			t.Fatalf("watcher did not clear on stop: %+v", stopped)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("poll stuck on shutdown")
+	}
 	if _, err := os.Lstat(filepath.Join(p.SessionDir(q.RunID), "activity.sock")); !os.IsNotExist(err) {
 		t.Errorf("socket cleanup = %v", err)
 	}
@@ -275,6 +301,21 @@ func TestAPIActivityGoogleUnavailableScope(t *testing.T) {
 		if row.UntilMS <= now.UnixMilli() || !strings.Contains(row.Reason, "503") {
 			t.Errorf("model pause lost: %+v", row)
 		}
+	}
+	route.activity = a.record
+	g := apiGateway{route: route, token: "local", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("a client retry during a shared pause must not reach the provider")
+		return nil, nil
+	})}}
+	for i := 0; i < 2; i++ {
+		if got := callGoogleGateway(&g, googleTestPath, g.token).Code; got != 503 {
+			t.Fatalf("local block = %d", got)
+		}
+	}
+	paused := a.snapshot(nil, nil)
+	if paused.Requests != 2 || paused.Blocked != 2 || paused.Errors != 0 || paused.Retries != 0 || paused.Attempts != 0 ||
+		len(paused.Active) != 0 || len(paused.Events) != 2 || paused.Events[1].Status != 503 {
+		t.Fatalf("client retries counted as provider failures: %+v", paused)
 	}
 }
 
