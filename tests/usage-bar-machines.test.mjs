@@ -2932,15 +2932,19 @@ test("Space API key Herdr preferences keep configured modes visible through glob
   f.view.spLoading = false;
   f.view.accounts = [
     { id: "pool-key", label: "Pool key", provider, provider_label: "Google AI Studio", harness: "opencode",
-      pool_mode: "pool", allow_herdr: false, herdr_paused: true, manual_only: false },
+      allow_herdr: false, herdr_paused: true, manual_only: false },
     { id: "separate-key", label: "Separate key", provider, provider_label: "Google AI Studio", harness: "opencode",
-      pool_mode: "separate", allow_herdr: false, herdr_paused: true, manual_only: true },
+      allow_herdr: false, herdr_paused: true, manual_only: true },
+    { id: "separate-ready", label: "Separate ready", provider, provider_label: "Google AI Studio", harness: "opencode",
+      allow_herdr: true, herdr_paused: false, manual_only: true },
     { id: "off-key", label: "Off key", provider, provider_label: "Google AI Studio", harness: "opencode",
       pool_mode: "off", allow_herdr: false, manual_only: false },
+    { id: "pending-key", label: "Pending key", provider, provider_label: "Google AI Studio", harness: "opencode",
+      pending: true, allow_herdr: false, herdr_paused: true, manual_only: false },
   ];
   f.view.policy = {
-    configured_api_key_modes: { "pool-key": "pool", "separate-key": "separate", "off-key": "off" },
-    effective_api_key_modes: { "pool-key": "off", "separate-key": "off", "off-key": "off" },
+    configured_api_key_modes: { "pool-key": "pool", "separate-key": "separate", "separate-ready": "separate", "off-key": "off", "pending-key": "off" },
+    effective_api_key_modes: { "pool-key": "off", "separate-key": "off", "separate-ready": "separate", "off-key": "off", "pending-key": "off" },
     raw_policy: { use_default_accounts: true, allowed_accounts: [], api_pool_herdr_enabled: {}, api_separate_herdr_enabled: { "separate-key": false } },
   };
   f.view.defaults = {};
@@ -2952,10 +2956,10 @@ test("Space API key Herdr preferences keep configured modes visible through glob
 
   let tree = f.view.render(f.cx);
   const providerHeader = findNode(tree, `sp-api-provider-${provider}`);
-  assert.ok(hasText(providerHeader, "Google AI Studio (3)"));
+  assert.ok(hasText(providerHeader, "Google AI Studio (5)"));
   assert.ok(hasText(providerHeader, "Herdr for Pool (1)"), "local preference is visible in the compact provider header");
   assert.ok(hasText(providerHeader, "Global Pool paused"), "global pause remains visible even when local preference allows access");
-  assert.ok(hasText(providerHeader, "Global Separate paused"), "a Separate pause is named by its global mode");
+  assert.ok(hasText(providerHeader, "Global Separate paused (1)"), "the provider header counts paused Separate keys, not all Separate keys");
   assert.equal(findNode(tree, "sp-acc-pool-key"), undefined, "collapsed keys are not built");
   eventFor(tree, `sp-api-provider-toggle-${provider}`, "on_click")(null, f.cx);
   tree = f.view.render(f.cx);
@@ -2964,12 +2968,23 @@ test("Space API key Herdr preferences keep configured modes visible through glob
   assert.ok(hasText(findNode(tree, "sp-api-global-pool-key"), "Global Pool paused"));
   assert.ok(hasText(findNode(tree, "sp-api-global-separate-key"), "Global Separate paused"),
     "pause label follows global mode even when the Space mode matches it");
+  assert.ok(findNode(tree, "sp-api-key-mode-pool-key-separate").events.on_click,
+    "a paused global Pool key can prepare a local Separate mode");
+  assert.equal(findNode(tree, "sp-api-key-mode-separate-key-pool").events.on_click, undefined,
+    "a paused global Separate key still cannot be promoted to Pool");
+  assert.equal(findNode(tree, "sp-api-key-mode-pending-key-separate").events.on_click, undefined,
+    "a paused pending key does not inherit the mode inference");
   assert.equal(findNode(tree, "sp-api-separate-herdr-off-key"), undefined, "Off keys never get a local Herdr control");
   assert.ok(hasText(findNode(tree, "sp-api-separate-herdr-separate-key"), "Herdr"),
     "the Separate key gets the concise per-key Herdr label");
+  eventFor(tree, "sp-api-key-mode-pool-key-separate", "on_click")(null, f.cx);
   eventFor(tree, `sp-api-pool-herdr-${provider}`, "on_click")(null, f.cx);
   eventFor(tree, "sp-api-separate-herdr-separate-key", "on_click")(null, f.cx);
-  assert.deepEqual(writes, [["--api-pool-herdr=google-ai-studio=false"], ["--api-separate-herdr=separate-key=true"]]);
+  assert.deepEqual(writes, [
+    ["--api-key-mode=pool-key=separate"],
+    ["--api-pool-herdr=google-ai-studio=false"],
+    ["--api-separate-herdr=separate-key=true"],
+  ]);
   assert.deepEqual([...f.view.orchestratorAccounts("opencode")], [], "local preference changes do not override global pauses");
 
   const refreshedAccounts = f.view.accounts.map((account) => ({ ...account, herdr_paused: false }));
