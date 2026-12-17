@@ -3290,6 +3290,55 @@ test("Sync applies a requested pool pause before importing a paused member and n
   assert.equal(view.syncFailed, false);
 });
 
+test("Sync never fills an active pending slot with a paused key before applying the pause", async () => {
+  for (const mode of ["pool", "separate"]) {
+    const { view, cx, click, stubs, writes } = await syncFixture();
+    const fallback = stubs.status;
+    const item = { kind: "provider", provider: "openrouter", id: "or-1", label: "Fixture" };
+    const key = { ...item, pool_mode: mode, enabled: true };
+    let legacy = true, active = true, pending = true;
+    stubs.status = (on, args) => {
+      if (args[0] === "status") return ok({ accounts: [] });
+      if (args[0] === "sync-api-keys") return ok({
+        supports_herdr_switches: !on || !legacy,
+        items: [on ? { ...item, pending, has_key: !pending, allow_herdr: active } :
+          { ...item, has_key: true, herdr_paused: true }],
+      });
+      if (args[0] === "api-keys" && args[1] === "openrouter") {
+        if (args[2] === "list") return ok({
+          supports_pool_modes: true,
+          pool_herdr_enabled: on && legacy ? undefined : mode === "separate" || (on ? active : false),
+          keys: [on ? { ...key, allow_herdr: active, pending } : key],
+        });
+        assert.ok(on);
+        writes.push(args.at(-1));
+        active = false;
+        return ok({});
+      }
+      return fallback(on, args);
+    };
+    stubs.transferAPIKey = () => {
+      assert.equal(active, false);
+      writes.push("transfer");
+      pending = false;
+      return ok({ id: item.id, updated: true });
+    };
+    await click("sync-compare");
+    assert.ok(!view.syncPreview.rows.some(row => row.apiKeyTransfer));
+    assert.match(view.syncPreview.warning, /paused API keys/);
+    legacy = false;
+    await click("sync-compare");
+    await click("sync-api-keys-all");
+    assert.equal(findNode(view.render(cx), "sync-apply").events.on_click, undefined);
+    const pause = view.syncPreview.rows.findIndex(row => row.keyAccess || row.pausePool);
+    assert.equal(Boolean(view.syncPreview.rows[pause].checked), false);
+    await click(`sync-item-${pause}`);
+    await click("sync-apply");
+    assert.deepEqual(writes, [mode === "pool" ? "--enabled=false" : "--separate-herdr=false", "transfer"]);
+    assert.equal(view.syncFailed, false);
+  }
+});
+
 test("Sync refuses stale Pool membership changes after the destination resumes its pool", async () => {
   const { view, click, stubs, writes } = await syncFixture();
   const fallback = stubs.status;

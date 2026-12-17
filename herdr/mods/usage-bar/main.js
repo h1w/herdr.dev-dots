@@ -23,7 +23,7 @@ import {
   window,
   writeTextFile,
 } from "herdr";
-import { apiKeyPoolMode, apiKeySyncRows, createAccountRow, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool, transferAPIKey } from "./machine.js";
+import { apiKeyPoolMode, apiKeySyncRows, createAccountRow, settingsSyncPlan, createPoolMachine, machineStorageKey, selectedMachine, stageRemotePool, syncDependencyError, transferAPIKey } from "./machine.js";
 import { ModelPriority, prioritySyncRow, routesSaved } from "./model-priority.js";
 import { PriorityPanel } from "./priority-panel.js";
 
@@ -10696,7 +10696,7 @@ export default class UsageBar extends View {
               flags.push(`--expect-pool-mode=${apiKeyPoolMode(current)}`);
             }
             const row = add("Herdr mode", change, `--pool-mode=${mode}`, ...flags);
-            row.keyAccess = true;
+            row.keyAccess = key.id;
             if (mode === "pool" && pausePool) row.requiresPoolPause = provider;
           } else if (current.pending) {
             warnings.add(provider === GOOGLE_STUDIO
@@ -10707,7 +10707,7 @@ export default class UsageBar extends View {
               args: ["set", key.id, `--allow-herdr=${mode === "pool"}`] });
           }
         } else if (mode === "separate" && switches && (current.allow_herdr === true) !== herdrEnabled) {
-          add("Herdr for Separate", paused ? "On → Off" : "Off → On", `--separate-herdr=${herdrEnabled}`).keyAccess = true;
+          add("Herdr for Separate", paused ? "On → Off" : "Off → On", `--separate-herdr=${herdrEnabled}`).keyAccess = key.id;
         }
         if (typeof key.enabled === "boolean" && current.enabled === !key.enabled) {
           add(provider === "typesafe" ? "JEV" : "Hindsight", `${current.enabled} → ${key.enabled}`, `--enabled=${key.enabled}`);
@@ -10779,7 +10779,6 @@ export default class UsageBar extends View {
     const keyWarnings = new Set();
     const keyRows = await Promise.all([...providers].map(provider =>
       this.readKeySettings(from, to, provider, pendingIDs, source.accounts, absent.get(provider), keyWarnings).catch(() => null)));
-    for (const message of keyWarnings) warning += " " + message;
     if (keyRows.includes(null)) warning += " Some API key settings could not be compared.";
     for (const changes of keyRows) if (changes) rows.push(...changes);
     const existingCreateIDs = new Set(rows.filter(r => r.accountID).map(r => r.accountID));
@@ -10788,8 +10787,11 @@ export default class UsageBar extends View {
     if (!srcKeys || !dstKeys) {
       warning += " Update Herdr Pool on both machines to sync API keys.";
     } else {
-      rows.push(...apiKeySyncRows(srcKeys, dstKeys, { absentProviders: new Set(absent.keys()), existingCreateIDs }));
+      rows.push(...apiKeySyncRows(srcKeys, dstKeys, {
+        absentProviders: new Set(absent.keys()), existingCreateIDs, settings: rows, warnings: keyWarnings,
+      }));
     }
+    for (const message of keyWarnings) warning += " " + message;
     return { rows, savedRoutes, missingCount: missing.filter(a => !pendingIDs.has(a.id)).length,
       missing: missing.filter(a => !pendingIDs.has(a.id) && !rows.some(r => r.accountID === a.id)).map(a => a.id), warning };
   }
@@ -10830,17 +10832,13 @@ export default class UsageBar extends View {
         }
         if (ordered.some(row => !preview.rows.some(next =>
           next.label === row.label && next.detail === row.detail && next.requiresPoolPause === row.requiresPoolPause &&
+          next.requiresKeyAccess === row.requiresKeyAccess &&
           JSON.stringify(next.args ?? null) === JSON.stringify(row.args ?? null) &&
           JSON.stringify(next.apiKeyTransfer ?? null) === JSON.stringify(row.apiKeyTransfer ?? null)))) {
           throw new Error("Settings changed. Review the new comparison.");
         }
-        const dependency = ordered.find(row => row.requires && !ordered.some(r => r.registers === row.requires));
-        if (dependency) throw new Error(`Also select provider registration for ${dependency.requires}.`);
-        const missingCreate = ordered.find(row => row.requiresAccount && !ordered.some(r => r.accountID === row.requiresAccount));
-        if (missingCreate) throw new Error(`Also select Create for ${missingCreate.requiresAccount}.`);
-        const missingPause = ordered.find(row => row.requiresPoolPause &&
-          !ordered.some(r => r.pausePool && r.poolAccess === row.requiresPoolPause));
-        if (missingPause) throw new Error(`Select Herdr for Pool to pause ${missingPause.requiresPoolPause} before copying its members.`);
+        const dependency = syncDependencyError(ordered);
+        if (dependency) throw new Error(dependency);
         for (const row of ordered) {
           checkTarget();
           this.syncMessage = `Applying ${completed + 1} of ${ordered.length} · ${row.label}`;
@@ -10917,13 +10915,8 @@ export default class UsageBar extends View {
       cx.notify();
     };
     const plan = this.syncPreview;
-    const count = plan?.rows.filter(row => row.checked).length || 0;
-    const required = plan?.rows.find(row => row.checked && row.requires &&
-      !plan.rows.some(r => r.registers === row.requires && r.checked));
-    const requiredAccount = plan?.rows.find(row => row.checked && row.requiresAccount &&
-      !plan.rows.some(r => r.accountID === row.requiresAccount && r.checked));
-    const requiredPause = plan?.rows.find(row => row.checked && row.requiresPoolPause &&
-      !plan.rows.some(r => r.pausePool && r.poolAccess === row.requiresPoolPause && r.checked));
+    const selected = plan?.rows.filter(row => row.checked) || [];
+    const count = selected.length;
     const toggleKeyRow = (row, nextChecked) => {
       row.checked = nextChecked;
       if (!row.requiresAccount || !plan) return;
@@ -11002,13 +10995,7 @@ export default class UsageBar extends View {
     if (!names.includes(source) || !names.includes(destination) || source === destination) {
       return panel.child("Choose two different machines.");
     }
-    const blockedReason = required
-      ? `Select Register for ${required.requires} before creating its accounts.`
-      : requiredAccount
-      ? `Select Create for ${requiredAccount.requiresAccount} before copying its API key.`
-      : requiredPause
-      ? `Select Herdr for Pool to pause ${requiredPause.requiresPoolPause} before copying its members.`
-      : "";
+    const blockedReason = syncDependencyError(selected);
     return panel
       .child(h_flex().w_full().gap(6).items_center()
         .child(div().flex_1().min_w(0).font_semibold().child(`${from.label} → ${to.label}`))

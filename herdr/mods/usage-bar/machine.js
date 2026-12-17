@@ -335,7 +335,9 @@ function apiKeyItemKey(item) {
 // Plan opt-in API-key-only secret transfers. OAuth accounts (agy, codex, and any
 // OAuth-backed zcode/opencode/kimi vault) and already-populated destination slots
 // are never included. No secrets or masked keys appear in returned rows.
-export function apiKeySyncRows(sourceKeys, destinationKeys, { absentProviders = new Set(), existingCreateIDs = null } = {}) {
+export function apiKeySyncRows(sourceKeys, destinationKeys, {
+  absentProviders = new Set(), existingCreateIDs = null, settings = [], warnings = new Set(),
+} = {}) {
   const srcItems = Array.isArray(sourceKeys?.items) ? sourceKeys.items : [];
   const dstItems = Array.isArray(destinationKeys?.items) ? destinationKeys.items : [];
   const dstByKey = new Map(dstItems.map((item) => [apiKeyItemKey(item), item]));
@@ -359,6 +361,31 @@ export function apiKeySyncRows(sourceKeys, destinationKeys, { absentProviders = 
     const destExists = !!dst;
     if (!destExists && kind !== "jev_opencode" && existingCreateIDs && !existingCreateIDs.has(item.id)) continue;
 
+    // A pending slot has its own access policy. A paused source must not
+    // silently become usable when the slot is filled. Import rechecks this
+    // under the destination lock in case access changed after comparison.
+    const paused = kind === "provider" && item.herdr_paused === true;
+    const dependencies = {};
+    if (paused) {
+      if (destinationKeys?.supports_herdr_switches !== true) {
+        warnings.add("Update Herdr Pool on the destination to copy paused API keys.");
+        continue;
+      }
+      if (dst) {
+        const keyChange = settings.find(row => row.keyAccess === item.id);
+        const poolChange = settings.find(row => row.poolAccess === item.provider);
+        if (keyChange && (dst.allow_herdr === true || poolChange && !poolChange.pausePool)) {
+          dependencies.requiresKeyAccess = item.id;
+        } else if (dst.allow_herdr === true) {
+          if (!poolChange?.pausePool) {
+            warnings.add(`Pause Herdr for ${item.id} on the destination before copying this API key.`);
+            continue;
+          }
+          dependencies.requiresPoolPause = item.provider;
+        }
+      }
+    }
+
     const cleanLabel = typeof item.label === "string" && item.label.trim() && !/[\r\n]/.test(item.label)
       ? item.label.trim() : item.id;
     const scope = kind === "provider"
@@ -374,7 +401,8 @@ export function apiKeySyncRows(sourceKeys, destinationKeys, { absentProviders = 
     rows.push({
       group: "API keys (secrets · no OAuth)",
       label: kind === "jev_opencode" ? "Copy API key · JEV OpenCode" : `Copy API key · ${item.id} · ${cleanLabel}`,
-      detail: `${scope} · ${destExists ? "Fill empty slot" : "Create & fill"} · API key only (no OAuth)`,
+      detail: `${scope} · ${destExists ? "Fill empty slot" : "Create & fill"} · API key only (no OAuth)${paused ? " · Herdr paused" : ""}`,
+      ...dependencies,
       apiKeyTransfer: transfer,
       requiresAccount: !destExists && kind !== "jev_opencode" ? item.id : undefined,
       requires: kind === "provider" && absentProviders.has(item.provider) ? item.provider : undefined,
@@ -382,6 +410,24 @@ export function apiKeySyncRows(sourceKeys, destinationKeys, { absentProviders = 
     });
   }
   return rows;
+}
+
+export function syncDependencyError(rows) {
+  for (const row of rows) {
+    if (row.requires && !rows.some(r => r.registers === row.requires)) {
+      return `Select Register for ${row.requires} before creating its accounts.`;
+    }
+    if (row.requiresAccount && !rows.some(r => r.accountID === row.requiresAccount)) {
+      return `Select Create for ${row.requiresAccount} before copying its API key.`;
+    }
+    if (row.requiresPoolPause && !rows.some(r => r.pausePool && r.poolAccess === row.requiresPoolPause)) {
+      return `Select Herdr for Pool to pause ${row.requiresPoolPause} before copying its members.`;
+    }
+    if (row.requiresKeyAccess && !rows.some(r => r.keyAccess === row.requiresKeyAccess)) {
+      return `Select the Herdr setting for ${row.requiresKeyAccess} to keep it paused when copying its API key.`;
+    }
+  }
+  return "";
 }
 
 const TRANSFER_API_KEY_SCRIPT = [
