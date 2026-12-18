@@ -198,11 +198,17 @@ func startAPIGateway(route apiRoute, network string) (baseURL, token string, clo
 	if route.provider.ID == googleStudioKeys.ID {
 		suffix = "/v1beta"
 	}
+	if network != NetModeOffline && (len(route.allowed) == 0 || route.provider.BaseURL == "" || workerAPIModelID(route.provider, route.model.ID) == "") {
+		return "", "", nil, errors.New("no authorized API route")
+	}
+	return startLocalGateway(network, suffix, func(token string, client *http.Client) http.Handler {
+		return &apiGateway{route: route, token: token, client: client}
+	})
+}
+
+func startLocalGateway(network, suffix string, handler func(string, *http.Client) http.Handler) (baseURL, token string, closeGateway func(), err error) {
 	if network == NetModeOffline {
 		return "http://127.0.0.1:0" + suffix, "offline", func() {}, nil
-	}
-	if len(route.allowed) == 0 || route.provider.BaseURL == "" || workerAPIModelID(route.provider, route.model.ID) == "" {
-		return "", "", nil, errors.New("no authorized API route")
 	}
 	var nonce [32]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
@@ -218,9 +224,9 @@ func startAPIGateway(route apiRoute, network string) (baseURL, token string, clo
 		proxy, _ := req.Context().Value(apiProxyContextKey{}).(*url.URL)
 		return proxy, nil
 	}
-	gateway := &apiGateway{route: route, token: token, client: &http.Client{
+	gateway := handler(token, &http.Client{
 		Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	})
 	srv := &http.Server{Handler: gateway, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	host := "127.0.0.1"

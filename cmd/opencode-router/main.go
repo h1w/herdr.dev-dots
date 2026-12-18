@@ -22,6 +22,7 @@ import (
 	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
+	"herdr-pool/shared/commandcode"
 )
 
 const (
@@ -29,6 +30,7 @@ const (
 	defaultGoBaseURL         = "https://opencode.ai/zen/go/v1"
 	defaultZenBaseURL        = "https://opencode.ai/zen/v1"
 	defaultOpenRouterBaseURL = "https://openrouter.ai/api/v1"
+	commandCodeProviderID    = commandcode.Provider
 )
 
 // ModelTarget is the model and policy settings for one ranked route.
@@ -74,6 +76,15 @@ type apiKeyAccount struct {
 	ProxyURL     string
 	QuotaProject string
 	Enabled      bool
+}
+
+// commandCodeAccount is kept apart from OpenCode Go/Zen accounts so an
+// auth_provider credential can never be selected for either of them.
+type commandCodeAccount struct {
+	ID       string
+	Number   int
+	ProxyURL string
+	APIKey   string
 }
 
 type providerCredential struct {
@@ -134,14 +145,15 @@ type attemptTrace struct {
 }
 
 type Router struct {
-	configDir         string
-	dataDir           string
-	rewriteLoopback   bool
-	goBaseURL         string
-	zenBaseURL        string
-	openRouterBaseURL string
-	reqTimeout        time.Duration
-	startedAt         time.Time
+	configDir          string
+	dataDir            string
+	rewriteLoopback    bool
+	goBaseURL          string
+	zenBaseURL         string
+	openRouterBaseURL  string
+	commandCodeBaseURL string
+	reqTimeout         time.Duration
+	startedAt          time.Time
 
 	mu               sync.RWMutex
 	clientsByProxy   map[string]*http.Client
@@ -160,19 +172,20 @@ type Router struct {
 
 func NewRouter(configDir, dataDir string, rewriteLoopback bool) *Router {
 	r := &Router{
-		configDir:         configDir,
-		dataDir:           dataDir,
-		rewriteLoopback:   rewriteLoopback,
-		goBaseURL:         strings.TrimRight(envOr("OPENCODE_GO_BASE_URL", defaultGoBaseURL), "/"),
-		zenBaseURL:        strings.TrimRight(envOr("OPENCODE_ZEN_BASE_URL", defaultZenBaseURL), "/"),
-		openRouterBaseURL: strings.TrimRight(envOr("OPENROUTER_BASE_URL", defaultOpenRouterBaseURL), "/"),
-		reqTimeout:        90 * time.Second,
-		startedAt:         time.Now().UTC(),
-		clientsByProxy:    map[string]*http.Client{},
-		cooldowns:         map[string]cooldownEntry{},
-		nextCredential:    map[string]uint64{},
-		mStats:            map[string]*modelStats{},
-		aStats:            map[string]*accountStats{},
+		configDir:          configDir,
+		dataDir:            dataDir,
+		rewriteLoopback:    rewriteLoopback,
+		goBaseURL:          strings.TrimRight(envOr("OPENCODE_GO_BASE_URL", defaultGoBaseURL), "/"),
+		zenBaseURL:         strings.TrimRight(envOr("OPENCODE_ZEN_BASE_URL", defaultZenBaseURL), "/"),
+		openRouterBaseURL:  strings.TrimRight(envOr("OPENROUTER_BASE_URL", defaultOpenRouterBaseURL), "/"),
+		commandCodeBaseURL: strings.TrimRight(commandcode.APIBase+commandcode.ProviderPath, "/"),
+		reqTimeout:         90 * time.Second,
+		startedAt:          time.Now().UTC(),
+		clientsByProxy:     map[string]*http.Client{},
+		cooldowns:          map[string]cooldownEntry{},
+		nextCredential:     map[string]uint64{},
+		mStats:             map[string]*modelStats{},
+		aStats:             map[string]*accountStats{},
 	}
 	return r
 }
@@ -219,13 +232,15 @@ type diskRegistry struct {
 		Port int    `json:"port"`
 	} `json:"proxies"`
 	Accounts []struct {
-		ID         string `json:"id"`
-		Harness    string `json:"harness"`
-		Provider   string `json:"provider,omitempty"`
-		Number     int    `json:"number"`
-		Label      string `json:"label"`
-		AllowHerdr bool   `json:"allow_herdr"`
-		ProxyID    string `json:"proxy_id"`
+		ID           string `json:"id"`
+		Harness      string `json:"harness"`
+		Provider     string `json:"provider,omitempty"`
+		AuthProvider string `json:"auth_provider,omitempty"`
+		Pending      bool   `json:"pending,omitempty"`
+		Number       int    `json:"number"`
+		Label        string `json:"label"`
+		AllowHerdr   bool   `json:"allow_herdr"`
+		ProxyID      string `json:"proxy_id"`
 	} `json:"accounts"`
 }
 
@@ -283,11 +298,12 @@ type proxyConfig struct {
 }
 
 type sourceSnapshot struct {
-	accounts         []OpencodeAccount
-	orAccounts       []apiKeyAccount
-	openRouterSource string
-	proxies          map[string]proxyConfig
-	legacy           routerConfigFile
+	accounts            []OpencodeAccount
+	commandCodeAccounts []commandCodeAccount
+	orAccounts          []apiKeyAccount
+	openRouterSource    string
+	proxies             map[string]proxyConfig
+	legacy              routerConfigFile
 }
 
 func (r *Router) loadSources() sourceSnapshot {
@@ -307,16 +323,33 @@ func (r *Router) loadSources() sourceSnapshot {
 				}
 				src.proxies[pr.ID] = proxyConfig{url: u, host: host}
 			}
+			vaultRoot := filepath.Join(r.dataDir, "vaults")
 			for _, a := range reg.Accounts {
 				if strings.ToLower(strings.TrimSpace(a.Harness)) != "opencode" || a.Provider != "" {
 					continue
 				}
-				vaultAuth := filepath.Join(r.dataDir, "vaults", a.ID, ".local", "share", "opencode", "auth.json")
+				px := src.proxies[a.ProxyID]
+				if a.AuthProvider != "" {
+					// Auth-provider accounts have their own credential and are
+					// never OpenCode Go/Zen sources, whatever the provider name.
+					// Match the registry identity exactly, as the CLI does.
+					if a.AuthProvider != commandCodeProviderID || a.Harness != "opencode" || a.Pending {
+						continue
+					}
+					key := hindroute.CommandCodeKey(vaultRoot, a.ID, a.ProxyID, px.url)
+					if key == "" {
+						continue
+					}
+					src.commandCodeAccounts = append(src.commandCodeAccounts, commandCodeAccount{
+						ID: a.ID, Number: a.Number, ProxyURL: px.url, APIKey: key,
+					})
+					continue
+				}
+				vaultAuth := filepath.Join(vaultRoot, a.ID, ".local", "share", "opencode", "auth.json")
 				goKey, zenKey := extractOpencodeKeys(vaultAuth)
 				if goKey == "" && zenKey == "" {
 					continue
 				}
-				px := src.proxies[a.ProxyID]
 				src.accounts = append(src.accounts, OpencodeAccount{
 					ID:         a.ID,
 					Label:      a.Label,
@@ -337,6 +370,13 @@ func (r *Router) loadSources() sourceSnapshot {
 			return a.AllowHerdr
 		}
 		return a.Number < b.Number
+	})
+	sort.Slice(src.commandCodeAccounts, func(i, j int) bool {
+		a, b := src.commandCodeAccounts[i], src.commandCodeAccounts[j]
+		if a.Number != b.Number {
+			return a.Number < b.Number
+		}
+		return a.ID < b.ID
 	})
 
 	src.orAccounts, src.openRouterSource = r.loadAPIKeys("openrouter", src.proxies)
@@ -407,6 +447,15 @@ func (r *Router) clientForProxy(proxyURL string) *http.Client {
 	c := newHTTPClientForProxy(proxyURL, r.reqTimeout)
 	r.clientsByProxy[proxyURL] = c
 	return c
+}
+
+// clientForCommandCode reuses the account proxy but never follows a
+// redirect, so the vault credential cannot be replayed to another location.
+func (r *Router) clientForCommandCode(proxyURL string) *http.Client {
+	base := r.clientForProxy(proxyURL)
+	c := *base
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &c
 }
 
 func cooldownKey(accountID string, target ModelTarget) string {
@@ -762,6 +811,9 @@ func (r *Router) executeFailover(
 					upReq.Header.Set("x-opencode-session", sessionID)
 					upReq.Header.Set("x-opencode-request", "req_"+randomHex(8))
 					upReq.Header.Set("x-opencode-client", "cli")
+				} else if target.Endpoint == commandCodeProviderID {
+					// One conversation ID per request, reused by every retry.
+					upReq.Header.Set("CommandCode-Session-Id", sessionID)
 				}
 				if accHdr := incomingHeaders.Get("Accept"); accHdr != "" {
 					upReq.Header.Set("Accept", accHdr)
@@ -769,6 +821,9 @@ func (r *Router) executeFailover(
 
 				t0 := time.Now()
 				client := r.clientForProxy(cred.ProxyURL)
+				if target.Endpoint == commandCodeProviderID {
+					client = r.clientForCommandCode(cred.ProxyURL)
+				}
 				upResp, callErr := client.Do(upReq)
 				latMs := time.Since(t0).Milliseconds()
 

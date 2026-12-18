@@ -1,5 +1,5 @@
 import { div } from "gpui-kit";
-import { Button, Checkbox, Input, InputState, h_flex, v_flex } from "gpui-base";
+import { Button, Checkbox, Input, InputState, Popover, ScrollHandle, h_flex, v_flex } from "gpui-base";
 import { firstRoute, insertionAt, matchingRuntimeRows, modelMatches, moveEntry, reasoningOptions } from "./model-priority.js";
 
 const PAGE_SIZE = 8;
@@ -52,6 +52,7 @@ export class PriorityPanel {
     this.picker = "";
     this.query = "";
     this.page = 0;
+    this.providerScroll = ScrollHandle.new();
     this.addingModel = false;
     this.manualModelError = "";
     this.search = InputState.new({ placeholder: "Search by model name or ID" });
@@ -262,17 +263,6 @@ export class PriorityPanel {
       }, { primary: selected, disabled: !this.editable });
     const choices = v_flex().w_full().gap(5).p(7).rounded(5).bg(t.background).border_1().border_color(t.input);
     const optionRow = () => h_flex().w_full().gap(5).flex_wrap();
-    if (this.picker === "provider") {
-      return choices.child(optionRow().children(this.providers.map((p) => pick("provider", p.id,
-        `${providerLabel(p)}${p.available ? "" : " · unavailable"}`, draft.provider === p.id, () => {
-          if (draft.provider === p.id) return;
-          draft.provider = p.id;
-          draft.model = "";
-          draft.effort = "";
-          this.resetSearch();
-          this.resetManualModel();
-        }))));
-    }
     if (this.picker === "reasoning") {
       return choices.child(optionRow().children(levels.map((level) =>
         pick("reasoning", level || "default", effortLabel(level), draft.effort === level, () => { draft.effort = level; }))));
@@ -305,19 +295,20 @@ export class PriorityPanel {
           .child(div().min_w(0).truncate().child(m.name || m.id))
           .when(Boolean(m.name && m.name !== m.id), (el) =>
             el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(m.id)))))
-      .child(fieldLabel(t, `Add a model ID to ${providerLabel(this.draftProvider)}'s catalog`))
-      .child(h_flex().w_full().gap(5).items_center()
-        .child(Input.new(this.manualModelInput).id("hs-model-manual-id").flex_1().min_w(0).h(26).px(7)
-          .rounded(5).border_1().border_color(t.input).bg(t.surface).text_size(11)
-          .disabled(!this.editable || this.addingModel))
-        .child(button(t, "hs-model-add-manual", this.addingModel ? "Adding…" : "Add model ID",
-          (_e, cx) => this.addManualModel(cx), {
-            primary: true,
-            disabled: !this.editable || this.addingModel || !this.draftProvider,
-            description: `Add model ID to ${providerLabel(this.draftProvider)}`,
-          })))
-      .when(Boolean(this.manualModelError), (el) => el.child(
-        div().text_size(10.5).text_color(t.blocked).child(this.manualModelError)));
+      .when(this.draftProvider?.id !== "commandcode", (el) => el
+        .child(fieldLabel(t, `Add a model ID to ${providerLabel(this.draftProvider)}'s catalog`))
+        .child(h_flex().w_full().gap(5).items_center()
+          .child(Input.new(this.manualModelInput).id("hs-model-manual-id").flex_1().min_w(0).h(26).px(7)
+            .rounded(5).border_1().border_color(t.input).bg(t.surface).text_size(11)
+            .disabled(!this.editable || this.addingModel))
+          .child(button(t, "hs-model-add-manual", this.addingModel ? "Adding…" : "Add model ID",
+            (_e, cx) => this.addManualModel(cx), {
+              primary: true,
+              disabled: !this.editable || this.addingModel || !this.draftProvider,
+              description: `Add model ID to ${providerLabel(this.draftProvider)}`,
+            })))
+        .when(Boolean(this.manualModelError), (el) => el.child(
+          div().text_size(10.5).text_color(t.blocked).child(this.manualModelError))));
   }
 
   renderEditor(t) {
@@ -329,34 +320,73 @@ export class PriorityPanel {
     const isCurrent = draft.revision === this.state.snapshot?.revision;
     const canSubmit = this.editable && isCurrent && Boolean(model ||
       (original && original.model === draft.model && original.provider === draft.provider));
-    const field = (kind, label, value, disabled = false) => v_flex().flex_1().min_w(105).gap(3)
-      .child(fieldLabel(t, label))
-      .child(Button.new(`hs-field-${kind}`).tab_index(0).disabled(disabled || !this.editable)
+    const fieldFrame = (label, trigger) => v_flex().flex_1().min_w(105).gap(3)
+      .child(fieldLabel(t, label)).child(trigger);
+    const fieldTrigger = (kind, label, value, disabled = false, onClick) =>
+      Button.new(`hs-field-${kind}`).tab_index(0).disabled(disabled || !this.editable)
         .accessibility_label(`${label}: ${value}`).tooltip(value)
         .w_full().h(28).px(7).gap(4).items_center().rounded(5).border_1()
         .border_color(this.picker === kind ? t.accent : t.input).bg(t.surface)
         .text_size(11).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => {
-          this.picker = this.picker === kind ? "" : kind;
-          if (this.picker === "model") {
-            this.resetSearch();
-            cx.timer.after(30, () => {
-              if (this.picker === "model") this.search.focus();
-            });
-          }
-          cx.notify();
-        })
+        .when(Boolean(onClick), (el) => el.on_click(onClick))
         .child(div().flex_1().min_w(0).truncate().child(value))
-        .child(div().flex_none().text_color(t.muted).child("⌄")));
+        .child(div().flex_none().text_color(t.muted).child("⌄"));
+    const field = (kind, label, value, disabled = false) => fieldFrame(label,
+      fieldTrigger(kind, label, value, disabled, (_e, cx) => {
+        this.picker = this.picker === kind ? "" : kind;
+        if (this.picker === "model") {
+          this.resetSearch();
+          cx.timer.after(30, () => {
+            if (this.picker === "model") this.search.focus();
+          });
+        }
+        cx.notify();
+      }));
+
+    const providerField = fieldFrame("Provider", Popover.new("hs-provider-menu").anchor("top_left")
+      .open(this.picker === "provider").overlay_closable(true)
+      .on_open_change((open, cx) => {
+        if (open) {
+          if (!this.editable || this.addingModel) return;
+          this.picker = "provider";
+        } else if (this.picker === "provider") {
+          this.picker = "";
+        }
+        cx.notify();
+      })
+      .trigger(fieldTrigger("provider", "Provider", provider ? providerLabel(provider) : draft.provider || "Choose provider", this.addingModel))
+      .content(this.picker === "provider" ? v_flex().id("hs-provider-options").w(220).max_h(280).overflow_y_scroll().track_scroll(this.providerScroll)
+        .p(6).gap(3).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_lg()
+        .children(this.providers.map((p) => Button.new(`hs-provider-${p.id}`).tab_index(0)
+          .accessibility_label(`${providerLabel(p)}${p.available ? "" : ", unavailable"}`).h(30).w_full().px(8).gap(6)
+          .items_center().flex_none().rounded(4).text_size(11).text_color(t.foreground)
+          .bg(draft.provider === p.id ? t.selected : t.popover).hover((s) => s.bg(t.hover))
+          .tooltip(providerLabel(p))
+          .on_click((_e, cx) => {
+            if (draft.provider !== p.id) {
+              draft.provider = p.id;
+              draft.model = "";
+              draft.effort = "";
+              this.resetSearch();
+              this.resetManualModel();
+            }
+            this.picker = "";
+            cx.notify();
+          })
+          .child(div().flex_1().min_w(0).truncate().child(providerLabel(p)))
+          .child(div().text_size(10).text_color(p.available ? t.accent : t.working)
+            .when(!p.available, (el) => el.child("Unavailable"))
+            .when(p.available && draft.provider === p.id, (el) => el.child("Selected")))))
+        : div()));
 
     return v_flex().gap(7).p(9).bg(t.selected).border_t(1).border_color(t.border)
       .child(div().text_size(12).font_semibold().text_color(t.foreground).child(original ? "Edit model" : "Add model"))
       .child(h_flex().gap(7).flex_wrap()
-        .child(field("provider", "Provider", provider ? providerLabel(provider) : draft.provider || "Choose provider", this.addingModel))
+        .child(providerField)
         .child(field("model", "Model", model?.name || draft.model || "Search models…", !provider || this.addingModel))
         .child(field("reasoning", "Reasoning", effortLabel(draft.effort), !draft.model || (levels.length === 1 && !draft.effort)))
         .when(!original, (el) => el.child(field("position", "Position", draft.position === "first" ? "First priority" : "Bottom"))))
-      .when(Boolean(this.picker), (el) => el.child(this.renderChoices(t, levels)))
+      .when(Boolean(this.picker && this.picker !== "provider"), (el) => el.child(this.renderChoices(t, levels)))
       .when(Boolean(provider && !provider.available), (el) =>
         el.child(div().text_size(10.5).text_color(t.working).child(`${providerHint(provider)} for ${providerLabel(provider)}.`)))
       .when(!isCurrent, (el) => el.child(div().text_size(10.5).text_color(t.blocked)

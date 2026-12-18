@@ -24,6 +24,7 @@ type syncAPIKeyItem struct {
 	Provider        string `json:"provider,omitempty"`
 	ProviderLabel   string `json:"provider_label,omitempty"`
 	Harness         string `json:"harness,omitempty"`
+	AuthProvider    string `json:"auth_provider,omitempty"`
 	ID              string `json:"id"`
 	Label           string `json:"label"`
 	Override        bool   `json:"override,omitempty"`
@@ -36,14 +37,15 @@ type syncAPIKeyItem struct {
 }
 
 type syncAPIKeyPayload struct {
-	Kind        string `json:"kind"`
-	Provider    string `json:"provider,omitempty"`
-	Harness     string `json:"harness,omitempty"`
-	ID          string `json:"id"`
-	Override    bool   `json:"override,omitempty"`
-	APIKey      string `json:"api_key"`
-	BaseURL     string `json:"base_url,omitempty"`
-	HerdrPaused *bool  `json:"herdr_paused,omitempty"`
+	Kind         string `json:"kind"`
+	Provider     string `json:"provider,omitempty"`
+	Harness      string `json:"harness,omitempty"`
+	AuthProvider string `json:"auth_provider,omitempty"`
+	ID           string `json:"id"`
+	Override     bool   `json:"override,omitempty"`
+	APIKey       string `json:"api_key"`
+	BaseURL      string `json:"base_url,omitempty"`
+	HerdrPaused  *bool  `json:"herdr_paused,omitempty"`
 }
 
 func isAPIKeySyncHarness(harness string) bool {
@@ -107,6 +109,16 @@ func syncAllAPIKeyProviders(configDir string) ([]apiKeyProvider, error) {
 // an empty/pending slot, or OAuth/non-API-key credentials. OAuth accounts (agy, codex)
 // and vaults containing OAuth or multi-provider credentials are never classified as API keys.
 func inspectAccountAPIKey(vaultPath, harness string) (apiKey string, baseURL string, isOAuth bool, pending bool) {
+	return inspectAccountAPIKeyWithProvider(vaultPath, harness, "")
+}
+
+// inspectAccountAPIKeyWithProvider routes vault inspection by auth provider.
+// A Command Code account only ever reads .commandcode/auth.json, so it can
+// never be selected as a source for OpenCode Go/Zen credentials.
+func inspectAccountAPIKeyWithProvider(vaultPath, harness, authProvider string) (apiKey string, baseURL string, isOAuth bool, pending bool) {
+	if isCommandCodeAuthProvider(authProvider) {
+		return inspectCommandCodeAPIKey(vaultPath)
+	}
 	switch harness {
 	case "zcode":
 		return inspectZcodeAPIKey(vaultPath)
@@ -220,6 +232,10 @@ func inspectZcodeAPIKey(vaultPath string) (string, string, bool, bool) {
 }
 
 func inspectOpencodeAPIKey(vaultPath string) (string, string, bool, bool) {
+	if commandCodeVaultHasAuth(vaultPath) {
+		// Never treat a Command Code credential as an OpenCode Go/Zen key.
+		return "", "", true, false
+	}
 	authPath := filepath.Join(vaultPath, ".local", "share", "opencode", "auth.json")
 	raw, err := os.ReadFile(authPath)
 	if err != nil {
@@ -372,7 +388,7 @@ func listSyncAPIKeys(p Paths) ([]syncAPIKeyItem, error) {
 		if !isAPIKeySyncHarness(acc.Harness) {
 			continue
 		}
-		key, _, isOAuth, pending := inspectAccountAPIKey(p.VaultPath(acc.ID), acc.Harness)
+		key, _, isOAuth, pending := inspectAccountAPIKeyWithProvider(p.VaultPath(acc.ID), acc.Harness, acc.AuthProvider)
 		hasKey := !isOAuth && key != ""
 		if !hasKey && !isOAuth {
 			pending = true
@@ -384,6 +400,7 @@ func listSyncAPIKeys(p Paths) ([]syncAPIKeyItem, error) {
 		items = append(items, syncAPIKeyItem{
 			Kind:            "account",
 			Harness:         acc.Harness,
+			AuthProvider:    acc.AuthProvider,
 			ID:              acc.ID,
 			Label:           label,
 			HasKey:          hasKey,
@@ -471,7 +488,7 @@ func exportSyncAPIKey(p Paths, kind, providerID, id string, override bool) (sync
 		if !isAPIKeySyncHarness(found.Harness) {
 			return syncAPIKeyPayload{}, fmt.Errorf("OAuth account %q (%s) cannot be exported as an API key", found.ID, found.Harness)
 		}
-		key, baseURL, isOAuth, pending := inspectAccountAPIKey(p.VaultPath(found.ID), found.Harness)
+		key, baseURL, isOAuth, pending := inspectAccountAPIKeyWithProvider(p.VaultPath(found.ID), found.Harness, found.AuthProvider)
 		if isOAuth {
 			return syncAPIKeyPayload{}, fmt.Errorf("account %q uses OAuth or non-API-key credentials and cannot be exported", found.ID)
 		}
@@ -479,10 +496,11 @@ func exportSyncAPIKey(p Paths, kind, providerID, id string, override bool) (sync
 			return syncAPIKeyPayload{}, fmt.Errorf("account %q has no API key configured", found.ID)
 		}
 		out := syncAPIKeyPayload{
-			Kind:    "account",
-			Harness: found.Harness,
-			ID:      found.ID,
-			APIKey:  key,
+			Kind:         "account",
+			Harness:      found.Harness,
+			AuthProvider: found.AuthProvider,
+			ID:           found.ID,
+			APIKey:       key,
 		}
 		if found.Harness == "zcode" && baseURL != "" {
 			out.BaseURL = baseURL
@@ -527,13 +545,18 @@ func decodeSyncAPIKeyPayload(configDir string, raw []byte) (syncAPIKeyPayload, e
 	if !validAPIKey(payload.APIKey) {
 		return payload, errors.New("payload requires a valid non-empty api_key")
 	}
+	authProvider, err := normalizeAuthProvider(payload.AuthProvider)
+	if err != nil {
+		return payload, err
+	}
+	payload.AuthProvider = authProvider
 	switch payload.Kind {
 	case "provider":
 		if strings.TrimSpace(payload.Provider) == "" || !syncAccountID.MatchString(payload.ID) {
 			return payload, errors.New("provider payload requires provider and valid id")
 		}
-		if payload.Harness != "" || payload.BaseURL != "" {
-			return payload, errors.New("provider payload cannot set harness or base_url")
+		if payload.Harness != "" || payload.AuthProvider != "" || payload.BaseURL != "" {
+			return payload, errors.New("provider payload cannot set harness, auth_provider or base_url")
 		}
 		if payload.Override && !providerAllowsOverride(payload.Provider) {
 			return payload, fmt.Errorf("provider %q does not support override keys", payload.Provider)
@@ -560,10 +583,23 @@ func decodeSyncAPIKeyPayload(configDir string, raw []byte) (syncAPIKeyPayload, e
 		if payload.Provider != "" || payload.Override {
 			return payload, errors.New("account payload cannot set provider or override")
 		}
-		if payload.BaseURL != "" && (payload.Harness != "zcode" || !validSyncBaseURL(payload.BaseURL)) {
+		if payload.AuthProvider != "" {
+			if payload.Harness != "opencode" {
+				return payload, errors.New("auth_provider requires harness opencode")
+			}
+			if !strings.HasPrefix(payload.ID, payload.AuthProvider+"-") {
+				return payload, errors.New("account id must match auth_provider")
+			}
+			if payload.BaseURL != "" {
+				return payload, errors.New("auth_provider account payload cannot set base_url")
+			}
+		} else if payload.BaseURL != "" && (payload.Harness != "zcode" || !validSyncBaseURL(payload.BaseURL)) {
 			return payload, errors.New("invalid base_url for account payload")
 		}
 	case "jev_opencode":
+		if payload.AuthProvider != "" {
+			return payload, errors.New("jev_opencode payload cannot set auth_provider")
+		}
 		if payload.HerdrPaused != nil {
 			return payload, errors.New("herdr_paused is only valid for shared OpenCode provider keys")
 		}
@@ -634,8 +670,11 @@ func importSyncAPIKey(p Paths, payload syncAPIKeyPayload) (map[string]any, error
 			if idx < 0 {
 				return fmt.Errorf("account %q (%s) not found on destination", payload.ID, payload.Harness)
 			}
+			if reg.Accounts[idx].AuthProvider != payload.AuthProvider {
+				return fmt.Errorf("account %q auth provider does not match payload", payload.ID)
+			}
 			vault := p.VaultPath(payload.ID)
-			existingKey, existingBaseURL, isOAuth, pending := inspectAccountAPIKey(vault, payload.Harness)
+			existingKey, existingBaseURL, isOAuth, pending := inspectAccountAPIKeyWithProvider(vault, payload.Harness, payload.AuthProvider)
 			if isOAuth {
 				return fmt.Errorf("account %q already has local OAuth or custom credentials; refusing to overwrite", payload.ID)
 			}
@@ -672,14 +711,14 @@ func importSyncAPIKey(p Paths, payload syncAPIKeyPayload) (map[string]any, error
 			default:
 				return fmt.Errorf("unsupported harness %q", payload.Harness)
 			}
-			normalized, _, err := normalizeAndValidateOAuth(payload.Harness, rawInput)
+			normalized, _, err := normalizeAccountAuth(payload.Harness, payload.AuthProvider, rawInput)
 			if err != nil {
 				return fmt.Errorf("normalize %s API key: %v", payload.Harness, err)
 			}
 			if err := os.MkdirAll(vault, 0o700); err != nil {
 				return err
 			}
-			if err := writeVaultOAuth(vault, payload.Harness, normalized); err != nil {
+			if err := writeAccountVaultAuth(vault, payload.Harness, payload.AuthProvider, normalized); err != nil {
 				return err
 			}
 			if reg.Accounts[idx].Pending {

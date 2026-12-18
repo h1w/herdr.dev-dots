@@ -402,6 +402,11 @@ function modelTierBadge(account, m, providerLabel) {
     }
     const grp = String(m?.group || "").trim().toLowerCase();
     const fid = String(m?._fid || m?.id || "").trim().toLowerCase();
+    if (!provider && (account?.auth_provider === "commandcode" || fid.startsWith("commandcode/"))) {
+      return isFree
+        ? { key: "free", label: "COMMAND CODE FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
+        : { key: "commandcode", label: "COMMAND CODE", bg: "#0d948822", border: "#14b8a666", fg: "#14b8a6" };
+    }
     if (provider === "openrouter" || (!provider && (grp === "openrouter" || fid.startsWith("openrouter/")))) {
       return isFree
         ? { key: "or_free", label: "OR FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
@@ -452,6 +457,9 @@ function renderPriorityProviderBadge(entry, provider, t) {
     badge = modelTierBadge({ harness: "opencode" }, { group: "OpenCode Go" });
   } else if (id === "zen") {
     badge = modelTierBadge({ harness: "opencode" }, { group: "OpenCode Zen" });
+  } else if (id === "commandcode") {
+    badge = modelTierBadge({ harness: "opencode", auth_provider: id }, model);
+    badge.title = "Command Code";
   } else if (id === GOOGLE_STUDIO || id === "openrouter") {
     badge = modelTierBadge({ harness: "opencode", provider: id }, model);
   } else {
@@ -467,7 +475,7 @@ function renderPriorityProviderBadge(entry, provider, t) {
     [0, 2, 4].map((i) => parseInt(rgb.slice(i, i + 2), 16))) : null;
   if (channels && (0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]) / 255 > 0.6) {
     badge.fg = badge.key === "google" || badge.key === "go" ? "#1d4ed8" :
-      badge.key === "api" ? "#334155" : "#6b21a8";
+      badge.key === "commandcode" ? "#0f766e" : badge.key === "api" ? "#334155" : "#6b21a8";
   }
   return renderTierBadgeEl(badge);
 }
@@ -475,7 +483,7 @@ function renderPriorityProviderBadge(entry, provider, t) {
 function modelFilterOptions(account, models) {
   const list = Array.isArray(models) ? models : [];
   const h = String(account?.harness || "").toLowerCase();
-  if (h === "opencode" && !isCustomAPIKeyProvider(account?.provider)) {
+  if (h === "opencode" && account?.auth_provider !== "commandcode" && !isCustomAPIKeyProvider(account?.provider)) {
     const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0, or: 0, or_free: 0, google: 0 };
     for (const m of list) {
       const b = modelTierBadge(account, m);
@@ -769,7 +777,30 @@ const DEFAULT_HARNESSES = [
   { id: "kimi", label: "KIMI", input_kind: "device_code" },
 ];
 
+// Additional credential types are offered only by a matching Pool version.
+// Profile and orchestrator menus continue to list executable harnesses.
+function accountProviderOptions(harnesses) {
+  return (harnesses ?? DEFAULT_HARNESSES).flatMap((h) => {
+    const providers = h.id === "opencode" && Array.isArray(h.account_providers)
+      ? h.account_providers.filter((p) => p?.id === "commandcode" && p.input_kind === "api_key")
+      : [];
+    return [h, ...providers];
+  });
+}
+
+function commandCodeBalance(snap) {
+  if (snap?.provider !== "commandcode") return "";
+  return Number.isFinite(snap.remaining_credits) ? `$${snap.remaining_credits.toFixed(2)} credits` : "Connected";
+}
+
+function accountPlanLabel(snap) {
+  const plan = snap?.plan_type || "";
+  if (snap?.provider !== "commandcode") return plan;
+  return plan.replace(/^individual-/, "").replace(/-v1$/, "").toUpperCase();
+}
+
 function harnessBadgeLabel(harness) {
+  if (harness === "commandcode") return "COMMAND CODE";
   if (harness === "agy") return "AGY";
   if (harness === "codex") return "CODEX";
   if (harness === "zcode") return "ZCODE";
@@ -779,6 +810,7 @@ function harnessBadgeLabel(harness) {
 }
 
 function harnessDisplayName(harness) {
+  if (harness === "commandcode") return "Command Code";
   if (harness === "agy") return "AGY (Antigravity)";
   if (harness === "codex") return "Codex (ChatGPT)";
   if (harness === "zcode") return "ZCode (Z.AI GLM)";
@@ -788,6 +820,7 @@ function harnessDisplayName(harness) {
 }
 
 function defaultInputKindForHarness(harness) {
+  if (harness === "commandcode") return "api_key";
   if (harness === "codex") return "callback_url";
   if (harness === "zcode" || harness === "opencode") return "api_key";
   if (harness === "kimi") return "device_code";
@@ -957,7 +990,7 @@ export default class UsageBar extends View {
     if (this.view === "auth") {
       this.account = p.account ?? null;
       this.authPhase = "starting"; // "starting" | "awaiting_input" | "submitting" | "done" | "error"
-      this.inputKind = defaultInputKindForHarness(this.account?.harness);
+      this.inputKind = defaultInputKindForHarness(this.account?.auth_provider || this.account?.harness);
       this.authUrl = "";
       this.userCode = "";
       this.authHint = "";
@@ -975,6 +1008,7 @@ export default class UsageBar extends View {
               ? "Optional: paste API key (or leave empty after browser approval)"
               : "Paste authorization code...";
       this.input = InputState.new({ placeholder });
+      if (this.account?.auth_provider === "commandcode") this.input.set_masked(true);
       this.input.on("change", (_e, cx) => {
         this.inputValue = this.input.value();
         cx.notify();
@@ -998,7 +1032,7 @@ export default class UsageBar extends View {
     if (this.view === "import") {
       this.targetAccount = p.targetAccount ?? null;
       this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0 ? p.harnesses : DEFAULT_HARNESSES;
-      this.importHarness = this.targetAccount?.harness || p.harness || "agy";
+      this.importHarness = this.targetAccount?.auth_provider || this.targetAccount?.harness || p.harness || "agy";
       this.importFilePath = "";
       this.importJson = "";
       this.importBusy = false;
@@ -1023,6 +1057,8 @@ export default class UsageBar extends View {
         cx.notify();
       });
 
+      this.keyInput = InputState.new({ placeholder: "Paste Command Code API key or apiKey JSON" });
+      this.keyInput.set_masked(true);
       this.jsonInput = TextareaState.new({
         placeholder: "Or paste OAuth JSON content here…",
         rows: 6,
@@ -1217,6 +1253,7 @@ export default class UsageBar extends View {
       this.settingsModelSearch = InputState.new({ placeholder: "Find a model…" });
       this.settingsModelSearch.on("change", (_e, cx) => {
         this.catalogPageIndex = 0;
+        this.modelsScrollHandle?.scroll_to_item(0);
         cx.notify();
       });
       this.editingModelNoteKey = null;
@@ -1691,6 +1728,7 @@ export default class UsageBar extends View {
         this.pathInput.release();
       } catch (_e) {}
     }
+    this.keyInput?.release();
     if (this.jsonInput) {
       try {
         this.jsonInput.release();
@@ -2207,7 +2245,7 @@ export default class UsageBar extends View {
     for (const account of this.accounts) {
       if (account.harness !== harness) continue;
       if (!isAPIKeyAccount(account)) {
-        if (account.harness === "zcode") {
+        if (account.harness === "zcode" || account.auth_provider === "commandcode") {
           const allowed = this.spaceIdPolicies && Array.isArray(policy?.allowed_accounts)
             ? policy.allowed_accounts.includes(account.id)
             : account.allow_herdr === true;
@@ -4863,6 +4901,14 @@ export default class UsageBar extends View {
           }),
         });
         const data = await res.json();
+        if (this.account.auth_provider === "commandcode") {
+          if (data?.auth_provider !== "commandcode" || data?.account_id !== this.account.id || data?.input_kind !== "api_key") {
+            this.authPhase = "error";
+            this.authError = "Could not verify the Command Code account. Refresh accounts and check the usage-streamer version.";
+            cx.notify();
+            return;
+          }
+        }
         const kind = data?.input_kind || defaultInputKindForHarness(this.account.harness);
         if (!res.ok || (kind !== "api_key" && !data?.url)) {
           this.authPhase = "error";
@@ -4918,6 +4964,7 @@ export default class UsageBar extends View {
           body: JSON.stringify({
             account_id: this.account.id,
             harness: this.account.harness,
+            auth_provider: this.account.auth_provider,
             value,
           }),
         });
@@ -4932,7 +4979,9 @@ export default class UsageBar extends View {
         run("usage-bar.sync");
         notify({
           title: `${this.account?.label || this.account?.id} signed in`,
-          body: "OAuth session saved in account vault. Usage limits updated.",
+          body: this.account?.auth_provider === "commandcode"
+            ? "Command Code key saved in the account vault. Models are loading."
+            : "OAuth session saved in account vault. Usage limits updated.",
           level: "success",
         });
         if (this.overlayId) closeOverlay(this.overlayId);
@@ -5010,8 +5059,12 @@ export default class UsageBar extends View {
           return;
         }
         const text = res.stdout.trim();
-        this.importJson = text;
-        this.jsonInput?.set_value(text);
+        if (this.importHarness === "commandcode") {
+          this.keyInput.set_value(text);
+        } else {
+          this.importJson = text;
+          this.jsonInput?.set_value(text);
+        }
         cx.notify();
       } catch (err) {
         this.importError = String(err?.message || err);
@@ -5022,10 +5075,11 @@ export default class UsageBar extends View {
 
   submitImport(cx) {
     if (this.importBusy || this.showRemoteSetupHint("Import OAuth")) return;
-    const rawJson = (this.jsonInput?.value() ?? this.importJson ?? "").trim();
+    const isCommandCode = this.importHarness === "commandcode";
+    const rawJson = (isCommandCode ? this.keyInput.value() : (this.jsonInput?.value() ?? this.importJson ?? "")).trim();
     const filePath = (this.pathInput?.value() ?? this.importFilePath ?? "").trim();
     if (!rawJson && !filePath) {
-      this.importError = "Select an OAuth file or paste its JSON content first.";
+      this.importError = isCommandCode ? "Select a file or paste a Command Code API key." : "Select an OAuth file or paste its JSON content first.";
       cx.notify();
       return;
     }
@@ -5035,10 +5089,10 @@ export default class UsageBar extends View {
     cx.notify();
 
     cx.spawn(async (cx) => {
+      let tempDir = "";
       try {
         let sourcePath = filePath;
-        let deleteSource = false;
-        if (rawJson) {
+        if (rawJson && !isCommandCode) {
           // Validate JSON client-side for immediate feedback before writing temp file.
           let parsed;
           try {
@@ -5049,17 +5103,20 @@ export default class UsageBar extends View {
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
             throw new Error("OAuth content must be a JSON object.");
           }
-          sourcePath = `${home()}/.config/herdr-pool/.import-${Date.now()}-${Math.floor(Math.random() * 1e6)}.json`;
+        }
+        if (rawJson) {
+          const temp = await exec("mktemp", ["-d"], { timeout: 5000 });
+          const dir = (temp.stdout || "").trim();
+          if (temp.code !== 0 || !dir.startsWith("/")) throw new Error("Could not create a private import directory.");
+          tempDir = dir;
+          sourcePath = `${tempDir}/auth`;
           await writeTextFile(sourcePath, rawJson, null);
-          deleteSource = true;
         }
 
         const args = this.targetAccount
           ? ["set-auth", this.targetAccount.id, "--file", sourcePath]
           : ["import", this.importHarness, "--file", sourcePath];
-        if (deleteSource) {
-          args.push("--delete-source");
-        }
+        if (tempDir) args.push("--delete-source");
 
         const res = await this.target.pool(args);
         run("usage-bar.sync");
@@ -5069,13 +5126,17 @@ export default class UsageBar extends View {
         const emailSuffix = res.email ? ` (${res.email})` : "";
         notify({
           title: `${label} ready`,
-          body: `OAuth credentials imported${emailSuffix}. Limits will update automatically.`,
+          body: isCommandCode ? "Command Code key imported. Checking access and loading models." : `OAuth credentials imported${emailSuffix}. Limits will update automatically.`,
           level: "success",
         });
         if (this.overlayId) closeOverlay(this.overlayId);
       } catch (err) {
         this.importError = String(err?.message || err);
       } finally {
+        if (tempDir) {
+          await exec("rm", ["-f", "--", `${tempDir}/auth`], { timeout: 5000 }).catch(() => {});
+          await exec("rmdir", ["--", tempDir], { timeout: 5000 }).catch(() => {});
+        }
         this.importBusy = false;
         cx.notify();
       }
@@ -5169,8 +5230,8 @@ export default class UsageBar extends View {
             ? "Gemini"
             : "3P"
           : snap.plan_type
-            ? `${harnessBadgeLabel(account.harness)} (${snap.plan_type})`
-            : harnessBadgeLabel(account.harness);
+            ? `${harnessBadgeLabel(account.auth_provider || account.harness)} (${accountPlanLabel(snap)})`
+            : harnessBadgeLabel(account.auth_provider || account.harness);
       const r5 = limits.five_hour
         ? `${bucketShortLabel(limits.five_hour, "5h")} ${p5}% (${formatReset(limits.five_hour.reset_time)})`
         : "";
@@ -5190,9 +5251,14 @@ export default class UsageBar extends View {
         : "";
       const emailTag = snap.email ? ` (${snap.email})` : "";
       tooltipText = `${name}${emailTag} · ${grpLabel}: ${[r5, rw, rm].filter(Boolean).join(" · ")}${tpStr} [${account.container}${proxyTag}${herdrTag}]`;
+    } else if (status === "ok" && commandCodeBalance(snap)) {
+      dotColor = t.done;
+      tooltipText = [name, accountPlanLabel(snap), commandCodeBalance(snap)].filter(Boolean).join(" · ");
     } else if (status === "unauthenticated") {
       dotColor = t.working;
-      tooltipText = `${name}: click to sign in via browser (${account.container || ""})`;
+      tooltipText = account.auth_provider === "commandcode"
+        ? `${name} · Click to sign in with your API key`
+        : `${name}: click to sign in via browser (${account.container || ""})`;
     } else if (status === "offline" || status === "error") {
       dotColor = t.blocked;
       tooltipText = `${name}: ${snap.error || status}`;
@@ -5283,6 +5349,9 @@ export default class UsageBar extends View {
       return pill.children(items);
     }
 
+    if (status === "ok" && commandCodeBalance(snap)) {
+      return pill.child(div().text_color(t.muted).text_size(10.5).child(commandCodeBalance(snap)));
+    }
     if (status === "unauthenticated") {
       return pill.child(div().text_color(t.working).text_size(10.5).child("sign in"));
     }
@@ -6405,7 +6474,7 @@ export default class UsageBar extends View {
         .child(`+ Add ${kind} ▾`))
       .content(open ? v_flex().w(180).p(6).gap(2).rounded(7).bg(t.popover)
         .border_1().border_color(t.border).shadow_lg()
-        .children(this.harnesses.map((h) => h_flex().id(`${id}-${h.id}`)
+        .children((kind === "account" ? accountProviderOptions(this.harnesses) : this.harnesses).map((h) => h_flex().id(`${id}-${h.id}`)
           .px(8).py(6).rounded(4).text_size(11.5).text_color(t.foreground)
           .when(!this.busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => {
@@ -8786,7 +8855,7 @@ export default class UsageBar extends View {
     const curModel = cfg.model || "";
     const curAccount = cfg.account_id || "";
     const curProxy = cfg.proxy_id || "auto";
-    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && !this.isAPIKeyWorkerProvider(a.provider));
+    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && !a.auth_provider && !this.isAPIKeyWorkerProvider(a.provider));
 
     const segBtn = (id, label, active, onClick) =>
       h_flex()
@@ -9877,7 +9946,7 @@ export default class UsageBar extends View {
                           if (lim?.weekly) qParts.push(`W ${lim.weekly.remaining_percent}%`);
                           if (lim?.monthly) qParts.push(`M ${lim.monthly.remaining_percent}%`);
                           if (modelDetails?.freeCount > 0) qParts.push(`${modelDetails.freeCount} free`);
-                          if (snap?.plan_type && !apiKeyAccount) qParts.push(snap.plan_type);
+                          if (snap?.plan_type && !apiKeyAccount) qParts.push(accountPlanLabel(snap));
                           const globalAPIKeyMode = apiKeyAccount ? globalKeyMode(acc) : null;
                           const globallyOff = globalAPIKeyMode === "off";
                           const globallySeparate = globalAPIKeyMode === "separate";
@@ -10396,9 +10465,14 @@ export default class UsageBar extends View {
     const stActiveFilter = stFilterOpts.some((o) => o.key === this.settingsModelsFilter)
       ? this.settingsModelsFilter
       : "all";
-    const search = this.isAPIKeyWorkerProvider(acc.provider) ? this.settingsModelSearch.value().trim().toLowerCase() : "";
+    const search = this.settingsModelSearch.value().trim().toLowerCase();
+    const terms = search ? search.split(/\s+/) : [];
     const stVisibleModels = filterModelsByKey(acc, accModels, stActiveFilter)
-      .filter((m) => !search || `${m._fid} ${m.name || ""}`.toLowerCase().includes(search));
+      .filter((m) => {
+        if (!terms.length) return true;
+        const text = `${m._fid} ${m.name || ""}`.toLowerCase();
+        return terms.every((term) => text.includes(term));
+      });
     const page = this.catalogPage(stVisibleModels.length);
     return v_flex()
         .p(8)
@@ -10441,6 +10515,7 @@ export default class UsageBar extends View {
                     .cursor_pointer()
                     .hover((s) => s.bg(t.hover).text_color(t.foreground))
                     .on_click((_e, cx) => this.setAccountAllModelsGlobal(cx, acc, true, accModels.map((m) => m._fid)))
+                    .tooltip("Enable every model in this catalog, including hidden search results")
                     .child("All on")
                 )
                 .child(
@@ -10465,6 +10540,7 @@ export default class UsageBar extends View {
                         accModels.map((m) => m._fid)
                       )
                     )
+                    .tooltip("Disable every model in this catalog, including hidden search results")
                     .child("All off")
                 )
                 )
@@ -10487,10 +10563,26 @@ export default class UsageBar extends View {
                 .on_click((_e, cx) => this.addAPIKeyModel(cx, acc.provider)))
               .child("Add model ID"))
         ))
-        .when(this.isAPIKeyWorkerProvider(acc.provider), (el) => el.child(
-          Input.new(this.settingsModelSearch).w_full().h(24).px(7).rounded(4)
-            .border_1().border_color(t.border).bg(t.surface).text_size(10.5)
+        .when(accModels.length > 0 || this.isAPIKeyWorkerProvider(acc.provider), (el) => el.child(
+          h_flex().w_full().gap(6).items_center().flex_none()
+            .child(Input.new(this.settingsModelSearch).id(`settings-model-search-${acc.id}`)
+              .flex_1().min_w(0).h(24).px(7).rounded(4)
+              .border_1().border_color(t.border).bg(t.surface).text_size(10.5))
+            .when(Boolean(search), (row) => row
+              .child(div().text_size(10).text_color(t.muted).child(`${stVisibleModels.length} of ${accModels.length}`))
+              .child(h_flex().id(`settings-model-clear-${acc.id}`)
+                .h(24).px(7).items_center().rounded(4).text_size(10).text_color(t.muted)
+                .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.settingsModelSearch.set_value("");
+                  this.catalogPageIndex = 0;
+                  this.settingsModelSearch.focus();
+                  cx.notify();
+                })
+                .child("Clear")))
         ))
+        .when(Boolean(search) && !stVisibleModels.length, (el) =>
+          el.child(div().text_size(10.5).text_color(t.muted).child("No matching models. Try another name, ID, or filter.")))
         .when(stFilterOpts.length > 0, (fEl) =>
           fEl.child(
             h_flex()
@@ -10514,7 +10606,7 @@ export default class UsageBar extends View {
                     .hover((s) => s.bg(t.hover).text_color(t.foreground))
                     .on_click((_e, cx) => {
                       this.settingsModelsFilter = opt.key;
-                        this.catalogPageIndex = 0;
+                      this.catalogPageIndex = 0;
                       cx.notify();
                     })
                     .child(opt.label)
@@ -10813,7 +10905,7 @@ export default class UsageBar extends View {
   async readSyncPlan(from, to) {
     const [source, destination] = await Promise.all([from.pool(["status"]), to.pool(["status"])]);
     const missing = (source.accounts || []).filter(a => !(destination.accounts || []).some(b =>
-      a.id === b.id && a.harness === b.harness && a.provider === b.provider));
+      a.id === b.id && a.harness === b.harness && a.provider === b.provider && a.auth_provider === b.auth_provider));
     const rows = settingsSyncPlan(source, destination);
     let warning = "";
     let savedRoutes;
@@ -10850,8 +10942,18 @@ export default class UsageBar extends View {
       absent.set(p.id, registration);
       providers.add(p.id);
     }
+    const keyWarnings = new Set();
+    const supportsCommandCode = accountProviderOptions(destination.harnesses).some(p => p.id === "commandcode");
     for (const account of missing) {
       if (!account.provider && ["codex", "agy", "kimi", "opencode", "zcode"].includes(account.harness)) {
+        if (account.auth_provider && (account.auth_provider !== "commandcode" || !supportsCommandCode)) {
+          keyWarnings.add("Update Herdr Pool on the destination to sync additional OpenCode account providers.");
+          continue;
+        }
+        if ((destination.accounts || []).some(a => a.id === account.id)) {
+          keyWarnings.add(`Account ${account.id} has a different provider on the destination. Skipped this account.`);
+          continue;
+        }
         rows.push(createAccountRow(account));
       }
     }
@@ -10864,7 +10966,6 @@ export default class UsageBar extends View {
     for (const account of source.accounts || []) {
       if (account.provider && account.provider !== "typesafe" && /^[a-z][a-z0-9-]{0,47}$/.test(account.provider)) providers.add(account.provider);
     }
-    const keyWarnings = new Set();
     const keyRows = await Promise.all([...providers].map(provider =>
       this.readKeySettings(from, to, provider, pendingIDs, source.accounts, absent.get(provider), keyWarnings).catch(() => null)));
     if (keyRows.includes(null)) warning += " Some API key settings could not be compared.";
@@ -11144,8 +11245,12 @@ export default class UsageBar extends View {
         if (snap?.email) parts.push(snap.email);
         if (p5 != null) parts.push(`${bucketShortLabel(limits.five_hour, "5h")} ${p5}%`);
         if (pw != null) parts.push(`${bucketShortLabel(limits.weekly, "W")} ${pw}%`);
-        if (snap?.plan_type) parts.push(snap.plan_type);
+        if (snap?.plan_type) parts.push(accountPlanLabel(snap));
+        if (commandCodeBalance(snap)) parts.push(commandCodeBalance(snap));
         statusText = parts.join(" · ");
+      } else if (status === "ok" && commandCodeBalance(snap)) {
+        dotColor = t.done;
+        statusText = [snap.email, accountPlanLabel(snap), commandCodeBalance(snap)].filter(Boolean).join(" · ");
       } else if (status === "unauthenticated") {
         dotColor = t.working;
         statusText = "not signed in";
@@ -11189,7 +11294,7 @@ export default class UsageBar extends View {
                     .text_size(9.5)
                     .text_color(t.dim)
                     .flex_none()
-                    .child(harnessBadgeLabel(acc.harness))
+                    .child(harnessBadgeLabel(acc.auth_provider || acc.harness))
                 )
                 .when(Boolean(acc.container), (el) =>
                   el.child(
@@ -11695,7 +11800,7 @@ export default class UsageBar extends View {
   renderAuthDialog(cx) {
     const t = theme();
     const name = this.account?.label || this.account?.id || "Account";
-    const harnessTag = harnessBadgeLabel(this.account?.harness);
+    const harnessTag = harnessBadgeLabel(this.account?.auth_provider || this.account?.harness);
     const isCallback = this.inputKind === "callback_url";
     const isApiKey = this.inputKind === "api_key";
     const isDeviceCode = this.inputKind === "device_code";
@@ -11946,7 +12051,9 @@ export default class UsageBar extends View {
       ? `Import OAuth · ${this.targetAccount.label || this.targetAccount.id}`
       : "Import OAuth Account";
     const expectedHint =
-      this.importHarness === "codex"
+      this.importHarness === "commandcode"
+        ? 'Use your Command Code API key or a file containing {"apiKey":"…"}.'
+        : this.importHarness === "codex"
         ? "Codex file: ~/.codex/auth.json (or raw tokens JSON with access_token / refresh_token)"
         : this.importHarness === "zcode"
           ? "ZCode (Z.AI GLM): ~/.zcode/cli/config.json, {\"api_key\":\"...\"}, or raw Z.AI API key"
@@ -11974,6 +12081,11 @@ export default class UsageBar extends View {
         .hover((s) => s.bg(selected ? t.selected : t.hover).text_color(t.foreground))
         .on_click((_e, cx) => {
           if (this.importBusy) return;
+          if (this.importHarness !== harnessId) {
+            this.keyInput.set_value("");
+            this.jsonInput.set_value("");
+            this.pathInput.set_value("");
+          }
           this.importHarness = harnessId;
           this.importError = "";
           cx.notify();
@@ -12044,9 +12156,9 @@ export default class UsageBar extends View {
             .gap(6)
             .items_center()
             .flex_wrap()
-            .child(div().text_size(11.5).text_color(t.muted).child("Harness:"))
+            .child(div().text_size(11.5).text_color(t.muted).child("Provider"))
             .children(
-              (this.harnesses ?? DEFAULT_HARNESSES).map((h) =>
+              accountProviderOptions(this.harnesses).map((h) =>
                 tabBtn(h.id, harnessDisplayName(h.id))
               )
             )
@@ -12088,7 +12200,7 @@ export default class UsageBar extends View {
             h_flex()
               .items_center()
               .justify_between()
-              .child(div().text_size(11.5).font_medium().text_color(t.muted).child("2. Or paste OAuth JSON content"))
+              .child(div().text_size(11.5).font_medium().text_color(t.muted).child(this.importHarness === "commandcode" ? "2. Or paste your Command Code API key" : "2. Or paste OAuth JSON content"))
               .child(
                 div()
                   .id("import-paste-clipboard")
@@ -12107,8 +12219,7 @@ export default class UsageBar extends View {
               )
           )
           .child(
-            Textarea.new(this.jsonInput)
-              .flex_1()
+            (this.importHarness === "commandcode" ? Input.new(this.keyInput).h(36) : Textarea.new(this.jsonInput).flex_1())
               .p(8)
               .rounded(7)
               .border_1()
@@ -12596,7 +12707,7 @@ export default class UsageBar extends View {
                         .border_color(t.border)
                         .text_size(10)
                         .text_color(t.accent)
-                        .child(snap.plan_type)
+                        .child(accountPlanLabel(snap))
                     )
                   )
               )
@@ -12628,6 +12739,9 @@ export default class UsageBar extends View {
             .child(popupTabBtn("limits", "Limits"))
             .child(popupTabBtn("models", modelsCount > 0 ? `Models (${modelsCount})` : "Models"))
         )
+      )
+      .when(status === "ok" && activeTab === "limits" && Boolean(commandCodeBalance(snap)), (el) =>
+        el.child(div().text_size(12).text_color(t.muted).child(commandCodeBalance(snap)))
       )
       .when(status === "ok" && activeTab === "limits" && groups.length > 0, (el) =>
         el.child(
@@ -12673,7 +12787,9 @@ export default class UsageBar extends View {
               div()
                 .text_size(11)
                 .text_color(t.muted)
-                .child("Sign in through your browser; OAuth tokens persist in this account's vault.")
+                .child(this.account?.auth_provider === "commandcode"
+                  ? "Sign in with your Command Code API key. It stays in this account’s vault."
+                  : "Sign in through your browser; OAuth tokens persist in this account's vault.")
             )
             .child(
               h_flex()
@@ -12694,7 +12810,7 @@ export default class UsageBar extends View {
                   if (this.overlayId) closeOverlay(this.overlayId);
                   this.openAuthDialog(acc);
                 })
-                .child("Sign in in browser")
+                .child(this.account?.auth_provider === "commandcode" ? "Sign in with API key" : "Sign in in browser")
             )
         )
       )
@@ -12839,20 +12955,21 @@ export default class UsageBar extends View {
 
     // Collect all known services and any extra harness IDs present in accounts, sorted alphabetically by display name
     const serviceMap = new Map();
-    for (const h of this.harnesses ?? DEFAULT_HARNESSES) {
+    for (const h of accountProviderOptions(this.harnesses)) {
       serviceMap.set(h.id, { id: h.id, label: harnessDisplayName(h.id), badge: harnessBadgeLabel(h.id), accounts: [] });
     }
     for (const acc of this.accounts ?? []) {
       if (this.isAPIKeyWorkerProvider(acc.provider)) continue; // API keys are managed in Accounts, not usage streamers.
-      if (!serviceMap.has(acc.harness)) {
-        serviceMap.set(acc.harness, {
-          id: acc.harness,
-          label: harnessDisplayName(acc.harness),
-          badge: harnessBadgeLabel(acc.harness),
+      const service = acc.auth_provider || acc.harness;
+      if (!serviceMap.has(service)) {
+        serviceMap.set(service, {
+          id: service,
+          label: harnessDisplayName(service),
+          badge: harnessBadgeLabel(service),
           accounts: [],
         });
       }
-      serviceMap.get(acc.harness).accounts.push(acc);
+      serviceMap.get(service).accounts.push(acc);
     }
     const services = Array.from(serviceMap.values()).sort((a, b) =>
       a.label.localeCompare(b.label, undefined, { sensitivity: "base" })
@@ -12941,7 +13058,7 @@ export default class UsageBar extends View {
                       .border_color(t.border)
                       .text_size(10)
                       .text_color(t.accent)
-                      .child(snap.plan_type)
+                      .child(accountPlanLabel(snap))
                   )
                 )
                 .when(Boolean(snap.email), (el) =>
@@ -13029,6 +13146,9 @@ export default class UsageBar extends View {
                   )
                 )
             )
+        )
+        .when(status === "ok" && Boolean(commandCodeBalance(snap)), (el) =>
+          el.child(div().text_size(11.5).text_color(t.muted).child(commandCodeBalance(snap)))
         )
         .when(status === "ok" && groups.length > 0, (el) =>
           el.child(
@@ -13579,7 +13699,7 @@ export default class UsageBar extends View {
               : t.blocked;
       const quotaText =
         status === "ok"
-          ? parts.join(" · ") || (acc.manual_only ? "" : isAPIKeyAccount(acc) ? "API key" : "ok")
+          ? parts.join(" · ") || commandCodeBalance(snap) || (acc.manual_only ? "" : isAPIKeyAccount(acc) ? "API key" : "ok")
           : status === "unauthenticated"
             ? "sign in"
             : status === "loading"

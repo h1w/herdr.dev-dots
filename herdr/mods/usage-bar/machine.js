@@ -212,7 +212,7 @@ export function settingsSyncPlan(source, destination) {
       ["orchestrator", "set", profile.harness, `--system-prompt=${profile.system_prompt}`]);
   }
 
-  const accountKey = (account) => [account?.id, account?.harness, account?.provider ?? ""].join("\u0000");
+  const accountKey = (account) => [account?.id, account?.harness, account?.provider ?? "", account?.auth_provider ?? ""].join("\u0000");
   const destinationAccounts = new Map((Array.isArray(destination?.accounts) ? destination.accounts : [])
     .filter((account) => safeText(account?.id) && safeText(account?.harness))
     .map((account) => [accountKey(account), account]));
@@ -291,6 +291,13 @@ export function createAccountRow(account, provider, key, override, sharing, pool
     enabled_models: account?.enabled_models || [],
     disabled_efforts: account?.disabled_efforts || {},
   };
+  if (account?.auth_provider) {
+    if (account.auth_provider !== "commandcode" || account.harness !== "opencode" ||
+        provider || account.provider || !/^commandcode-[1-9][0-9]*$/.test(id)) {
+      throw new Error("Invalid Command Code account identity.");
+    }
+    payload.auth_provider = "commandcode";
+  }
   if (provider) Object.assign(payload, {
     provider, enabled: !!key.enabled, note: key.note || "", override, share_models: sharing,
   });
@@ -312,7 +319,7 @@ export function createAccountRow(account, provider, key, override, sharing, pool
   return {
     group: "Create missing accounts",
     label: `Create ${id} · ${payload.label}`,
-    detail: [provider || payload.harness, "Local sign-in required",
+    detail: [provider || payload.auth_provider || payload.harness, "Local sign-in required",
       `Herdr ${modeAwareKey
         ? apiKeyPoolMode(payload) : payload.allow_herdr ? "on" : "off"}${paused ? " (paused)" : ""}`,
       provider ? `Service ${payload.enabled ? "on" : "off"}` : `Usage ${payload.show_usage ? "on" : "off"}`,
@@ -329,7 +336,7 @@ const SAFE_SYNC_ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const SAFE_SYNC_PROVIDER = /^[a-z][a-z0-9-]{0,47}$/;
 
 function apiKeyItemKey(item) {
-  return [item?.kind ?? "", item?.provider ?? "", item?.override === true ? "1" : "0", item?.harness ?? "", item?.id ?? ""].join("\u0000");
+  return [item?.kind ?? "", item?.provider ?? "", item?.override === true ? "1" : "0", item?.harness ?? "", item?.auth_provider ?? "", item?.id ?? ""].join("\u0000");
 }
 
 // Plan opt-in API-key-only secret transfers. OAuth accounts (agy, codex, and any
@@ -348,13 +355,21 @@ export function apiKeySyncRows(sourceKeys, destinationKeys, {
     if (kind !== "provider" && kind !== "account" && kind !== "jev_opencode") continue;
     if (typeof item.id !== "string" || !SAFE_SYNC_ID.test(item.id)) continue;
     if (kind === "provider") {
+      if (item.auth_provider) continue;
       if (typeof item.provider !== "string" || !SAFE_SYNC_PROVIDER.test(item.provider)) continue;
       if (item.override === true && item.provider !== "openrouter" && item.provider !== "typesafe") continue;
     } else if (kind === "account") {
       if (!API_KEY_SYNC_HARNESSES.has(item.harness)) continue;
+      if (item.auth_provider && (item.auth_provider !== "commandcode" || item.harness !== "opencode")) continue;
+      if (item.auth_provider === "commandcode" && !/^commandcode-[1-9][0-9]*$/.test(item.id)) continue;
     } else if (item.id !== "jev-opencode-key") {
       continue;
+    } else if (item.auth_provider) {
+      continue;
     }
+
+    if (kind === "account" && dstItems.some((candidate) => candidate?.kind === "account" &&
+      candidate.id === item.id && candidate.auth_provider !== item.auth_provider)) continue;
 
     const dst = dstByKey.get(apiKeyItemKey(item));
     if (dst && (dst.has_key === true || dst.is_oauth === true)) continue;
@@ -397,6 +412,7 @@ export function apiKeySyncRows(sourceKeys, destinationKeys, {
       if (item.override === true) transfer.override = true;
     } else if (kind === "account") {
       transfer.harness = item.harness;
+      if (item.auth_provider) transfer.auth_provider = item.auth_provider;
     }
     rows.push({
       group: "API keys (secrets · no OAuth)",
@@ -474,13 +490,14 @@ export async function transferAPIKey(fromMachine, toMachine, spec, { exec }) {
   const to = toMachine ?? null;
   if (from === to) throw new Error("Choose two different machines.");
   if (!spec || typeof spec !== "object") throw new Error("Invalid API key transfer spec.");
-  const { kind, id, provider, override, harness } = spec;
+  const { kind, id, provider, override, harness, auth_provider } = spec;
   if (kind !== "provider" && kind !== "account" && kind !== "jev_opencode") {
     throw new Error("Unsupported API key transfer kind.");
   }
   if (typeof id !== "string" || !SAFE_SYNC_ID.test(id)) throw new Error("Invalid API key slot ID.");
   const exportArgs = ["sync-api-keys", "export", `--kind=${kind}`];
   if (kind === "provider") {
+    if (auth_provider) throw new Error("Shared API providers cannot use an account auth provider.");
     if (typeof provider !== "string" || !SAFE_SYNC_PROVIDER.test(provider)) throw new Error("Invalid API key provider.");
     if (override === true && provider !== "openrouter" && provider !== "typesafe") {
       throw new Error("Provider does not support override keys.");
@@ -488,6 +505,12 @@ export async function transferAPIKey(fromMachine, toMachine, spec, { exec }) {
     exportArgs.push(`--provider=${provider}`, `--id=${id}`);
     if (override === true) exportArgs.push("--override");
   } else if (kind === "account") {
+    if (auth_provider && (auth_provider !== "commandcode" || harness !== "opencode")) {
+      throw new Error("Invalid account auth provider for API key transfer.");
+    }
+    if (auth_provider === "commandcode" && !/^commandcode-[1-9][0-9]*$/.test(id)) {
+      throw new Error("Invalid Command Code account ID for API key transfer.");
+    }
     if (!API_KEY_SYNC_HARNESSES.has(harness)) throw new Error("OAuth accounts cannot be transferred as API keys.");
     exportArgs.push(`--id=${id}`);
   } else {

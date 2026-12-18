@@ -112,7 +112,7 @@ func Providers(configDir string) ([]APIProvider, error) {
 		return nil, fmt.Errorf("parse %s: %w", ProvidersFile, err)
 	}
 	used := map[string]bool{
-		"go": true, "zen": true, "openrouter": true, "typesafe": true,
+		"go": true, "zen": true, "openrouter": true, "commandcode": true, "typesafe": true,
 		GoogleAIStudioID: true, GoogleAIStudioID + "-models": true, "openrouter-models": true,
 		"accounts": true, "opencode-router": true,
 		"hindsight-model-priority": true, "hindsight-api-providers": true,

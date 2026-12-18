@@ -49,7 +49,8 @@ trap 'rm -rf -- "$build_dir"' EXIT
 
 echo "Building herdr-pool..."
 (cd "$repo_dir" && go build -trimpath -ldflags="-s -w" -o "$build_dir/herdr-pool" ./cmd/herdr-pool)
-if ! podman image exists localhost/usage-streamer:latest; then
+# Older images would interpret a Command Code slot as OpenCode Go/Zen.
+if [[ $(podman image inspect --format '{{ index .Labels "dev.herdr.usage-streamer.auth-providers" }}' localhost/usage-streamer:latest 2>/dev/null) != 1 ]]; then
   echo "Building the usage-streamer image..."
   podman build -t localhost/usage-streamer:latest "$repo_dir"
 fi

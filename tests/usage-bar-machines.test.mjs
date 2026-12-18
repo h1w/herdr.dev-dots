@@ -100,7 +100,7 @@ async function fixture(props = {}) {
   };
   const input = (state) => Object.assign(build(), { inputState: state });
   const inputState = () => ({ text: "", handlers: {}, on(name, callback) { this.handlers[name] = callback; },
-    set_value(value) { this.text = value; }, value() { return this.text; }, set_masked() {}, focus() { this.focused = true; } });
+    set_value(value) { this.text = value; }, value() { return this.text; }, set_masked(value) { this.masked = value; }, focus() { this.focused = true; } });
   const stubs = {
     status: (on) => ok(topology(on ? "VPS" : "Laptop")),
     remoteRequest: (url) => ({ code: 0, stderr: "", stdout: `${JSON.stringify(quota("VPS"))}\n200` }),
@@ -143,8 +143,9 @@ async function fixture(props = {}) {
     window: () => ({ visible: true }),
     writeTextFile() {},
   };
-  const fetch = async (url) => {
+  const fetch = async (url, options) => {
     calls.push({ fetch: url });
+    if (stubs.fetch) return stubs.fetch(url, options);
     return { ok: true, json: async () => quota("Laptop") };
   };
   const context = vm.createContext({ fetch });
@@ -183,7 +184,7 @@ async function fixture(props = {}) {
   const view = new bar.namespace.default();
   view.init(props, cx);
   return {
-    view, cx, built, calls, refs, stubs, tasks, overlays, commands, notifications,
+    view, cx, built, calls, refs, stubs, tasks, overlays, commands, notifications, machineMod: machine.namespace,
     target: (on) => machine.namespace.createPoolMachine(on, { ...api, fetch }),
     select(on) {
       active = [{ id: on ? `${on}/space` : "local-space", active: true, machine: on, folder: "/projects/repo" }];
@@ -202,6 +203,146 @@ async function fixture(props = {}) {
   };
 }
 
+const commandCodeAccount = {
+  id: "commandcode-1", harness: "opencode", auth_provider: "commandcode", label: "Command Code 1",
+  base_url: STREAMER, allow_herdr: true, active: true,
+};
+const commandCodeHarnesses = [{
+  id: "opencode", label: "OpenCode", input_kind: "api_key",
+  account_providers: [{ id: "commandcode", label: "Command Code", input_kind: "api_key" }],
+}];
+
+test("Command Code is advertised for OAuth accounts and imports, never a separate harness", async () => {
+  const { view, cx } = await fixture({ view: "settings", tab: "accounts", harnesses: commandCodeHarnesses });
+  let choice;
+  view.addAccount = (_cx, value) => { choice = value; };
+  view.addHarnessMenu = "account";
+  eventFor(view.render(cx), "add-account-commandcode", "on_click")(null, cx);
+  assert.equal(choice, "commandcode");
+  view.addHarnessMenu = "profile";
+  assert.ok(!findNode(view.renderAddHarnessMenu({}, "profile", () => {}), "add-profile-commandcode"));
+  view.harnesses = [{ id: "opencode", label: "OpenCode" }];
+  view.addHarnessMenu = "account";
+  assert.ok(!findNode(view.render(cx), "add-account-commandcode"), "old Pool");
+
+  const imp = await fixture({ view: "import", harnesses: commandCodeHarnesses });
+  eventFor(imp.view.render(imp.cx), "import-harness-commandcode", "on_click")(null, imp.cx);
+  assert.equal(imp.view.importHarness, "commandcode");
+  assert.equal(imp.view.keyInput.masked, true);
+  imp.view.keyInput.set_value("cc-fake-key");
+  imp.stubs.status = () => ok({ added: commandCodeAccount });
+  imp.view.submitImport(imp.cx);
+  await Promise.all(imp.tasks);
+  assert.equal(imp.view.importError, "");
+  const args = imp.calls.find(c => c.args?.[0] === "import").args;
+  assert.deepEqual([...args], ["import", "commandcode", "--file", "/tmp/private-key-dir/auth", "--delete-source"]);
+  assert.ok(!JSON.stringify(imp.calls).includes("cc-fake-key"));
+});
+
+test("Command Code sign-in verifies the slot before accepting a masked API key", async () => {
+  const { view, cx, tasks, stubs, notifications } = await fixture({ view: "auth", account: commandCodeAccount });
+  assert.equal(view.input.masked, true);
+  const ready = { input_kind: "api_key", account_id: commandCodeAccount.id, auth_provider: "commandcode" };
+  const response = data => ({ ok: true, json: async () => data });
+  for (const bad of [{ auth_provider: undefined }, { account_id: "commandcode-2" }, { input_kind: "code" }]) {
+    stubs.fetch = () => response({ ...ready, ...bad });
+    view.startAuth(cx);
+    await Promise.all(tasks);
+    assert.equal(view.authPhase, "error");
+  }
+  const requests = [];
+  stubs.fetch = (url, options) => {
+    requests.push([url, JSON.parse(options.body)]);
+    return response(url.endsWith("/start") ? ready : { status: "ok" });
+  };
+  view.startAuth(cx);
+  await Promise.all(tasks);
+  assert.equal(view.authPhase, "awaiting_input");
+  view.input.set_value("fixture-only");
+  view.submitAuth(cx);
+  await Promise.all(tasks);
+  assert.equal(view.authPhase, "done");
+  assert.equal(requests[1][0], STREAMER + "/auth/submit");
+  assert.equal(requests[1][1].account_id, "commandcode-1");
+  assert.equal(requests[1][1].value, "fixture-only");
+  assert.ok(!JSON.stringify(notifications).includes("fixture-only"));
+});
+
+test("Command Code models retain their vendor namespace, case, and exact efforts in the editor", async () => {
+  const { view, cx } = await fixture({ view: "settings", tab: "accounts", accounts: [commandCodeAccount] });
+  const id = "commandcode/vendor/GLM-Test:free";
+  const models = [{ id, _fid: id, group: "Command Code", reasoning_levels: ["off", "low", "max"] }];
+  const tree = view.renderGlobalModelEditor({}, commandCodeAccount, models);
+  assert.ok(hasText(tree, "COMMAND CODE"));
+  assert.ok(!hasText(tree, "ZEN"));
+  assert.ok(!findNode(tree, "settings-eff-commandcode-1-0-medium"));
+  let clicked;
+  view.toggleAccountEffortGlobal = (_cx, a, mid, level) => { clicked = [a.id, mid, level]; };
+  eventFor(tree, "settings-eff-commandcode-1-0-off", "on_click")(null, { ...cx, stop_propagation() {} });
+  assert.deepEqual(clicked, [commandCodeAccount.id, id, "off"]);
+  view.snapshots[commandCodeAccount.id] = { status: "ok", provider: "commandcode", plan_type: "individual-goat", remaining_credits: 4.5, models };
+  assert.ok(containsText(view.render(cx), "GOAT · $4.50 credits"));
+
+  const priority = view.hsPanel;
+  priority.state.snapshot = { revision: 1, entries: [], providers: [{ id: "commandcode", label: "Command Code", available: true,
+    models: [{ id: "reflection/beam-contributor:free", reasoning_levels: ["off", "xhigh", "max"] }] }] };
+  priority.draft = { revision: 1, original: null, provider: "commandcode", model: "reflection/beam-contributor:free", effort: "xhigh", position: "first" };
+  const theme = { background: "#fff", selected: "#eee", border: "#ddd", foreground: "#111", muted: "#777", input: "#ccc", accent: "#06c", surface: "#fff", popover: "#fff", hover: "#eee", working: "#a60", blocked: "#c00" };
+  let editor = priority.renderEditor(theme);
+  eventFor(editor, "hs-field-model", "on_click")(null, cx);
+  editor = priority.renderEditor(theme);
+  assert.ok(!findNode(editor, "hs-model-add-manual"), "manual model addition is hidden for Command Code while model picker is open");
+  assert.ok(hasText(editor, "reflection/beam-contributor:free"));
+  assert.ok(hasText(editor, "Xhigh"));
+});
+
+test("Hindsight provider picker opens as a controlled popup and selection closes without clearing the current provider draft", async () => {
+  const { view, cx } = await fixture({ view: "settings", tab: "hindsight", ...topology("Laptop") });
+  const panel = view.hsPanel;
+  panel.state.snapshot = { revision: 3, entries: [], providers: [
+    { id: "commandcode", label: "Command Code", available: true, models: [{ id: "reflection/beam-contributor:free" }] },
+    { id: "openrouter", label: "OpenRouter", available: false, models: [{ id: "openrouter/new-model" }] },
+  ] };
+  panel.draft = { revision: 3, original: null, provider: "commandcode", model: "reflection/beam-contributor:free", effort: "max", position: "first" };
+  const theme = { background: "#fff", selected: "#eee", border: "#ddd", foreground: "#111", muted: "#777", input: "#ccc", accent: "#06c", surface: "#fff", popover: "#fff", hover: "#eee", working: "#a60", blocked: "#c00" };
+  let editor = panel.renderEditor(theme);
+  eventFor(editor, "hs-provider-menu", "on_open_change")(true, cx);
+  editor = panel.renderEditor(theme);
+  assert.ok(findNode(editor, "hs-provider-options"));
+  assert.ok(findNode(editor, "hs-provider-commandcode"));
+  assert.ok(findNode(editor, "hs-provider-openrouter"));
+  assert.ok(!findNode(editor, "hs-choice-provider-commandcode"), "provider options are not also rendered inline");
+  panel.picker = "model";
+  eventFor(editor, "hs-provider-menu", "on_open_change")(false, cx);
+  assert.equal(panel.picker, "model", "closing the provider popup preserves a different active picker");
+  panel.picker = "";
+  panel.addingModel = true;
+  eventFor(editor, "hs-provider-menu", "on_open_change")(true, cx);
+  assert.equal(panel.picker, "", "provider popup cannot open while a model is being added");
+  panel.addingModel = false;
+  eventFor(editor, "hs-provider-menu", "on_open_change")(true, cx);
+  editor = panel.renderEditor(theme);
+  eventFor(editor, "hs-provider-commandcode", "on_click")(null, cx);
+  assert.equal(panel.picker, "");
+  assert.equal(panel.draft.model, "reflection/beam-contributor:free");
+  assert.equal(panel.draft.effort, "max");
+  editor = panel.renderEditor(theme);
+  assert.ok(!findNode(editor, "hs-provider-options"), "choosing a provider closes the popup");
+
+  eventFor(editor, "hs-field-model", "on_click")(null, cx);
+  editor = panel.renderEditor(theme);
+  assert.ok(!findNode(editor, "hs-model-add-manual"), "Command Code has no manual add action in its open model picker");
+  eventFor(editor, "hs-provider-menu", "on_open_change")(true, cx);
+  editor = panel.renderEditor(theme);
+  eventFor(editor, "hs-provider-openrouter", "on_click")(null, cx);
+  assert.equal(panel.draft.model, "");
+  assert.equal(panel.draft.effort, "");
+  editor = panel.renderEditor(theme);
+  eventFor(editor, "hs-field-model", "on_click")(null, cx);
+  editor = panel.renderEditor(theme);
+  assert.ok(findNode(editor, "hs-model-add-manual"), "normal providers retain manual model addition in the open model picker");
+});
+
 test("Hindsight priority rows keep a visible provider badge for disabled and colliding model IDs", async () => {
   const { view } = await fixture({ view: "settings", ...topology("Laptop") });
   const panel = view.hsPanel;
@@ -212,6 +353,7 @@ test("Hindsight priority rows keep a visible provider badge for disabled and col
     { id: "openrouter", provider: "openrouter", model: "google/foo", enabled: true },
     { id: "custom", provider: "custom-provider", model: "custom/model", enabled: true },
     { id: "missing", provider: "catalog-missing-id", model: "vendor/model", enabled: true },
+    { id: "cc", provider: "commandcode", model: "reflection/beam-contributor:free", enabled: true },
   ];
   const longProviderName = "A Very Long Custom Provider Name For Catalog";
   panel.state.snapshot = {
@@ -227,8 +369,8 @@ test("Hindsight priority rows keep a visible provider badge for disabled and col
   const theme = { background: "#ffffff" };
   const rows = entries.map((entry, index) => panel.renderRow(theme, entry, index,
     index === 0 ? "First priority" : "", { status: "cooldown", cooldown_sec: 12, last_error: "Temporary provider error" }));
-  const labels = ["GO", "ZEN", "GOOGLE", "OR", longProviderName.toUpperCase(), "CATALOG-MISSING-ID"];
-  const titles = ["OpenCode Go", "OpenCode Zen", "Google AI Studio", "OpenRouter", "A Very Long Custom Provider Name For Catalog (custom-provider)", "catalog-missing-id"];
+  const labels = ["GO", "ZEN", "GOOGLE", "OR", longProviderName.toUpperCase(), "CATALOG-MISSING-ID", "COMMAND CODE"];
+  const titles = ["OpenCode Go", "OpenCode Zen", "Google AI Studio", "OpenRouter", "A Very Long Custom Provider Name For Catalog (custom-provider)", "catalog-missing-id", "Command Code"];
 
   rows.forEach((row, index) => {
     assert.ok(hasText(row, labels[index]), `row ${entries[index].id} shows its provider badge`);
@@ -545,9 +687,9 @@ test("Hindsight Add model registers raw IDs for the selected Go and Zen provider
     panel.beginEditor(null, f.cx);
     if (provider.id === "zen") {
       let editor = panel.renderEditor({});
-      eventFor(editor, "hs-field-provider", "on_click")(null, f.cx);
+      eventFor(editor, "hs-provider-menu", "on_open_change")(true, f.cx);
       editor = panel.renderEditor({});
-      eventFor(editor, "hs-choice-provider-zen", "on_click")(null, f.cx);
+      eventFor(editor, "hs-provider-zen", "on_click")(null, f.cx);
     }
     const editor = panel.renderEditor({});
     eventFor(editor, "hs-field-model", "on_click")(null, f.cx);
@@ -593,6 +735,43 @@ test("Limits builds filter options only for the open account without changing mo
   tree = render();
   assert.ok(findNode(tree, toggle).items.includes("Models 1/2"));
   assert.equal(tierReads, 0);
+});
+
+test("OAuth account search covers all pages by name and ID and resets on switching accounts", async () => {
+  const { view, cx } = await fixture({ view: "settings", tab: "accounts" });
+  const account = commandCodeAccount;
+  const models = Array.from({ length: 114 }, (_, i) => {
+    const id = i === 113 ? "commandcode/zai-org/GLM-5.4" : "commandcode/model-" + i;
+    return { id, _fid: id, name: i === 113 ? "Zeta Reasoner" : "Example", is_free: i === 3 };
+  });
+  const render = () => view.renderGlobalModelEditor({}, account, models);
+  const search = (value) => {
+    view.settingsModelSearch.set_value(value);
+    view.settingsModelSearch.handlers.change(null, cx);
+    return render();
+  };
+  const input = findNode(render(), "settings-model-search-commandcode-1");
+  assert.equal(input.inputState, view.settingsModelSearch);
+  assert.equal(findNode(render(), "settings-model-add-commandcode"), undefined);
+  view.catalogPageIndex = 2;
+  let tree = search("  GLM-5.4  ");
+  assert.equal(view.catalogPageIndex, 0);
+  assert.ok(hasText(tree, "1 of 114"));
+  const match = "settings-acc-mod-commandcode-1-commandcode/zai-org/GLM-5.4-0";
+  assert.ok(findNode(tree, match));
+  assert.ok(findNode(search("reasoner ZETA"), match));
+  eventFor(tree, "settings-mod-filter-commandcode-1-free", "on_click")(null, cx);
+  assert.ok(containsText(render(), "No matching models"));
+  eventFor(render(), "settings-model-clear-commandcode-1", "on_click")(null, cx);
+  assert.equal(view.settingsModelSearch.value(), "");
+  assert.equal(view.settingsModelsFilter, "free");
+  assert.ok(findNode(render(), "settings-acc-mod-commandcode-1-commandcode/model-3-0"));
+  search("glm");
+  const z = { id: "zcode-1", harness: "zcode", label: "ZCode" };
+  eventFor(view.renderModelsToggle({}, z, { models, enabled: 0 }), "settings-acc-models-zcode-1", "on_click")(null, cx);
+  assert.equal(view.settingsModelSearch.value(), "");
+  assert.equal(view.settingsModelsFilter, "all");
+  assert.ok(findNode(view.renderGlobalModelEditor({}, z, models), "settings-model-search-zcode-1"));
 });
 
 test("the 475-model Accounts catalog builds one page, but search and bulk actions still use the full list", async () => {
@@ -3951,4 +4130,78 @@ test("Sync degrades gracefully with a warning when an older Pool CLI lacks sync-
   assert.equal(view.syncFailed, false);
   assert.match(view.syncPreview.warning, /Update Herdr Pool/);
   assert.equal(view.syncPreview.rows.length, 2);
+});
+
+test("Sync offers Command Code setup and key transfer only to a compatible destination", async () => {
+  const { view, click, stubs, writes } = await syncFixture();
+  const base = stubs.status;
+  const destination = { harnesses: [{ id: "opencode" }], accounts: [] };
+  const key = { kind: "account", harness: "opencode", auth_provider: "commandcode", id: commandCodeAccount.id, has_key: true };
+  stubs.status = (on, args) => {
+    if (args[0] === "status") return ok(on ? destination : { accounts: [commandCodeAccount], harnesses: commandCodeHarnesses });
+    if (args[0] === "sync-api-keys") return ok({ items: on ? [] : [key] });
+    return base(on, args);
+  };
+  await click("sync-compare");
+  assert.match(view.syncPreview.warning, /Update Herdr Pool/);
+  assert.ok(!view.syncPreview.rows.some(r => r.accountID || r.apiKeyTransfer));
+  destination.harnesses = commandCodeHarnesses;
+  await click("sync-compare");
+  assert.ok(view.syncPreview.rows.some(r => r.accountID === key.id));
+  assert.ok(view.syncPreview.rows.some(r => r.apiKeyTransfer?.id === key.id && r.requiresAccount === key.id));
+  destination.accounts = [{ id: key.id, harness: "opencode" }];
+  await click("sync-compare");
+  assert.match(view.syncPreview.warning, /different provider/);
+  assert.ok(!view.syncPreview.rows.some(r => r.accountID || r.apiKeyTransfer));
+  assert.equal(writes.length, 0);
+});
+
+test("Command Code API keys sync as OpenCode accounts with auth-provider identity", async () => {
+  const { machineMod } = await fixture();
+  const ccAccount = { id: "commandcode-1", harness: "opencode", auth_provider: "commandcode", label: "Command Code Account" };
+  const row = machineMod.createAccountRow(ccAccount, null, null, false, false);
+  const parsedArgs = JSON.parse(row.args[1].slice(7));
+  assert.equal(parsedArgs.auth_provider, "commandcode");
+  assert.equal(parsedArgs.harness, "opencode");
+
+  // Invalid Command Code identities are rejected.
+  const invalidAccount = { id: "commandcode-bad", harness: "agy", auth_provider: "commandcode", label: "Bad" };
+  assert.throws(() => machineMod.createAccountRow(invalidAccount, null, null, false, false), /Invalid Command Code account identity/);
+  assert.throws(() => machineMod.createAccountRow({ ...ccAccount, id: "commandcode-0" }, null, null, false, false), /Invalid Command Code account identity/);
+  assert.throws(() => machineMod.createAccountRow({ ...ccAccount, id: "commandcode-01" }, null, null, false, false), /Invalid Command Code account identity/);
+  assert.throws(() => machineMod.createAccountRow(ccAccount, "openrouter", { id: "commandcode-1" }, false, false), /Invalid Command Code account identity/);
+  assert.throws(() => machineMod.createAccountRow({ ...ccAccount, provider: "openrouter" }, null, null, false, false), /Invalid Command Code account identity/);
+
+  // Account matching in settingsSyncPlan distinguishes destinations by auth_provider.
+  const source = { accounts: [{ id: "commandcode-1", harness: "opencode", auth_provider: "commandcode", label: "New Label" }] };
+  const destinationMatch = { accounts: [{ id: "commandcode-1", harness: "opencode", auth_provider: "commandcode", label: "Old Label" }] };
+  const destinationMismatch = { accounts: [{ id: "commandcode-1", harness: "opencode", label: "Ordinary OpenCode" }] };
+
+  const planMatch = machineMod.settingsSyncPlan(source, destinationMatch);
+  assert.equal(planMatch.length, 1, "matches account with same auth_provider");
+
+  const planMismatch = machineMod.settingsSyncPlan(source, destinationMismatch);
+  assert.equal(planMismatch.length, 0, "does not match ordinary opencode account with commandcode account");
+
+  // Command Code account key rows are transferable and retain provider identity.
+  const sourceKeys = { items: [{ kind: "account", harness: "opencode", auth_provider: "commandcode", id: "commandcode-1", has_key: true }] };
+  const syncRows = machineMod.apiKeySyncRows(sourceKeys, { items: [] });
+  assert.equal(syncRows.length, 1, "Command Code accounts support API key sync transfers");
+  assert.deepEqual({ ...syncRows[0].apiKeyTransfer }, {
+    kind: "account", harness: "opencode", auth_provider: "commandcode", id: "commandcode-1",
+  });
+  assert.equal(machineMod.apiKeySyncRows(sourceKeys, { items: [{ kind: "account", harness: "opencode", id: "commandcode-1", has_key: false }] }).length, 0,
+    "an ordinary OpenCode destination with the same ID suppresses the transfer");
+  assert.equal(machineMod.apiKeySyncRows({ items: [{ kind: "provider", provider: "openrouter", id: "commandcode-1", auth_provider: "commandcode", has_key: true }] }, { items: [] }).length, 0,
+    "shared API providers cannot carry account auth_provider metadata");
+
+  let invocation;
+  await machineMod.transferAPIKey("source", "destination", syncRows[0].apiKeyTransfer, {
+    exec: async (...args) => { invocation = args; return { code: 0, stdout: '{"id":"commandcode-1","updated":true}', stderr: "" }; },
+  });
+  assert.deepEqual(Array.from(invocation[1].slice(5)), ["sync-api-keys", "export", "--kind=account", "--id=commandcode-1"],
+    "the export command identifies Command Code through the account record without an unsupported flag");
+  await assert.rejects(() => machineMod.transferAPIKey("source", "destination", {
+    kind: "account", harness: "agy", auth_provider: "commandcode", id: "commandcode-1",
+  }, { exec: async () => assert.fail("invalid destination identity must be rejected before transfer") }), /Invalid account auth provider/);
 });

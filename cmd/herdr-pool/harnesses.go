@@ -48,6 +48,7 @@ type SandboxLayout struct {
 type SandboxBuildCtx struct {
 	OpencodeAPIProvider   apiKeyProvider
 	OpencodeAPIModel      ModelInfoSnap
+	CommandCode           *commandCodeRuntime
 	RealHome              string
 	ProfileDir            string
 	SystemPrompt          string

@@ -18,16 +18,17 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
     - **Codex:** opens ChatGPT OAuth URL → paste `http://localhost:1455/auth/callback?...` redirect URL.
     - **ZCode (Z.AI GLM):** use a Personal Coding Plan API key or BigModel CN JSON.
     - **OpenCode:** paste OpenCode Go / Zen API key (or import multi-provider BYOK `auth.json`).
+    - **[Command Code](#command-code)** uses its own Provider API key and runs through OpenCode.
     - **Kimi Code:** OAuth 2.0 Device Flow (opens browser verification link with user code → click Complete sign-in, or paste `sk-kimi-...` API key).
 - **Herdr Mods & Layout** (`herdr/mods/usage-bar/`, `herdr/mods/pool-side/`, `herdr/layouts/main-usage.json`):
   - Leftmost `⚙` Settings button opens the **Herdr Pool dialog** (`Accounts` | `Proxy Pools` | `Profiles` | `JEV Router` | `Hindsight` | `Sync`):
-    - **Accounts**: `+ Add AGY / CODEX / ZCODE / OPENCODE / KIMI`, `↑ Import OAuth`, `↻ Repair containers`, per-account **Proxy picker popover**, `Usage` & `Herdr` checkboxes, inline `Sign in`, and 2-click `Delete`.
+    - **Accounts** supports adding AGY, Codex, ZCode, OpenCode, Command Code and Kimi accounts. Each row has a proxy picker, **Usage** and **Herdr** checkboxes, **Models**, sign-in and deletion controls.
     - **API Keys**, below the OAuth list in **Accounts**, manages OpenRouter, Google AI Studio, TypeSafe, and custom OpenAI-compatible providers. Each key can be enabled or disabled and assigned a proxy.
     - **Proxy Pools (SOCKS5)**: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
     - **Profiles**: manage harness profiles in `~/.config/herdr-pool/harnesses/<harness>/<name>/`, global orchestration defaults (`Smallest first` / `Largest first`, `Host` / `Isolated (pasta)` / `Offline`, `Sandbox internet proxy`), `Open in tab` (`--edit-profile` interactive sandbox), `Folder`, `Delete`, and `Sync hc templates`.
     - **⇄ Sync** beside the footer gear opens the **Sync** tab next to **Accounts**. It copies settings once between two connected Pool installations. Choose **From** and **To**, check the arrow (use **Reverse** to swap machines), then click **Compare**. Tick individual differences and click **Apply settings**. The comparison starts with everything unchecked. Each change runs separately. If a command fails, earlier changes can remain in place. Compare again before retrying.
       - Choose **Create** for each missing account or **Create all missing accounts**. Select **Register** separately for any missing custom provider after reviewing its endpoint. The destination keeps the original IDs, labels, switches, models and reasoning settings. OAuth files always stay local.
-      - Optionally tick **Sync all API keys · no OAuth** (or individual **Copy API key** rows) to copy missing or empty API keys only—covering OpenRouter, Google AI Studio, TypeSafe, custom OpenAI-compatible providers, API-key-backed ZCode/OpenCode/Kimi accounts, and the JEV direct OpenCode key. Secrets pipe directly from source export to destination import over `stdin` without touching CLI arguments; existing destination keys and all OAuth files are never copied or overwritten.
+      - Optionally tick **Sync all API keys · no OAuth** or individual **Copy API key** rows to fill missing or empty keys. This covers OpenRouter, Google AI Studio, TypeSafe, custom OpenAI-compatible providers, API keys for ZCode, OpenCode, Command Code and Kimi accounts, and the JEV direct OpenCode key. Secrets pass from source export to destination import over `stdin`. Existing destination keys and OAuth files stay untouched.
       - Review global routing and sandbox defaults, individual models and efforts, model notes, profile prompts and account settings. The Hindsight checkbox replaces the priority list when compatible. If catalogs differ, review the skipped models and reasoning defaults. In that case the destination keeps its other routes after the compatible entries. Check the text of prompts and notes for sensitive content before copying.
       - Accounts match by provider, harness and ID. Verify both labels because IDs are local to each machine. Use **Accounts** on the destination to sign in OAuth accounts or manage local overrides. Sync leaves OAuth files, proxy definitions, host paths, MCP servers, skills, Space overrides and Hindsight banks on their original machines.
   - **Per-Space Policy** (`⚙` beside a Space in the sidebar) controls the [launch folder](#space-folders-and-policies), accounts, models, reasoning levels, profiles, and sandbox settings. A Space can [restrict API key modes](#api-keys-in-one-space) within global permissions. Orchestrator launches carry the Space folder separately from the worker worktree.
@@ -193,6 +194,32 @@ server lists the selected model and variant, Pool connects the TUI with
 `--server` and passes the task once via `--prompt`. If the model never
 appears, the launch fails without submitting the task. The server closes
 when the TUI exits.
+
+### Command Code
+
+1. In **Accounts → + Add account → Command Code**, sign in with a
+   [Command Code API key](https://commandcode.ai/settings/keys). Use a plan
+   or credit balance with [Provider API access](https://commandcode.ai/docs/provider).
+   Pool uses your installed OpenCode CLI. The `cmd` CLI and `cmd login` are optional.
+2. Open **Models**. Type part of a name or ID into **Find a model…** to
+   search across pages. This search is available on all account catalogs.
+   The **Free** filter combines with search. **All on** and **All off**
+   apply to the entire catalog, including rows hidden by filters.
+3. Enable the models and reasoning levels you want. New accounts start
+   with no enabled models. Each model gets its own supported levels.
+   Keep the full ID, including any vendor namespace and capitalization.
+4. Enable **Herdr** for Spaces using the default account list, or include
+   the account explicitly in a Space's account list. Use an OpenCode
+   profile for that Space.
+
+Pool checks subscriptions, credits and usage windows through the account's
+proxy. It refreshes the model catalog separately. The API key stays in the
+account vault. OpenCode connects through a per-session local gateway that
+checks the account, model and reasoning level on each request.
+
+Run `python3 tests/commandcode-native.e2e.py` on Linux with Go, bubblewrap
+and OpenCode installed to test model selection, streaming and interactive
+resume against local fixtures. This test needs no account or API credits.
 
 ### Google AI Studio
 
@@ -688,7 +715,17 @@ catalogs without exposing credentials. To replace the list from a script, use
 `N` is the revision you read. A concurrent edit invalidates the old revision.
 An empty array is an explicit empty list, not a reset to defaults.
 
-OpenCode Go and Zen are the only built-in OAuth sources for this list.
+To use **Command Code**, open **Hindsight → Model priority → Add model**,
+open the **Provider** dropdown and choose **Command Code**. Search by model
+name or ID, then choose a supported reasoning level and position. The
+router uses the key and proxy from **Accounts → Command Code**. Keep usage
+monitoring enabled to load the plan's Chat Completions catalog. Hindsight
+has its own priority list, independent of the worker model and effort
+selections. Only enabled priority entries route requests to Command Code.
+For scripted edits, use `"provider":"commandcode"` and the exact model ID,
+such as `"model":"reflection/beam-contributor:free"`, without a provider prefix.
+
+OpenCode Go and Zen use their OpenCode account credentials.
 OpenRouter and additional API-key providers use their Accounts key stores.
 The settings flow stores custom provider metadata and catalog in
 `~/.config/herdr-pool/hindsight-api-providers.json` and stores keys

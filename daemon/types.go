@@ -12,11 +12,12 @@ import (
 )
 
 type SlotConfig struct {
-	ID       string `json:"id"`
-	Harness  string `json:"harness"` // "agy" | "codex" | "zcode" | "opencode" | "kimi"
-	Label    string `json:"label"`
-	Home     string `json:"home"` // e.g. "/vaults/agy" or "/vaults/codex"
-	ProxyURL string `json:"proxy_url,omitempty"`
+	ID           string `json:"id"`
+	Harness      string `json:"harness"` // "agy" | "codex" | "zcode" | "opencode" | "kimi"
+	AuthProvider string `json:"auth_provider,omitempty"`
+	Label        string `json:"label"`
+	Home         string `json:"home"` // e.g. "/vaults/agy" or "/vaults/codex"
+	ProxyURL     string `json:"proxy_url,omitempty"`
 }
 
 type LimitBucket struct {
@@ -50,49 +51,55 @@ type UsageGroup struct {
 }
 
 type ModelInfo struct {
-	ID               string   `json:"id"`
-	Name             string   `json:"name,omitempty"`
-	Type             string   `json:"type,omitempty"`
-	Group            string   `json:"group,omitempty"`
-	Description      string   `json:"description,omitempty"`
-	IsFree           *bool    `json:"is_free,omitempty"`
-	InputPricePer1M  *float64 `json:"input_price_per_1m,omitempty"`
-	OutputPricePer1M *float64 `json:"output_price_per_1m,omitempty"`
-	CacheReadPer1M   *float64 `json:"cache_read_per_1m,omitempty"`
-	CostNote         string   `json:"cost_note,omitempty"`
-	ContextWindow    int64    `json:"context_window,omitempty"`
-	MaxOutputTokens  int64    `json:"max_output_tokens,omitempty"`
-	ReasoningDefault string   `json:"reasoning_default,omitempty"`
-	ReasoningLevels  []string `json:"reasoning_levels,omitempty"`
-	IsDefault        bool     `json:"is_default,omitempty"`
+	ID                 string   `json:"id"`
+	Name               string   `json:"name,omitempty"`
+	Type               string   `json:"type,omitempty"`
+	Group              string   `json:"group,omitempty"`
+	Description        string   `json:"description,omitempty"`
+	IsFree             *bool    `json:"is_free,omitempty"`
+	InputPricePer1M    *float64 `json:"input_price_per_1m,omitempty"`
+	OutputPricePer1M   *float64 `json:"output_price_per_1m,omitempty"`
+	CacheReadPer1M     *float64 `json:"cache_read_per_1m,omitempty"`
+	CostNote           string   `json:"cost_note,omitempty"`
+	ContextWindow      int64    `json:"context_window,omitempty"`
+	MaxOutputTokens    int64    `json:"max_output_tokens,omitempty"`
+	ReasoningDefault   string   `json:"reasoning_default,omitempty"`
+	ReasoningLevels    []string `json:"reasoning_levels,omitempty"`
+	IsDefault          bool     `json:"is_default,omitempty"`
+	SupportedEndpoints []string `json:"supported_endpoints,omitempty"`
+	InputModalities    []string `json:"input_modalities,omitempty"`
+	minimumPlan        string
 }
 
 type UsageSnapshot struct {
-	AccountID       string        `json:"account_id"`
-	AccountName     string        `json:"account_name"`
-	Harness         string        `json:"harness"`
-	Provider        string        `json:"provider"`
-	Email           string        `json:"email,omitempty"`
-	PlanType        string        `json:"plan_type,omitempty"`
-	Status          string        `json:"status"` // "loading" | "ok" | "unauthenticated" | "error"
-	Error           string        `json:"error,omitempty"`
-	VerificationURL string        `json:"verification_url,omitempty"`
-	UpdatedAt       string        `json:"updated_at,omitempty"`
-	Limits          LimitsSummary `json:"limits"`
-	Groups          []UsageGroup  `json:"groups,omitempty"`
-	Models          []ModelInfo   `json:"models,omitempty"`
-	ModelsError     string        `json:"models_error,omitempty"`
-	ModelsUpdatedAt string        `json:"models_updated_at,omitempty"`
+	AccountID        string        `json:"account_id"`
+	AccountName      string        `json:"account_name"`
+	Harness          string        `json:"harness"`
+	Provider         string        `json:"provider"`
+	Email            string        `json:"email,omitempty"`
+	PlanType         string        `json:"plan_type,omitempty"`
+	RemainingCredits *float64      `json:"remaining_credits,omitempty"`
+	Status           string        `json:"status"` // "loading" | "ok" | "unauthenticated" | "error"
+	Error            string        `json:"error,omitempty"`
+	VerificationURL  string        `json:"verification_url,omitempty"`
+	UpdatedAt        string        `json:"updated_at,omitempty"`
+	Limits           LimitsSummary `json:"limits"`
+	Groups           []UsageGroup  `json:"groups,omitempty"`
+	Models           []ModelInfo   `json:"models,omitempty"`
+	ModelsError      string        `json:"models_error,omitempty"`
+	ModelsUpdatedAt  string        `json:"models_updated_at,omitempty"`
 
 	// Internal rate-limit hint (e.g. HTTP 429 Retry-After), not serialized.
-	RetryAfter time.Duration `json:"-"`
+	RetryAfter              time.Duration `json:"-"`
+	commandCodeExtraCredits bool          `json:"-"`
 }
 
 type AuthStartResult struct {
-	URL       string `json:"url"`
-	InputKind string `json:"input_kind"` // "code" | "callback_url" | "api_key" | "device_code"
-	UserCode  string `json:"user_code,omitempty"`
-	Hint      string `json:"hint,omitempty"`
+	URL          string `json:"url"`
+	InputKind    string `json:"input_kind"` // "code" | "callback_url" | "api_key" | "device_code"
+	UserCode     string `json:"user_code,omitempty"`
+	Hint         string `json:"hint,omitempty"`
+	AuthProvider string `json:"auth_provider,omitempty"`
 }
 
 // HarnessDriver defines polling & interactive OAuth for a single harness slot.

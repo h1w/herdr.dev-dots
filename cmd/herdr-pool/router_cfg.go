@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"herdr-pool/internal/hindroute"
+	"herdr-pool/shared/commandcode"
 )
 
 type RouterSettings struct {
@@ -232,6 +233,8 @@ type RouterReadiness struct {
 	OpencodeGoCount   int          `json:"opencode_go_accounts"`
 	OpencodeGoReady   bool         `json:"opencode_go_ready"`
 	OpencodeZenReady  bool         `json:"opencode_zen_ready"`
+	CommandCodeCount  int          `json:"commandcode_accounts"`
+	CommandCodeReady  bool         `json:"commandcode_ready"`
 	OpenRouterCount   int          `json:"openrouter_enabled_keys"`
 	OpenRouterReady   bool         `json:"openrouter_ready"`
 	OpenRouterKeys    []APIKeyView `json:"openrouter_keys"`
@@ -270,13 +273,15 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 	env := parseDotEnvFile(envPath)
 	envOK, _, _, envDetail := detectEnvLLMConfigValues(env)
 	goCount := countAuthorizedOpencodeAccounts(p, reg)
+	commandCount := len(routerCommandCodeAccounts(p, reg))
 	orKeys, orSource := effectiveRouterOpenRouterKeys(orCfg, env)
 	enGo, enZen, enOR := sources["go"], sources["zen"], sources["openrouter"]
 	orEnabledCount := len(orKeys)
 	goReady := enGo && goCount > 0
 	zenReady := enZen && goCount > 0
 	orReady := enOR && orEnabledCount > 0
-	canStart := envOK || goReady || zenReady || orReady
+	commandReady := sources[commandcode.Provider] && commandCount > 0
+	canStart := envOK || goReady || zenReady || orReady || commandReady
 	if explicit && !canStart && len(sources) > 0 {
 		canStart = routerRegisteredAPIReady(p, sources)
 	}
@@ -301,6 +306,8 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 		OpencodeGoCount:   goCount,
 		OpencodeGoReady:   goReady,
 		OpencodeZenReady:  zenReady,
+		CommandCodeCount:  commandCount,
+		CommandCodeReady:  commandReady,
 		OpenRouterCount:   orEnabledCount,
 		OpenRouterReady:   orReady,
 		OpenRouterKeys:    apiKeyViews(orKeys, reg.Proxies),

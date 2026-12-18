@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"herdr-pool/internal/hindroute"
+	"herdr-pool/shared/commandcode"
 )
 
 func routerTestPaths(t *testing.T) Paths {
@@ -61,12 +62,12 @@ openrouter:nvidia/nemotron-3.5-lightning:free openrouter:nvidia/nemotron-3-nano-
 	if _, err := os.Stat(filepath.Join(p.ConfigDir, "hindsight-model-priority.json")); !os.IsNotExist(err) {
 		t.Fatalf("read should not create a priority file: %v", err)
 	}
-	wantProviders := []string{"go", "zen", "openrouter", hindroute.GoogleAIStudioID}
+	wantProviders := []string{"go", "zen", "openrouter", "commandcode", hindroute.GoogleAIStudioID}
 	if len(status.Providers) != len(wantProviders) {
 		t.Fatalf("expected %d providers, got %d", len(wantProviders), len(status.Providers))
 	}
 	for i, provider := range status.Providers {
-		wantCatalog := wantProviders[i] != hindroute.GoogleAIStudioID
+		wantCatalog := wantProviders[i] != hindroute.GoogleAIStudioID && wantProviders[i] != "commandcode"
 		if provider.ID != wantProviders[i] || provider.Available || (len(provider.Models) > 0) != wantCatalog {
 			t.Errorf("unexpected offline provider: %+v", provider)
 		}
@@ -176,7 +177,7 @@ func TestRouterCatalogSeparatesSourcesAndFiltersNonChatModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(providers) != 5 {
+	if len(providers) != 6 {
 		t.Fatalf("unexpected providers: %+v", providers)
 	}
 	byID := map[string]routerModelProvider{}
@@ -425,4 +426,100 @@ func TestRouterReadinessRecognizesOpenCodeOAuthButNotBYOK(t *testing.T) {
 			t.Fatalf("unexpected readiness for OAuth vault shape: %+v, %v", ready, err)
 		}
 	}
+}
+
+func TestRouterCommandCodeCatalogAndPriority(t *testing.T) {
+	p := routerTestPaths(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/usage" || r.Header.Get("Authorization") != "" {
+			t.Error("catalog must only read the cached local snapshot")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"accounts":{"commandcode-1":{
+			"account_id":"commandcode-1","provider":"commandcode","harness":"opencode","status":"ok","models":[
+			{"id":"commandcode/Team/Mixed:free","name":"Mixed","supported_endpoints":["/messages","/chat/completions"],"reasoning_levels":["max","off","ultra","high","xhigh"]},
+			{"id":"commandcode/anthropic-only","supported_endpoints":["/messages"]},
+			{"id":"commandcode/responses-only","supported_endpoints":["/responses"]},
+			{"id":"commandcode/audio","type":"audio","supported_endpoints":["/chat/completions"]},
+			{"id":"opencode-go/other","supported_endpoints":["/chat/completions"]},
+			{"id":"commandcode/unverified"}]}}}`))
+	}))
+	defer server.Close()
+	a := Account{ID: "commandcode-1", Number: 1, Harness: "opencode", AuthProvider: commandcode.Provider,
+		ShowUsage: true, AllowHerdr: false, EnabledModels: []string{"commandcode/anthropic-only"}}
+	reg := Registry{BasePort: server.Listener.Addr().(*net.TCPAddr).Port, Accounts: []Account{a}}
+	routerTestFile(t, filepath.Join(p.VaultPath(a.ID), commandcode.AuthPath), `{"apiKey":"test-cc-secret"}`)
+	env := filepath.Join(p.ConfigDir, "missing.env")
+	status, err := readRouterModels(p, reg, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(status)
+	if err != nil || strings.Contains(string(raw), "test-cc-secret") {
+		t.Fatal("router catalog was not safe to serialize")
+	}
+	var cc routerModelProvider
+	for _, provider := range status.Providers {
+		if provider.ID == commandcode.Provider {
+			cc = provider
+		} else if provider.Available {
+			t.Fatalf("Command Code unexpectedly authorized %s", provider.ID)
+		}
+	}
+	want := []hindroute.Model{{ID: "Team/Mixed:free", Name: "Mixed", ReasoningLevels: []string{"off", "high", "xhigh", "max"}}}
+	if !cc.Available || cc.Label != "Command Code" || !reflect.DeepEqual(cc.Models, want) {
+		t.Fatalf("unexpected Command Code catalog: %+v", cc.Models)
+	}
+	entry := hindroute.Entry{ID: "c1", Provider: cc.ID, Model: want[0].ID, Effort: "off", Enabled: true}
+	for _, bad := range []struct{ model, effort string }{{entry.Model, "low"}, {"team/mixed:free", ""}, {"anthropic-only", ""}, {"unverified", ""}} {
+		other := entry
+		other.Model, other.Effort = bad.model, bad.effort
+		if err := validateRouterEntries(nil, []hindroute.Entry{other}, status.Providers); err == nil {
+			t.Errorf("accepted unsupported model/effort %+v", bad)
+		}
+	}
+	next, err := setRouterModels(p, reg, env, status.Revision, []hindroute.Entry{entry})
+	if err != nil || !reflect.DeepEqual(next.Entries, []hindroute.Entry{entry}) {
+		t.Fatalf("save priority: %v", err)
+	}
+	ready, err := computeRouterReadiness(p, reg, env)
+	if err != nil || !ready.CanStart || !ready.CommandCodeReady || ready.OpencodeGoCount != 0 {
+		t.Fatalf("Command Code-only priority readiness: %+v, %v", ready, err)
+	}
+	// A temporary outage must still allow disabling existing rows.
+	server.Close()
+	entry.Enabled = false
+	if _, err := setRouterModels(p, reg, env, next.Revision, []hindroute.Entry{entry}); err != nil {
+		t.Fatal(err)
+	}
+	ready, err = computeRouterReadiness(p, reg, env)
+	if err != nil || ready.CanStart || ready.CommandCodeReady || ready.CommandCodeCount != 1 {
+		t.Fatalf("disabled entry incorrectly selected: %+v, %v", ready, err)
+	}
+}
+
+func TestRouterCommandCodeRequiresOwnCredentialAndProxy(t *testing.T) {
+	p := routerTestPaths(t)
+	a := Account{ID: "commandcode-1", Harness: "opencode", AuthProvider: commandcode.Provider, ProxyID: "p1"}
+	reg := Registry{Accounts: []Account{a}}
+	routerTestFile(t, filepath.Join(p.ConfigDir, hindroute.PriorityFile),
+		`{"revision":1,"entries":[{"id":"c","provider":"commandcode","model":"vendor/model","enabled":true}]}`)
+	routerTestFile(t, filepath.Join(p.VaultPath(a.ID), ".local/share/opencode/auth.json"), `{"zen":{"key":"test-only"}}`)
+	check := func(want bool) {
+		t.Helper()
+		ready, err := computeRouterReadiness(p, reg, filepath.Join(p.ConfigDir, "missing.env"))
+		if err != nil || ready.CanStart != want || ready.CommandCodeReady != want || ready.OpencodeGoCount != 0 {
+			t.Fatalf("expected Command Code ready=%t, got %+v, %v", want, ready, err)
+		}
+	}
+	reg.Proxies = []ProxyEntry{{ID: "p1", URL: "socks5://127.0.0.1:8123"}}
+	check(false)
+	routerTestFile(t, filepath.Join(p.VaultPath(a.ID), commandcode.AuthPath), `{"apiKey":"cc-test"}`)
+	check(true)
+	reg.Accounts[0].Pending = true
+	check(false)
+	reg.Accounts[0] = a
+	reg.Proxies = nil
+	check(false)
 }

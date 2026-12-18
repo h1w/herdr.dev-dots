@@ -25,11 +25,21 @@ import (
 	"herdr-pool/internal/hindroute"
 )
 
-type HarnessMeta struct {
+// HarnessAccountProvider describes an account provider that runs through an
+// existing harness but owns a separate vault credential and numbering.
+type HarnessAccountProvider struct {
 	ID        string `json:"id"`
 	Label     string `json:"label"`
 	Prefix    string `json:"prefix"`
-	InputKind string `json:"input_kind"` // "code" | "callback_url" | "api_key" | "device_code"
+	InputKind string `json:"input_kind"`
+}
+
+type HarnessMeta struct {
+	ID               string                   `json:"id"`
+	Label            string                   `json:"label"`
+	Prefix           string                   `json:"prefix"`
+	InputKind        string                   `json:"input_kind"` // "code" | "callback_url" | "api_key" | "device_code"
+	AccountProviders []HarnessAccountProvider `json:"account_providers,omitempty"`
 }
 
 func findHarness(id string) (HarnessMeta, int, bool) {
@@ -56,6 +66,7 @@ type Account struct {
 	Provider        string              `json:"provider,omitempty"`
 	ID              string              `json:"id"`
 	Harness         string              `json:"harness"`
+	AuthProvider    string              `json:"auth_provider,omitempty"`
 	Number          int                 `json:"number"`
 	Label           string              `json:"label"`
 	ShowUsage       bool                `json:"show_usage"`
@@ -93,11 +104,12 @@ type Registry struct {
 }
 
 type SlotSpec struct {
-	ID       string `json:"id"`
-	Harness  string `json:"harness"`
-	Label    string `json:"label"`
-	Home     string `json:"home"`
-	ProxyURL string `json:"proxy_url,omitempty"`
+	ID           string `json:"id"`
+	Harness      string `json:"harness"`
+	AuthProvider string `json:"auth_provider,omitempty"`
+	Label        string `json:"label"`
+	Home         string `json:"home"`
+	ProxyURL     string `json:"proxy_url,omitempty"`
 }
 
 type ContainerPlan struct {
@@ -132,6 +144,7 @@ type AccountStatus struct {
 	CatalogModels   []ModelInfoSnap          `json:"catalog_models,omitempty"`
 	ID              string                   `json:"id"`
 	Harness         string                   `json:"harness"`
+	AuthProvider    string                   `json:"auth_provider,omitempty"`
 	Number          int                      `json:"number"`
 	Label           string                   `json:"label"`
 	ShowUsage       bool                     `json:"show_usage"`
@@ -390,6 +403,11 @@ func sortAccounts(accs []Account) {
 		if accs[i].Harness != accs[j].Harness {
 			return accs[i].Harness < accs[j].Harness
 		}
+		// Keep plain harness accounts ahead of auth-provider accounts sharing
+		// the same harness so adding one never reshuffles existing slots.
+		if accs[i].AuthProvider != accs[j].AuthProvider {
+			return accs[i].AuthProvider < accs[j].AuthProvider
+		}
 		if accs[i].Number != accs[j].Number {
 			return accs[i].Number < accs[j].Number
 		}
@@ -397,10 +415,10 @@ func sortAccounts(accs []Account) {
 	})
 }
 
-func nextAccountNumber(accs []Account, harness string) int {
+func nextAccountNumber(accs []Account, kind string) int {
 	used := map[int]bool{}
 	for _, a := range accs {
-		if a.Harness == harness {
+		if accountKind(a) == kind {
 			used[a.Number] = true
 		}
 	}
@@ -476,11 +494,12 @@ func computePlans(p Paths, reg Registry, imageID string) ([]ContainerPlan, map[s
 				}
 			}
 			slots = append(slots, SlotSpec{
-				ID:       acc.ID,
-				Harness:  acc.Harness,
-				Label:    acc.Label,
-				Home:     containerHome,
-				ProxyURL: proxyURL,
+				ID:           acc.ID,
+				Harness:      acc.Harness,
+				AuthProvider: acc.AuthProvider,
+				Label:        acc.Label,
+				Home:         containerHome,
+				ProxyURL:     proxyURL,
 			})
 			vaultMaps[containerHome] = p.VaultPath(acc.ID)
 		}
@@ -568,6 +587,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 			Provider:        a.Provider,
 			ID:              a.ID,
 			Harness:         a.Harness,
+			AuthProvider:    a.AuthProvider,
 			Number:          a.Number,
 			Label:           a.Label,
 			ShowUsage:       a.ShowUsage,
@@ -640,7 +660,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 	activeLeases := pruneAndListLeases(p)
 
 	return PoolStatus{
-		Harnesses:       allHarnessMetas(),
+		Harnesses:       harnessMetasForStatus(),
 		Defaults:        sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
 		Containers:      containers,
 		Accounts:        accounts,
@@ -749,11 +769,11 @@ func cmdAdd(p Paths, args []string) {
 		harnessArg = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
 	if harnessArg == "" {
-		fatal("usage: herdr-pool add <%s> [--label NAME] [--show-usage=true] [--allow-herdr=true]", supportedHarnessPipe())
+		fatal("usage: herdr-pool add <%s> [--label NAME] [--show-usage=true] [--allow-herdr=true]", accountKindPipe())
 	}
-	meta, _, ok := findHarness(harnessArg)
+	meta, harness, authProvider, ok := resolveAccountTarget(harnessArg)
 	if !ok {
-		fatal("unsupported harness %q (supported: %s)", harnessArg, supportedHarnessIDs())
+		fatal("unsupported account %q (harnesses: %s; account providers: %s)", harnessArg, supportedHarnessIDs(), commandCodeAuthProvider)
 	}
 
 	var added AccountStatus
@@ -772,7 +792,8 @@ func cmdAdd(p Paths, args []string) {
 		acc := Account{
 			EnabledModels: []string{},
 			ID:            id,
-			Harness:       meta.ID,
+			Harness:       harness,
+			AuthProvider:  authProvider,
 			Number:        num,
 			Label:         label,
 			ShowUsage:     *showUsage,
@@ -1346,18 +1367,18 @@ func cmdImport(p Paths, args []string) {
 		harnessArg = strings.ToLower(strings.TrimSpace(fs.Arg(0)))
 	}
 	if harnessArg == "" {
-		fatal("usage: herdr-pool import <%s> (--file <path> | --stdin) [--label NAME]", supportedHarnessPipe())
+		fatal("usage: herdr-pool import <%s> (--file <path> | --stdin) [--label NAME]", accountKindPipe())
 	}
-	meta, _, ok := findHarness(harnessArg)
+	meta, harness, authProvider, ok := resolveAccountTarget(harnessArg)
 	if !ok {
-		fatal("unsupported harness %q (supported: %s)", harnessArg, supportedHarnessIDs())
+		fatal("unsupported account %q (harnesses: %s; account providers: %s)", harnessArg, supportedHarnessIDs(), commandCodeAuthProvider)
 	}
 
 	raw, err := readOAuthPayload(*fileFlag, *stdinFlag, *deleteSource)
 	if err != nil {
 		fatal("%v", err)
 	}
-	normalized, email, err := normalizeAndValidateOAuth(meta.ID, raw)
+	normalized, email, err := normalizeAccountAuth(harness, authProvider, raw)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -1379,14 +1400,17 @@ func cmdImport(p Paths, args []string) {
 		if err := os.MkdirAll(vault, 0o700); err != nil {
 			return err
 		}
-		if err := writeVaultOAuth(vault, meta.ID, normalized); err != nil {
-			_ = os.RemoveAll(vault)
+		if err := writeAccountVaultAuth(vault, harness, authProvider, normalized); err != nil {
+			// A conflicting provider can leave existing credentials here.
+			// Only clean up an empty directory on failure.
+			_ = os.Remove(vault)
 			return err
 		}
 		reg.Accounts = append(reg.Accounts, Account{
 			EnabledModels: []string{},
 			ID:            id,
-			Harness:       meta.ID,
+			Harness:       harness,
+			AuthProvider:  authProvider,
 			Number:        num,
 			Label:         label,
 			ShowUsage:     *showUsage,
@@ -1471,7 +1495,7 @@ func cmdSetAuth(p Paths, args []string) {
 		acc := reg.Accounts[idx]
 		wasPending := acc.Pending
 		reg.Accounts[idx].Pending = false
-		normalized, em, err := normalizeAndValidateOAuth(acc.Harness, raw)
+		normalized, em, err := normalizeAccountAuth(acc.Harness, acc.AuthProvider, raw)
 		if err != nil {
 			return err
 		}
@@ -1480,7 +1504,7 @@ func cmdSetAuth(p Paths, args []string) {
 		if err := os.MkdirAll(vault, 0o700); err != nil {
 			return err
 		}
-		if err := writeVaultOAuth(vault, acc.Harness, normalized); err != nil {
+		if err := writeAccountVaultAuth(vault, acc.Harness, acc.AuthProvider, normalized); err != nil {
 			return err
 		}
 		if wasPending {
@@ -1562,7 +1586,7 @@ Usage:
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
   herdr-pool migrate-volume <podman-volume> <%s> [--label NAME]
-`, hList, hList, hList, hList, hList, hList, hList, hList)
+`, accountKindPipe(), accountKindPipe(), hList, hList, hList, hList, hList, hList)
 }
 
 func main() {

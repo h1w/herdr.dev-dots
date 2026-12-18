@@ -1386,7 +1386,7 @@ func cmdRun(p Paths, args []string) {
 					if canUseUnrankedAccountFallback(harness, isOrchestrator, *editProfileFlag) {
 						// Keep the legacy orchestrator/edit fallback for non-ZCode harnesses.
 						for _, a := range st.Accounts {
-							if a.Harness == harness && !isOpencodeAPIAccount(a.Harness, a.Provider) && !exclude[a.ID] {
+							if a.Harness == harness && a.AuthProvider == "" && !isOpencodeAPIAccount(a.Harness, a.Provider) && !exclude[a.ID] {
 								chosenAcc = a
 								break
 							}
@@ -1459,6 +1459,13 @@ func cmdRun(p Paths, args []string) {
 		if chosenAcc.Harness != harness {
 			return fmt.Errorf("account %q is harness %q, expected %q", chosenAcc.ID, chosenAcc.Harness, harness)
 		}
+		isCommandCode := isCommandCodeAuthProvider(chosenAcc.AuthProvider)
+		if chosenAcc.AuthProvider != "" && (!isCommandCode || harness != "opencode" || chosenAcc.Provider != "") {
+			return fmt.Errorf("unsupported account provider for %q", chosenAcc.ID)
+		}
+		if isCommandCode && !*editProfileFlag && !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
+			return fmt.Errorf("Command Code account %q is not allowed in this Space", chosenAcc.ID)
+		}
 		if strings.EqualFold(harness, "zcode") && !*editProfileFlag && !isZcodeAccountAllowed(policy, chosenAcc.ID) {
 			return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
 		}
@@ -1468,7 +1475,7 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
-		if (!isOrchestrator || strings.EqualFold(harness, "zcode")) && !*editProfileFlag {
+		if (!isOrchestrator || strings.EqualFold(harness, "zcode") || isCommandCode) && !*editProfileFlag {
 			if !hasChosenSnap {
 				if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
 					chosenSnap = workerAPISnapshot(chosenAcc, provider)
@@ -1476,6 +1483,16 @@ func cmdRun(p Paths, args []string) {
 					chosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
 				}
 				hasChosenSnap = true
+			}
+			if isOrchestrator && isCommandCode && modelQuery == "" {
+				savedModel, savedEffort := readOpencodeRuntimeModel(orchestratorRoot)
+				if info, canonical, ok := matchAccountModel(harness, chosenSnap, savedModel); ok &&
+					slices.Contains(extractUsableModelsForAccount(harness, chosenAcc.ID, chosenSnap, policy, false), canonical) {
+					modelQuery = canonical
+					if effortQuery == "" && allowsAPIModel(policy, chosenAcc.ID, info, savedEffort) {
+						effortQuery = savedEffort
+					}
+				}
 			}
 			if isOrchestrator && strings.EqualFold(harness, "zcode") && strings.TrimSpace(modelQuery) == "" {
 				previous := readZcodeRuntimeModel(orchestratorRoot)
@@ -1569,7 +1586,7 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	effectiveModel := modelQuery
-	if isOrchestrator && strings.EqualFold(harness, "zcode") && strings.TrimSpace(modelQuery) != "" {
+	if isOrchestrator && (strings.EqualFold(harness, "zcode") || isCommandCodeAuthProvider(chosenAcc.AuthProvider)) && strings.TrimSpace(modelQuery) != "" {
 		effectiveModel = strings.TrimSpace(modelQuery)
 	} else if isOrchestrator && chosenRanked != nil && strings.TrimSpace(chosenRanked.ResolvedModel) != "" {
 		effectiveModel = strings.TrimSpace(chosenRanked.ResolvedModel)
@@ -1610,6 +1627,36 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	apiProvider, isAPIKey := reg.apiKeyProvider(chosenAcc.Provider)
+	var commandCode *commandCodeRuntime
+	var commandCodeToken string
+	if isCommandCodeAuthProvider(chosenAcc.AuthProvider) {
+		// Editing the profile also needs to skip Go/Zen auth sync, but
+		// must never write the launch-only provider into the profile.
+		commandCode = &commandCodeRuntime{}
+	}
+	if commandCode != nil && !*editProfileFlag {
+		commandCode.models = commandCodeModels(chosenAcc.ID, chosenSnap, policy, chosenRanked != nil && chosenRanked.FreeModelsOnly)
+		_, rawID, _ := strings.Cut(effectiveModel, "/")
+		selected, ok := commandCode.models[rawID]
+		if !ok || selected.ID != effectiveModel || !allowsAPIModel(policy, chosenAcc.ID, selected, effortQuery) {
+			fatal("choose an enabled Command Code model and effort for this account")
+		}
+		if netMode != NetModeOffline {
+			if _, err := commandCodeCredential(p, ws, chosenAcc.ID, selected, effortQuery); err != nil {
+				fatal("verify Command Code account: %v", err)
+			}
+		}
+		session := runID
+		if resumeSessionValid && source.NativeSessionID != "" {
+			session = source.NativeSessionID
+		}
+		token, closeGateway, err := startCommandCodeGateway(p, ws, netMode, chosenAcc.ID, session, commandCode)
+		if err != nil {
+			fatal("start Command Code gateway: %v", err)
+		}
+		defer closeGateway()
+		commandCodeToken = token
+	}
 	var launchAPIKey string
 	var launchAPIModel ModelInfoSnap
 	var activity *activityMonitor
@@ -1687,6 +1734,9 @@ func cmdRun(p Paths, args []string) {
 	// TUI's first render. Warm the private server only for those pinned
 	// interactive launches so their startup prompt is submitted exactly once.
 	opencodeWarm := opencodeWarmLaunch(pinOpenCode, interactiveTTY, isAPIKey, apiProvider, workerTask)
+	if commandCode != nil && pinOpenCode && interactiveTTY && strings.TrimSpace(workerTask) != "" {
+		opencodeWarm = true
+	}
 	parentRunID, nativeSessionID := workerContinuationIDs(source, resumeSessionValid)
 	var workerWorktreeRepo, workerWorktreeBranch, workerWorktreeIdentity string
 	if !isOrchestrator && !*editProfileFlag {
@@ -1745,6 +1795,7 @@ func cmdRun(p Paths, args []string) {
 	layout, err := spec.BuildSandboxLayout(SandboxBuildCtx{
 		OpencodeAPIProvider:   apiProvider,
 		OpencodeAPIModel:      launchAPIModel,
+		CommandCode:           commandCode,
 		RealHome:              realHome,
 		ProfileDir:            profInfo.Path,
 		SystemPrompt:          effectiveSystemPrompt,
@@ -1927,6 +1978,9 @@ func cmdRun(p Paths, args []string) {
 	// For built-in system orchestrators, additionally expose hc/herdr-app sockets, herdr-pool state,
 	// worktrees root, and the canonical orchestrator skill while keeping real host $HOME isolated.
 	var privateValues []string
+	if commandCodeToken != "" {
+		privateValues = append(privateValues, commandCodeTokenEnv+"="+commandCodeToken)
+	}
 	if launchAPIKey != "" {
 		privateValues = append(privateValues, apiProvider.Env+"="+launchAPIKey)
 	}

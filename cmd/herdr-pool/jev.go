@@ -140,7 +140,7 @@ func readOpencodeVaultKey(vaultPath string, preferGo bool) (string, bool) {
 func findOpencodeAccountForJev(p Paths, reg Registry, wantedID string, preferGo bool) (Account, string, bool) {
 	if wantedID != "" {
 		for _, a := range reg.Accounts {
-			if a.ID == wantedID && a.Harness == "opencode" {
+			if a.ID == wantedID && isRouterOpencodeAccount(a) {
 				if key, ok := readOpencodeVaultKey(p.VaultPath(a.ID), preferGo); ok {
 					return a, key, true
 				}
@@ -149,7 +149,8 @@ func findOpencodeAccountForJev(p Paths, reg Registry, wantedID string, preferGo 
 		return Account{}, "", false
 	}
 	for _, a := range reg.Accounts {
-		if a.Harness != "opencode" {
+		// Command Code accounts never supply OpenCode Go/Zen credentials.
+		if !isRouterOpencodeAccount(a) {
 			continue
 		}
 		if key, ok := readOpencodeVaultKey(p.VaultPath(a.ID), preferGo); ok {
@@ -572,6 +573,7 @@ func answerProb(ans JevSystemOneAnswer, key string) float64 {
 
 func buildEffortCriteria(levels []string) map[string]string {
 	desc := map[string]string{
+		"off":     "Disable reasoning for trivial edits and lookups",
 		"none":    "No reasoning overhead; instant direct answers for trivial edits or lookups",
 		"minimal": "Minimal fast reasoning for very simple, mechanical changes",
 		"low":     "Light, fast reasoning for straightforward edits, quick fixes, and simple tests",
@@ -622,7 +624,7 @@ func chooseEffortWithJev(ctx context.Context, backend JevResolvedBackend, task s
 		Questions: map[string]JevSystemOneQuestion{
 			"effort": {
 				Type:         "choice",
-				Instructions: "Select the optimal reasoning effort level for this task and model. Use lower/faster levels (none/minimal/low) for trivial or mechanical tasks, medium for standard coding, and high/xhigh/max/ultra for complex architecture, deep debugging, reverse engineering, or critical code review.",
+				Instructions: "Select the optimal reasoning effort level for this task and model. Use lower/faster levels (off/none/minimal/low) for trivial or mechanical tasks, medium for standard coding, and high/xhigh/max/ultra for complex architecture, deep debugging, reverse engineering, or critical code review.",
 				Criteria:     crit,
 			},
 		},

@@ -17,6 +17,7 @@ import (
 type syncedAccount struct {
 	ID                   string              `json:"id"`
 	Harness              string              `json:"harness"`
+	AuthProvider         string              `json:"auth_provider,omitempty"`
 	Number               int                 `json:"number"`
 	Label                string              `json:"label"`
 	ShowUsage            bool                `json:"show_usage"`
@@ -65,19 +66,32 @@ func decodeSyncedAccount(configDir, raw string) (syncedAccount, error) {
 	if a.Number < 1 {
 		return a, errors.New("number must be positive")
 	}
+	authProvider, err := normalizeAuthProvider(a.AuthProvider)
+	if err != nil {
+		return a, err
+	}
+	a.AuthProvider = authProvider
 	if strings.TrimSpace(a.Label) == "" || strings.ContainsAny(a.Label, "\r\n") {
 		return a, errors.New("label must be non-empty and single-line")
 	}
 	a.EnabledModels = cleanModelIDList(a.EnabledModels)
 	a.DisabledEfforts = cleanEffortMap(a.DisabledEfforts)
+	if a.AuthProvider != "" {
+		if a.Provider != "" {
+			return a, errors.New("auth_provider cannot be combined with provider")
+		}
+		if a.Harness != "opencode" {
+			return a, errors.New("auth_provider requires harness opencode")
+		}
+	}
 	if a.Provider == "" {
 		for _, key := range []string{"enabled", "note", "override", "share_models", "manual_only", "pool_mode", "separate_herdr_enabled"} {
 			if _, ok := fields[key]; ok {
 				return a, fmt.Errorf("%q is only valid for a registered API provider", key)
 			}
 		}
-		if a.ID != fmt.Sprintf("%s-%d", a.Harness, a.Number) {
-			return a, errors.New("id must match harness and number")
+		if a.ID != fmt.Sprintf("%s-%d", accountKindFor(a.Harness, a.AuthProvider), a.Number) {
+			return a, errors.New("id must match account kind and number")
 		}
 		return a, nil
 	}
@@ -158,13 +172,14 @@ func cmdSyncAccount(p Paths, args []string) {
 			}
 		}
 		if a.Provider == "" {
+			kind := accountKindFor(a.Harness, a.AuthProvider)
 			for _, old := range reg.Accounts {
-				if old.Harness == a.Harness && old.Number == a.Number {
-					return fmt.Errorf("%s account number %d already exists", a.Harness, a.Number)
+				if accountKind(old) == kind && old.Number == a.Number {
+					return fmt.Errorf("%s account number %d already exists", kind, a.Number)
 				}
 			}
 			pending := a.Harness == "zcode" || a.Harness == "opencode" || a.Harness == "kimi"
-			reg.Accounts = append(reg.Accounts, Account{ID: a.ID, Harness: a.Harness, Number: a.Number, Label: a.Label, ShowUsage: a.ShowUsage, AllowHerdr: a.AllowHerdr, EnabledModels: a.EnabledModels, DisabledEfforts: a.DisabledEfforts, Pending: pending, CreatedAt: time.Now().UTC().Format(time.RFC3339)})
+			reg.Accounts = append(reg.Accounts, Account{ID: a.ID, Harness: a.Harness, AuthProvider: a.AuthProvider, Number: a.Number, Label: a.Label, ShowUsage: a.ShowUsage, AllowHerdr: a.AllowHerdr, EnabledModels: a.EnabledModels, DisabledEfforts: a.DisabledEfforts, Pending: pending, CreatedAt: time.Now().UTC().Format(time.RFC3339)})
 			return saveRegistry(p, reg)
 		}
 		provider, err := syncAPIKeyProvider(p.ConfigDir, a.Provider)

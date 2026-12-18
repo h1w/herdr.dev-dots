@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"herdr-pool/internal/hindroute"
+	"herdr-pool/shared/commandcode"
 )
 
 // Only ask the existing loopback Accounts usage servers for cached snapshots.
@@ -18,7 +19,10 @@ func routerCatalog(p Paths, reg Registry, env map[string]string, priority hindro
 	var st PoolStatus
 	ports := map[int]bool{}
 	for _, a := range reg.Accounts {
-		if plan, ok := byAccount[a.ID]; ok && isRouterOpencodeAccount(a) && !ports[plan.Port] {
+		if !isRouterOpencodeAccount(a) && !isRouterCommandCodeAccount(a) {
+			continue
+		}
+		if plan, ok := byAccount[a.ID]; ok && !ports[plan.Port] {
 			ports[plan.Port] = true
 			st.Containers = append(st.Containers, ContainerStatus{BaseURL: fmt.Sprintf("http://127.0.0.1:%d", plan.Port)})
 		}
@@ -31,7 +35,29 @@ func routerCatalog(p Paths, reg Registry, env map[string]string, priority hindro
 }
 
 func isRouterOpencodeAccount(a Account) bool {
-	return strings.EqualFold(strings.TrimSpace(a.Harness), "opencode") && a.Provider == ""
+	// Auth-provider accounts (Command Code) keep their own vault credential
+	// and must not be treated as OpenCode Go/Zen sources.
+	return strings.EqualFold(strings.TrimSpace(a.Harness), "opencode") && a.Provider == "" && a.AuthProvider == ""
+}
+
+func isRouterCommandCodeAccount(a Account) bool {
+	return !a.Pending && a.Harness == "opencode" && a.Provider == "" && a.AuthProvider == commandcode.Provider
+}
+
+// Hindsight has its own explicit model priority. Worker permissions and the
+// worker model allowlist do not select routes for the memory server.
+func routerCommandCodeAccounts(p Paths, reg Registry) map[string]bool {
+	authorized := make(map[string]bool)
+	for _, a := range reg.Accounts {
+		if !isRouterCommandCodeAccount(a) {
+			continue
+		}
+		proxy, _, _ := findProxyByID(reg.Proxies, a.ProxyID)
+		if hindroute.CommandCodeKey(p.VaultsDir, a.ID, a.ProxyID, proxy.URL) != "" {
+			authorized[a.ID] = true
+		}
+	}
+	return authorized
 }
 
 func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority hindroute.Priority, snaps map[string]AccountQuotaSnap) ([]routerModelProvider, error) {
@@ -41,10 +67,12 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 	}
 	keys, _ := effectiveRouterOpenRouterKeys(cfg, env)
 	hasOpencode := countAuthorizedOpencodeAccounts(p, reg) > 0
+	commandAccounts := routerCommandCodeAccounts(p, reg)
 	providers := []routerModelProvider{
 		{ID: "go", Label: "OpenCode Go", Available: hasOpencode},
 		{ID: "zen", Label: "OpenCode Zen", Available: hasOpencode},
 		{ID: "openrouter", Label: "OpenRouter", Available: len(keys) > 0},
+		{ID: commandcode.Provider, Label: "Command Code", Available: len(commandAccounts) > 0},
 	}
 	apiProviders, _ := hindroute.ChatAPIProviders(p.ConfigDir)
 	for _, api := range apiProviders {
@@ -72,6 +100,29 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 	}
 
 	for _, account := range reg.Accounts {
+		if commandAccounts[account.ID] {
+			snap := snaps[account.ID]
+			if snap.Status != "ok" || snap.Provider != commandcode.Provider ||
+				(snap.AccountID != "" && snap.AccountID != account.ID) {
+				continue
+			}
+			// Only the monitor's plan-specific catalog establishes endpoint
+			// support. The router speaks Chat Completions, not Messages.
+			for _, m := range snap.Models {
+				id, ok := commandcode.RawID(m.ID)
+				if !ok || !slices.Contains(m.SupportedEndpoints, commandcode.Chat) || !isRouterChatModel(m) {
+					continue
+				}
+				var levels []string
+				for _, level := range m.ReasoningLevels {
+					if commandcode.ValidEffort(level) {
+						levels = append(levels, level)
+					}
+				}
+				add(commandcode.Provider, id, m.Name, levels)
+			}
+			continue
+		}
 		if !isRouterOpencodeAccount(account) {
 			continue
 		}

@@ -26,16 +26,20 @@ type QuotaGroupSnap struct {
 }
 
 type ModelInfoSnap struct {
-	ID               string   `json:"id"`
-	Name             string   `json:"name,omitempty"`
-	Type             string   `json:"type,omitempty"`
-	Group            string   `json:"group,omitempty"`
-	IsFree           *bool    `json:"is_free,omitempty"`
-	InputPricePer1M  *float64 `json:"input_price_per_1m,omitempty"`
-	OutputPricePer1M *float64 `json:"output_price_per_1m,omitempty"`
-	ContextWindow    int64    `json:"context_window,omitempty"`
-	ReasoningDefault string   `json:"reasoning_default,omitempty"`
-	ReasoningLevels  []string `json:"reasoning_levels,omitempty"`
+	ID                 string   `json:"id"`
+	Name               string   `json:"name,omitempty"`
+	Type               string   `json:"type,omitempty"`
+	Group              string   `json:"group,omitempty"`
+	IsFree             *bool    `json:"is_free,omitempty"`
+	InputPricePer1M    *float64 `json:"input_price_per_1m,omitempty"`
+	OutputPricePer1M   *float64 `json:"output_price_per_1m,omitempty"`
+	ContextWindow      int64    `json:"context_window,omitempty"`
+	MaxOutputTokens    int64    `json:"max_output_tokens,omitempty"`
+	SupportedEndpoints []string `json:"supported_endpoints,omitempty"`
+	InputModalities    []string `json:"input_modalities,omitempty"`
+	IsDefault          bool     `json:"is_default,omitempty"`
+	ReasoningDefault   string   `json:"reasoning_default,omitempty"`
+	ReasoningLevels    []string `json:"reasoning_levels,omitempty"`
 }
 
 type AccountQuotaLimitsSnap struct {
@@ -50,16 +54,26 @@ type ModelCooldown struct {
 }
 
 type AccountQuotaSnap struct {
-	AccountID      string                   `json:"account_id"`
-	Harness        string                   `json:"harness"`
-	APIKeyAccount  bool                     `json:"-"`
-	Status         string                   `json:"status"`
-	Error          string                   `json:"error,omitempty"`
-	Email          string                   `json:"email,omitempty"`
-	PlanType       string                   `json:"plan_type,omitempty"`
-	Limits         AccountQuotaLimitsSnap   `json:"limits"`
-	Models         []ModelInfoSnap          `json:"models,omitempty"`
-	ModelCooldowns map[string]ModelCooldown `json:"-"`
+	AccountID        string                   `json:"account_id"`
+	Harness          string                   `json:"harness"`
+	Provider         string                   `json:"provider,omitempty"`
+	APIKeyAccount    bool                     `json:"-"`
+	Status           string                   `json:"status"`
+	Error            string                   `json:"error,omitempty"`
+	Email            string                   `json:"email,omitempty"`
+	PlanType         string                   `json:"plan_type,omitempty"`
+	RemainingCredits *float64                 `json:"remaining_credits,omitempty"`
+	Limits           AccountQuotaLimitsSnap   `json:"limits"`
+	Models           []ModelInfoSnap          `json:"models,omitempty"`
+	ModelCooldowns   map[string]ModelCooldown `json:"-"`
+}
+
+// Command Code can bill credits without reporting any time windows. Keep
+// such accounts eligible with unknown quota, while enforcing reported caps
+// and falling back to free models when a credit-only balance reaches zero.
+func (s AccountQuotaSnap) creditOnly() bool {
+	return isCommandCodeAuthProvider(s.Provider) && s.Limits.Primary == nil && s.Status == "ok" &&
+		(s.RemainingCredits == nil || *s.RemainingCredits > 0)
 }
 
 type RankedAccount struct {
@@ -271,7 +285,7 @@ func mergeReasoningLevels(existing, add []string) []string {
 		}
 	}
 	order := map[string]int{
-		"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6, "ultra": 7,
+		"off": 0, "none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6, "ultra": 7,
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		ri, oki := order[out[i]]
@@ -506,7 +520,7 @@ func extractUsableModelsForAccount(harness, accID string, snap AccountQuotaSnap,
 		if _, inCooldown := modelCooldownForSnap(snap, id); inCooldown {
 			continue
 		}
-		if !isModelFree(m) && !snap.APIKeyAccount {
+		if !isModelFree(m) && !snap.APIKeyAccount && !snap.creditOnly() {
 			qg, _ := quotaGroupForModel(harness, snap, &m)
 			if qg == nil {
 				continue
@@ -828,7 +842,7 @@ func rankAccountsForHarness(
 			continue
 		}
 
-		if snap.Limits.Primary == nil && !isOpencodeAPIAccount(acc.Harness, acc.Provider) {
+		if snap.Limits.Primary == nil && !isOpencodeAPIAccount(acc.Harness, acc.Provider) && !snap.creditOnly() {
 			if policy.KeepFreeModelAccounts && len(freeModels) > 0 {
 				ra := RankedAccount{
 					AccountID:       acc.ID,
@@ -868,7 +882,7 @@ func rankAccountsForHarness(
 		}
 
 		p5, pw, pm, minP, reset, unlockReset, isExh := evalQuotaGroup(snap.Limits.Primary, policy.MinQuotaPct)
-		if isOpencodeAPIAccount(acc.Harness, acc.Provider) {
+		if isOpencodeAPIAccount(acc.Harness, acc.Provider) || snap.creditOnly() {
 			p5, pw, pm, minP, isExh = -1, -1, -1, -1, false
 		}
 		freeModelsOnly := false
@@ -911,7 +925,7 @@ func rankAccountsForHarness(
 		}
 
 		usableModels := extractUsableModelsForAccount(acc.Harness, acc.ID, snap, policy, freeModelsOnly)
-		if _, strict := policy.EffectiveEnabledModels[acc.ID]; len(usableModels) == 0 && (strict || countAgentCatalogModels(acc.Harness, snap) > 0) {
+		if _, strict := policy.EffectiveEnabledModels[acc.ID]; len(usableModels) == 0 && (strict || isCommandCodeAuthProvider(acc.AuthProvider) || countAgentCatalogModels(acc.Harness, snap) > 0) {
 			status := "disabled"
 			reason := "all models disabled or unavailable by policy"
 			exhReset := reset
@@ -1113,7 +1127,7 @@ func rankCandidatesForModelWithEffort(
 		if !matched {
 			// If the caller explicitly pinned a harness and the daemon has no model catalog yet,
 			// fall back to primary quota evaluation with the caller's raw model string.
-			if harnessFilter != "" && len(snap.Models) == 0 {
+			if harnessFilter != "" && len(snap.Models) == 0 && !isCommandCodeAuthProvider(acc.AuthProvider) {
 				resolvedModel = modelQuery
 			} else {
 				continue
@@ -1175,7 +1189,7 @@ func rankCandidatesForModelWithEffort(
 						})
 						continue
 					}
-				} else if strings.EqualFold(acc.Harness, "zcode") {
+				} else if strings.EqualFold(acc.Harness, "zcode") || isCommandCodeAuthProvider(acc.AuthProvider) {
 					exhausted = append(exhausted, ExhaustedAccount{
 						AccountID: acc.ID, Label: acc.Label, Harness: acc.Harness, Status: "disabled",
 						Reason:     "effort " + effortQuery + " is unsupported for " + resolvedModel,
@@ -1224,7 +1238,7 @@ func rankCandidatesForModelWithEffort(
 		}
 
 		modelIsFree := matched && isModelFree(modInfo)
-		if qg == nil && !isOpencodeAPIAccount(acc.Harness, acc.Provider) {
+		if qg == nil && !isOpencodeAPIAccount(acc.Harness, acc.Provider) && !snap.creditOnly() {
 			if modelIsFree && policy.KeepFreeModelAccounts {
 				ra := RankedAccount{
 					AccountID:      acc.ID,
@@ -1264,7 +1278,7 @@ func rankCandidatesForModelWithEffort(
 		}
 
 		p5, pw, pm, minP, reset, unlockReset, isExh := evalQuotaGroup(qg, policy.MinQuotaPct)
-		if isOpencodeAPIAccount(acc.Harness, acc.Provider) {
+		if isOpencodeAPIAccount(acc.Harness, acc.Provider) || snap.creditOnly() {
 			p5, pw, pm, minP, isExh, poolName = -1, -1, -1, -1, false, acc.Provider
 		}
 		freeModelsOnly := false
@@ -1373,7 +1387,10 @@ func buildModelsByHarness(
 				continue
 			}
 			qg, _ := quotaGroupForModel(acc.Harness, snap, &m)
-			qgHealthy := isOpencodeAPIAccount(acc.Harness, acc.Provider)
+			if _, allOff := allowedReasoningLevelsForAccount(policy, acc.ID, acc.Harness, fid, m); allOff {
+				continue
+			}
+			qgHealthy := isOpencodeAPIAccount(acc.Harness, acc.Provider) || snap.creditOnly()
 			if qg != nil {
 				_, _, _, _, _, _, exh := evalQuotaGroup(qg, policy.MinQuotaPct)
 				qgHealthy = !exh
@@ -1515,7 +1532,7 @@ func buildOrchestratorCatalog(
 				if ra.FreeModelsOnly && !free {
 					continue
 				}
-				if !free && !snap.APIKeyAccount {
+				if !free && !snap.APIKeyAccount && !snap.creditOnly() {
 					qg, _ := quotaGroupForModel(h, snap, &m)
 					if qg == nil {
 						continue

@@ -53,7 +53,11 @@ func NewSlotMonitor(cfg SlotConfig, pollInterval, codexPollInterval, unauthInter
 		minBackoff = 10 * time.Second
 		forceBackoff = 5 * time.Second
 	case "opencode":
-		drv = NewOpencodeDriver(cfg, execTimeout)
+		if strings.EqualFold(cfg.AuthProvider, "commandcode") {
+			drv = NewCommandCodeDriver(cfg, execTimeout)
+		} else {
+			drv = NewOpencodeDriver(cfg, execTimeout)
+		}
 		slotPoll = codexPollInterval
 		minBackoff = 10 * time.Second
 		forceBackoff = 5 * time.Second
@@ -97,6 +101,9 @@ func (m *SlotMonitor) attachModelsLocked(snap *UsageSnapshot) {
 	if len(m.models) > 0 {
 		cp := make([]ModelInfo, len(m.models))
 		copy(cp, m.models)
+		if snap.Provider == "commandcode" {
+			cp = commandCodeAccessibleModels(cp, *snap)
+		}
 		snap.Models = cp
 		snap.ModelsUpdatedAt = m.modelsUpdatedAt
 		snap.ModelsError = ""
@@ -359,6 +366,10 @@ func loadSlots() []SlotConfig {
 				s.Label = s.ID
 			}
 			s.Harness = h
+			s.AuthProvider = strings.ToLower(strings.TrimSpace(s.AuthProvider))
+			if s.AuthProvider != "" && (h != "opencode" || s.AuthProvider != "commandcode") {
+				log.Fatalf("unsupported auth provider for %q in SLOTS_JSON", h)
+			}
 			out = append(out, s)
 		}
 		return out
@@ -451,9 +462,9 @@ func main() {
 
 	resolveMonitor := func(accountID, harness string) *SlotMonitor {
 		if accountID != "" {
-			if m, ok := byID[accountID]; ok {
-				return m
-			}
+			// A stale port might now serve another account with the same
+			// harness. Never send a credential to that account as a fallback.
+			return byID[accountID]
 		}
 		if harness != "" {
 			if m, ok := byHarness[strings.ToLower(harness)]; ok {
@@ -573,13 +584,14 @@ func main() {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":     "awaiting_input",
-			"account_id": mon.cfg.ID,
-			"harness":    mon.cfg.Harness,
-			"input_kind": res.InputKind,
-			"url":        res.URL,
-			"user_code":  res.UserCode,
-			"hint":       res.Hint,
+			"status":        "awaiting_input",
+			"account_id":    mon.cfg.ID,
+			"harness":       mon.cfg.Harness,
+			"auth_provider": res.AuthProvider,
+			"input_kind":    res.InputKind,
+			"url":           res.URL,
+			"user_code":     res.UserCode,
+			"hint":          res.Hint,
 		})
 	})
 
@@ -594,10 +606,11 @@ func main() {
 			return
 		}
 		var body struct {
-			AccountID string `json:"account_id"`
-			Harness   string `json:"harness"`
-			Value     string `json:"value"`
-			Code      string `json:"code"`
+			AccountID    string `json:"account_id"`
+			Harness      string `json:"harness"`
+			AuthProvider string `json:"auth_provider"`
+			Value        string `json:"value"`
+			Code         string `json:"code"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"status": "error", "error": "invalid JSON body"})
@@ -618,6 +631,10 @@ func main() {
 		mon := resolveMonitor(accID, harness)
 		if mon == nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"status": "error", "error": "account slot not found"})
+			return
+		}
+		if body.AuthProvider != "" && body.AuthProvider != mon.cfg.AuthProvider {
+			writeJSON(w, http.StatusConflict, map[string]string{"status": "error", "error": "account provider changed"})
 			return
 		}
 		snap, err := mon.driver.SubmitAuth(r.Context(), val)

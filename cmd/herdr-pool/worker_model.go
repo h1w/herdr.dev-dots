@@ -60,6 +60,14 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 				model = preferred
 			}
 		}
+		if model == "" && isCommandCodeAuthProvider(snap.Provider) {
+			for _, m := range snap.Models {
+				if m.IsDefault && slices.Contains(available, m.ID) {
+					model = m.ID
+					break
+				}
+			}
+		}
 		if model == "" {
 			model = chooseFallbackFreeModel(available)
 		}

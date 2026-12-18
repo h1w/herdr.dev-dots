@@ -1,0 +1,219 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"herdr-pool/shared/commandcode"
+)
+
+type commandCodeIdentity struct {
+	User struct {
+		Email    string `json:"email"`
+		UserName string `json:"userName"`
+	} `json:"user"`
+	Org struct {
+		ID string `json:"id"`
+	} `json:"org"`
+}
+
+type commandCodeBilling struct {
+	Credits *struct {
+		PlanID    string  `json:"planId"`
+		Monthly   float64 `json:"monthlyCredits"`
+		Purchased float64 `json:"purchasedCredits"`
+		Free      float64 `json:"freeCredits"`
+	} `json:"credits"`
+	WindowLimits struct {
+		FiveHour *commandCodeWindow `json:"fiveHour"`
+		Weekly   *commandCodeWindow `json:"weekly"`
+		Monthly  *commandCodeWindow `json:"monthly"`
+	} `json:"windowLimits"`
+}
+
+type commandCodeWindow struct {
+	Used    float64 `json:"used"`
+	Cap     float64 `json:"cap"`
+	ResetAt int64   `json:"resetAt"` // epoch milliseconds
+}
+
+type CommandCodeDriver struct {
+	slot        SlotConfig
+	apiBase     string
+	execTimeout time.Duration
+	httpClient  *http.Client
+}
+
+func NewCommandCodeDriver(slot SlotConfig, execTimeout time.Duration) *CommandCodeDriver {
+	_, client := newSlotHTTPClient(slot.ProxyURL, 25*time.Second)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &CommandCodeDriver{slot: slot, apiBase: commandcode.APIBase, execTimeout: execTimeout, httpClient: client}
+}
+
+func (d *CommandCodeDriver) ProviderName() string { return commandcode.Provider }
+
+// Never propagate a response body or transport error containing request
+// details into the logs, the usage snapshot or an authentication dialog.
+func (d *CommandCodeDriver) getJSON(ctx context.Context, endpoint, key string, dst any) (int, time.Duration, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.apiBase+endpoint, nil)
+	if err != nil {
+		return 0, 0, errors.New("invalid Command Code request")
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	req.Header.Set("User-Agent", "cli")
+	req.Header.Set("Accept", "application/json")
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		d.httpClient.CloseIdleConnections()
+		return 0, 0, errors.New("Command Code network request failed")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), fmt.Errorf("Command Code returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil || json.Unmarshal(body, dst) != nil {
+		return resp.StatusCode, 0, errors.New("invalid Command Code response")
+	}
+	return http.StatusOK, 0, nil
+}
+
+func (d *CommandCodeDriver) FetchUsage(ctx context.Context) UsageSnapshot {
+	key, _ := commandcode.ReadKey(d.slot.Home)
+	return d.fetchUsageWithKey(ctx, key)
+}
+
+func (d *CommandCodeDriver) fetchUsageWithKey(parent context.Context, key string) UsageSnapshot {
+	snap := UsageSnapshot{
+		AccountID: d.slot.ID, AccountName: d.slot.Label, Harness: d.slot.Harness,
+		Provider: d.ProviderName(), UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		Status: "unauthenticated", Error: "not signed in",
+	}
+	if key == "" {
+		return snap
+	}
+	ctx, cancel := context.WithTimeout(parent, d.execTimeout)
+	defer cancel()
+	get := func(path string, dst any) bool {
+		status, retry, err := d.getJSON(ctx, path, key, dst)
+		if err == nil {
+			return true
+		}
+		snap.Status, snap.Error = "error", err.Error()
+		switch status {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			snap.Status, snap.Error = "unauthenticated", "Command Code rejected the API key"
+		case http.StatusTooManyRequests:
+			snap.RetryAfter = max(retry, 2*time.Minute)
+		}
+		return false
+	}
+	var identity commandCodeIdentity
+	if !get("/v1/whoami?limits=1", &identity) {
+		return snap
+	}
+	snap.Email = strings.TrimSpace(identity.User.Email)
+	if snap.Email == "" && strings.TrimSpace(identity.User.UserName) == "" {
+		snap.Status, snap.Error = "error", "missing user in Command Code identity response"
+		return snap
+	}
+
+	query := ""
+	if org := strings.TrimSpace(identity.Org.ID); org != "" {
+		query = "?orgId=" + url.QueryEscape(org)
+	}
+	var bill commandCodeBilling
+	if !get("/v1/billing/credits"+query, &bill) {
+		return snap
+	}
+	if c := bill.Credits; c != nil {
+		snap.PlanType = commandCodePlan(c.PlanID)
+		snap.commandCodeExtraCredits = c.Purchased > 0 || c.Free > 0
+		balance := max(0, c.Monthly) + max(0, c.Purchased) + max(0, c.Free)
+		snap.RemainingCredits = &balance
+	}
+	// Subscription accounts can omit planId from the credits response.
+	// A pay-as-you-go key can have credits and no subscription at all.
+	if snap.PlanType == "" {
+		var sub struct {
+			Data struct {
+				PlanID string `json:"planId"`
+				Status string `json:"status"`
+			} `json:"data"`
+		}
+		subCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, _, err := d.getJSON(subCtx, "/v1/billing/subscriptions"+query, key, &sub)
+		cancel()
+		if err == nil && (sub.Data.Status == "active" || sub.Data.Status == "trialing") {
+			snap.PlanType = commandCodePlan(sub.Data.PlanID)
+		}
+	}
+	switch snap.PlanType {
+	case "individual-go", "individual-go-v1":
+		snap.Status, snap.Error = "error", "Command Code Go does not include Provider API access"
+		return snap
+	}
+	snap.Status, snap.Error = "ok", ""
+	group := UsageGroup{Name: "Command Code"}
+	bucket := func(id, label string, seconds int64, window *commandCodeWindow) *LimitBucket {
+		if window == nil || window.Cap <= 0 {
+			return nil
+		}
+		remaining := clamp01(1 - window.Used/window.Cap)
+		b := LimitBucket{
+			ID: "cc_" + id, Name: label, Window: id, WindowSeconds: seconds,
+			RemainingFraction: remaining, RemainingPercent: int(math.Round(100 * remaining)),
+		}
+		if window.ResetAt > 0 {
+			b.ResetTime = time.UnixMilli(window.ResetAt).UTC().Format(time.RFC3339)
+		}
+		group.Buckets = append(group.Buckets, b)
+		return &b
+	}
+	limits := GroupLimits{
+		FiveHour: bucket("5h", "5-Hour Window", 5*3600, bill.WindowLimits.FiveHour),
+		Weekly:   bucket("weekly", "Weekly Window", 7*86400, bill.WindowLimits.Weekly),
+		Monthly:  bucket("monthly", "Monthly Window", 30*86400, bill.WindowLimits.Monthly),
+	}
+	if len(group.Buckets) > 0 {
+		snap.Limits.Primary = &limits
+		snap.Groups = []UsageGroup{group}
+	}
+	return snap
+}
+
+func (d *CommandCodeDriver) StartAuth(context.Context) (AuthStartResult, error) {
+	return AuthStartResult{
+		URL: "https://commandcode.ai/settings/keys", InputKind: "api_key", AuthProvider: d.ProviderName(),
+		Hint: "Paste your Command Code API key.",
+	}, nil
+}
+
+func (d *CommandCodeDriver) SubmitAuth(ctx context.Context, value string) (UsageSnapshot, error) {
+	normalized, key, err := commandcode.ParseAuth([]byte(value))
+	if err != nil {
+		return UsageSnapshot{}, err
+	}
+	// Check the candidate first so a typo never replaces a working vault.
+	snap := d.fetchUsageWithKey(ctx, key)
+	if snap.Status != "ok" {
+		return snap, errors.New(snap.Error)
+	}
+	if err := writeFileAtomic(filepath.Join(d.slot.Home, commandcode.AuthPath), normalized, 0o600); err != nil {
+		return UsageSnapshot{}, fmt.Errorf("save Command Code credential: %w", err)
+	}
+	return snap, nil
+}
+
+func (d *CommandCodeDriver) CancelAuth() {}

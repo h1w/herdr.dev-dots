@@ -95,11 +95,23 @@ func (r *Router) builtinProviders(src sourceSnapshot, chat bool) map[string]rout
 		}
 		return creds
 	}
-	return map[string]routeProvider{
+	providers := map[string]routeProvider{
 		"go":         {baseURL: r.goBaseURL, reasoningFormat: "openai", credentials: opencodeCredentials("go")},
 		"zen":        {baseURL: r.zenBaseURL, reasoningFormat: "openai", credentials: opencodeCredentials("zen")},
 		"openrouter": {baseURL: r.openRouterBaseURL, reasoningFormat: "openrouter", credentials: apiCredentials(src.orAccounts), sharedAPIKeys: chat && src.openRouterSource == "shared"},
 	}
+	// Command Code is chat-only. Embeddings keep their Go defaults and never
+	// inherit a Command Code vault credential.
+	if chat {
+		creds := make([]providerCredential, 0, len(src.commandCodeAccounts))
+		for _, a := range src.commandCodeAccounts {
+			if a.APIKey != "" {
+				creds = append(creds, providerCredential{AccountID: a.ID, APIKey: a.APIKey, ProxyURL: a.ProxyURL})
+			}
+		}
+		providers[commandCodeProviderID] = routeProvider{baseURL: r.commandCodeBaseURL, reasoningFormat: "commandcode", credentials: creds}
+	}
+	return providers
 }
 
 func (r *Router) chatRoutes(src sourceSnapshot, rotate bool) (routePlan, error) {
@@ -131,7 +143,7 @@ func (r *Router) chatRoutes(src sourceSnapshot, rotate bool) (routePlan, error) 
 		referenced[e.Provider] = true
 	}
 	for _, p := range apiProviders {
-		if referenced[p.ID] {
+		if referenced[p.ID] && p.ID != commandCodeProviderID {
 			keys, _ := r.loadAPIKeys(p.ID, src.proxies)
 			providers[p.ID] = routeProvider{baseURL: p.BaseURL, reasoningFormat: p.ReasoningFormat, credentials: apiCredentials(keys), sharedAPIKeys: p.ID != hindroute.GoogleAIStudioID}
 		}
@@ -204,6 +216,14 @@ func applyReasoning(body map[string]any, format, effort string) {
 	}
 	switch format {
 	case "openai":
+		body["reasoning_effort"] = effort
+	case "commandcode":
+		// Command Code's chat endpoint reads reasoning_effort. Drop the
+		// caller's protocol-specific overrides so an explicit policy effort
+		// (including "off") is the only value sent.
+		delete(body, "reasoning")
+		delete(body, "thinking")
+		delete(body, "output_config")
 		body["reasoning_effort"] = effort
 	case "openrouter":
 		// The outer request copy is shallow. Preserve unrelated settings without

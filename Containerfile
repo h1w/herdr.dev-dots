@@ -21,6 +21,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
 
 # Stage 2: minimal glibc runtime for bind-mounted `agy`, static `codex`, and CA certs only
 FROM docker.io/library/debian:bookworm-slim
+LABEL dev.herdr.usage-streamer.auth-providers="1"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
