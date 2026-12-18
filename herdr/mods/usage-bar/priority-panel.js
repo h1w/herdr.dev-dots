@@ -42,10 +42,33 @@ function statusLabel(status) {
 }
 
 export class PriorityPanel {
-  constructor(state, allowChanges, renderProviderBadge = () => null) {
+  constructor(state, allowChanges, renderProviderBadge = () => null, {
+    idPrefix = "hs",
+    title = "Model priority",
+    subtitle = "Tried from top to bottom",
+    showEffort = true,
+    allowManualModel = true,
+    onRefreshCatalog = null,
+    noCredentialsText = "No enabled model has available provider credentials. Manage keys in Accounts.",
+    footerNote = "New requests · No restart",
+    statusText = null,
+    onBeforeSave = null,
+    onSaved = null,
+  } = {}) {
     this.state = state;
     this.allowChanges = allowChanges;
     this.renderProviderBadge = renderProviderBadge;
+    this.idPrefix = idPrefix;
+    this.title = title;
+    this.subtitle = subtitle;
+    this.showEffort = showEffort;
+    this.allowManualModel = allowManualModel;
+    this.onRefreshCatalog = onRefreshCatalog;
+    this.noCredentialsText = noCredentialsText;
+    this.footerNote = footerNote;
+    this.statusText = statusText;
+    this.onBeforeSave = onBeforeSave;
+    this.onSaved = onSaved;
     this.draft = null;
     this.drag = null;
     this.viewport = null;
@@ -84,8 +107,8 @@ export class PriorityPanel {
 
   close() {
     this.draft = null;
-    this.search.release();
-    this.manualModelInput.release();
+    try { this.search?.release?.(); } catch (_e) {}
+    try { this.manualModelInput?.release?.(); } catch (_e) {}
   }
 
   beginEditor(entry, cx) {
@@ -137,6 +160,7 @@ export class PriorityPanel {
   }
 
   addManualModel(cx) {
+    if (!this.allowManualModel) return;
     const draft = this.draft;
     const provider = draft?.provider;
     const id = this.manualModelInput.value().trim();
@@ -170,11 +194,15 @@ export class PriorityPanel {
   save(next, cx, { revision = this.state.snapshot?.revision, closeEditor = false } = {}) {
     if (!this.editable || next === this.entries) return;
     this.drag = null;
+    this.onBeforeSave?.();
     // save() sets its in-flight guard synchronously, before the next GPUI event.
     const save = this.state.save(next, { revision });
     cx.notify();
     cx.spawn(async (cx) => {
-      if (await save && closeEditor) this.dismissEditor(cx);
+      if (await save) {
+        if (closeEditor) this.dismissEditor(cx);
+        this.onSaved?.(cx);
+      }
       cx.notify();
     });
   }
@@ -187,11 +215,11 @@ export class PriorityPanel {
       id: original?.id ?? entryId(this.entries),
       provider: draft.provider,
       model: draft.model,
-      ...(draft.effort ? { effort: draft.effort } : {}),
+      ...(this.showEffort && draft.effort ? { effort: draft.effort } : {}),
       enabled: original?.enabled ?? true,
     };
     if (original && original.provider === entry.provider && original.model === entry.model &&
-        (original.effort ?? "") === draft.effort) {
+        (!this.showEffort || (original.effort ?? "") === draft.effort)) {
       this.dismissEditor(cx);
       return;
     }
@@ -255,15 +283,16 @@ export class PriorityPanel {
 
   renderChoices(t, levels) {
     const draft = this.draft;
+    const p = this.idPrefix;
     const pick = (kind, id, label, selected, handler) =>
-      button(t, `hs-choice-${kind}-${id}`, label, (_e, cx) => {
+      button(t, `${p}-choice-${kind}-${id}`, label, (_e, cx) => {
         handler(cx);
         this.picker = "";
         cx.notify();
       }, { primary: selected, disabled: !this.editable });
     const choices = v_flex().w_full().gap(5).p(7).rounded(5).bg(t.background).border_1().border_color(t.input);
     const optionRow = () => h_flex().w_full().gap(5).flex_wrap();
-    if (this.picker === "reasoning") {
+    if (this.showEffort && this.picker === "reasoning") {
       return choices.child(optionRow().children(levels.map((level) =>
         pick("reasoning", level || "default", effortLabel(level), draft.effort === level, () => { draft.effort = level; }))));
     }
@@ -281,12 +310,12 @@ export class PriorityPanel {
       .child(h_flex().gap(7).items_center().justify_between()
         .child(fieldLabel(t, models.length ? `${pageStart + 1}–${pageStart + results.length} of ${models.length} models` : "No matching models"))
         .when(models.length > PAGE_SIZE, (el) => el.child(h_flex().gap(4)
-          .child(button(t, "hs-model-prev", "‹", (_e, cx) => { this.page--; cx.notify(); },
+          .child(button(t, `${p}-model-prev`, "‹", (_e, cx) => { this.page--; cx.notify(); },
             { description: "Previous models", disabled: !this.editable || this.page === 0 }))
-          .child(button(t, "hs-model-next", "›", (_e, cx) => { this.page++; cx.notify(); },
+          .child(button(t, `${p}-model-next`, "›", (_e, cx) => { this.page++; cx.notify(); },
             { description: "More models", disabled: !this.editable || pageStart + PAGE_SIZE >= models.length })))))
       .children(results.map((m) =>
-        Button.new(`hs-model-${m.id}`).tab_index(0).disabled(!this.editable).selected(draft.model === m.id)
+        Button.new(`${p}-model-${m.id}`).tab_index(0).disabled(!this.editable).selected(draft.model === m.id)
           .accessibility_label(m.name && m.name !== m.id ? `${m.name}, ${m.id}` : m.id)
           .h(22).w_full().px(7).gap(8).items_center().rounded(4)
           .bg(draft.model === m.id ? t.selected : t.surface).text_size(11).text_color(t.foreground)
@@ -295,13 +324,13 @@ export class PriorityPanel {
           .child(div().min_w(0).truncate().child(m.name || m.id))
           .when(Boolean(m.name && m.name !== m.id), (el) =>
             el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(m.id)))))
-      .when(this.draftProvider?.id !== "commandcode", (el) => el
+      .when(this.allowManualModel && this.draftProvider?.id !== "commandcode", (el) => el
         .child(fieldLabel(t, `Add a model ID to ${providerLabel(this.draftProvider)}'s catalog`))
         .child(h_flex().w_full().gap(5).items_center()
-          .child(Input.new(this.manualModelInput).id("hs-model-manual-id").flex_1().min_w(0).h(26).px(7)
+          .child(Input.new(this.manualModelInput).id(`${p}-model-manual-id`).flex_1().min_w(0).h(26).px(7)
             .rounded(5).border_1().border_color(t.input).bg(t.surface).text_size(11)
             .disabled(!this.editable || this.addingModel))
-          .child(button(t, "hs-model-add-manual", this.addingModel ? "Adding…" : "Add model ID",
+          .child(button(t, `${p}-model-add-manual`, this.addingModel ? "Adding…" : "Add model ID",
             (_e, cx) => this.addManualModel(cx), {
               primary: true,
               disabled: !this.editable || this.addingModel || !this.draftProvider,
@@ -313,17 +342,18 @@ export class PriorityPanel {
 
   renderEditor(t) {
     const draft = this.draft;
+    const p = this.idPrefix;
     const original = draft.original;
     const provider = this.draftProvider;
     const model = provider?.models.find((m) => m.id === draft.model);
-    const levels = reasoningOptions(model);
+    const levels = this.showEffort ? reasoningOptions(model) : [""];
     const isCurrent = draft.revision === this.state.snapshot?.revision;
     const canSubmit = this.editable && isCurrent && Boolean(model ||
-      (original && original.model === draft.model && original.provider === draft.provider));
+      (this.allowManualModel && original && original.model === draft.model && original.provider === draft.provider));
     const fieldFrame = (label, trigger) => v_flex().flex_1().min_w(105).gap(3)
       .child(fieldLabel(t, label)).child(trigger);
     const fieldTrigger = (kind, label, value, disabled = false, onClick) =>
-      Button.new(`hs-field-${kind}`).tab_index(0).disabled(disabled || !this.editable)
+      Button.new(`${p}-field-${kind}`).tab_index(0).disabled(disabled || !this.editable)
         .accessibility_label(`${label}: ${value}`).tooltip(value)
         .w_full().h(28).px(7).gap(4).items_center().rounded(5).border_1()
         .border_color(this.picker === kind ? t.accent : t.input).bg(t.surface)
@@ -343,7 +373,7 @@ export class PriorityPanel {
         cx.notify();
       }));
 
-    const providerField = fieldFrame("Provider", Popover.new("hs-provider-menu").anchor("top_left")
+    const providerField = fieldFrame("Provider", Popover.new(`${p}-provider-menu`).anchor("top_left")
       .open(this.picker === "provider").overlay_closable(true)
       .on_open_change((open, cx) => {
         if (open) {
@@ -355,16 +385,16 @@ export class PriorityPanel {
         cx.notify();
       })
       .trigger(fieldTrigger("provider", "Provider", provider ? providerLabel(provider) : draft.provider || "Choose provider", this.addingModel))
-      .content(this.picker === "provider" ? v_flex().id("hs-provider-options").w(220).max_h(280).overflow_y_scroll().track_scroll(this.providerScroll)
+      .content(this.picker === "provider" ? v_flex().id(`${p}-provider-options`).w(220).max_h(280).overflow_y_scroll().track_scroll(this.providerScroll)
         .p(6).gap(3).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_lg()
-        .children(this.providers.map((p) => Button.new(`hs-provider-${p.id}`).tab_index(0)
-          .accessibility_label(`${providerLabel(p)}${p.available ? "" : ", unavailable"}`).h(30).w_full().px(8).gap(6)
+        .children(this.providers.map((prov) => Button.new(`${p}-provider-${prov.id}`).tab_index(0)
+          .accessibility_label(`${providerLabel(prov)}${prov.available ? "" : ", unavailable"}`).h(30).w_full().px(8).gap(6)
           .items_center().flex_none().rounded(4).text_size(11).text_color(t.foreground)
-          .bg(draft.provider === p.id ? t.selected : t.popover).hover((s) => s.bg(t.hover))
-          .tooltip(providerLabel(p))
+          .bg(draft.provider === prov.id ? t.selected : t.popover).hover((s) => s.bg(t.hover))
+          .tooltip(providerLabel(prov))
           .on_click((_e, cx) => {
-            if (draft.provider !== p.id) {
-              draft.provider = p.id;
+            if (draft.provider !== prov.id) {
+              draft.provider = prov.id;
               draft.model = "";
               draft.effort = "";
               this.resetSearch();
@@ -373,10 +403,10 @@ export class PriorityPanel {
             this.picker = "";
             cx.notify();
           })
-          .child(div().flex_1().min_w(0).truncate().child(providerLabel(p)))
-          .child(div().text_size(10).text_color(p.available ? t.accent : t.working)
-            .when(!p.available, (el) => el.child("Unavailable"))
-            .when(p.available && draft.provider === p.id, (el) => el.child("Selected")))))
+          .child(div().flex_1().min_w(0).truncate().child(providerLabel(prov)))
+          .child(div().text_size(10).text_color(prov.available ? t.accent : t.working)
+            .when(!prov.available, (el) => el.child("Unavailable"))
+            .when(prov.available && draft.provider === prov.id, (el) => el.child("Selected")))))
         : div()));
 
     return v_flex().gap(7).p(9).bg(t.selected).border_t(1).border_color(t.border)
@@ -384,7 +414,8 @@ export class PriorityPanel {
       .child(h_flex().gap(7).flex_wrap()
         .child(providerField)
         .child(field("model", "Model", model?.name || draft.model || "Search models…", !provider || this.addingModel))
-        .child(field("reasoning", "Reasoning", effortLabel(draft.effort), !draft.model || (levels.length === 1 && !draft.effort)))
+        .when(this.showEffort, (el) => el.child(
+          field("reasoning", "Reasoning", effortLabel(draft.effort), !draft.model || (levels.length === 1 && !draft.effort))))
         .when(!original, (el) => el.child(field("position", "Position", draft.position === "first" ? "First priority" : "Bottom"))))
       .when(Boolean(this.picker && this.picker !== "provider"), (el) => el.child(this.renderChoices(t, levels)))
       .when(Boolean(provider && !provider.available), (el) =>
@@ -392,16 +423,17 @@ export class PriorityPanel {
       .when(!isCurrent, (el) => el.child(div().text_size(10.5).text_color(t.blocked)
         .child("Model priority changed. Cancel and reopen the editor to use the latest order.")))
       .child(h_flex().gap(6).items_center()
-        .when(Boolean(original), (el) => el.child(button(t, "hs-editor-remove", "Remove", (_e, cx) => this.removeEntry(cx),
+        .when(Boolean(original), (el) => el.child(button(t, `${p}-editor-remove`, "Remove", (_e, cx) => this.removeEntry(cx),
           { disabled: !this.editable || !isCurrent, description: `Remove ${model?.name || draft.model}` })))
         .child(div().flex_1())
-        .child(button(t, "hs-editor-cancel", "Cancel", (_e, cx) => this.dismissEditor(cx), { disabled: this.state.saving || this.addingModel }))
-        .child(button(t, "hs-editor-save", original ? "Save model" : "Add model", (_e, cx) => this.submitEditor(cx),
+        .child(button(t, `${p}-editor-cancel`, "Cancel", (_e, cx) => this.dismissEditor(cx), { disabled: this.state.saving || this.addingModel }))
+        .child(button(t, `${p}-editor-save`, original ? "Save model" : "Add model", (_e, cx) => this.submitEditor(cx),
           { primary: true, disabled: !canSubmit })));
   }
 
   renderRow(t, entry, index, first, stats) {
     const p = this.providers.find((item) => item.id === entry.provider);
+    const idPrefix = this.idPrefix;
     const name = p?.models.find((m) => m.id === entry.model)?.name || entry.model;
     const providerBadge = this.renderProviderBadge(entry, p, t);
     const subtitle = [
@@ -414,11 +446,11 @@ export class PriorityPanel {
     const disabled = !this.editable || Boolean(this.draft);
     const insertAbove = this.drag?.slot === index;
     const insertBelow = index === this.entries.length - 1 && this.drag?.slot === this.entries.length;
-    return h_flex().id(`hs-priority-row-${entry.id}`).relative().w_full().h(ROW_HEIGHT).flex_none().px(8).gap(7).items_center()
+    return h_flex().id(`${idPrefix}-priority-row-${entry.id}`).relative().w_full().h(ROW_HEIGHT).flex_none().px(8).gap(7).items_center()
       .when(!subtitle && Boolean(rowError), (el) => el.tooltip(rowError))
       .border_t(1).border_color(t.border).bg(first || this.drag?.id === entry.id && this.drag.moved ? t.selected : t.background)
       .child(h_flex().w(33).gap(4).flex_none().items_center()
-        .child(div().id(`hs-grip-${entry.id}`).w(15).h(26).text_size(14).text_color(t.muted)
+        .child(div().id(`${idPrefix}-grip-${entry.id}`).w(15).h(26).text_size(14).text_color(t.muted)
           .flex().items_center().justify_center().child("⠿")
           .when(!disabled, (el) => el.cursor_grab().tooltip("Drag to change priority")
             .on_mouse_down("left", (e) => this.startDrag(entry, e))))
@@ -428,9 +460,10 @@ export class PriorityPanel {
         .when(Boolean(subtitle), (el) => el.child(div().text_size(10).text_color(first ? t.accent : t.muted).truncate()
           .tooltip([subtitle, rowError].filter(Boolean).join(" · ")).child(subtitle))))
       .child(div().flex_none().items_center().child(providerBadge))
-      .child(div().w(65).flex_none().text_size(10.5).text_color(t.muted).truncate().child(effortLabel(entry.effort)))
+      .when(this.showEffort, (el) => el.child(
+        div().w(65).flex_none().text_size(10.5).text_color(t.muted).truncate().child(effortLabel(entry.effort))))
       .child(h_flex().w(45).flex_none().justify_center()
-        .child(Checkbox.new(`hs-enable-${entry.id}`).tab_index(0).checked(entry.enabled).disabled(disabled)
+        .child(Checkbox.new(`${idPrefix}-enable-${entry.id}`).tab_index(0).checked(entry.enabled).disabled(disabled)
           .accessibility_label(`Enable ${name}`)
           .on_change((enabled, cx) => {
             if (enabled === entry.enabled) return;
@@ -440,11 +473,11 @@ export class PriorityPanel {
             .border_color(entry.enabled ? t.accent : t.input).bg(entry.enabled ? t.accent : t.surface)
             .text_color(t.solid_foreground).text_size(11).child(entry.enabled ? "✓" : ""))))
       .child(h_flex().w(97).flex_none().gap(3).justify_end()
-        .child(button(t, `hs-up-${entry.id}`, "↑", (_e, cx) => this.save(moveEntry(this.entries, entry.id, index - 1), cx),
+        .child(button(t, `${idPrefix}-up-${entry.id}`, "↑", (_e, cx) => this.save(moveEntry(this.entries, entry.id, index - 1), cx),
           { disabled: disabled || index === 0, description: `Move ${name} up` }))
-        .child(button(t, `hs-down-${entry.id}`, "↓", (_e, cx) => this.save(moveEntry(this.entries, entry.id, index + 2), cx),
+        .child(button(t, `${idPrefix}-down-${entry.id}`, "↓", (_e, cx) => this.save(moveEntry(this.entries, entry.id, index + 2), cx),
           { disabled: disabled || index === this.entries.length - 1, description: `Move ${name} down` }))
-        .child(button(t, `hs-edit-${entry.id}`, "Edit", (_e, cx) => this.beginEditor(entry, cx),
+        .child(button(t, `${idPrefix}-edit-${entry.id}`, "Edit", (_e, cx) => this.beginEditor(entry, cx),
           { disabled, description: `Edit ${name}` })))
       .when(insertAbove || insertBelow, (el) => el.child(div().absolute().left(0).right(0).h(2).bg(t.accent)
         .when(insertAbove, (line) => line.top(0)).when(insertBelow, (line) => line.bottom(0))));
@@ -452,15 +485,18 @@ export class PriorityPanel {
 
   render(t) {
     const entries = this.entries;
+    const p = this.idPrefix;
     const enabled = entries.filter((entry) => entry.enabled);
     const status = this.state.activation();
     const readiness = this.state.readiness;
     const runtime = this.state.runtime.data;
     const runtimeRows = new Map(matchingRuntimeRows(this.state.snapshot, runtime).map((row) => [row.id, row]));
     const first = firstRoute(this.state.snapshot, runtime, status.kind !== "active");
-    const available = new Set(this.providers.filter((p) => p.available).map((p) => p.id));
+    const firstEntry = first ? entries.find((entry) => entry.id === first.id) : null;
+    const available = new Set(this.providers.filter((prov) => prov.available).map((prov) => prov.id));
     const hasCredentials = enabled.some((entry) => available.has(entry.provider));
     const runtimeError = this.state.runtime.error || runtime?.model_priority_error;
+    const bottomStatus = this.statusText ? this.statusText(status, firstEntry, this.providers) : statusLabel(status);
     const alert = (text, color) => div().border_t(1).border_color(t.border).px(9).py(5).text_size(10.5)
       .text_color(color).child(text);
 
@@ -471,11 +507,15 @@ export class PriorityPanel {
       .child(h_flex().w_full().gap(8).items_center().justify_between().p(9)
         .child(v_flex().flex_1().min_w(0).gap(2)
           .child(h_flex().gap(6).items_center()
-            .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Model priority"))
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child(this.title))
             .child(fieldLabel(t, `${enabled.length} enabled`)))
-          .child(fieldLabel(t, "Tried from top to bottom")))
-        .child(button(t, "hs-add-model", "+ Add model", (_e, cx) => this.beginEditor(null, cx),
-          { primary: true, disabled: !this.editable || Boolean(this.draft) || !this.providers.length })))
+          .child(fieldLabel(t, this.subtitle)))
+        .child(h_flex().gap(6).items_center()
+          .when(Boolean(this.onRefreshCatalog), (el) => el.child(
+            button(t, `${p}-refresh-catalog`, "Refresh", (_e, cx) => this.onRefreshCatalog(cx),
+              { disabled: !this.editable || Boolean(this.draft), description: "Refresh available models from providers" })))
+          .child(button(t, `${p}-add-model`, "+ Add model", (_e, cx) => this.beginEditor(null, cx),
+            { primary: true, disabled: !this.editable || Boolean(this.draft) || !this.providers.length }))))
       .when(Boolean(this.draft), (el) => el.child(this.renderEditor(t)))
       .when(Boolean(this.state.snapshot), (el) => el
         .child(h_flex().gap(7).px(8).h(24).items_center().border_t(1).border_color(t.border)
@@ -483,10 +523,10 @@ export class PriorityPanel {
           .child(h_flex().flex_1().min_w(0).justify_between()
             .child(fieldLabel(t, "Model"))
             .child(div().flex_none().text_right().child(fieldLabel(t, "Provider"))))
-          .child(div().w(65).flex_none().child(fieldLabel(t, "Reasoning")))
+          .when(this.showEffort, (el) => el.child(div().w(65).flex_none().child(fieldLabel(t, "Reasoning"))))
           .child(h_flex().w(45).flex_none().justify_center().child(fieldLabel(t, "Enabled")))
           .child(div().w(97).flex_none()))
-        .child(v_flex().id("hs-priority-list").w_full().flex_shrink_0()
+        .child(v_flex().id(`${p}-priority-list`).w_full().flex_shrink_0()
           .on_window_mouse_move((e, cx) => this.moveDrag(e, cx))
           .on_window_mouse_up("left", (e, cx) => this.drop(e, cx))
           .children(entries.map((entry, index) => {
@@ -496,7 +536,7 @@ export class PriorityPanel {
       .when(entries.length > 0 && !enabled.length, (el) => el.child(alert("All models are disabled. The router has no enabled models for new requests.", t.working)))
       .when(enabled.length > 0 && !first, (el) => el.child(alert(hasCredentials
         ? "No enabled model is currently ready in the router."
-        : "No enabled model has available provider credentials. Manage keys in Accounts.", t.working)))
+        : this.noCredentialsText, t.working)))
       .when(Boolean(readiness?.env_configured), (el) => el.child(alert(
         `${this.state.readinessError ? "Last checked: direct" : "Direct"} .env LLM${readiness.env_detail ? ` · ${readiness.env_detail}` : ""}. Edits are saved for the router only.`, t.working)))
       .when(Boolean(this.state.readinessError), (el) => el.child(alert(`Hindsight readiness unknown · ${this.state.readinessError}`, t.working)))
@@ -505,7 +545,7 @@ export class PriorityPanel {
       .when(Boolean(runtimeError) && status.kind === "error", (el) => el.child(alert(`Router status · ${runtimeError}`, t.blocked)))
       .child(h_flex().w_full().gap(6).justify_between().items_center().flex_wrap().border_t(1).border_color(t.border).px(9).py(6)
         .child(div().text_size(10.5).text_color(status.kind === "active" ? t.done : status.kind === "error" ? t.blocked : t.muted)
-          .child(statusLabel(status)))
-        .child(fieldLabel(t, "New requests · No restart")));
+          .child(bottomStatus))
+        .child(fieldLabel(t, this.footerNote)));
   }
 }

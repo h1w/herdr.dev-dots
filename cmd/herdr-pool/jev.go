@@ -8,15 +8,19 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"herdr-pool/internal/modelcards"
 )
 
 const (
@@ -30,34 +34,36 @@ const (
 )
 
 type JevResolvedBackend struct {
-	Provider  string `json:"provider"` // "typesafe" | "opencode_zen" | "opencode_go"
-	Endpoint  string `json:"endpoint"` // full POST URL
-	Model     string `json:"model"`    // model ID sent to System One API
-	Source    string `json:"source"`   // human-readable credential source (never raw secret)
-	AccountID string `json:"account_id,omitempty"`
-	ProxyID   string `json:"proxy_id,omitempty"`
-	apiKey    string // unexported: never serialized
-	proxyURL  string // unexported: never serialized
-	fallbacks []JevResolvedBackend
+	Provider     string `json:"provider"` // "typesafe" | "opencode_zen" | "opencode_go"
+	Endpoint     string `json:"endpoint"` // full POST URL
+	Model        string `json:"model"`    // model ID sent to System One API
+	Source       string `json:"source"`   // human-readable credential source (never raw secret)
+	AccountID    string `json:"account_id,omitempty"`
+	ProxyID      string `json:"proxy_id,omitempty"`
+	apiKey       string // unexported: never serialized
+	proxyURL     string // unexported: never serialized
+	fallbacks    []JevResolvedBackend
+	alternatives []JevResolvedBackend
 }
 
 type JevStatusReport struct {
-	GlobalEnabled     bool         `json:"global_enabled"`
-	ConfiguredMode    string       `json:"configured_provider"`
-	ConfiguredModel   string       `json:"configured_model,omitempty"`
-	ConfiguredAccount string       `json:"configured_account_id,omitempty"`
-	ConfiguredProxy   string       `json:"configured_proxy_id,omitempty"`
-	TypesafeSource    string       `json:"typesafe_source,omitempty"`
-	TypesafeKeys      []APIKeyView `json:"typesafe_keys"`
-	HasTypesafeKey    bool         `json:"has_typesafe_key"`
-	TypesafeKeyMasked string       `json:"typesafe_key_masked,omitempty"`
-	HasOpencodeKey    bool         `json:"has_opencode_key"`
-	OpencodeKeyMasked string       `json:"opencode_key_masked,omitempty"`
-	Ready             bool         `json:"ready"`
-	EffectiveProvider string       `json:"effective_provider,omitempty"`
-	EffectiveModel    string       `json:"effective_model,omitempty"`
-	Source            string       `json:"source,omitempty"`
-	Error             string       `json:"error,omitempty"`
+	Cards             modelcards.Report `json:"cards"`
+	GlobalEnabled     bool              `json:"global_enabled"`
+	ConfiguredMode    string            `json:"configured_provider"`
+	ConfiguredModel   string            `json:"configured_model,omitempty"`
+	ConfiguredAccount string            `json:"configured_account_id,omitempty"`
+	ConfiguredProxy   string            `json:"configured_proxy_id,omitempty"`
+	TypesafeSource    string            `json:"typesafe_source,omitempty"`
+	TypesafeKeys      []APIKeyView      `json:"typesafe_keys"`
+	HasTypesafeKey    bool              `json:"has_typesafe_key"`
+	TypesafeKeyMasked string            `json:"typesafe_key_masked,omitempty"`
+	HasOpencodeKey    bool              `json:"has_opencode_key"`
+	OpencodeKeyMasked string            `json:"opencode_key_masked,omitempty"`
+	Ready             bool              `json:"ready"`
+	EffectiveProvider string            `json:"effective_provider,omitempty"`
+	EffectiveModel    string            `json:"effective_model,omitempty"`
+	Source            string            `json:"source,omitempty"`
+	Error             string            `json:"error,omitempty"`
 }
 
 type JevSystemOneQuestion struct {
@@ -140,7 +146,7 @@ func readOpencodeVaultKey(vaultPath string, preferGo bool) (string, bool) {
 func findOpencodeAccountForJev(p Paths, reg Registry, wantedID string, preferGo bool) (Account, string, bool) {
 	if wantedID != "" {
 		for _, a := range reg.Accounts {
-			if a.ID == wantedID && isRouterOpencodeAccount(a) {
+			if a.ID == wantedID && a.canUseJev() {
 				if key, ok := readOpencodeVaultKey(p.VaultPath(a.ID), preferGo); ok {
 					return a, key, true
 				}
@@ -149,8 +155,8 @@ func findOpencodeAccountForJev(p Paths, reg Registry, wantedID string, preferGo 
 		return Account{}, "", false
 	}
 	for _, a := range reg.Accounts {
-		// Command Code accounts never supply OpenCode Go/Zen credentials.
-		if !isRouterOpencodeAccount(a) {
+		// Command Code and JEV-disabled accounts never supply OpenCode Go/Zen credentials.
+		if !a.canUseJev() {
 			continue
 		}
 		if key, ok := readOpencodeVaultKey(p.VaultPath(a.ID), preferGo); ok {
@@ -389,21 +395,13 @@ func callJevWithCredential(ctx context.Context, backend JevResolvedBackend, reqB
 	if err != nil {
 		return JevSystemOneResponse{}, fmt.Errorf("read JEV response: %w", err)
 	}
-	var parsed JevSystemOneResponse
-	_ = json.Unmarshal(body, &parsed)
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
-			msg = parsed.Error.Message
-		}
-		if backend.apiKey != "" {
-			msg = strings.ReplaceAll(msg, backend.apiKey, "[redacted]")
-		}
-		if len(msg) > 300 {
-			msg = msg[:300] + "…"
-		}
-		return JevSystemOneResponse{}, &jevHTTPError{text: fmt.Sprintf("JEV %s HTTP %d: %s", backend.Provider, resp.StatusCode, msg), status: resp.StatusCode}
+		// Never include a provider error body. It may echo the task, credentials or other input.
+		return JevSystemOneResponse{}, &jevHTTPError{text: fmt.Sprintf("JEV %s HTTP %d", backend.Provider, resp.StatusCode), status: resp.StatusCode}
+	}
+	var parsed JevSystemOneResponse
+	if err := json.Unmarshal(body, &parsed); err != nil || parsed.Error != nil {
+		return JevSystemOneResponse{}, fmt.Errorf("JEV %s returned an invalid answer", backend.Provider)
 	}
 	if parsed.Answers == nil {
 		return JevSystemOneResponse{}, fmt.Errorf("JEV %s returned empty answers payload", backend.Provider)
@@ -412,141 +410,89 @@ func callJevWithCredential(ctx context.Context, backend JevResolvedBackend, reqB
 	return parsed, nil
 }
 
-func formatSanitizedCatalogForJev(task string, catalog OrchestratorCatalog) string {
-	var b strings.Builder
-	b.WriteString("Task Request:\n")
-	b.WriteString(strings.TrimSpace(task))
+type jevProfileDefinition struct {
+	id                   string
+	prompt, skills, mcps string
+	profiles             []string
+}
 
-	hasModelNotes := false
-	for _, models := range catalog.ModelsByHarness {
-		for _, m := range models {
-			if strings.TrimSpace(m.Note) != "" {
-				hasModelNotes = true
-				break
-			}
+func normalizedList(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
+}
+
+func profileDefinitions(catalog OrchestratorCatalog) []jevProfileDefinition {
+	type key struct{ prompt, skills, mcps string }
+	groups := map[key][]string{}
+	for h, ps := range catalog.ProfilesByHarness {
+		if len(catalog.ModelsByHarness[h]) == 0 {
+			continue
 		}
-		if hasModelNotes {
+		for _, p := range ps {
+			k := key{strings.Join(strings.Fields(p.SystemPrompt), " "), normalizedList(p.Skills), normalizedList(p.MCPServers)}
+			groups[k] = append(groups[k], p.ID)
+		}
+	}
+	keys := make([]key, 0, len(groups))
+	for k := range groups {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		if a.prompt != b.prompt {
+			return a.prompt < b.prompt
+		}
+		if a.skills != b.skills {
+			return a.skills < b.skills
+		}
+		return a.mcps < b.mcps
+	})
+	out := make([]jevProfileDefinition, 0, len(keys))
+	for i, k := range keys {
+		ids := groups[k]
+		sort.Strings(ids)
+		out = append(out, jevProfileDefinition{fmt.Sprintf("role-%02d", i+1), k.prompt, k.skills, k.mcps, ids})
+	}
+	return out
+}
+
+func formatSanitizedCatalogForJev(task string, definitions []jevProfileDefinition, criteria map[string]string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Task request\n%s\n\n", strings.TrimSpace(task))
+	b.WriteString("Options use harness::model@effort. No suffix means no override. @off explicitly disables reasoning.\n" +
+		"pool = local access, ctx=context or in=input, out=max output, image=input support. ref = Models.dev tools/structured output. 1=yes, 0=no for features.\n" +
+		"base = BenchLM coding, agentic, reasoning and instruction following. ~ estimated, * configuration sensitive. mode = AA Intelligence Index v5 and FrontierCode 2.0 on Codex for this effort. ? unknown.\n")
+	for _, card := range criteria {
+		if strings.Contains(card, " | manual(") {
+			b.WriteString("manual(...) marks local fallback values for the named fields. Treat them as unverified.\n")
 			break
 		}
 	}
-	if hasModelNotes {
-		b.WriteString("\n\nPRIORITY ROUTING DIRECTIVE: Some models below carry a [PRIORITY USER NOTE]. Treat every user note as the HIGHEST-PRIORITY routing rule over generic model heuristics: match tasks to models whose note targets that task type, and DO NOT pick a model whose note restricts it to a different task class unless no other eligible model can handle the task.")
-	}
-	b.WriteString("\n\nAvailable Harnesses, Models (ID + paid/free + priority user notes), and Profiles (system_prompt, skills, mcp_servers):\n")
-
-	harnesses := make([]string, 0, len(catalog.ModelsByHarness))
-	for h := range catalog.ModelsByHarness {
-		if len(catalog.ProfilesByHarness[h]) > 0 {
-			harnesses = append(harnesses, h)
+	for _, d := range definitions {
+		p := d.prompt
+		if runes := []rune(p); len(runes) > 360 {
+			p = string(runes[:359]) + "…"
 		}
+		fmt.Fprintf(&b, "\n%s profiles=[%s] skills=[%s] mcps=[%s] prompt=%s\n", d.id, strings.Join(d.profiles, ", "), d.skills, d.mcps, p)
 	}
-	sort.Slice(harnesses, func(i, j int) bool {
-		return harnessRank(harnesses[i]) < harnessRank(harnesses[j])
-	})
-
-	for _, h := range harnesses {
-		fmt.Fprintf(&b, "\n[Harness: %s]\nModels:\n", h)
-		for _, m := range catalog.ModelsByHarness[h] {
-			tier := "paid"
-			if m.Free {
-				tier = "free"
-			}
-			noteSuffix := ""
-			if note := strings.TrimSpace(m.Note); note != "" {
-				noteSuffix = fmt.Sprintf(" | PRIORITY USER NOTE: %s", strings.Join(strings.Fields(note), " "))
-			}
-			if len(m.ReasoningLevels) > 0 {
-				fmt.Fprintf(&b, "  - %s (%s, reasoning=[%s])%s\n", m.ID, tier, strings.Join(m.ReasoningLevels, ", "), noteSuffix)
-			} else {
-				fmt.Fprintf(&b, "  - %s (%s)%s\n", m.ID, tier, noteSuffix)
-			}
-		}
-		b.WriteString("Profiles:\n")
-		for _, pr := range catalog.ProfilesByHarness[h] {
-			skills := "none"
-			if len(pr.Skills) > 0 {
-				skills = strings.Join(pr.Skills, ", ")
-			}
-			mcps := "none"
-			if len(pr.MCPServers) > 0 {
-				mcps = strings.Join(pr.MCPServers, ", ")
-			}
-			prompt := strings.Join(strings.Fields(pr.SystemPrompt), " ")
-			if len([]rune(prompt)) > 360 {
-				prompt = string([]rune(prompt)[:359]) + "…"
-			}
-			fmt.Fprintf(&b, "  - %s | skills=[%s] | mcps=[%s] | prompt=%s\n", pr.ID, skills, mcps, prompt)
+	if len(criteria) == 1 {
+		for key, card := range criteria {
+			fmt.Fprintf(&b, "\nOnly model %s | %s\n", key, card)
 		}
 	}
 	return b.String()
 }
 
-func buildProfileCriteria(catalog OrchestratorCatalog, onlyHarness string) map[string]string {
-	criteria := make(map[string]string)
-	for h, profs := range catalog.ProfilesByHarness {
-		if onlyHarness != "" && h != onlyHarness {
-			continue
-		}
-		if len(catalog.ModelsByHarness[h]) == 0 {
-			continue
-		}
-		for _, pr := range profs {
-			skills := "none"
-			if len(pr.Skills) > 0 {
-				skills = strings.Join(pr.Skills, ", ")
-			}
-			mcps := "none"
-			if len(pr.MCPServers) > 0 {
-				mcps = strings.Join(pr.MCPServers, ", ")
-			}
-			prompt := strings.Join(strings.Fields(pr.SystemPrompt), " ")
-			if len([]rune(prompt)) > 280 {
-				prompt = string([]rune(prompt)[:279]) + "…"
-			}
-			criteria[pr.ID] = fmt.Sprintf("harness=%s | skills=[%s] | mcps=[%s] | system_prompt=%s", h, skills, mcps, prompt)
+func buildProfileCriteria(definitions []jevProfileDefinition) map[string]string {
+	out := map[string]string{}
+	for _, d := range definitions {
+		for _, id := range d.profiles {
+			out[id] = "harness=" + profileHarnessFromID(id) + " | description=" + d.id
 		}
 	}
-	return criteria
-}
-
-func buildModelCriteria(catalog OrchestratorCatalog, onlyHarness string) (map[string]string, map[string]struct {
-	Harness string
-	Model   OrchestratorModel
-}) {
-	criteria := make(map[string]string)
-	lookup := make(map[string]struct {
-		Harness string
-		Model   OrchestratorModel
-	})
-	for h, models := range catalog.ModelsByHarness {
-		if onlyHarness != "" && h != onlyHarness {
-			continue
-		}
-		if len(catalog.ProfilesByHarness[h]) == 0 {
-			continue
-		}
-		for _, m := range models {
-			key := h + "::" + m.ID
-			tier := "paid"
-			if m.Free {
-				tier = "free"
-			}
-			notePrefix := ""
-			if note := strings.TrimSpace(m.Note); note != "" {
-				notePrefix = fmt.Sprintf("PRIORITY USER RULE: %s | ", strings.Join(strings.Fields(note), " "))
-			}
-			if len(m.ReasoningLevels) > 0 {
-				criteria[key] = fmt.Sprintf("%sharness=%s | model=%s | pricing=%s | reasoning_levels=[%s]", notePrefix, h, m.ID, tier, strings.Join(m.ReasoningLevels, ", "))
-			} else {
-				criteria[key] = fmt.Sprintf("%sharness=%s | model=%s | pricing=%s", notePrefix, h, m.ID, tier)
-			}
-			lookup[key] = struct {
-				Harness string
-				Model   OrchestratorModel
-			}{Harness: h, Model: m}
-		}
-	}
-	return criteria, lookup
+	return out
 }
 
 func profileHarnessFromID(pid string) string {
@@ -559,11 +505,14 @@ func profileHarnessFromID(pid string) string {
 func answerProb(ans JevSystemOneAnswer, key string) float64 {
 	if ans.Probabilities != nil {
 		if p, ok := ans.Probabilities[key]; ok {
+			if p < 0 || p > 1 {
+				return 0
+			}
 			return p
 		}
 	}
 	if ans.Choice == key {
-		if ans.Confidence > 0 {
+		if ans.Confidence > 0 && ans.Confidence <= 1 {
 			return ans.Confidence
 		}
 		return 1.0
@@ -571,310 +520,371 @@ func answerProb(ans JevSystemOneAnswer, key string) float64 {
 	return 0
 }
 
-func buildEffortCriteria(levels []string) map[string]string {
-	desc := map[string]string{
-		"off":     "Disable reasoning for trivial edits and lookups",
-		"none":    "No reasoning overhead; instant direct answers for trivial edits or lookups",
-		"minimal": "Minimal fast reasoning for very simple, mechanical changes",
-		"low":     "Light, fast reasoning for straightforward edits, quick fixes, and simple tests",
-		"medium":  "Balanced reasoning depth and speed for everyday engineering tasks",
-		"high":    "Deep reasoning for complex debugging, multi-file architecture, code review, and subtle bugs",
-		"xhigh":   "Extra-high reasoning depth for very hard architectural, concurrency, or reverse-engineering problems",
-		"max":     "Maximum reasoning depth for the most difficult systems/security/RE tasks",
-		"ultra":   "Maximum reasoning depth with automatic deep planning for extreme multi-step problems",
+// A malformed choice can still carry usable probabilities. Consider only
+// scores attached to keys in this particular question, breaking ties by ID.
+func jevGroupWinner(answer JevSystemOneAnswer, criteria map[string]string) string {
+	if key := strings.TrimSpace(answer.Choice); key != "" {
+		if _, ok := criteria[key]; ok {
+			return key
+		}
 	}
-	out := make(map[string]string, len(levels))
-	for _, lv := range levels {
-		k := strings.ToLower(strings.TrimSpace(lv))
-		if k == "" {
+	var best string
+	var score float64
+	for _, k := range slices.Sorted(maps.Keys(criteria)) {
+		if p := answerProb(answer, k); p > score {
+			best, score = k, p
+		}
+	}
+	return best
+}
+
+type jevChoiceOption struct {
+	harness string
+	model   OrchestratorModel
+	effort  string
+}
+
+func (m OrchestratorModel) effortTier(level string) string {
+	if tier := m.localFacts[level].tier; tier != "" {
+		return tier
+	}
+	if len(m.localFacts) == 0 && m.Free {
+		return "free"
+	}
+	return "?"
+}
+
+// Rank only the free choices still present after account and Space filters.
+// One unfamiliar level makes the maximum for that model ambiguous.
+func highestFreeEffortRank(m OrchestratorModel) (int, bool) {
+	maxRank := -1
+	for _, level := range m.ReasoningLevels {
+		if level == "" || m.effortTier(level) != "free" {
 			continue
 		}
-		if d, ok := desc[k]; ok {
-			out[k] = d
-		} else {
-			out[k] = "Reasoning effort level: " + k
+		rank, ok := reasoningEffortRank(level)
+		if !ok {
+			return 0, false
 		}
+		maxRank = max(maxRank, rank)
 	}
-	return out
+	return maxRank, maxRank >= 0
 }
 
-func chooseEffortWithJev(ctx context.Context, backend JevResolvedBackend, task string, harness, modelID, modelNote string, levels []string) (effort string, conf float64, called bool) {
-	if len(levels) == 0 {
-		return "", 0, false
+func buildJevModelOptions(catalog OrchestratorCatalog) (map[string]string, map[string]jevChoiceOption) {
+	type modelOption struct {
+		key, card string
+		option    jevChoiceOption
 	}
-	if len(levels) == 1 {
-		return levels[0], 1.0, false
-	}
-	crit := buildEffortCriteria(levels)
-	if len(crit) <= 1 {
-		for k := range crit {
-			return k, 1.0, false
+	entries := make([]modelOption, 0)
+	promptNonBlank := strings.TrimSpace(catalog.jevModelPrompt) != ""
+	for h, ms := range catalog.ModelsByHarness {
+		if len(catalog.ProfilesByHarness[h]) == 0 {
+			continue
 		}
-		return "", 0, false
+		for _, m := range ms {
+			highestRank, rankable := 0, false
+			if promptNonBlank {
+				highestRank, rankable = highestFreeEffortRank(m)
+			}
+			levels := m.ReasoningLevels
+			if len(levels) == 0 {
+				levels = []string{""}
+			}
+			for _, eff := range levels {
+				suffix := ""
+				if eff != "" {
+					suffix = "@" + eff
+				}
+				key := h + "::" + m.ID + suffix
+				card := m.CardCriteria[eff]
+				if card == "" {
+					card = fmt.Sprintf("pool(%s ctx=? out=? image=?) | ref(?) | base(?) | mode(?)", m.effortTier(eff))
+				}
+				if rankable && eff != "" && m.effortTier(eff) == "free" {
+					if rank, _ := reasoningEffortRank(eff); rank == highestRank {
+						card += " | highest=1"
+					} else {
+						card += " | highest=0"
+					}
+				}
+				entries = append(entries, modelOption{key, card, jevChoiceOption{h, m, eff}})
+			}
+		}
 	}
-	noteBlock := ""
-	if n := strings.TrimSpace(modelNote); n != "" {
-		noteBlock = fmt.Sprintf("Model Priority User Note: %s\n", strings.Join(strings.Fields(n), " "))
-	}
-	state := fmt.Sprintf("Task Request:\n%s\n\nSelected Harness: %s\nSelected Model: %s\n%sAvailable Reasoning Effort Levels: [%s]\n",
-		strings.TrimSpace(task), harness, modelID, noteBlock, strings.Join(levels, ", "))
-	resp, err := callJevSystemOne(ctx, backend, JevSystemOneRequest{
-		Model: backend.Model,
-		State: state,
-		Questions: map[string]JevSystemOneQuestion{
-			"effort": {
-				Type:         "choice",
-				Instructions: "Select the optimal reasoning effort level for this task and model. Use lower/faster levels (off/none/minimal/low) for trivial or mechanical tasks, medium for standard coding, and high/xhigh/max/ultra for complex architecture, deep debugging, reverse engineering, or critical code review.",
-				Criteria:     crit,
-			},
-		},
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].key == entries[j].key {
+			if entries[i].option.model.ID == entries[j].option.model.ID {
+				return entries[i].option.effort < entries[j].option.effort
+			}
+			return entries[i].option.model.ID < entries[j].option.model.ID
+		}
+		return entries[i].key < entries[j].key
 	})
-	if err != nil {
-		return "", 0, true
+	opts := map[string]jevChoiceOption{}
+	criteria := map[string]string{}
+	counts := map[string]int{}
+	for _, e := range entries {
+		counts[e.key]++
 	}
-	ans, ok := resp.Answers["effort"]
-	if !ok {
-		return "", 0, true
+	for i, e := range entries {
+		key := e.key
+		if counts[key] > 1 {
+			key = fmt.Sprintf("option-%03d", i+1)
+		}
+		opts[key] = e.option
+		if counts[e.key] > 1 {
+			e.card = fmt.Sprintf("harness=%s model=%s effort=%s | %s", e.option.harness, e.option.model.ID, e.option.effort, e.card)
+		}
+		criteria[key] = e.card
 	}
-	ch := strings.ToLower(strings.TrimSpace(ans.Choice))
-	if crit[ch] == "" {
-		return "", 0, true
-	}
-	return ch, answerProb(ans, ch), true
+	return criteria, opts
 }
 
-// selectWithJev uses TypeSafe JEV System One API to choose a coherent (profile, model) pair
-// strictly from the sanitized Punkt-2 OrchestratorCatalog.
+const jevModelInstructionStem = "Choose a model and effort on the profile harness. Respect task requirements and local limits. Prioritize relevant measurements for the exact effort. Treat base scores as background and discount estimates. Never add scores across tests or transfer between efforts."
+const jevLeastSufficientFallback = "Prefer the least sufficient effort."
+const jevHighestEffortNote = "For each free model on this harness, highest=1 marks its highest available effort and highest=0 marks a lower effort."
+
+func buildJevSelectionRequest(task string, catalog OrchestratorCatalog) (JevSystemOneRequest, map[string]string, map[string]jevChoiceOption, error) {
+	definitions := profileDefinitions(catalog)
+	profiles := buildProfileCriteria(definitions)
+	criteria, opts := buildJevModelOptions(catalog)
+	if len(opts) == 0 || len(profiles) == 0 {
+		return JevSystemOneRequest{}, nil, nil, errors.New("no eligible harnesses/models/profiles available for this Space")
+	}
+	state := formatSanitizedCatalogForJev(task, definitions, criteria)
+	questions := map[string]JevSystemOneQuestion{}
+	if len(profiles) > 1 {
+		instructions := "Choose a listed profile for the task on the same harness as the model. Use shared role descriptions. Do not invent missing task details."
+		if prompt := strings.TrimSpace(catalog.jevProfilePrompt); prompt != "" {
+			instructions += "\n\n" + prompt
+		}
+		questions["profile"] = JevSystemOneQuestion{Type: "choice", Instructions: instructions, Criteria: profiles}
+	}
+	if len(opts) > 1 {
+		instructions := jevModelInstructionStem + " " + jevLeastSufficientFallback
+		if prompt := strings.TrimSpace(catalog.jevModelPrompt); prompt != "" {
+			instructions = jevModelInstructionStem + " Use the least sufficient effort only as a fallback where no user preference applies."
+			for _, card := range criteria {
+				if strings.HasSuffix(card, " | highest=1") {
+					instructions += "\n\n" + jevHighestEffortNote
+					break
+				}
+			}
+			instructions += "\n\n" + prompt
+		}
+		questions["model"] = JevSystemOneQuestion{Type: "choice", Instructions: instructions, Criteria: criteria}
+	}
+	return JevSystemOneRequest{State: state, Questions: questions}, profiles, opts, nil
+}
+
+// System One caps ChoiceQuestion.criteria at 255 entries. This can happen
+// even with a modest model catalog once we expand the allowed efforts.
+// Compare candidates within each harness first so that no harness loses
+// all of its candidates before the joint decision. Scores from separate
+// questions are never compared with each other.
+const jevChoiceLimit = 255
+
+func shortlistJevOptions(ctx context.Context, backend JevResolvedBackend, req JevSystemOneRequest, opts map[string]jevChoiceOption) (int, error) {
+	calls := 0
+	for {
+		batch := JevSystemOneRequest{Model: backend.Model, State: req.State, Questions: map[string]JevSystemOneQuestion{}}
+		parents := map[string]string{}
+		finalists := map[string]map[string]string{}
+		for _, name := range []string{"profile", "model"} {
+			q := req.Questions[name]
+			if len(q.Criteria) <= jevChoiceLimit {
+				continue
+			}
+			finalists[name] = map[string]string{}
+			byHarness := map[string][]string{}
+			for _, key := range slices.Sorted(maps.Keys(q.Criteria)) {
+				h := profileHarnessFromID(key)
+				if name == "model" {
+					h = opts[key].harness
+				}
+				byHarness[h] = append(byHarness[h], key)
+			}
+			for _, h := range slices.Sorted(maps.Keys(byHarness)) {
+				keys := byHarness[h]
+				if len(keys) == 1 {
+					finalists[name][keys[0]] = q.Criteria[keys[0]]
+					continue
+				}
+				count := (len(keys) + jevChoiceLimit - 1) / jevChoiceLimit
+				for group := range slices.Chunk(keys, (len(keys)+count-1)/count) {
+					id := fmt.Sprintf("%s_%03d", name, len(parents)+1)
+					criteria := map[string]string{}
+					for _, k := range group {
+						criteria[k] = q.Criteria[k]
+					}
+					parents[id] = name
+					batch.Questions[id] = JevSystemOneQuestion{Type: "choice", Criteria: criteria,
+						Instructions: "Pick the strongest candidate for this task in this group. " + q.Instructions}
+				}
+			}
+		}
+		if len(finalists) == 0 {
+			return calls, nil
+		}
+		if len(batch.Questions) == 0 {
+			return calls, errors.New("too many distinct harnesses for a JEV decision")
+		}
+		response, err := callJevSystemOne(ctx, backend, batch)
+		if err != nil {
+			return calls, err
+		}
+		calls++
+		for id, parent := range parents {
+			k := jevGroupWinner(response.Answers[id], batch.Questions[id].Criteria)
+			card, ok := batch.Questions[id].Criteria[k]
+			if !ok {
+				return calls, fmt.Errorf("JEV returned an invalid choice for group %s", id)
+			}
+			finalists[parent][k] = card
+		}
+		for name, selected := range finalists {
+			// The profile criteria are also the caller's validated profile set.
+			clear(req.Questions[name].Criteria)
+			maps.Copy(req.Questions[name].Criteria, selected)
+			if name == "model" {
+				maps.DeleteFunc(opts, func(k string, _ jevChoiceOption) bool {
+					_, ok := selected[k]
+					return !ok
+				})
+			}
+		}
+	}
+}
+
+// A failed shortlist or an invalid final choice must be retried on the next
+// listed model with a fresh catalog. Never mix scores from different engines.
 func selectWithJev(ctx context.Context, backend JevResolvedBackend, task string, catalog OrchestratorCatalog) (JevSelectionResult, error) {
+	start := time.Now()
+	var result JevSelectionResult
+	err := tryJevBackends(ctx, backend, func(ctx context.Context, b JevResolvedBackend) error {
+		var err error
+		result, err = selectWithJevAttempt(ctx, b, task, catalog)
+		return err
+	})
+	if err == nil {
+		result.LatencyMs = time.Since(start).Milliseconds()
+	}
+	return result, err
+}
+
+// Ask only for dimensions with a choice. If the harnesses disagree,
+// repair from the same response using only positively scored alternatives.
+func selectWithJevAttempt(ctx context.Context, backend JevResolvedBackend, task string, catalog OrchestratorCatalog) (JevSelectionResult, error) {
 	task = strings.TrimSpace(task)
 	if task == "" {
 		return JevSelectionResult{}, errors.New("task description is required for JEV selection (--task)")
 	}
-
-	profileCriteria := buildProfileCriteria(catalog, "")
-	modelCriteria, modelLookup := buildModelCriteria(catalog, "")
-	if len(profileCriteria) == 0 || len(modelCriteria) == 0 {
-		if catalog.EarliestResetTime != "" {
-			return JevSelectionResult{}, fmt.Errorf("no eligible harnesses/models/profiles available for this Space (earliest reset: %s)", catalog.EarliestResetTime)
-		}
-		return JevSelectionResult{}, errors.New("no eligible harnesses/models/profiles available for this Space")
-	}
-
-	start := time.Now()
-	// Fast path: if only 1 profile and 1 model exist total, return directly without wasting a round-trip.
-	if len(profileCriteria) == 1 && len(modelCriteria) == 1 {
-		var onlyProf string
-		for k := range profileCriteria {
-			onlyProf = k
-		}
-		var onlyModelKey string
-		for k := range modelLookup {
-			onlyModelKey = k
-		}
-		mEntry := modelLookup[onlyModelKey]
-		eff, effConf, effCalled := chooseEffortWithJev(ctx, backend, task, mEntry.Harness, mEntry.Model.ID, mEntry.Model.Note, mEntry.Model.ReasoningLevels)
-		calls := 0
-		if effCalled {
-			calls = 1
-		}
-		return JevSelectionResult{
-			Mode:              "jev",
-			JevProvider:       backend.Provider,
-			JevModel:          backend.Model,
-			Profile:           onlyProf,
-			Harness:           mEntry.Harness,
-			Model:             mEntry.Model.ID,
-			Free:              mEntry.Model.Free,
-			Effort:            eff,
-			ProfileConfidence: 1,
-			ModelConfidence:   1,
-			EffortConfidence:  effConf,
-			Calls:             calls,
-			LatencyMs:         time.Since(start).Milliseconds(),
-		}, nil
-	}
-
-	state := formatSanitizedCatalogForJev(task, catalog)
-	questions := map[string]JevSystemOneQuestion{}
-	if len(profileCriteria) > 1 {
-		questions["profile"] = JevSystemOneQuestion{
-			Type: "choice",
-			Instructions: "Select the single best agent profile for this task based on each profile's system_prompt, skills, mcp_servers, and available harness models (including any PRIORITY USER NOTE rules on models). " +
-				"Choose reviewer for code review, security audits, diff inspection, or PR review tasks; choose developer for implementation, architecture, debugging, testing, frontend/backend coding, or reverse engineering; match any other specialized profile when present. " +
-				"When a model on a specific harness has a PRIORITY USER NOTE explicitly targeting this task class, prefer a matching profile on that harness.",
-			Criteria: profileCriteria,
-		}
-	}
-	if len(modelCriteria) > 1 {
-		questions["model"] = JevSystemOneQuestion{
-			Type: "choice",
-			Instructions: "Select the single best model (harness::model_id) for this task. " +
-				"HIGHEST PRIORITY: If any model has a PRIORITY USER RULE / PRIORITY USER NOTE, obey that user rule strictly over generic heuristics — prefer a model whose user rule targets this task class (e.g. small simple tasks, code review only, or complex long tasks), and AVOID selecting a model whose user rule restricts it to a different task class unless no other eligible model fits. " +
-				"Otherwise, choose stronger frontier paid models for complex architecture, deep debugging, reverse engineering, or thorough code review, and fast or free models for simple, trivial, or smoke-test tasks.",
-			Criteria: modelCriteria,
-		}
-	}
-
-	calls := 1
-	resp1, err := callJevSystemOne(ctx, backend, JevSystemOneRequest{
-		Model:     backend.Model,
-		State:     state,
-		Questions: questions,
-	})
+	request, profiles, opts, err := buildJevSelectionRequest(task, catalog)
 	if err != nil {
 		return JevSelectionResult{}, err
 	}
-
-	var profAns, modAns JevSystemOneAnswer
-	if len(profileCriteria) == 1 {
-		for k := range profileCriteria {
-			profAns = JevSystemOneAnswer{Type: "choice", Choice: k, Confidence: 1, Probabilities: map[string]float64{k: 1}}
-		}
-	} else {
-		profAns = resp1.Answers["profile"]
+	request.Model = backend.Model
+	calls, err := shortlistJevOptions(ctx, backend, request, opts)
+	if err != nil {
+		return JevSelectionResult{}, err
 	}
-	if len(modelCriteria) == 1 {
-		for k := range modelCriteria {
-			modAns = JevSystemOneAnswer{Type: "choice", Choice: k, Confidence: 1, Probabilities: map[string]float64{k: 1}}
+	var response JevSystemOneResponse
+	if len(profiles) > 1 || len(opts) > 1 {
+		resp, err := callJevSystemOne(ctx, backend, request)
+		if err != nil {
+			return JevSelectionResult{}, err
 		}
-	} else {
-		modAns = resp1.Answers["model"]
-	}
-
-	chosenProf := strings.TrimSpace(profAns.Choice)
-	chosenModKey := strings.TrimSpace(modAns.Choice)
-	profConf := answerProb(profAns, chosenProf)
-	modConf := answerProb(modAns, chosenModKey)
-
-	// Validate same-harness coherence.
-	profOK := profileCriteria[chosenProf] != ""
-	modEntry, modOK := modelLookup[chosenModKey]
-	if !profOK || !modOK || profileHarnessFromID(chosenProf) != modEntry.Harness {
-		// Find the best valid same-harness (profile, model) pair maximizing joint probability P(p) * P(m).
-		// Use small floor epsilon so a specialized profile (P=0.99) isn't zeroed out if model mass went elsewhere.
-		const eps = 1e-4
-		bestScore := -1.0
-		bestProf := ""
-		bestModKey := ""
-
-		profKeys := make([]string, 0, len(profileCriteria))
-		for k := range profileCriteria {
-			profKeys = append(profKeys, k)
-		}
-		sort.Strings(profKeys)
-		modKeys := make([]string, 0, len(modelLookup))
-		for k := range modelLookup {
-			modKeys = append(modKeys, k)
-		}
-		sort.Strings(modKeys)
-
-		for _, pk := range profKeys {
-			ph := profileHarnessFromID(pk)
-			pp := answerProb(profAns, pk)
-			for _, mk := range modKeys {
-				me := modelLookup[mk]
-				if me.Harness != ph {
-					continue
-				}
-				mp := answerProb(modAns, mk)
-				score := (pp + eps) * (mp + eps)
-				if score > bestScore {
-					bestScore = score
-					bestProf = pk
-					bestModKey = mk
-				}
-			}
-		}
-
-		if bestProf == "" || bestModKey == "" {
-			return JevSelectionResult{}, errors.New("JEV could not find a coherent (profile, model) pair within any single harness")
-		}
-		winHarness := profileHarnessFromID(bestProf)
-
-		// Compute probability mass within the winning harness; if either dimension had low mass (< 0.25)
-		// and multiple choices exist on that harness, run a fast constrained refinement call (~80ms).
-		var profMass, modMass float64
-		for _, pk := range profKeys {
-			if profileHarnessFromID(pk) == winHarness {
-				profMass += answerProb(profAns, pk)
-			}
-		}
-		for _, mk := range modKeys {
-			if modelLookup[mk].Harness == winHarness {
-				modMass += answerProb(modAns, mk)
-			}
-		}
-
-		subProfCrit := buildProfileCriteria(catalog, winHarness)
-		subModCrit, _ := buildModelCriteria(catalog, winHarness)
-		q2 := map[string]JevSystemOneQuestion{}
-		if profMass < 0.25 && len(subProfCrit) > 1 {
-			q2["profile"] = JevSystemOneQuestion{
-				Type:         "choice",
-				Instructions: fmt.Sprintf("Choose the best %s profile for this task.", winHarness),
-				Criteria:     subProfCrit,
-			}
-		}
-		if modMass < 0.25 && len(subModCrit) > 1 {
-			q2["model"] = JevSystemOneQuestion{
-				Type:         "choice",
-				Instructions: fmt.Sprintf("Choose the best %s model for this task. HIGHEST PRIORITY: strictly obey any PRIORITY USER RULE attached to a model over generic heuristics.", winHarness),
-				Criteria:     subModCrit,
-			}
-		}
-		if len(q2) > 0 {
-			calls++
-			if resp2, err2 := callJevSystemOne(ctx, backend, JevSystemOneRequest{
-				Model:     backend.Model,
-				State:     state,
-				Questions: q2,
-			}); err2 == nil {
-				if a, ok := resp2.Answers["profile"]; ok && subProfCrit[strings.TrimSpace(a.Choice)] != "" {
-					bestProf = strings.TrimSpace(a.Choice)
-					profAns = a
-				}
-				if a, ok := resp2.Answers["model"]; ok {
-					if _, exists := modelLookup[strings.TrimSpace(a.Choice)]; exists {
-						bestModKey = strings.TrimSpace(a.Choice)
-						modAns = a
-					}
-				}
-			}
-		}
-
-		chosenProf = bestProf
-		chosenModKey = bestModKey
-		modEntry = modelLookup[chosenModKey]
-		profConf = answerProb(profAns, chosenProf)
-		modConf = answerProb(modAns, chosenModKey)
-	}
-
-	eff, effConf, effCalled := chooseEffortWithJev(ctx, backend, task, modEntry.Harness, modEntry.Model.ID, modEntry.Model.Note, modEntry.Model.ReasoningLevels)
-	if effCalled {
+		response = resp
 		calls++
 	}
-
-	return JevSelectionResult{
+	pAns, mAns := response.Answers["profile"], response.Answers["model"]
+	pKeys := slices.Sorted(maps.Keys(profiles))
+	mKeys := slices.Sorted(maps.Keys(opts))
+	if len(profiles) == 1 {
+		pAns = JevSystemOneAnswer{Choice: pKeys[0], Confidence: 1}
+	}
+	if len(opts) == 1 {
+		mAns = JevSystemOneAnswer{Choice: mKeys[0], Confidence: 1}
+	}
+	chosenP := strings.TrimSpace(pAns.Choice)
+	chosenM := strings.TrimSpace(mAns.Choice)
+	pValid := profiles[chosenP] != ""
+	_, mValid := opts[chosenM]
+	// Invalid hallucinations are usable only when the response scored valid alternatives.
+	validPScore := false
+	for _, k := range pKeys {
+		if answerProb(pAns, k) > 0 {
+			validPScore = true
+		}
+	}
+	validMScore := false
+	for _, k := range mKeys {
+		if answerProb(mAns, k) > 0 {
+			validMScore = true
+		}
+	}
+	if !pValid && !validPScore {
+		return JevSelectionResult{}, errors.New("JEV returned an invalid profile choice without valid scored alternatives")
+	}
+	if !mValid && !validMScore {
+		return JevSelectionResult{}, errors.New("JEV returned an invalid model choice without valid scored alternatives")
+	}
+	if !pValid {
+		chosenP = ""
+	}
+	if !mValid {
+		chosenM = ""
+	}
+	coherent := func(pk, mk string) bool { return pk != "" && mk != "" && profileHarnessFromID(pk) == opts[mk].harness }
+	if !coherent(chosenP, chosenM) {
+		best := -1.0
+		bp, bm := "", ""
+		for _, pk := range pKeys {
+			for _, mk := range mKeys {
+				if profileHarnessFromID(pk) != opts[mk].harness {
+					continue
+				}
+				pp, mp := answerProb(pAns, pk), answerProb(mAns, mk)
+				if pp <= 0 || mp <= 0 {
+					continue
+				}
+				score := pp * mp
+				if score > best {
+					best, bp, bm = score, pk, mk
+				}
+			}
+		}
+		if bp == "" || bm == "" {
+			return JevSelectionResult{}, errors.New("JEV could not find a coherent scored (profile, model) pair within any single harness")
+		}
+		chosenP, chosenM = bp, bm
+	}
+	selected := opts[chosenM]
+	result := JevSelectionResult{
 		Mode:              "jev",
 		JevProvider:       backend.Provider,
 		JevModel:          backend.Model,
-		Profile:           chosenProf,
-		Harness:           modEntry.Harness,
-		Model:             modEntry.Model.ID,
-		Free:              modEntry.Model.Free,
-		Effort:            eff,
-		ProfileConfidence: profConf,
-		ModelConfidence:   modConf,
-		EffortConfidence:  effConf,
+		Profile:           chosenP,
+		Harness:           selected.harness,
+		Model:             selected.model.ID,
+		Free:              selected.model.Free,
+		Effort:            selected.effort,
+		ProfileConfidence: answerProb(pAns, chosenP),
+		ModelConfidence:   answerProb(mAns, chosenM),
 		Calls:             calls,
-		LatencyMs:         time.Since(start).Milliseconds(),
-	}, nil
+	}
+	if selected.effort != "" {
+		result.EffortConfidence = answerProb(mAns, chosenM)
+	}
+	return result, nil
 }
 
 func buildJevStatusReport(p Paths, reg Registry) JevStatusReport {
 	defs := normalizeGlobalDefaults(reg.Defaults, reg.Proxies)
 	pub := sanitizeGlobalDefaultsForPublic(defs)
 	rep := JevStatusReport{
+		Cards:             cardStore(p).Status(),
 		GlobalEnabled:     defs.JevAutoSelect == nil || *defs.JevAutoSelect,
 		ConfiguredMode:    pub.JevConfig.Provider,
 		ConfiguredModel:   pub.JevConfig.Model,
@@ -892,7 +902,7 @@ func buildJevStatusReport(p Paths, reg Registry) JevStatusReport {
 			rep.TypesafeKeyMasked = maskSecretKey(keys[0].APIKey)
 		}
 	}
-	backend, err := resolveJevBackend(p, reg)
+	backend, err := resolveJevRoute(p, reg, false)
 	if err != nil {
 		rep.Ready = false
 		rep.Error = err.Error()
@@ -971,7 +981,8 @@ func cmdSelect(p Paths, args []string) {
 	if task == "" {
 		fatal("usage: herdr-pool select --task \"<task description>\" [--cwd <path>] [--exclude-account id1,id2]")
 	}
-	backend, err := resolveJevBackend(p, reg)
+	attachModelCards(p, catalog)
+	backend, err := resolveJevRoute(p, reg, false)
 	if err != nil {
 		fatal("JEV backend unavailable: %v", err)
 	}
@@ -986,7 +997,11 @@ func cmdSelect(p Paths, args []string) {
 
 func cmdJev(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool jev <status|test|models>")
+		fatal("usage: herdr-pool jev <status|test|models|priority|set-priority|cards>")
+	}
+	if args[0] == "cards" {
+		cmdJevCards(p, args[1:])
+		return
 	}
 	reg, err := loadRegistry(p)
 	if err != nil {
@@ -997,9 +1012,19 @@ func cmdJev(p Paths, args []string) {
 		printJSON(buildJevStatusReport(p, reg))
 	case "models":
 		refreshJevCatalog(p, reg)
+	case "priority", "set-priority":
+		status, err := runJevPriority(p, reg, args)
+		if err != nil {
+			fatal("%v", err)
+		}
+		printJSON(status)
 	case "test":
+		cards := len(args) == 2 && args[1] == "--cards"
+		if !cards && len(args) != 1 {
+			fatal("usage: herdr-pool jev test [--cards]")
+		}
 		rep := buildJevStatusReport(p, reg)
-		backend, err := resolveJevBackend(p, reg)
+		backend, err := resolveJevRoute(p, reg, cards)
 		if err != nil {
 			printJSON(map[string]any{
 				"ok":     false,
@@ -1011,19 +1036,46 @@ func cmdJev(p Paths, args []string) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		resp, err := callJevSystemOne(ctx, backend, JevSystemOneRequest{
-			Model: backend.Model,
-			State: "Task: Review a git diff for race conditions, input validation bugs, and security issues without modifying code.",
-			Questions: map[string]JevSystemOneQuestion{
-				"profile": {
-					Type:         "choice",
-					Instructions: "Select the best agent profile for this task.",
-					Criteria: map[string]string{
-						"developer": "Full-stack implementation, architecture, debugging, testing, and reverse engineering",
-						"reviewer":  "Read-only code review, diff inspection, and security auditing",
+		var resp JevSystemOneResponse
+		err = tryJevBackends(ctx, backend, func(ctx context.Context, b JevResolvedBackend) error {
+			backend = b
+			var err error
+			req := JevSystemOneRequest{
+				Model: backend.Model,
+				State: "Task: Review a git diff for race conditions, input validation bugs, and security issues without modifying code.",
+				Questions: map[string]JevSystemOneQuestion{
+					"profile": {
+						Type:         "choice",
+						Instructions: "Select the best agent profile for this task.",
+						Criteria: map[string]string{
+							"developer": "Full-stack implementation, architecture, debugging, testing, and reverse engineering",
+							"reviewer":  "Read-only code review, diff inspection, and security auditing",
+						},
 					},
 				},
-			},
+			}
+			if cards {
+				req = cardLinkRequest(b.Model, []modelcards.LinkQuestion{{
+					Hint:       "deepseek/deepseek-v4.1-flash-1214",
+					Candidates: []modelcards.LinkCandidate{{Key: "openrouter/deepseek/deepseek-v4.1-flash-1214", Canonical: "deepseek/deepseek-v4.1-flash-1214", Release: "2026-12-14"}},
+				}})
+			}
+			resp, err = callJevSystemOne(ctx, b, req)
+			if err != nil {
+				return err
+			}
+			if cards {
+				ans := resp.Answers["q0"]
+				if ans.Type != "choice" {
+					return errors.New("JEV returned an invalid match response")
+				}
+				_, err := cardLinkAnswer(ans, req.Questions["q0"].Criteria)
+				return err
+			}
+			if choice := resp.Answers["profile"].Choice; choice != "developer" && choice != "reviewer" {
+				return errors.New("JEV returned an invalid test choice")
+			}
+			return nil
 		})
 		latency := time.Since(start).Milliseconds()
 		if err != nil {
@@ -1039,10 +1091,13 @@ func cmdJev(p Paths, args []string) {
 			return
 		}
 		ans := resp.Answers["profile"]
+		if cards {
+			ans = resp.Answers["q0"]
+		}
 		printJSON(map[string]any{
 			"ok":         true,
 			"provider":   backend.Provider,
-			"model":      resp.Model,
+			"model":      backend.Model,
 			"source":     resp.source,
 			"choice":     ans.Choice,
 			"confidence": ans.Confidence,
@@ -1050,6 +1105,6 @@ func cmdJev(p Paths, args []string) {
 			"status":     rep,
 		})
 	default:
-		fatal("unknown jev subcommand %q (expected: status, test, models)", args[0])
+		fatal("unknown jev subcommand %q (expected: status, test, models, priority, set-priority, cards)", args[0])
 	}
 }

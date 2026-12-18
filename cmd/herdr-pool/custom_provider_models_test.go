@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,7 +20,7 @@ func TestRefreshRegisteredProviderModelsMergesDiscoveryAndManifest(t *testing.T)
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer fixture-key" {
 			t.Errorf("unexpected catalog request: %s %s auth=%q", r.Method, r.URL.String(), r.Header.Get("Authorization"))
 		}
-		_, _ = fmt.Fprint(w, `{"data":[{"id":"vendor/model:latest","name":"Discovered","context_window":65536,"reasoning_levels":["low"]},{"id":"vendor/second"},{"id":"vendor/{env:KEY}"},{"id":"vendor/unsafe-name","name":"{file:/private/model-name}"},{"id":"vendor/secret-name","name":"fixture-key from upstream"},{"id":"fixture-key-leak"}]}`)
+		_, _ = fmt.Fprint(w, `{"data":[{"id":"vendor/model:latest","name":"Discovered","context_window":65536,"max_output_tokens":65536,"input_modalities":["text","image","audio"],"unknown_field":{"ignored":true},"reasoning_levels":["low"]},{"id":"vendor/second","max_output_tokens":"bad","input_modalities":null},{"id":"vendor/image-only","max_output_tokens":null,"input_modalities":["image"]},{"id":"vendor/audio-only","max_output_tokens":{},"input_modalities":["audio"]},{"id":"vendor/mixed-invalid","max_output_tokens":-3,"input_modalities":["image",9,"video"]},{"id":"vendor/{env:KEY}"},{"id":"vendor/unsafe-name","name":"{file:/private/model-name}"},{"id":"vendor/secret-name","name":"fixture-key from upstream"},{"id":"fixture-key-leak"}]}`)
 	}))
 	defer server.Close()
 	p := routerTestPaths(t)
@@ -40,7 +41,7 @@ func TestRefreshRegisteredProviderModelsMergesDiscoveryAndManifest(t *testing.T)
 		t.Fatal(err)
 	}
 	count, err := refreshRegisteredProviderCatalog(p, registeredAPIKeyProviderFrom(provider), "")
-	if err != nil || count != 4 {
+	if err != nil || count != 7 {
 		t.Fatalf("refresh returned count=%d, err=%v", count, err)
 	}
 	if _, err := os.Stat(registeredProviderCatalogPath(p, provider.ID)); err != nil {
@@ -51,9 +52,13 @@ func TestRefreshRegisteredProviderModelsMergesDiscoveryAndManifest(t *testing.T)
 		t.Fatalf("refresh changed credential file: err=%v", err)
 	}
 	models := opencodeAPIModelCatalog(p, registeredAPIKeyProviderFrom(provider))
-	if len(models) != 5 || models[0].ID != provider.ID+"/vendor/model:latest" || models[0].Name != "Manifest name" || models[0].ContextWindow != 65536 || len(models[0].ReasoningLevels) != 2 ||
-		models[1].ID != provider.ID+"/vendor/second" || models[2].ID != provider.ID+"/vendor/unsafe-name" || models[2].Name != "vendor/unsafe-name" ||
-		models[3].ID != provider.ID+"/vendor/secret-name" || models[3].Name != "vendor/secret-name" || models[4].ID != provider.ID+"/vendor/manual:tag" || models[4].Name != "Manual" {
+	if len(models) != 8 || models[0].ID != provider.ID+"/vendor/model:latest" || models[0].Name != "Manifest name" || models[0].ContextWindow != 65536 || models[0].MaxOutputTokens != 65536 || !slices.Equal(models[0].InputModalities, []string{"text", "image"}) || len(models[0].ReasoningLevels) != 2 ||
+		models[1].ID != provider.ID+"/vendor/second" || models[1].MaxOutputTokens != 0 || len(models[1].InputModalities) != 0 ||
+		models[2].ID != provider.ID+"/vendor/image-only" || !slices.Equal(models[2].InputModalities, []string{"image"}) || models[2].MaxOutputTokens != 0 ||
+		models[3].ID != provider.ID+"/vendor/audio-only" || len(models[3].InputModalities) != 0 || models[3].MaxOutputTokens != 0 ||
+		models[4].ID != provider.ID+"/vendor/mixed-invalid" || !slices.Equal(models[4].InputModalities, []string{"image"}) || models[4].MaxOutputTokens != 0 ||
+		models[5].ID != provider.ID+"/vendor/unsafe-name" || models[5].Name != "vendor/unsafe-name" ||
+		models[6].ID != provider.ID+"/vendor/secret-name" || models[6].Name != "vendor/secret-name" || models[7].ID != provider.ID+"/vendor/manual:tag" || models[7].Name != "Manual" {
 		t.Fatalf("unexpected merged model catalog: %+v", models)
 	}
 	cacheBytes, err := os.ReadFile(registeredProviderCatalogPath(p, provider.ID))

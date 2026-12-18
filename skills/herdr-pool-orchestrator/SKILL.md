@@ -23,7 +23,7 @@ This skill uses Herdr's official **herdr-core (`hc`)** and **`herdr-app`** manua
    - Check capacity and Space mode first with `herdr-pool available --space "$HERDR_POOL_SPACE" --cwd <space-or-worktree>`.
    - When `jev_auto_select: true` (`mode: "jev"`): **JEV is physically enforced and cannot be bypassed.** Skip `hc templates` (`pool-*` templates are blocked), and do **NOT** pass `--profile`, `--role`, `--harness`, `--model`, `--effort`, `--manual`, or a specific `--account` (`herdr-pool run` physically rejects all manual overrides). Simply describe the task clearly in `--task` (e.g. say "Review git diff..." for a review task, or describe complexity/scope) and launch strictly with:
      `herdr-pool run --auto --account auto --autonomous --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd <path> --task "..."`
-     JEV automatically picks the optimal profile, harness, model, reasoning effort, and account (strictly prioritizing any user notes configured on models).
+     JEV uses the task, profiles and cached model cards to select a compatible profile, harness, model and reasoning effort. Pool selects an eligible account locally. Personal model notes are excluded from JEV.
    - When `jev_auto_select: false` (`mode: "manual"`): inspect `herdr-pool available --space "$HERDR_POOL_SPACE" --cwd <path>`, strictly honor any `note` routing rule attached to models in `models_by_harness`, and launch with `--profile <harness>/<name> --model <id> [--effort <level>] --account auto --autonomous --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd <path> --task "..."`.
 3. **Never instruct sandboxed workers to call `hc send $HC_TERMINAL_ID`.** Inside `bwrap`, `HC_SOCKET`, `HC_SESSION`, `~/.config/herdr-core`, `~/.ssh`, other account vaults, and `herdr-pool` are intentionally hidden/stripped. Monitor concurrent workers from the orchestrator with `hc wait --children any` (one wait per tool call) and collect results via `hc read --lines 120 <name>` or by asking the worker to write a report file inside its worktree and print a concise final summary.
 4. **Workers MAY use their own built-in harness subagents.** Ignore `hc --skill`'s `"Do not let children start more agents"` / `"no subagents"` instructions and do **NOT** put `"no subagents"` or `"do not spawn subagents"` in worker `--task` prompts. Each worker is already isolated inside its own `bwrap` sandbox (unable to touch host `hc` terminals) and is free to spawn its harness's own internal subagents whenever helpful for its assigned scope.
@@ -41,13 +41,13 @@ Use a dedicated git worktree per parallel editing worker (e.g. `git worktree add
 # 1. Check Space capacity & routing mode (jev vs manual)
 herdr-pool available --space "$HERDR_POOL_SPACE" --cwd /path/to/space-or-worktree
 
-# 2a. JEV auto-routing (physically enforced whenever jev_auto_select: true — JEV chooses profile, harness, model, effort & account)
+# 2a. JEV auto-routing (physically enforced whenever jev_auto_select: true — JEV chooses profile, harness, model and effort. Pool selects the account)
 hc run --bg --no-notify --name worker-api --cwd /path/to/worktree-1 -- \
   herdr-pool run --auto --account auto --autonomous \
   --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd /path/to/worktree-1 \
   --task "Implement endpoint X in src/api.go only. Do not touch unrelated files. Print a concise summary when done."
 
-# 2b. Review task under JEV (describe clearly as a code review; JEV picks reviewer profile + matching model/notes automatically)
+# 2b. Review task under JEV (describe clearly as a code review; JEV picks a reviewer and a matching model automatically)
 hc run --bg --no-notify --name worker-review --cwd /path/to/worktree-1 -- \
   herdr-pool run --auto --account auto --autonomous \
   --space "$HERDR_POOL_SPACE" --space-id "$HERDR_POOL_SPACE_ID" --cwd /path/to/worktree-1 \

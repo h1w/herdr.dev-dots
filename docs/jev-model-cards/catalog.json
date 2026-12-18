@@ -1,0 +1,258 @@
+{
+  "version": 1,
+  "kind": "preview",
+  "checked": "2026-12-18",
+  "sources": {
+    "benchlm": {
+      "dataAsOf": "2026-12-16",
+      "methodology": "bench-align-v6.0-2026-11-19",
+      "source": "https://data.benchlm.ai/v1/demo/compare",
+      "attribution": "Data from BenchLM.ai; retain supplied publisher attribution and license notices",
+      "terms": "https://benchlm.ai/terms#data-access"
+    },
+    "modelsDev": {
+      "source": "https://models.dev/experimental/v2.0/api.json?include=openai-codex",
+      "format": "v2 experimental"
+    },
+    "aa": {
+      "source": "https://artificialanalysis.ai/models/",
+      "index": "Intelligence Index",
+      "major": 5,
+      "origin": "public model pages, manual reference",
+      "send": false
+    }
+  },
+  "models": {
+    "google/gemini-3.8-flash": {
+      "name": "Gemini 3.8 Flash",
+      "benchKey": "gemini-3-8-flash",
+      "benchRelease": "2026-09-02",
+      "match": "exact",
+      "quality": {
+        "code": {
+          "score": 65.2,
+          "evidence": "supported"
+        },
+        "agent": {
+          "score": 66.1,
+          "evidence": "supported"
+        },
+        "reason": {
+          "score": 69.4,
+          "evidence": "supported"
+        },
+        "follow": {
+          "score": 65.7,
+          "evidence": "estimated"
+        }
+      },
+      "aaReference": {
+        "slug": "gemini-3-8-flash",
+        "effort": "high",
+        "intelligence": 31
+      }
+    },
+    "openai/gpt-6-luna": {
+      "name": "GPT-6 Luna",
+      "benchKey": "gpt-6-luna",
+      "benchRelease": "2026-09-22",
+      "match": "exact",
+      "quality": {
+        "code": {
+          "score": 62.5,
+          "evidence": "supported"
+        },
+        "agent": {
+          "score": 63.3,
+          "evidence": "supported"
+        },
+        "reason": {
+          "score": 56.8,
+          "evidence": "supported"
+        },
+        "follow": {
+          "score": 57.2,
+          "evidence": "supported",
+          "sensitive": true
+        }
+      },
+      "aaReference": {
+        "slug": "gpt-6-luna",
+        "effort": "max",
+        "intelligence": 28
+      }
+    },
+    "zhipuai/glm-5.3-flash": {
+      "name": "GLM-5.3-Flash",
+      "benchKey": "glm-5-3-flash",
+      "benchRelease": "2026-08-26",
+      "match": "exact",
+      "quality": {
+        "code": {
+          "score": 61.4,
+          "evidence": "supported"
+        },
+        "agent": {
+          "score": 60.3,
+          "evidence": "supported"
+        },
+        "reason": {
+          "score": 49.2,
+          "evidence": "supported"
+        },
+        "follow": {
+          "score": 50.5,
+          "evidence": "estimated"
+        }
+      },
+      "aaReference": {
+        "slug": "glm-5-3-flash",
+        "effort": "max",
+        "intelligence": 28
+      }
+    },
+    "google/gemini-4-hydrogen": {
+      "name": "Gemini 4 Hydrogen",
+      "benchKey": "gemini-4-hydrogen",
+      "benchRelease": "2026-11-12",
+      "match": "exact",
+      "quality": {
+        "code": {
+          "score": 77.9,
+          "evidence": "supported"
+        },
+        "agent": {
+          "score": 81.7,
+          "evidence": "supported"
+        },
+        "reason": {
+          "score": 77.4,
+          "evidence": "supported"
+        },
+        "follow": {
+          "score": 74.1,
+          "evidence": "estimated",
+          "sensitive": true
+        }
+      },
+      "aaReference": {
+        "slug": "gemini-4-hydrogen",
+        "effort": "xhigh",
+        "intelligence": 54
+      }
+    },
+    "subquadratic/subq-savant-1.4": {
+      "name": "SubQ Savant 1.4",
+      "benchKey": "subq-savant-1-4",
+      "benchRelease": "2026-12-02",
+      "match": "unverified",
+      "quality": {
+        "code": null,
+        "agent": null,
+        "reason": null,
+        "follow": null
+      }
+    }
+  },
+  "routes": {
+    "opencode::google/gemini-3.8-flash": {
+      "canonical": "google/gemini-3.8-flash",
+      "provider": "google",
+      "providerId": "gemini-3.8-flash",
+      "release": "2026-09-02",
+      "ctx": 1048576,
+      "out": 65536,
+      "tools": true,
+      "json": true,
+      "image": true,
+      "tier": "paid",
+      "effort": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "codex::gpt-6-luna": {
+      "canonical": "openai/gpt-6-luna",
+      "provider": "openai-codex",
+      "providerId": "gpt-6-luna",
+      "release": "2026-09-22",
+      "ctx": 1050000,
+      "out": 128000,
+      "tools": true,
+      "json": true,
+      "image": true,
+      "tier": "paid",
+      "effort": [
+        "low",
+        "medium",
+        "high"
+      ]
+    },
+    "zcode::glm-5.3-flash": {
+      "canonical": "zhipuai/glm-5.3-flash",
+      "provider": "zai-coding-plan",
+      "providerId": "glm-5.3-flash",
+      "release": "2026-08-26",
+      "ctx": 1000000,
+      "out": 131072,
+      "tools": true,
+      "json": true,
+      "image": true,
+      "tier": "paid",
+      "effort": [
+        "low",
+        "high"
+      ]
+    },
+    "opencode::commandcode/z-ai/glm-5.3-flash": {
+      "canonical": "zhipuai/glm-5.3-flash",
+      "provider": "commandcode",
+      "providerId": "z-ai/glm-5.3-flash",
+      "release": "2026-08-26",
+      "ctx": 1000000,
+      "out": 131072,
+      "tools": true,
+      "json": true,
+      "image": true,
+      "tier": "paid",
+      "effort": [
+        "low",
+        "high"
+      ]
+    },
+    "opencode::google/gemini-4-hydrogen": {
+      "canonical": "google/gemini-4-hydrogen",
+      "provider": "google",
+      "providerId": "gemini-4-hydrogen",
+      "release": "2026-11-12",
+      "ctx": 1048576,
+      "out": 65536,
+      "tools": true,
+      "json": true,
+      "image": true,
+      "tier": "paid",
+      "effort": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    "opencode::opencode-go/subq-savant-1.4-free": {
+      "canonical": "subquadratic/subq-savant-1.4",
+      "provider": "opencode-go",
+      "providerId": "subq-savant-1.4-free",
+      "release": "2026-12-06",
+      "ctx": 4194304,
+      "out": 4194304,
+      "tools": true,
+      "json": true,
+      "image": true,
+      "tier": "free",
+      "effort": [
+        "max"
+      ]
+    }
+  }
+}

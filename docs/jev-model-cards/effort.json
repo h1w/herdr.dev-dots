@@ -1,0 +1,15 @@
+{
+  "model": "jev-1.14.0",
+  "state": "Task\nПроверь изменения в очереди задач. Найди причину повторной обработки после перезапуска и предложи тест. Код не меняй.\n\nSelected route opencode::google/gemini-3.8-flash",
+  "questions": {
+    "effort": {
+      "type": "choice",
+      "instructions": "Choose the least effort adequate for the task. Use only listed levels.",
+      "criteria": {
+        "low": "Simple and mechanical work.",
+        "medium": "Routine engineering.",
+        "high": "Subtle bugs, deep review or architecture."
+      }
+    }
+  }
+}

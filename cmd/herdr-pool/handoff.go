@@ -120,6 +120,7 @@ func cmdSessions(p Paths, args []string) {
 	activeOnly := fs.Bool("active", false, "show only currently active sessions")
 	limitFlag := fs.Int("limit", 30, "maximum sessions to list")
 	sidebar := fs.String("sidebar", "", "show display metadata for the supplied Herdr terminals (JSON)")
+	artifact := fs.String("artifact", "", "prepare a local preview for a Herdr terminal link (JSON)")
 	var activity *activityQuery
 	fs.Func("activity", "read API gateway activity for a sidebar launch (JSON)", func(raw string) error {
 		var query activityQuery
@@ -130,6 +131,15 @@ func cmdSessions(p Paths, args []string) {
 		return nil
 	})
 	_ = fs.Parse(args)
+
+	if *artifact != "" {
+		var query artifactQuery
+		if err := json.Unmarshal([]byte(*artifact), &query); err != nil || query.ID == "" || query.CreatedMS <= 0 || query.Raw == "" {
+			fatal("artifact requires a terminal id, created_ms and raw link")
+		}
+		printJSON(sessionArtifact(p, query))
+		return
+	}
 
 	if activity != nil {
 		printJSON(sessionActivity(p, *activity))

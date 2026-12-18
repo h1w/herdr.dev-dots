@@ -71,6 +71,7 @@ type Account struct {
 	Label           string              `json:"label"`
 	ShowUsage       bool                `json:"show_usage"`
 	AllowHerdr      bool                `json:"allow_herdr"`
+	AllowJev        *bool               `json:"allow_jev,omitempty"`
 	ProxyID         string              `json:"proxy_id,omitempty"`
 	EnabledModels   []string            `json:"enabled_models"`
 	DisabledModels  []string            `json:"disabled_models,omitempty"`
@@ -81,6 +82,8 @@ type Account struct {
 func (a Account) IsActive() bool {
 	return !a.Pending && (a.ShowUsage || a.AllowHerdr)
 }
+
+const defaultStreamerImage = "localhost/usage-streamer:latest"
 
 type Registry struct {
 	persisted           bool                         `json:"-"`
@@ -149,6 +152,7 @@ type AccountStatus struct {
 	Label           string                   `json:"label"`
 	ShowUsage       bool                     `json:"show_usage"`
 	AllowHerdr      bool                     `json:"allow_herdr"`
+	AllowJev        *bool                    `json:"allow_jev,omitempty"`
 	ManualOnly      bool                     `json:"manual_only,omitempty"`
 	HerdrPaused     bool                     `json:"herdr_paused,omitempty"`
 	Active          bool                     `json:"active"`
@@ -172,16 +176,17 @@ type AccountStatus struct {
 }
 
 type PoolStatus struct {
-	Harnesses       []HarnessMeta                  `json:"harnesses"`
-	Defaults        GlobalDefaults                 `json:"defaults"`
-	Containers      []ContainerStatus              `json:"containers"`
-	Accounts        []AccountStatus                `json:"accounts"`
-	Proxies         []ProxyEntry                   `json:"proxies"`
-	Profiles        []ProfileInfo                  `json:"profiles"`
-	Orchestrators   []ProfileInfo                  `json:"orchestrators"`
-	Spaces          map[string]ResolvedSpacePolicy `json:"spaces"`
-	SpaceIDPolicies bool                           `json:"space_id_policies"`
-	ActiveLeases    []LeaseEntry                   `json:"active_leases"`
+	SupportsModelCards bool                           `json:"supports_model_cards"`
+	Harnesses          []HarnessMeta                  `json:"harnesses"`
+	Defaults           GlobalDefaults                 `json:"defaults"`
+	Containers         []ContainerStatus              `json:"containers"`
+	Accounts           []AccountStatus                `json:"accounts"`
+	Proxies            []ProxyEntry                   `json:"proxies"`
+	Profiles           []ProfileInfo                  `json:"profiles"`
+	Orchestrators      []ProfileInfo                  `json:"orchestrators"`
+	Spaces             map[string]ResolvedSpacePolicy `json:"spaces"`
+	SpaceIDPolicies    bool                           `json:"space_id_policies"`
+	ActiveLeases       []LeaseEntry                   `json:"active_leases"`
 }
 
 type Paths struct {
@@ -275,7 +280,7 @@ func defaultRegistry() Registry {
 	}
 	return Registry{
 		Version:      2,
-		Image:        "localhost/usage-streamer:latest",
+		Image:        defaultStreamerImage,
 		BasePort:     18701,
 		PollInterval: "10s",
 		AgyBin:       agyBin,
@@ -339,7 +344,7 @@ func loadRegistry(p Paths) (Registry, error) {
 		reg.Version = 2
 	}
 	if reg.Image == "" {
-		reg.Image = "localhost/usage-streamer:latest"
+		reg.Image = defaultStreamerImage
 	}
 	if reg.BasePort == 0 {
 		reg.BasePort = 18701
@@ -592,6 +597,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 			Label:           a.Label,
 			ShowUsage:       a.ShowUsage,
 			AllowHerdr:      a.AllowHerdr,
+			AllowJev:        jevStatusValue(a),
 			ManualOnly:      a.ManualOnly,
 			HerdrPaused:     a.HerdrPaused,
 			Active:          a.IsActive(),
@@ -660,22 +666,23 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 	activeLeases := pruneAndListLeases(p)
 
 	return PoolStatus{
-		Harnesses:       harnessMetasForStatus(),
-		Defaults:        sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
-		Containers:      containers,
-		Accounts:        accounts,
-		Proxies:         proxies,
-		Profiles:        profiles,
-		Orchestrators:   orchestrators,
-		Spaces:          resolvedSpaces,
-		SpaceIDPolicies: true,
-		ActiveLeases:    activeLeases,
+		SupportsModelCards: true,
+		Harnesses:          harnessMetasForStatus(),
+		Defaults:           sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
+		Containers:         containers,
+		Accounts:           accounts,
+		Proxies:            proxies,
+		Profiles:           profiles,
+		Orchestrators:      orchestrators,
+		Spaces:             resolvedSpaces,
+		SpaceIDPolicies:    true,
+		ActiveLeases:       activeLeases,
 	}
 }
 
 func computeCurrentStatus(p Paths, reg Registry) (PoolStatus, error) {
-	imageID, _ := inspectImageID(reg.Image)
-	plans, byAccount := computePlans(p, reg, imageID)
+	// Status uses ports, slots and live state, never the spec hash.
+	plans, byAccount := computePlans(p, reg, "")
 	return buildStatus(p, reg, plans, byAccount)
 }
 
@@ -901,12 +908,13 @@ func cmdRemove(p Paths, args []string) {
 
 func cmdSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>] [--disable-model=<id,...>] [--enable-model=<id,...>] [--enabled-models=<csv>]")
+		fatal("usage: herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--allow-jev=true|false] [--label=NAME] [--proxy=<proxy-id|none>] [--disable-model=<id,...>] [--enable-model=<id,...>] [--enabled-models=<csv>]")
 	}
 	targetID := strings.TrimSpace(args[0])
 	fs := flag.NewFlagSet("set", flag.ExitOnError)
 	showUsageStr := fs.String("show-usage", "", "true or false")
 	allowHerdrStr := fs.String("allow-herdr", "", "true or false")
+	allowJevStr := fs.String("allow-jev", "", "true or false")
 	labelStr := fs.String("label", "", "new label")
 	proxyStr := fs.String("proxy", "", "proxy ID from pool, or none/direct to clear")
 	disableModelStr := fs.String("disable-model", "", "comma-separated model IDs to disable globally on this account")
@@ -923,8 +931,6 @@ func cmdSet(p Paths, args []string) {
 			enabledModelsSet = true
 		}
 	})
-
-	needsReconcile := *showUsageStr != "" || *allowHerdrStr != "" || strings.TrimSpace(*labelStr) != "" || *proxyStr != ""
 
 	var st PoolStatus
 	err := p.withLock(func() error {
@@ -958,6 +964,7 @@ func cmdSet(p Paths, args []string) {
 		if account == nil {
 			return fmt.Errorf("account %q not found", targetID)
 		}
+		before := *account
 		if apiKey != nil && *showUsageStr != "" {
 			return fmt.Errorf("%s keys do not use a usage-streamer container", keyProvider.Label)
 		}
@@ -993,6 +1000,16 @@ func cmdSet(p Paths, args []string) {
 				}
 				account.AllowHerdr = apiKey.AllowHerdr
 			}
+		}
+		if *allowJevStr != "" {
+			v, err := strconv.ParseBool(*allowJevStr)
+			if err != nil {
+				return fmt.Errorf("invalid --allow-jev: %w", err)
+			}
+			if !isRouterOpencodeAccount(*account) {
+				return errors.New("--allow-jev is only supported for native OpenCode accounts")
+			}
+			account.AllowJev = boolPtr(v)
 		}
 		if strings.TrimSpace(*labelStr) != "" {
 			account.Label = strings.TrimSpace(*labelStr)
@@ -1106,7 +1123,10 @@ func cmdSet(p Paths, args []string) {
 		if err := saveRegistry(p, reg); err != nil {
 			return err
 		}
-		if needsReconcile {
+		// ShowUsage and AllowHerdr share the same running slot. Changing
+		// either switch only affects Podman if the slot appears or disappears.
+		if before.IsActive() != account.IsActive() ||
+			(account.IsActive() && (account.Label != before.Label || account.ProxyID != before.ProxyID)) {
 			st, err = reconcile(p, reg)
 		} else {
 			st, err = computeCurrentStatus(p, reg)
@@ -1551,7 +1571,7 @@ Usage:
   herdr-pool import <%s> (--file <path> | --stdin) [--label NAME] [--show-usage=true] [--allow-herdr=true]
   herdr-pool set-auth <account-id> (--file <path> | --stdin)
   herdr-pool remove <account-id>
-  herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
+  herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--allow-jev=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
   herdr-pool proxy <list|add|edit|remove|check> ...
   herdr-pool api-keys providers
   herdr-pool api-keys google-ai-studio quotas [--import-sessions]
@@ -1570,7 +1590,16 @@ Usage:
       [--api-pool-herdr=<provider>=true|false|inherit] [--api-separate-herdr=<key-id>=true|false|inherit]
   herdr-pool available [--cwd <path>] [--space <path>] [--harness <%s>] [--full]
   herdr-pool select --task "..." [--cwd <path>] [--space <path>] [--role <name>] [--harness <%s>] [--exclude-account id1,id2]
-  herdr-pool jev <status|test>
+  herdr-pool jev <status|models>
+  herdr-pool jev test [--cards]
+  herdr-pool jev priority --scope=<router|cards> [--refresh]
+  herdr-pool jev set-priority --scope=<router|cards> --revision=N --entries-json=ARRAY
+  herdr-pool jev cards [status|refresh [--due] [--background]]
+  herdr-pool jev cards show --harness H --model ID [--account ACCOUNT] [--space PATH] [--space-id ID]
+  herdr-pool jev cards fill --harness H --model ID --version VERSION --values JSON [--effort LEVEL] [--account ACCOUNT] [--space PATH] [--space-id ID]
+  herdr-pool jev cards aliases
+  herdr-pool jev cards set-key <benchlm|aa> (--file PATH | --stdin)
+  herdr-pool jev cards clear-key <benchlm|aa>
   herdr-pool router models
   herdr-pool router set-models --revision=N --entries-json=<array>
   herdr-pool hindsight <bank|ensure> [--cwd <path>] [--space <path>] [--url <base-url>]
@@ -1581,7 +1610,7 @@ Usage:
   herdr-pool run (--auto | --profile <harness/name>) --handoff-from <run-id> [--task "..."]
   herdr-pool history --space <path> [--space-id <id>] [--unassigned] [--harness <name>] [--profile <harness/name>] [--limit N] [--offset N] [--session-id <run-id>]
   herdr-pool sessions [--active]
-  herdr-pool sessions --sidebar <terminals-json> | --activity <launch-json>
+  herdr-pool sessions --sidebar <terminals-json> | --activity <launch-json> | --artifact <link-json>
   herdr-pool dedupe-cache [--apply]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
@@ -1660,5 +1689,9 @@ func main() {
 	default:
 		usage()
 		os.Exit(2)
+	}
+	if cardInputsChanged(os.Args[1:]) {
+		// Background maintenance cannot turn a committed setting into a failure.
+		_ = startCardRefresh(p, false)
 	}
 }

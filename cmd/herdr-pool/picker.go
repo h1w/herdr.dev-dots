@@ -27,6 +27,7 @@ type QuotaGroupSnap struct {
 
 type ModelInfoSnap struct {
 	ID                 string   `json:"id"`
+	AliasTarget        string   `json:"alias_target,omitempty"`
 	Name               string   `json:"name,omitempty"`
 	Type               string   `json:"type,omitempty"`
 	Group              string   `json:"group,omitempty"`
@@ -119,10 +120,12 @@ type HarnessModelsSummary struct {
 }
 
 type OrchestratorModel struct {
-	ID              string   `json:"id"`
-	Free            bool     `json:"free"`
-	ReasoningLevels []string `json:"reasoning_levels,omitempty"`
-	Note            string   `json:"note,omitempty"`
+	ID              string            `json:"id"`
+	Free            bool              `json:"free"`
+	ReasoningLevels []string          `json:"reasoning_levels,omitempty"`
+	Note            string            `json:"note,omitempty"`
+	CardCriteria    map[string]string `json:"-"`
+	localFacts      map[string]cardFacts
 }
 
 type OrchestratorProfile struct {
@@ -134,6 +137,10 @@ type OrchestratorProfile struct {
 }
 
 type OrchestratorCatalog struct {
+	// Both selection paths need the router instructions. Keep them out of
+	// the catalog serialized for the orchestrator and out of shared task state.
+	jevProfilePrompt  string
+	jevModelPrompt    string
 	JevAutoSelect     bool                             `json:"jev_auto_select"`
 	ModelsByHarness   map[string][]OrchestratorModel   `json:"models_by_harness"`
 	ProfilesByHarness map[string][]OrchestratorProfile `json:"profiles_by_harness"`
@@ -264,6 +271,15 @@ func normalizeCatalogModel(harness string, m ModelInfoSnap) ModelInfoSnap {
 	return m
 }
 
+var reasoningEffortOrder = map[string]int{
+	"off": 0, "none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6, "ultra": 7,
+}
+
+func reasoningEffortRank(level string) (int, bool) {
+	rank, ok := reasoningEffortOrder[strings.ToLower(strings.TrimSpace(level))]
+	return rank, ok
+}
+
 func mergeReasoningLevels(existing, add []string) []string {
 	if len(add) == 0 {
 		return existing
@@ -284,12 +300,9 @@ func mergeReasoningLevels(existing, add []string) []string {
 			out = append(out, k)
 		}
 	}
-	order := map[string]int{
-		"off": 0, "none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6, "ultra": 7,
-	}
 	sort.SliceStable(out, func(i, j int) bool {
-		ri, oki := order[out[i]]
-		rj, okj := order[out[j]]
+		ri, oki := reasoningEffortRank(out[i])
+		rj, okj := reasoningEffortRank(out[j])
 		if oki && okj && ri != rj {
 			return ri < rj
 		}
@@ -1544,6 +1557,9 @@ func buildOrchestratorCatalog(
 				}
 				key := strings.ToLower(fid)
 				if idx, exists := seen[key]; exists {
+					if policy.JevAutoSelect {
+						hModels[idx].addFacts(m, allowedLvls)
+					}
 					if free && !hModels[idx].Free {
 						hModels[idx].Free = true
 					}
@@ -1553,12 +1569,17 @@ func buildOrchestratorCatalog(
 					continue
 				}
 				seen[key] = len(hModels)
-				hModels = append(hModels, OrchestratorModel{
+				entry := OrchestratorModel{
 					ID:              fid,
 					Free:            free,
 					ReasoningLevels: allowedLvls,
-					Note:            resolveModelNote(policy.EffectiveModelNotes, h, fid, m.ID),
-				})
+				}
+				if policy.JevAutoSelect {
+					entry.addFacts(m, allowedLvls)
+				} else {
+					entry.Note = resolveModelNote(policy.EffectiveModelNotes, h, fid, m.ID)
+				}
+				hModels = append(hModels, entry)
 			}
 		}
 
@@ -1582,6 +1603,8 @@ func buildOrchestratorCatalog(
 	}
 
 	cat := OrchestratorCatalog{
+		jevProfilePrompt:  reg.Defaults.JevConfig.ProfilePrompt,
+		jevModelPrompt:    reg.Defaults.JevConfig.ModelPrompt,
 		JevAutoSelect:     policy.JevAutoSelect,
 		ModelsByHarness:   modelsByHarness,
 		ProfilesByHarness: profilesByHarness,

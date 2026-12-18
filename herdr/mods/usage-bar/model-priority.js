@@ -68,9 +68,10 @@ export function firstRoute(snapshot, runtime, routingUnconfirmed = false) {
 }
 
 export class ModelPriority {
-  constructor(target, routerURL) {
+  constructor(target, routerURL, { jevScope = "" } = {}) {
     this.target = target;
     this.routerURL = routerURL;
+    this.jevScope = jevScope;
     this.snapshot = null;
     this.readiness = null;
     this.readinessError = "";
@@ -79,6 +80,16 @@ export class ModelPriority {
     this.saveError = "";
     this.saving = false;
     this.generation = 0;
+  }
+
+  setTarget(target) {
+    if (this.target === target && this.target?.machine === target?.machine) return;
+    this.target = target;
+    ++this.generation;
+    this.snapshot = null;
+    this.catalogError = "";
+    this.saveError = "";
+    this.saving = false;
   }
 
   get canWrite() {
@@ -95,8 +106,11 @@ export class ModelPriority {
     return status;
   }
 
-  async readModels() {
-    return requireSnapshot(await this.target.pool(["router", "models"]));
+  async readModels({ refresh = false } = {}) {
+    const args = this.jevScope
+      ? ["jev", "priority", `--scope=${this.jevScope}`, ...(refresh ? ["--refresh"] : [])]
+      : ["router", "models"];
+    return requireSnapshot(await this.target.pool(args));
   }
 
   acceptSnapshot(next) {
@@ -124,9 +138,17 @@ export class ModelPriority {
     }
   }
 
-  async refresh({ envFile = "", includeModels = true } = {}) {
+  async refresh({ envFile = "", includeModels = true, refreshCatalog = false } = {}) {
     if (this.saving) return;
     const generation = ++this.generation;
+    if (this.jevScope) {
+      await this.readModels({ refresh: refreshCatalog }).then((models) => {
+        if (generation === this.generation) this.acceptSnapshot(models);
+      }, (error) => {
+        if (generation === this.generation) this.catalogError = String(error.message || error);
+      });
+      return;
+    }
     await Promise.all([
       this.readReadiness(envFile).then((status) => {
         if (generation !== this.generation) return;
@@ -156,33 +178,61 @@ export class ModelPriority {
       return false;
     }
 
-    ++this.generation; // Invalidate any status or catalog read started before this edit.
+    const generation = ++this.generation; // Invalidate any status or catalog read started before this edit.
+    const target = this.target;
+    let payload = entries;
+    if (this.jevScope) {
+      const priorById = new Map((this.snapshot?.entries ?? []).map((e) => [e.id, e]));
+      const supportedModels = new Map((this.snapshot?.providers ?? []).map((p) => [p.id, new Set(p.models.map((m) => m.id))]));
+      payload = entries.map(({ id, provider, model, enabled }) => ({ id, provider, model, enabled }));
+      for (const entry of payload) {
+        const prev = priorById.get(entry.id);
+        const unchangedModel = prev && prev.provider === entry.provider && prev.model === entry.model;
+        if (!unchangedModel && !supportedModels.get(entry.provider)?.has(entry.model)) {
+          this.saveError = `Unsupported model ${entry.provider}/${entry.model} for JEV.`;
+          return false;
+        }
+      }
+    }
+
     this.saving = true;
     this.saveError = "";
     try {
-      const saved = requireSnapshot(await this.target.pool([
-        "router", "set-models", `--revision=${revision}`, `--entries-json=${JSON.stringify(entries)}`,
-      ]));
+      const args = this.jevScope
+        ? ["jev", "set-priority", `--scope=${this.jevScope}`, `--revision=${revision}`, `--entries-json=${JSON.stringify(payload)}`]
+        : ["router", "set-models", `--revision=${revision}`, `--entries-json=${JSON.stringify(payload)}`];
+      const saved = requireSnapshot(await target.pool(args));
+      if (generation !== this.generation || target !== this.target) return false;
       if (saved.revision < revision) throw new Error("Herdr Pool returned an older model priority revision.");
       this.acceptSnapshot(saved);
 
-      this.runtime = await this.readRuntime();
+      if (!this.jevScope) {
+        const runtime = await this.readRuntime();
+        if (generation === this.generation && target === this.target) this.runtime = runtime;
+      }
       return true;
     } catch (error) {
+      if (generation !== this.generation || target !== this.target) return false;
       this.saveError = String(error.message || error);
       try {
-        this.acceptSnapshot(await this.readModels());
+        const latest = await this.readModels();
+        if (generation === this.generation && target === this.target) this.acceptSnapshot(latest);
       } catch (_error) {
         // A rejected write or a failing read must not erase the last known list.
       }
       return false;
     } finally {
-      this.saving = false;
+      if (generation === this.generation && target === this.target) this.saving = false;
     }
   }
 
   activation() {
     const revision = this.snapshot?.revision;
+    if (this.jevScope) {
+      if (this.saving) return { kind: "saving", revision };
+      if (revision == null) return { kind: this.catalogError ? "error" : "loading" };
+      return { kind: "active", revision };
+    }
     const runningRevision = this.runtime.data?.model_priority_revision;
     if (this.saving) return { kind: "saving", revision };
     if (this.readiness?.env_configured) return { kind: "bypass", revision };

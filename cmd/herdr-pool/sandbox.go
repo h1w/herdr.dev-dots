@@ -48,6 +48,7 @@ type SessionMeta struct {
 	NetworkMode            string `json:"network_mode"`
 	SandboxProxy           string `json:"sandbox_proxy"`
 	EditProfile            bool   `json:"edit_profile,omitempty"`
+	ExternalDataMount      bool   `json:"external_data_mount,omitempty"`
 	StartedAt              string `json:"started_at"`
 	EndedAt                string `json:"ended_at,omitempty"`
 	ExitCode               *int   `json:"exit_code,omitempty"`
@@ -814,7 +815,7 @@ func validateJevRunPolicy(policy ResolvedSpacePolicy, req JevRunPolicyCheck) err
 	if strings.TrimSpace(req.Profile) != "" || strings.TrimSpace(req.Role) != "" || strings.TrimSpace(req.Harness) != "" ||
 		strings.TrimSpace(req.Model) != "" || strings.TrimSpace(req.Effort) != "" {
 		return fmt.Errorf(
-			"JEV auto-selection is ENFORCED for Space %s: do not pass --profile, --role, --harness, --model, or --effort. JEV selects profile, harness, model, and effort automatically from --task and model notes. Re-run with `"+jevWorkerLaunchExample+"`",
+			"JEV auto-selection is ENFORCED for Space %s: do not pass --profile, --role, --harness, --model, or --effort. JEV selects profile, harness, model, and effort automatically from --task and available model cards. Re-run with `"+jevWorkerLaunchExample+"`",
 			req.SpaceKey,
 		)
 	}
@@ -1141,7 +1142,8 @@ func cmdRun(p Paths, args []string) {
 		preLeases := pruneAndListLeases(p)
 		preLeaseCounts := countLeasesByAccount(preLeases)
 		catalog := buildOrchestratorCatalog(preReg, preSt, preSnaps, prePolicy, harnessFilter, roleStr, exclude, preLeaseCounts)
-		backend, berr := resolveJevBackend(p, preReg)
+		attachModelCards(p, catalog)
+		backend, berr := resolveJevRoute(p, preReg, false)
 		if berr != nil {
 			fatal("JEV backend unavailable: %v", berr)
 		}
@@ -1742,6 +1744,8 @@ func cmdRun(p Paths, args []string) {
 	if !isOrchestrator && !*editProfileFlag {
 		workerWorktreeRepo, workerWorktreeBranch, workerWorktreeIdentity = captureWorkerWorktree(ws)
 	}
+	extraRO := append(append([]string(nil), policy.ExtraROPaths...), profInfo.ExtraROPaths...)
+	extraRW := append(append([]string(nil), policy.ExtraRWPaths...), profInfo.ExtraRWPaths...)
 	meta := SessionMeta{
 		ParentRunID:            parentRunID,
 		TerminalID:             os.Getenv("HC_TERMINAL_ID"),
@@ -1771,6 +1775,7 @@ func cmdRun(p Paths, args []string) {
 		NetworkMode:            netMode,
 		SandboxProxy:           sandboxProxy,
 		EditProfile:            *editProfileFlag,
+		ExternalDataMount:      usesExternalDataMount(ws, extraRO, extraRW),
 		StartedAt:              time.Now().UTC().Format(time.RFC3339),
 	}
 	if activity != nil {
@@ -1815,6 +1820,9 @@ func cmdRun(p Paths, args []string) {
 	})
 	if err != nil {
 		fatal("prepare sandbox layout: %v", err)
+	}
+	if err := mountArtifacts(p, meta, layout); err != nil {
+		fatal("prepare sandbox artifacts: %v", err)
 	}
 	// Exec the resolved binary: bwrap may replace a directory on the symlink chain
 	// (e.g. Codex's ~/.codex) with a bind mount, hiding intermediate symlinks.
@@ -1946,12 +1954,6 @@ func cmdRun(p Paths, args []string) {
 	}
 	envVars = append(envVars, layout.ExtraEnv...)
 	envVars = append(envVars, proxyEnv...)
-
-	extraRO := append([]string(nil), policy.ExtraROPaths...)
-	extraRO = append(extraRO, profInfo.ExtraROPaths...)
-
-	extraRW := append([]string(nil), policy.ExtraRWPaths...)
-	extraRW = append(extraRW, profInfo.ExtraRWPaths...)
 
 	launchOpts := LaunchOpts{
 		BinPath:        layout.LaunchBin,

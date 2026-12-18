@@ -21,9 +21,10 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
     - **[Command Code](#command-code)** uses its own Provider API key and runs through OpenCode.
     - **Kimi Code:** OAuth 2.0 Device Flow (opens browser verification link with user code → click Complete sign-in, or paste `sk-kimi-...` API key).
 - **Herdr Mods & Layout** (`herdr/mods/usage-bar/`, `herdr/mods/pool-side/`, `herdr/layouts/main-usage.json`):
-  - Leftmost `⚙` Settings button opens the **Herdr Pool dialog** (`Accounts` | `Proxy Pools` | `Profiles` | `JEV Router` | `Hindsight` | `Sync`):
+  - The leftmost `⚙` Settings button opens the **Herdr Pool dialog** with `Accounts`, `Sync`, `Proxy Pools`, `Profiles`, `JEV Router`, `Model Info` and `Hindsight` tabs.
     - **Accounts** supports adding AGY, Codex, ZCode, OpenCode, Command Code and Kimi accounts. Each row has a proxy picker, **Usage** and **Herdr** checkboxes, **Models**, sign-in and deletion controls.
     - **API Keys**, below the OAuth list in **Accounts**, manages OpenRouter, Google AI Studio, TypeSafe, and custom OpenAI-compatible providers. Each key can be enabled or disabled and assigned a proxy.
+    - **Model Info** shows automatic model matches, configures the matching JEV priority and manages the optional BenchLM and Artificial Analysis keys. Models.dev needs no key.
     - **Proxy Pools (SOCKS5)**: add/remove SOCKS5 proxies, auto-check exit IP + ping with 4-color health indicator (gray = checking/unchecked, green = fast `≤600ms`, yellow = slow `>600ms`, red = failed).
     - **Profiles**: manage harness profiles in `~/.config/herdr-pool/harnesses/<harness>/<name>/`, global orchestration defaults (`Smallest first` / `Largest first`, `Host` / `Isolated (pasta)` / `Offline`, `Sandbox internet proxy`), `Open in tab` (`--edit-profile` interactive sandbox), `Folder`, `Delete`, and `Sync hc templates`.
     - **⇄ Sync** beside the footer gear opens the **Sync** tab next to **Accounts**. It copies settings once between two connected Pool installations. Choose **From** and **To**, check the arrow (use **Reverse** to swap machines), then click **Compare**. Tick individual differences and click **Apply settings**. The comparison starts with everything unchecked. Each change runs separately. If a command fails, earlier changes can remain in place. Compare again before retrying.
@@ -35,6 +36,8 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Adaptive footer pills ordered `AGY 1, AGY 2, ..., CODEX 1, CODEX 2, ...` showing live 5h & weekly limits.
 - **Sandboxed Orchestration (`bwrap` + Split-Proxy + Handoff)**:
   - Launches isolated per-agent Bubblewrap (`bwrap`) sandboxes with read-only host tools, auto-mounted Space + Herdr worktrees (`~/.herdr/worktrees/<repo>`), copy-in/sync-back OAuth (no `EBUSY`), file locks to track active accounts across PID namespaces, and a pure-Go HTTP CONNECT + SOCKS5h split-proxy router.
+  - In a local Pool terminal using the `main-usage` layout, **Ctrl+click the filename** in a link like `sandbox:/mnt/data/report/catalog.json`. Herdr opens a read-only preview in the default desktop app via `xdg-open`. Use **Save As** to keep an editable copy. The terminal detects the path after `sandbox:`. Encode spaces as `%20` and use a fresh folder for each set of files.
+  - Pool mounts a private `/mnt/data` when a session starts. Orchestrator files follow the Space and harness under `~/.local/share/herdr-pool/orchestrator-state/<space-hash>/<harness>/artifacts/`. Worker files stay under `sessions/<run-id>/artifacts/`. A worker link needs its file copied into the orchestrator's own folder before being shared from that chat. Previews in `$XDG_CACHE_HOME/herdr-pool/previews` (normally `~/.cache/herdr-pool/previews`) can be cleared. Only regular, single-link files are previewed. Existing workspace and configured mounts take precedence over the private folder.
   - `Host` network mode passes through `/dev/net/tun` when the host device exists. `Isolated (pasta)` and `Offline` do not. This preserves existing device permissions and does not grant `CAP_NET_ADMIN`. Restart the sandbox to pick up the mount.
   - Each cohesive subtask gets a worker chat that stays open through acceptance. The orchestrator uses the same chat to steer the plan, narrow work around a partial blocker, and request tests or fixes. A completed turn is not a completed subtask. Independent work, including independent review, gets a separate Pool worker.
   - With several workers running, the orchestrator uses `hc wait --children any` and reads every newly ready result before waiting again. If two workers finish while a third is busy, the orchestrator can review both results, request fixes or handle blockers immediately. Only steps that need the third result have to wait.
@@ -344,13 +347,220 @@ but cannot enable a model that is off globally.
 
 Use **Refresh models** in an account's model list, Space policy, or Limits
 view to fetch the latest catalog from the provider. Refreshing does not
-change model selections, effort settings, or notes. The JEV Router model
-picker can also refresh its System One catalog from the active provider.
+change model selections, effort settings, or notes. In a JEV priority list, **Refresh**
+updates the catalog of decision models for connected providers.
 
 On upgrade from the old denylist format, enable the models you want to keep
 using. The old format did not record explicit opt-ins. For scripts, use
 `herdr-pool set <account-id> --enable-model=<id>` or replace the list with
 `--enabled-models=<id,...>`. An empty `--enabled-models=` disables all models.
+
+### JEV model priority
+
+In **Settings → Accounts**, enable **JEV** for the native OpenCode accounts
+and TypeSafe keys you want to use. The setting is independent of Herdr and
+Hindsight. Both JEV lists use these credentials. A configured TypeSafe key
+override or direct OpenCode key replaces the respective shared credentials.
+An environment-only TypeSafe setup works until you configure shared keys.
+
+| Settings tab | Decision | Initial model |
+|---|---|---|
+| JEV Router | Choose an agent profile, model and effort for a task | Existing JEV provider and model |
+| Model Info | Match an unresolved model to public catalog data during refresh | OpenCode Zen `jev-1.13-free` |
+
+Use **+ Add model** to pick a provider, model and position. Drag the grip
+to change priority, toggle a row to skip it, or use **Edit** to replace or
+remove it. Each list saves immediately. The first enabled row with usable
+credentials runs first. On failure Pool tries other eligible credentials for
+that row and then the remaining enabled rows in order. A successful answer,
+including an explicit no-match decision, ends the search. Adding a paid
+model allows requests to it when its turn arrives, including background
+matching for Model Info. Clearing a list disables that decision. To select
+agents manually, turn off automatic JEV routing in the Space policy.
+
+The two lists are local to the machine. They are stored separately in
+`~/.config/herdr-pool/jev-router-priority.json` and `jev-cards-priority.json`.
+The legacy provider and model flags apply only before saving the router list.
+An edit must supply the current revision and the full ordered array of
+`{id, provider, model, enabled}` rows. The commands below read the lists,
+refresh the decision catalog and test each connection. Tests send an
+example request to the configured providers.
+
+```bash
+herdr-pool jev priority --scope=router
+herdr-pool jev priority --scope=cards --refresh
+herdr-pool jev test
+herdr-pool jev test --cards
+```
+
+### JEV routing prompts
+
+Open **Settings → JEV Router → Routing prompts**, edit either field and
+select **Save prompts**. The profile field guides the choice of profile and
+harness. The model field guides the choice of model and reasoning effort.
+Clearing a field restores its built-in instructions. Both fields start empty.
+
+Pool sends each prompt only with its corresponding System One question,
+including during shortlisting and fallback. The instructions are preferences.
+Account, model and effort restrictions still come from Pool. There is no
+extra decision call. Model Info matching and worker prompts are unaffected.
+
+With a model prompt, Pool labels each known free effort in the question
+and in **Model Info**. `highest=1` marks the highest effort available for
+that model on its harness, and `highest=0` marks a lower effort. Pool leaves
+unranked levels, unknown pricing and default-only options unmarked. The
+router still sees and can choose every enabled option.
+
+```bash
+herdr-pool config set --jev-profile-prompt= --jev-model-prompt="For free models, choose the highest listed effort."
+```
+
+### JEV model cards
+
+Open **Accounts → Models → Info** or **Space policy → Models → Info**.
+Choose an effort to inspect its local limits, reference capabilities, scores,
+source freshness and the JSON entry used by JEV. Selecting a chip only changes
+the preview. Unavailable or disabled accounts show a preview when possible.
+**Note** stays in settings and in the manual catalog. JEV never sees it.
+
+Pool checks the Space policy, profiles, enabled accounts, models, efforts and
+current quotas first. JEV selects a compatible profile and a
+`harness::model@effort` option in one decision. Above System One's
+[255 options per question](https://api.typesafe.ai/openapi.json), JEV first
+shortlists candidates within each harness. With one possible pair the choice
+is local. Pool then selects and verifies the account. A missing effort
+suffix keeps the harness default. An explicit `@off` disables reasoning.
+
+The four groups in a model criterion have distinct sources.
+
+| Group | Meaning |
+|---|---|
+| `pool` | Access tier, context or input limit, maximum output, image input. These come from eligible Pool accounts for this effort. Conflicting limits become unknown. |
+| `ref` | Provider or first-party tool and structured output declarations from [Models.dev](https://github.com/anomalyco/models.dev#api). These are reference capabilities, with no guarantee about the endpoint. |
+| `base` | [BenchLM](https://benchlm.ai/data/access) coding, agentic, reasoning and instruction-following scores for the verified model release. `~` marks weaker evidence and `*` marks sensitivity to settings. |
+| `mode` | [Artificial Analysis](https://artificialanalysis.ai/data-api/docs/reference) Intelligence Index v5 for a matching effort. `fc2` is FrontierCode 2.0 for the selected Codex effort. The configured free feeds do not confirm this binding. |
+
+`?` means unknown. A score of zero stays zero. Scores are never summed or
+copied across reasoning levels. A provider alias with no confirmed model
+identity keeps its local limits and can still be selected.
+
+**Sources** also shows related measurements under **Reference only**.
+Each has the source ID, publication's release date and any reported
+effort. Values for a different date, an unselected effort or an
+unspecified configuration stay out of JEV and leave manual fields alone.
+For example, a generic `Reasoning` score cannot establish a `high` score.
+
+To fill gaps, open **Accounts → Models → Info → Fill missing**. The editor
+shows unknown fields and your existing manual entries for this model.
+Published scores, including estimates, zeroes and negative capability
+flags, are read-only. You can enter **Tools** and **JSON** as yes or no
+and scores from 0 to 100. Base scores apply to all efforts on the same
+machine, harness and full provider model ID. **AA5** requires a selected
+or verified fixed effort. **FC2** also requires Codex. A manual value does
+not change the launch configuration, access, limits or model identity.
+
+Use **Save** to apply edits or **Clear** and **Save** to remove a manual
+value. JEV sees the number and a `manual(...)` marker identifying the
+unverified fields. Personal model notes stay private. Refresh continues
+to check gaps in the automatic data. Each matching source value permanently
+replaces its manual fallback. A failed check or an empty result preserves
+other entries. A verified change of release retires the old entries.
+
+Open **⚙ → Model Info** on the computer running Pool. Use **Get key ↗** to
+open [BenchLM Data](https://data.benchlm.ai/account) or
+[Artificial Analysis](https://artificialanalysis.ai/api-key-management-redirect).
+Paste the key and click **Save** or press Enter. **Key saved** confirms local
+storage. To change it, paste a new key and click **Replace**. Both sources
+are optional. Models.dev is built in.
+
+**JEV Router → Model Knowledge Sources** shows coverage and refresh status.
+**Manage keys** opens the same **Model Info** tab.
+Only enable a source if your usage terms permit sharing its scores with
+the selected JEV backend. Source keys stay in the local machine's
+`~/.config/herdr-pool/model-card-keys/` directory, separate from account sync.
+**Clear** removes that key and its cached ratings.
+
+Open **Model Info → Automatic model matches** to see verified aliases.
+**JEV** shows alternate IDs approved by the Model Info priority list.
+**Unmatched** shows unresolved entries. **All** includes direct matches.
+The status of each source indicates whether it supplied the reference or
+scores. A confirmed match may still have missing scores.
+
+Exact IDs are looked up directly. For different names, Pool gathers public
+candidates for enabled models and asks JEV to choose one or abstain. JEV
+sees only public model identifiers and dates. Private endpoints, account
+names, notes and tasks stay local to the matcher. There are no manual
+model mappings. The updater ignores any legacy override file and drops
+scores that depended on an unconfirmed override.
+
+* For Models.dev, missing public references are checked against the public
+  OpenRouter, OpenCode Go and Zen catalogs. When the provider labels a
+  versioned family as current, Pool checks the maker's catalog as well.
+  Duplicate public IDs for the same release yield one choice. Retired IDs
+  are excluded from alias discovery. If only marketplace dates differ,
+  the provider catalogs must agree on an exact versioned ID and a unique
+  matching maker record must predate or match both listings. JEV still
+  confirms that record. Ambiguous releases stay unresolved.
+* For an enabled OpenRouter `~maker/family-latest` route, the updater
+  checks the public [provider catalog](https://openrouter.ai/api/v1/models)
+  hourly. An explicit `alias_target.slug` must point to a unique version
+  in the same family and tier in that response. For a `:free` route,
+  Pool requires the corresponding free model. JEV confirms the exact
+  Models.dev reference. A changed or expired redirect loses its scores
+  until verified. A rolling ID with no verified release stays read-only.
+  Selection never contacts the provider for this check.
+* For BenchLM, Pool tries the direct feed first. It can search the
+  [model catalog](https://data.benchlm.ai/openapi.json) for up to eight
+  missing public IDs per refresh. Alternate keys need evidence from the
+  published model name or release reference. Pool checks the chosen key
+  against the score feed before using its scores.
+* For Artificial Analysis, Pool searches the pages it already downloaded.
+  A score must match the verified creator, release and requested effort.
+  An unnamed provider default does not establish a reasoning level. Pool
+  keeps cache entries separate when the same model ID has different release
+  dates, even if a single source request covers both.
+
+Pool tries the configured backends in order when a request fails. An
+explicit no-match ends that decision. A failed JEV request is retried
+after an hour. A match affects only the reference card. The launch model,
+account settings, access tier and local limits stay the same.
+
+When a provider removes a selected model from its catalog, the route
+leaves the active list and JEV choices on catalog refresh. The saved
+selection can apply again if the provider restores the same ID. A paid
+variant with a different ID stays unselected.
+
+For the official Sandbase API, catalog refresh can also look up the
+selected IDs in the provider's [model details](https://www.sandbase.ai/docs/for-agents/models).
+If the detail omits the context window, Pool checks the [public model list](https://api.sandbase.ai/api/models?type=llm)
+once per refresh and requires the same model name and ID. Pool also uses
+the provider's output limit, image support and prices. A free listing can
+still require account credit. A listing's creation date cannot identify
+the release behind an undated alias. Select a dated ID to pin the version.
+
+The shared snapshot lives at `~/.local/share/herdr-pool/model-cards/cards.json`.
+Pool tracks models enabled by global JEV defaults or any JEV Space,
+including models in a temporary cooldown. Each Space keeps its own launch
+permissions. Settings changes trigger background maintenance. The
+local usage bar also checks for due work at startup and every 15 minutes.
+Fresh and missing entries are checked after seven days, partial entries
+after three. Transient errors keep the last successful data for up to 14 days.
+The updater respects rate limits and reserves 20% for new entries and manual
+refreshes. Models.dev uses provider shards and AA uses a paginated catalog.
+Pool only stores the matching rows. Neither viewing a card nor launching a
+worker contacts any of the three sources.
+
+```bash
+herdr-pool jev cards status
+herdr-pool jev cards aliases
+herdr-pool jev cards show --harness codex --model gpt-6-luna --account codex-1
+herdr-pool jev cards show --harness codex --model gpt-6-luna --space "$PWD" --space-id "$HERDR_POOL_SPACE_ID"
+herdr-pool jev cards refresh --due
+herdr-pool jev cards refresh --background
+herdr-pool jev cards set-key benchlm --stdin < /path/to/private-key
+herdr-pool jev cards set-key aa --file /path/to/other-private-key
+herdr-pool jev cards clear-key aa
+```
 
 ## Auto-start after host reboot
 

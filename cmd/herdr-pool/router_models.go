@@ -236,11 +236,15 @@ func validRouterField(s string, max int) bool {
 }
 
 func saveRouterPriority(configDir string, next hindroute.Priority) error {
-	data, err := json.MarshalIndent(next, "", "  ")
+	return saveModelJSON(configDir, hindroute.PriorityFile, next)
+}
+
+func saveModelJSON(configDir, name string, value any) error {
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(configDir, ".hindsight-model-priority-*.tmp")
+	file, err := os.CreateTemp(configDir, "."+name+"-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -250,5 +254,5 @@ func saveRouterPriority(configDir string, next hindroute.Priority) error {
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return err
 	}
-	return os.Rename(file.Name(), filepath.Join(configDir, hindroute.PriorityFile))
+	return os.Rename(file.Name(), filepath.Join(configDir, name))
 }

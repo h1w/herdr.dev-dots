@@ -46,6 +46,18 @@ function activeSpaceFolder(active) {
   }
 }
 
+function hasLaunchModel(key, enabled, disabled) {
+  const selected = makeDisabledModelSet(enabled);
+  const blocked = makeDisabledModelSet(disabled);
+  for (const id of blocked) selected.delete(id);
+  if (!selected.size) return false;
+  // Older Pool versions can omit the catalog. A saved choice on its own
+  // must not keep a key in the launcher once its model has disappeared.
+  if (!Array.isArray(key.catalog_models)) return true;
+  return catalogModelsForAccount(key).some((m) =>
+    selected.has(m._fid.toLowerCase()) && !isModelDisabledInSet(blocked, key.harness, m, m._fid));
+}
+
 // Only pass the launch decision to the two pickers. Account objects stay
 // global for Accounts, Sync and profile setup, even on a restricted Space.
 function launchKeyModes(spacesMap, accounts) {
@@ -58,8 +70,7 @@ function launchKeyModes(spacesMap, accounts) {
     for (const key of keys) {
       const id = key.id;
       const enabled = policy.effective_enabled_models?.[id] ?? key.enabled_models;
-      const disabled = makeDisabledModelSet(policy.effective_disabled_models?.[id]);
-      const hasModels = Array.isArray(enabled) && enabled.some((model) => !disabled.has(model.trim().toLowerCase()));
+      const hasModels = hasLaunchModel(key, enabled, policy.effective_disabled_models?.[id]);
       modes[id] = !hasModels || (allowed && !allowed.has(id)) ? "off"
         : hasKeyModes ? policy.effective_api_key_modes?.[id] ?? "off" : apiKeyPoolMode(key);
     }
@@ -173,6 +184,8 @@ const OPENCODE_ROUTER_URL = "http://127.0.0.1:8787";
 // Pool status includes the whole machine's topology and model catalogs, and
 // invokes Podman. Quotas can stay live without starting that command each tick.
 const DIALOG_TOPOLOGY_POLL_MS = 30000;
+// Knowledge sources change slowly; the Pool refreshes only sources that are due.
+const MODEL_CARDS_REFRESH_MS = 15 * 60 * 1000;
 // Native virtual-list rows cannot attach the per-row toggle, effort, and note
 // handlers these catalogs need. Bound the interactive rows built per frame.
 const MODEL_PAGE_SIZE = 32;
@@ -212,6 +225,210 @@ function formatClock(iso) {
   const mm = String(d.getMinutes()).padStart(2, "0");
   const ss = String(d.getSeconds()).padStart(2, "0");
   return `${hh}:${mm}:${ss}`;
+}
+
+const JEV_CARD_SOURCE_LABELS = Object.freeze({
+  modelsdev: "Models.dev",
+  benchlm: "BenchLM",
+  aa: "Artificial Analysis",
+});
+const JEV_CARD_KEY_SOURCES = Object.freeze(["benchlm", "aa"]);
+const JEV_CARD_ACCOUNT_URLS = Object.freeze({
+  benchlm: "https://data.benchlm.ai/account",
+  aa: "https://artificialanalysis.ai/api-key-management-redirect",
+});
+
+function jevCardSourceLabel(id) {
+  return JEV_CARD_SOURCE_LABELS[id] ?? String(id || "Source");
+}
+
+function normalizeJevCards(cards) {
+  if (!cards || typeof cards !== "object" || Array.isArray(cards)) return null;
+  const enabled = Number(cards.enabled_models);
+  return {
+    ...cards,
+    enabled_models: Number.isFinite(enabled) ? enabled : 0,
+    running: cards.running === true,
+    sources: Array.isArray(cards.sources)
+      ? cards.sources.filter((source) => source && typeof source === "object" && source.id)
+      : [],
+  };
+}
+
+function jevCardCoverage(source) {
+  const parts = [];
+  for (const key of ["full", "partial", "missing", "pending"]) {
+    const count = Number(source?.[key]);
+    if (Number.isFinite(count) && count > 0) parts.push(`${count} ${key}`);
+  }
+  return parts.join(" · ");
+}
+
+function jevCardLimit(source) {
+  const limit = Number(source?.limit);
+  if (!Number.isFinite(limit) || limit <= 0) return "";
+  const used = Number(source?.used);
+  const usage = Number.isFinite(used) ? `${used} / ${limit}` : `${limit} limit`;
+  const reset = source?.reset_at ? formatUntil(source.reset_at) : "";
+  const resetText = reset === "due" ? "reset due" : reset ? `resets in ${reset}` : "";
+  return resetText ? `${usage} · ${resetText}` : usage;
+}
+
+// Model info comes from `herdr-pool jev cards show` when the user clicks an
+// Info control. Values are kept verbatim: a source may report "62.5",
+// "~50.5", "57.2*" or "?", and 0 is a real value rather than "unknown".
+function modelInfoRaw(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  return String(value);
+}
+
+function modelInfoHas(value) {
+  return value !== undefined && value !== null && value !== "";
+}
+
+function modelInfoOrUnknown(value) {
+  const text = modelInfoRaw(value);
+  return text === "" ? "?" : text;
+}
+
+function modelInfoEffortLabel(value) {
+  const text = modelInfoRaw(value);
+  // An empty effort is automatic selection (no override), which is different
+  // from an explicit "off" option.
+  if (text === "") return "Auto";
+  return text.trim().toLowerCase() === "off" ? "Off" : text;
+}
+
+function modelInfoEffortHint(value, fixed = "") {
+  const text = modelInfoRaw(value);
+  if (!text && fixed) return `The model ID fixes reasoning at ${fixed}. No override is sent.`;
+  if (text === "") return "Auto: automatic (no override), no effort is sent";
+  if (text.trim().toLowerCase() === "off") return "Off: reasoning effort explicitly off";
+  return `Effort override: ${text}`;
+}
+
+// Tools, JSON and image support are "1" / "0" / "?"; show them as words.
+function modelInfoFlag(value) {
+  const text = modelInfoRaw(value);
+  if (text === "1") return "yes";
+  if (text === "0") return "no";
+  return text === "" ? "?" : text;
+}
+
+function normalizeModelInfoOption(option, index) {
+  if (!option || typeof option !== "object") return null;
+  const key = modelInfoRaw(option.key);
+  return {
+    _id: key || `option-${index + 1}`,
+    key,
+    criterion: modelInfoRaw(option.criterion),
+    effort: modelInfoRaw(option.effort),
+    tier: modelInfoRaw(option.tier),
+    ctx: option.ctx,
+    in: option.in,
+    out: option.out,
+    image: option.image,
+    aa5: option.aa5,
+    fc2: option.fc2,
+    manual: Array.isArray(option.manual) ? option.manual.filter((x) => typeof x === "string") : [],
+  };
+}
+
+function normalizeModelInfoSource(source) {
+  if (!source || typeof source !== "object" || !source.id) return null;
+  const validDate = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+    (() => { const date = new Date(`${value}T00:00:00Z`); return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value; })();
+  const effortValues = ["non-reasoning", "reasoning", "off", "minimal", "low", "medium", "high", "xhigh", "max"];
+  const score = (value) => {
+    const raw = typeof value === "number" ? { value } : value;
+    return raw && typeof raw === "object" && typeof raw.value === "number" && Number.isFinite(raw.value) && raw.value >= 0 && raw.value <= 100
+      ? { value: raw.value, estimated: raw.estimated === true, sensitive: raw.sensitive === true }
+      : null;
+  };
+  const published = Array.isArray(source.published) ? source.published.slice(0, 12).flatMap((item) => {
+    if (!item || typeof item !== "object" || typeof item.key !== "string" ||
+        !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.key) || item.key.length > 200 || !validDate(item.release) ||
+        (item.effort !== undefined && !effortValues.includes(item.effort))) return [];
+    const base = item.base && typeof item.base === "object" && !Array.isArray(item.base)
+      ? Object.fromEntries(["code", "agent", "reason", "follow"].flatMap((key) => {
+        const value = score(item.base[key]); return value ? [[key, value]] : [];
+      })) : {};
+    const aa5 = score(item.aa5);
+    if (item.aa5 !== undefined && !aa5 && !Object.keys(base).length) return [];
+    if (!Object.keys(base).length && !aa5) return [];
+    return [{ key: item.key, release: item.release, ...(item.effort === undefined ? {} : { effort: item.effort }), base, ...(aa5 ? { aa5 } : {}) }];
+  }) : [];
+  return {
+    id: modelInfoRaw(source.id),
+    alias: modelInfoRaw(source.alias),
+    configured: source.configured === true,
+    status: modelInfoRaw(source.status),
+    checked: modelInfoRaw(source.checked),
+    next_check: modelInfoRaw(source.next_check),
+    as_of: modelInfoRaw(source.as_of),
+    method: modelInfoRaw(source.method),
+    attribution: modelInfoRaw(source.attribution),
+    error: modelInfoRaw(source.error),
+    reason: ["release_mismatch", "creator_mismatch", "no_scores", "no_matching_effort", "not_listed", "no_release", "no_effort", "no_reference", "private_model", "rolling_id", "unverified", "conflicting_releases", "no_candidate", "match_failed", "match_declined"].includes(source.reason) ? source.reason : "",
+    source_release: /^\d{4}-\d{2}-\d{2}$/.test(source.source_release || "") ? source.source_release : "",
+    available_efforts: Array.isArray(source.available_efforts) ? source.available_efforts.filter((effort) => ["minimal", "low", "medium", "high", "xhigh", "max", "off"].includes(effort)) : [],
+    published,
+  };
+}
+
+function normalizeModelInfoCard(card) {
+  if (!card || typeof card !== "object" || Array.isArray(card)) return null;
+  const ref = card.ref && typeof card.ref === "object" ? card.ref : {};
+  const base = card.base && typeof card.base === "object" ? card.base : {};
+  return {
+    harness: modelInfoRaw(card.harness),
+    model: modelInfoRaw(card.model),
+    provider: modelInfoRaw(card.provider),
+    provider_label: modelInfoRaw(card.provider_label),
+    canonical: modelInfoRaw(card.canonical),
+    release: modelInfoRaw(card.release),
+    scope: card.scope === "space" ? "space" : "global",
+    enabled: card.enabled === true,
+    available: card.available === true,
+    fill_version: typeof card.fill_version === "string" && card.fill_version ? card.fill_version : "",
+    manual: Array.isArray(card.manual) ? card.manual.filter((x) => typeof x === "string") : [],
+    fixed_effort: modelInfoRaw(card.fixed_effort),
+    ref: { tools: modelInfoRaw(ref.tools), json: modelInfoRaw(ref.json) },
+    base: {
+      code: modelInfoRaw(base.code),
+      agent: modelInfoRaw(base.agent),
+      reason: modelInfoRaw(base.reason),
+      follow: modelInfoRaw(base.follow),
+    },
+    options: Array.isArray(card.options)
+      ? card.options.map(normalizeModelInfoOption).filter(Boolean)
+      : [],
+    sources: Array.isArray(card.sources)
+      ? card.sources.map(normalizeModelInfoSource).filter(Boolean)
+      : [],
+  };
+}
+
+function formatAgo(iso) {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  const minutes = Math.max(0, Math.floor((Date.now() - ts) / 60000));
+  if (minutes < 1) return "just now";
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const rest = minutes % 60;
+  if (days > 0) return `${days}d ${hours}h ago`;
+  if (hours > 0) return `${hours}h ${rest}m ago`;
+  return `${rest}m ago`;
+}
+
+function formatUntil(iso) {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "";
+  return ts <= Date.now() ? "due" : formatReset(iso);
 }
 
 /** @param {string | undefined} iso */
@@ -453,9 +670,9 @@ function renderPriorityProviderBadge(entry, provider, t) {
   const id = String(entry?.provider || "");
   const model = { id: String(entry?.model || "") };
   let badge;
-  if (id === "go") {
+  if (id === "go" || id === "opencode_go") {
     badge = modelTierBadge({ harness: "opencode" }, { group: "OpenCode Go" });
-  } else if (id === "zen") {
+  } else if (id === "zen" || id === "opencode_zen") {
     badge = modelTierBadge({ harness: "opencode" }, { group: "OpenCode Zen" });
   } else if (id === "commandcode") {
     badge = modelTierBadge({ harness: "opencode", auth_provider: id }, model);
@@ -463,12 +680,13 @@ function renderPriorityProviderBadge(entry, provider, t) {
   } else if (id === GOOGLE_STUDIO || id === "openrouter") {
     badge = modelTierBadge({ harness: "opencode", provider: id }, model);
   } else {
-    const fullName = String(provider?.label || id || "Unknown provider").trim();
+    const fullName = String(provider?.label || (id === "typesafe" ? "TypeSafe API" : id) || "Unknown provider").trim();
     badge = modelTierBadge({ harness: "opencode", provider: id || "unknown" }, model, fullName);
     badge.title = id && id !== fullName ? `${fullName} (${id})` : fullName;
   }
-  badge.title ||= ({ go: "OpenCode Go", zen: "OpenCode Zen",
-    [GOOGLE_STUDIO]: "Google AI Studio", openrouter: "OpenRouter" })[id] || provider?.label || id || "Unknown provider";
+  badge.title ||= ({ go: "OpenCode Go", opencode_go: "OpenCode Go", zen: "OpenCode Zen", opencode_zen: "OpenCode Zen",
+    typesafe: "TypeSafe API", [GOOGLE_STUDIO]: "Google AI Studio", openrouter: "OpenRouter" })[id] ||
+    provider?.label || id || "Unknown provider";
   const background = String(t?.background || "");
   const rgb = background.match(/^#([\da-f]{3}|[\da-f]{6})$/i)?.[1];
   const channels = rgb ? (rgb.length === 3 ? [...rgb].map((c) => parseInt(c + c, 16)) :
@@ -1200,7 +1418,7 @@ export default class UsageBar extends View {
       this.modelNoteValue = "";
       this.modelNoteFocused = false;
       this.modelNoteInput = InputState.new({
-        placeholder: "Routing note for JEV / Orchestrator (e.g. Use ONLY for code review or small tasks)",
+        placeholder: "Personal note, private from JEV (e.g. Use ONLY for code review or small tasks)",
       });
       this.modelNoteInput.on("change", (_e, cx) => {
         this.modelNoteValue = this.modelNoteInput.value();
@@ -1219,6 +1437,33 @@ export default class UsageBar extends View {
       if (!checking()) {
         this.loadSpacePolicy(cx);
       }
+      return;
+    }
+
+    if (this.view === "model-info") {
+      this.handle = cx.focus_handle();
+      const account = p.account && typeof p.account === "object" ? p.account : null;
+      const space = p.space && typeof p.space === "object" ? p.space : null;
+      this.miAccount = account ? { id: String(account.id || ""), label: String(account.label || "") } : null;
+      this.miHarness = String(p.harness || "");
+      this.miModel = String(p.model || "");
+      this.miModelName = String(p.modelName || "");
+      this.miScope = p.scope === "space" ? "space" : "global";
+      this.miSpace = space ? { id: String(space.id || ""), folder: String(space.folder || "") } : null;
+      this.miCard = null;
+      this.miLoading = false;
+      this.miError = "";
+      this.miRequest = 0;
+      this.miSelectedOption = "";
+      this.miFillInputs = {};
+      this.miFillDraft = {};
+      this.miFillBusy = false;
+      this.miFillError = "";
+      this.miFillRequest = 0;
+      this.miFillOpen = false;
+      this.miCopied = false;
+      this.miCopyTimer = 0;
+      if (!checking()) this.loadModelInfo(cx);
       return;
     }
 
@@ -1261,7 +1506,7 @@ export default class UsageBar extends View {
       this.modelNoteValue = "";
       this.modelNoteFocused = false;
       this.modelNoteInput = InputState.new({
-        placeholder: "Priority routing note for JEV / Orchestrator (e.g. Use ONLY for code review or complex tasks)",
+        placeholder: "Personal note, private from JEV (e.g. Use ONLY for code review or complex tasks)",
       });
       this.modelNoteInput.on("change", (_e, cx) => {
         this.modelNoteValue = this.modelNoteInput.value();
@@ -1279,10 +1524,99 @@ export default class UsageBar extends View {
 
       // JEV Smart Router tab state
       this.jevStatus = null;
+      this.jevPromptFocus = "";
+      this.jevPromptError = "";
+      this.jevPromptSaved = { profile: "", model: "" };
+      this.jevPromptDraft = { profile: "", model: "" };
+      this.jevPromptDirty = { profile: false, model: false };
+      this.jevProfilePromptInput = TextareaState.new({ placeholder: "Optional profile and harness guidance…", rows: 4 });
+      this.jevModelPromptInput = TextareaState.new({ placeholder: "Optional model and effort guidance…", rows: 4 });
+      for (const [key, input] of [["profile", this.jevProfilePromptInput], ["model", this.jevModelPromptInput]]) {
+        input.on("focus", (_e, cx) => { this.jevPromptFocus = key; cx.notify(); });
+        input.on("blur", (_e, cx) => { if (this.jevPromptFocus === key) this.jevPromptFocus = ""; cx.notify(); });
+        input.on("change", (_e, cx) => {
+          this.jevPromptError = "";
+          this.jevPromptDraft[key] = input.value();
+          this.jevPromptDirty[key] = this.jevPromptDraft[key] !== this.jevPromptSaved[key];
+          cx.notify();
+        });
+      }
+      this.reconcileJevPromptDefaults(this.defaults);
+      this.jevStatusSeq = 0;
       this.jevTesting = false;
+      this.jevTestSeq = 0;
       this.jevTestResult = null;
       this.jevError = "";
       this.jevNotice = "";
+      this.jevCardTesting = false;
+      this.jevCardTestSeq = 0;
+      this.jevCardTestResult = null;
+      this.jevCardError = "";
+      this.jevCardNotice = "";
+      const jevStatusText = (status, firstEntry, providers) => {
+        const version = status.revision == null ? "" : ` · v${status.revision}`;
+        if (status.kind === "saving") return "Saving model priority…";
+        if (status.kind === "error" || status.revision == null) {
+          return status.kind === "error" ? "Model priority unavailable" : "Loading model priority…";
+        }
+        if (!firstEntry) return `No available enabled model${version}`;
+        const prov = providers.find((p) => p.id === firstEntry.provider);
+        const provName = prov?.label || firstEntry.provider;
+        const modelName = prov?.models.find((m) => m.id === firstEntry.model)?.name || firstEntry.model;
+        return `First available: ${provName} · ${modelName}${version}`;
+      };
+      this.jevRouterPriority = new ModelPriority(this.target, "", { jevScope: "router" });
+      this.jevRouterPanel = new PriorityPanel(
+        this.jevRouterPriority,
+        () => !this.busy && !this.jevTesting && !this.jevCardTesting && !this.target.machine &&
+          this.settingsTab === "jev" && selectedMachine(spaces()) === this.target.machine,
+        renderPriorityProviderBadge,
+        {
+          idPrefix: "jev-router",
+          title: "JEV Router model priority",
+          subtitle: "Drag to reorder. The first enabled model with credentials runs first.",
+          showEffort: false,
+          allowManualModel: false,
+          onRefreshCatalog: (cx) => this.refreshJevPriority(cx, "router", { refreshCatalog: true }),
+          onSaved: (cx) => this.refreshJevStatus(cx),
+          noCredentialsText: "No enabled model has available provider credentials.",
+          footerNote: "Saved immediately",
+          statusText: jevStatusText,
+          onBeforeSave: () => {
+            ++this.jevTestSeq;
+            this.jevTestResult = null;
+            this.jevNotice = "";
+            this.jevError = "";
+          },
+        },
+      );
+      this.jevCardsPriority = new ModelPriority(this.target, "", { jevScope: "cards" });
+      this.jevCardsPanel = new PriorityPanel(
+        this.jevCardsPriority,
+        () => !this.busy && !this.jevTesting && !this.jevCardTesting && !this.target.machine &&
+          this.settingsTab === "credentials" && selectedMachine(spaces()) === this.target.machine,
+        renderPriorityProviderBadge,
+        {
+          idPrefix: "jev-cards",
+          title: "Model priority",
+          subtitle: "Drag to reorder. The first enabled model with credentials runs first.",
+          showEffort: false,
+          allowManualModel: false,
+          onRefreshCatalog: (cx) => this.refreshJevPriority(cx, "cards", { refreshCatalog: true }),
+          onSaved: (cx) => {
+            this.refreshJevStatus(cx);
+          },
+          noCredentialsText: "No enabled model has available provider credentials.",
+          footerNote: "Saved immediately",
+          statusText: jevStatusText,
+          onBeforeSave: () => {
+            ++this.jevCardTestSeq;
+            this.jevCardTestResult = null;
+            this.jevCardNotice = "";
+            this.jevCardError = "";
+          },
+        },
+      );
       this.jevOpencodeKeyValue = "";
       this.jevOpencodeKeyFocused = false;
       this.jevOpencodeKeyInput = InputState.new({
@@ -1301,6 +1635,44 @@ export default class UsageBar extends View {
         this.jevOpencodeKeyFocused = false;
         cx.notify();
       });
+
+      // Model knowledge sources: the status reply owns the counts, while
+      // commands that return a cards object replace it only when still current.
+      this.jevCards = null;
+      this.jevCardsKnown = false;
+      this.jevCardsLoadFailed = false;
+      this.jevCardsDataSeq = 0;
+      this.jevCardsAction = 0;
+      this.jevCardsBusy = false;
+      this.jevCardsError = "";
+      this.jevCardsNotice = "";
+      this.jevAliases = [];
+      this.jevAliasesLoaded = false;
+      this.jevAliasesLoading = false;
+      this.jevAliasesError = "";
+      this.jevAliasesWarning = "";
+      this.jevAliasesSeq = 0;
+      this.jevAliasFilter = "JEV";
+      this.jevAliasSearch = InputState.new({ placeholder: "Search models…" });
+      this.jevAliasSearch.on("change", (_e, cx) => cx.notify());
+      this.jevCardsKeyInputs = Object.create(null);
+      this.jevCardsKeyFocused = Object.create(null);
+      for (const id of JEV_CARD_KEY_SOURCES) {
+        const input = InputState.new({
+          placeholder: `Paste ${jevCardSourceLabel(id)} API key`,
+        });
+        if (typeof input.set_masked === "function") input.set_masked(true);
+        input.on("submit", (_e, cx) => this.saveJevCardsKey(cx, id));
+        input.on("focus", (_e, cx) => {
+          this.jevCardsKeyFocused[id] = true;
+          cx.notify();
+        });
+        input.on("blur", (_e, cx) => {
+          this.jevCardsKeyFocused[id] = false;
+          cx.notify();
+        });
+        this.jevCardsKeyInputs[id] = input;
+      }
 
       this.checkingProxyIds = new Set();
       this.settingsModelsFilter = "all";
@@ -1477,6 +1849,11 @@ export default class UsageBar extends View {
           this.refreshAPIKeyConfigs(cx);
           this.refreshHindsightStatus(cx);
           this.refreshJevStatus(cx);
+          if (this.settingsTab === "jev") this.refreshJevPriority(cx, "router");
+          if (this.settingsTab === "credentials") {
+            this.refreshJevPriority(cx, "cards");
+            this.refreshJevAliases(cx);
+          }
         }
         cx.timer.every(5000, (cx) => {
           if (
@@ -1484,6 +1861,9 @@ export default class UsageBar extends View {
             this.busy ||
             this.hsBusy ||
             this.jevTesting ||
+            this.jevCardTesting ||
+            this.jevRouterPriority?.saving ||
+            this.jevCardsPriority?.saving ||
             this.apiKeyBusy ||
             this.apiKeyNoteFocused ||
             this.editingQuotaProjectId ||
@@ -1493,6 +1873,8 @@ export default class UsageBar extends View {
             this.proxyInputFocused ||
             Object.values(this.apiKeyForms).some((form) => form.focused) ||
             this.jevOpencodeKeyFocused ||
+            this.jevCardsBusy ||
+            Object.values(this.jevCardsKeyFocused ?? {}).some(Boolean) ||
             this.addHarnessMenu ||
             this.proxyPickerAccountId ||
             this.editingProxyId ||
@@ -1510,7 +1892,7 @@ export default class UsageBar extends View {
             this.reloadSettings(cx, false, { background: true });
           } else if (this.settingsTab === "hindsight") {
             this.refreshHindsightStatus(cx);
-          } else if (this.settingsTab === "jev") {
+          } else if (this.settingsTab === "jev" || this.settingsTab === "credentials") {
             this.refreshJevStatus(cx);
           } else {
             this.reloadSettings(cx, false, { background: true });
@@ -1638,6 +2020,7 @@ export default class UsageBar extends View {
       if (window()?.visible === false || this.followSelectedMachine(cx)) return;
       this.refreshAll(cx, false, Boolean(this.target.machine));
     });
+    this.scheduleModelCardsAutoRefresh(cx);
 
     cx.spawn(async (cx) => {
       for (;;) {
@@ -1688,12 +2071,24 @@ export default class UsageBar extends View {
     this.refreshStartedAt = 0;
     this.barRefresh = null;
     this.barScrollIndex = 0;
+    this.supportsModelCards = false;
+    this.modelCardsRefreshing = false;
+    this.modelCardsLastRefreshAt = 0;
   }
 
   followSelectedMachine(cx) {
     const machine = selectedMachine(spaces());
     if (machine === this.target.machine) return false;
     this.target = poolMachine(machine);
+    if (this.view === "settings") {
+      this.jevPromptFocus = "";
+      this.jevPromptError = "";
+      this.reconcileJevPromptDefaults({ jev_config: {} }, true);
+    }
+    this.jevRouterPanel?.cancelDrag(cx);
+    this.jevCardsPanel?.cancelDrag(cx);
+    this.jevRouterPriority?.setTarget(this.target);
+    this.jevCardsPriority?.setTarget(this.target);
     this.resetBarData();
     cx.notify();
     this.refreshAll(cx, false, true);
@@ -1701,8 +2096,15 @@ export default class UsageBar extends View {
   }
 
   async close() {
+    if (this.view === "model-info") {
+      ++this.miRequest;
+      ++this.miFillRequest;
+      this.resetModelInfoFill();
+    }
     this.spFolderBrowseRequest = (this.spFolderBrowseRequest ?? 0) + 1;
     this.hsPanel?.close();
+    this.jevRouterPanel?.close();
+    this.jevCardsPanel?.close();
     if (this.barScrollHandle) {
       try {
         this.barScrollHandle.release();
@@ -1767,6 +2169,11 @@ export default class UsageBar extends View {
     if (this.jevOpencodeKeyInput) {
       try {
         this.jevOpencodeKeyInput.release();
+      } catch (_e) {}
+    }
+    for (const input of Object.values(this.jevCardsKeyInputs ?? {})) {
+      try {
+        input.release();
       } catch (_e) {}
     }
     for (const st of [
@@ -2207,8 +2614,36 @@ export default class UsageBar extends View {
 
   bootAndRefresh(cx) {
     const target = this.target;
-    cx.spawn((cx) => {
-      if (this.target === target) return this.doRefreshAll(cx, false, true, !target.machine);
+    cx.spawn(async (cx) => {
+      if (this.target !== target) return;
+      await this.doRefreshAll(cx, false, true, !target.machine);
+      if (this.target === target) this.refreshDueJevCards(cx);
+    });
+  }
+
+  scheduleModelCardsAutoRefresh(cx) {
+    cx.timer.every(MODEL_CARDS_REFRESH_MS, (cx) => this.refreshDueJevCards(cx));
+  }
+
+  refreshDueJevCards(cx) {
+    // Cards are machine-local knowledge, so only the local footer target asks
+    // the Pool for due work. Older Pool versions simply do not advertise them.
+    if (this.target.machine) return;
+    if (window()?.visible === false) return;
+    if (this.supportsModelCards !== true) return;
+    if (this.modelCardsRefreshing) return;
+    if (Date.now() - (this.modelCardsLastRefreshAt ?? 0) < MODEL_CARDS_REFRESH_MS - 60000) return;
+    this.modelCardsLastRefreshAt = Date.now();
+    this.modelCardsRefreshing = true;
+    const target = this.target;
+    cx.spawn(async () => {
+      try {
+        await target.pool(["jev", "cards", "refresh", "--due", "--background"]);
+      } catch (_err) {
+        // Automatic refresh is best-effort and stays off the UI path.
+      } finally {
+        this.modelCardsRefreshing = false;
+      }
     });
   }
 
@@ -2255,7 +2690,7 @@ export default class UsageBar extends View {
         continue;
       }
       if (account.pending || !account.allow_herdr) continue;
-      const mode = modes?.[account.id] ?? (account.enabled_models?.length ? apiKeyPoolMode(account) : "off");
+      const mode = modes?.[account.id] ?? (hasLaunchModel(account, account.enabled_models) ? apiKeyPoolMode(account) : "off");
       if (mode === "pool" || mode === "separate") {
         result.push(mode === "separate" ? { ...account, manual_only: true } : account);
       }
@@ -2264,6 +2699,7 @@ export default class UsageBar extends View {
   }
 
   applyPoolTopology(st, accounts, containers) {
+    if (typeof st.supports_model_cards === "boolean") this.supportsModelCards = st.supports_model_cards;
     let changed = this.replacePolled("accounts", accounts);
     changed = this.replacePolled("containers", containers) || changed;
     changed = this.replacePolled("spaceIdPolicies", st.space_id_policies === true) || changed;
@@ -2272,9 +2708,26 @@ export default class UsageBar extends View {
         changed = this.replacePolled(key, st[key]) || changed;
       }
     }
-    if (st.defaults) changed = this.replacePolled("defaults", st.defaults) || changed;
+    if (st.defaults) {
+      changed = this.replacePolled("defaults", st.defaults) || changed;
+      this.reconcileJevPromptDefaults(st.defaults);
+    }
     changed = this.updateLaunchModes(st.spaces ?? {}) || changed;
     return changed;
+  }
+
+  reconcileJevPromptDefaults(defaults = this.defaults, force = false) {
+    if (this.view !== "settings" || !defaults?.jev_config) return;
+    for (const [key, input] of [["profile", this.jevProfilePromptInput], ["model", this.jevModelPromptInput]]) {
+      const field = defaults.jev_config[key + "_prompt"];
+      const value = typeof field === "string" ? field : "";
+      this.jevPromptSaved[key] = value;
+      // Refresh the reset value without replacing edits made during a request.
+      if (!force && this.jevPromptDirty[key] && this.jevPromptDraft[key] !== value) continue;
+      this.jevPromptDraft[key] = value;
+      this.jevPromptDirty[key] = false;
+      if (input.value() !== value) input.set_value(value);
+    }
   }
 
   async doRefreshAll(cx, forceRefresh, reloadTopology, doReconcile = false) {
@@ -2488,22 +2941,558 @@ export default class UsageBar extends View {
     });
   }
 
+  beginJevCardsRequest() {
+    return ++this.jevCardsDataSeq;
+  }
+
+  applyJevCards(cards, cx = null) {
+    const next = normalizeJevCards(cards);
+    const knownChanged = !this.jevCardsKnown;
+    this.jevCardsKnown = true;
+    this.jevCardsLoadFailed = false;
+    const changed = this.replacePolled("jevCards", next);
+    if (changed || knownChanged) cx?.notify();
+    return changed;
+  }
+
+  applyJevCardsReply(seq, cards, cx = null) {
+    if (seq !== this.jevCardsDataSeq) return false;
+    return this.applyJevCards(cards, cx);
+  }
+
   refreshJevStatus(cx) {
-    if (this.jevRefreshing) return;
+    // A cards command owns the freshest reply while it runs. Do not start a
+    // status poll that could return an older cards object afterwards.
+    if (this.jevRefreshing || this.jevCardsBusy) return;
+    const seq = this.beginJevCardsRequest();
+    const statusSeq = ++this.jevStatusSeq;
+    const targetMachine = this.target.machine;
     this.jevRefreshing = true;
     cx.spawn(async (cx) => {
       try {
         const rep = await this.target.pool(["jev", "status"]);
+        if (targetMachine !== this.target.machine || statusSeq !== this.jevStatusSeq) return;
         if (this.replacePolled("jevStatus", rep)) cx.notify();
+        const wasRefreshing = this.jevCards?.running;
+        this.applyJevCardsReply(seq, rep?.cards, cx);
+        if (this.settingsTab === "credentials" && this.jevAliasesLoaded &&
+            !this.jevAliasesLoading && !rep?.cards?.running && wasRefreshing) {
+          this.refreshJevAliases(cx, { force: true });
+        }
       } catch (_err) {
+        if (targetMachine === this.target.machine && seq === this.jevCardsDataSeq && !this.jevCardsKnown && !this.jevCardsLoadFailed) {
+          this.jevCardsLoadFailed = true;
+          cx.notify();
+        }
       } finally {
         this.jevRefreshing = false;
       }
     });
   }
 
+  saveJevPrompts(cx) {
+    if (this.busy || this.target.machine) return;
+    const keys = ["profile", "model"].filter((key) => this.jevPromptDirty[key]);
+    if (!keys.length) return;
+    const values = Object.fromEntries(keys.map((key) => [key, this.jevPromptDraft[key]]));
+    const target = this.target;
+    this.busy = true;
+    this.busyLabel = "Saving JEV prompts…";
+    this.jevPromptError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const flags = keys.map((key) => `--jev-${key}-prompt=${values[key]}`);
+        const st = await target.pool(["config", "set", ...flags]);
+        if (target !== this.target) return;
+        if (!st.defaults?.jev_config) throw new Error("Could not verify the saved JEV prompts.");
+        this.defaults = st.defaults;
+        for (const key of keys) {
+          this.jevPromptDirty[key] = this.jevPromptDraft[key] !== values[key];
+        }
+        this.reconcileJevPromptDefaults(st.defaults);
+        if (st.spaces) publishSpaceOverrides(st.spaces, target.machine);
+        run("usage-bar.sync");
+      } catch (err) {
+        if (target === this.target) this.jevPromptError = String(err?.message || err);
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  refreshJevPriority(cx, scope, { refreshCatalog = false } = {}) {
+    const priority = scope === "cards" ? this.jevCardsPriority : this.jevRouterPriority;
+    const panel = scope === "cards" ? this.jevCardsPanel : this.jevRouterPanel;
+    if (!priority || priority.saving) return Promise.resolve();
+    if (!refreshCatalog && (panel?.draft || panel?.drag)) return Promise.resolve();
+    return cx.spawn(async (cx) => {
+      await priority.refresh({ refreshCatalog });
+      cx.notify();
+    });
+  }
+
+  refreshLoadedJevPriorities(cx) {
+    const tasks = [];
+    if (this.settingsTab === "jev" || this.jevRouterPriority?.snapshot) {
+      tasks.push(this.refreshJevPriority(cx, "router"));
+    }
+    if (this.settingsTab === "credentials" || this.jevCardsPriority?.snapshot) {
+      tasks.push(this.refreshJevPriority(cx, "cards"));
+    }
+    return Promise.all(tasks);
+  }
+
+  refreshJevAliases(cx, { force = false } = {}) {
+    if (this.target.machine || this.jevAliasesLoading || (this.jevAliasesLoaded && !force)) return;
+    const seq = ++this.jevAliasesSeq;
+    this.jevAliasesLoading = true;
+    this.jevAliasesError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const reply = await this.target.pool(["jev", "cards", "aliases"]);
+        if (seq !== this.jevAliasesSeq) return;
+        if (!Array.isArray(reply?.aliases)) throw new Error("Update Herdr Pool to view automatic model matches.");
+        this.jevAliases = reply.aliases;
+        this.jevAliasesWarning = typeof reply?.warning === "string" ? reply.warning : "";
+        this.jevAliasesLoaded = true;
+      } catch (err) {
+        if (seq === this.jevAliasesSeq) this.jevAliasesError = String(err?.message || "Could not load model aliases.");
+      } finally {
+        if (seq === this.jevAliasesSeq) {
+          this.jevAliasesLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  renderJevAliases(t, actionBtn) {
+    const panel = v_flex().id("jev-cards-aliases").w_full().flex_shrink_0().gap(7).p(10).rounded(7).bg(t.surface).border_1().border_color(t.border)
+      .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Automatic model matches"))
+      .child(div().text_size(10.5).text_color(t.muted).child("Exact IDs match directly. JEV checks other names against public catalogs. Matches never change the launch model."));
+    if (this.jevAliasesError) panel.child(div().text_size(10).text_color(t.blocked).child(this.jevAliasesError));
+    if (this.jevAliasesWarning) panel.child(div().text_size(10).text_color(t.muted).child(this.jevAliasesWarning));
+    if (!this.jevAliasesLoaded) {
+      return panel.child(actionBtn("jev-aliases-load", this.jevAliasesLoading ? "Loading…" : "Load matches", false, this.jevAliasesLoading,
+        (_e, cx) => this.refreshJevAliases(cx)));
+    }
+
+    const rows = [...(this.jevAliases || [])].sort((a, b) => {
+      const rank = (row) => row.origin === "jev" ? 0 : 1;
+      return rank(a) - rank(b) || String(a.source).localeCompare(String(b.source)) || String(a.from).localeCompare(String(b.from));
+    });
+    const query = this.jevAliasSearch.value().trim().toLowerCase();
+    const filteredRows = rows.filter((row) => {
+      if (this.jevAliasFilter === "JEV" && row.origin !== "jev") return false;
+      if (this.jevAliasFilter === "Unmatched" && !(row.origin === "auto" && !row.to)) return false;
+      if (row.origin !== "jev" && row.origin !== "auto") return false;
+      return !query || `${jevCardSourceLabel(row.source)} ${row.source} ${row.from} ${row.to || ""} ${row.status} ${row.origin} ${row.reason || ""}`.toLowerCase().includes(query);
+    });
+    const filters = ["JEV", "Unmatched", "All"].map((filter) => actionBtn(
+      `jev-alias-filter-${filter.toLowerCase()}`, filter, this.jevAliasFilter === filter, false,
+      (_e, cx) => { this.jevAliasFilter = filter; cx.notify(); }
+    ));
+    panel.child(h_flex().w_full().gap(5).items_center().children(filters)
+      .child(Input.new(this.jevAliasSearch).id("jev-alias-search").flex_1().min_w(0).h(27).px(7).rounded(5).border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(10.5))
+      .child(actionBtn("jev-aliases-reload", "Reload", false, this.jevAliasesLoading, (_e, cx) => this.refreshJevAliases(cx, { force: true }))));
+    if (!filteredRows.length) {
+      panel.child(div().p(10).text_size(10).text_color(t.muted).child(query ? "No models match this search." : "No models in this view."));
+    }
+    panel.child(v_flex().id("jev-aliases-list").w_full().gap(5).children(filteredRows.map((row) => {
+      const id = `${row.source}-${row.version}`;
+      const matchType = row.origin === "jev" ? "JEV match" : row.to ? "Direct ID" : "Unmatched";
+      const destination = row.to;
+      const rowText = `${jevCardSourceLabel(row.source)} · ${row.from}${destination ? ` → ${destination}` : ""}`;
+      const status = row.source === "modelsdev"
+        ? row.status === "missing" ? "No reference" : row.status === "partial" ? "Partial reference" : row.status === "full" ? "Reference available" : "Reference status unavailable"
+        : row.status === "missing" ? "No scores" : row.status === "partial" ? "Partial scores" : row.status === "full" ? "Scores available" : "Score status unavailable";
+      const reasons = {
+        conflicting_releases: "Multiple releases",
+        no_candidate: "No public candidate",
+        rolling_id: "Rolling ID",
+        release_mismatch: "Different release",
+        no_matching_effort: "No matching effort",
+        no_scores: "No scores",
+        not_listed: "No benchmark entry",
+        no_release: "No matching release",
+        no_effort: "No matching effort",
+        no_reference: "No public reference",
+        creator_mismatch: "Creator could not be matched",
+        private_model: "No public match",
+        match_failed: "Match check failed",
+        match_declined: "No confirmed match",
+        unverified: "Unverified match",
+      };
+      const reason = row.reason ? reasons[row.reason] || "Additional match details available" : "";
+      return v_flex().id(`jev-alias-row-${id}`).w_full().gap(4).p(7).rounded(5).bg(t.background).border_1().border_color(t.border)
+        .child(div().w_full().min_w(0).text_size(11).text_color(t.foreground).tooltip(rowText).child(rowText))
+        .child(div().text_size(10).text_color(t.muted).child(`${matchType} · ${status}${reason ? ` · ${reason}` : ""}`));
+    })));
+    return panel;
+  }
+
+  refreshJevCards(cx) {
+    if (this.jevCardsBusy) return;
+    const action = ++this.jevCardsAction;
+    const seq = this.beginJevCardsRequest();
+    this.jevCardsBusy = true;
+    this.jevCardsError = "";
+    this.jevCardsNotice = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const cards = await this.target.pool(["jev", "cards", "refresh", "--background"]);
+        if (seq !== this.jevCardsDataSeq) return;
+        this.applyJevCards(cards, cx);
+        this.jevCardsNotice = "Model knowledge refresh started.";
+      } catch (err) {
+        if (seq === this.jevCardsDataSeq) this.jevCardsError = String(err?.message || err);
+      } finally {
+        if (action === this.jevCardsAction) {
+          this.jevCardsBusy = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  jevCardsErrorMessage(err, secret) {
+    let message = String(err?.message || err || "Model source key update failed.");
+    if (secret) message = message.split(secret).join("••••");
+    return message;
+  }
+
+  saveJevCardsKey(cx, id) {
+    if (!JEV_CARD_KEY_SOURCES.includes(id)) return;
+    // Source keys are machine-local credentials; a remote Space only reads
+    // the status this machine reports.
+    if (this.showRemoteSetupHint("Save model source key")) return;
+    if (this.jevCardsBusy) return;
+    const input = this.jevCardsKeyInputs?.[id];
+    const raw = String(input?.value() ?? "").trim();
+    if (!raw) {
+      this.jevCardsNotice = "";
+      this.jevCardsError = `Paste your ${jevCardSourceLabel(id)} API key first.`;
+      cx.notify();
+      return;
+    }
+    const action = ++this.jevCardsAction;
+    const seq = this.beginJevCardsRequest();
+    this.jevCardsBusy = true;
+    this.jevCardsError = "";
+    this.jevCardsNotice = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let dir = "";
+      try {
+        const temp = await exec("mktemp", ["-d"], { timeout: 5000 });
+        const candidate = (temp.stdout || "").trim();
+        if (temp.code !== 0 || !candidate.startsWith("/")) throw new Error("Could not create a private model source key file.");
+        dir = candidate;
+        const path = `${dir}/key`;
+        // exec has no stdin. Stage the secret in the 0700 directory made by
+        // mktemp so it never appears in process arguments.
+        await writeTextFile(path, raw, null);
+        const cards = await this.target.pool(["jev", "cards", "set-key", id, "--file", path]);
+        if (seq !== this.jevCardsDataSeq) return;
+        this.applyJevCards(cards, cx);
+        input.set_value("");
+        this.jevCardsNotice = `${jevCardSourceLabel(id)} key saved locally.`;
+      } catch (err) {
+        if (seq === this.jevCardsDataSeq) this.jevCardsError = this.jevCardsErrorMessage(err, raw);
+      } finally {
+        if (dir) {
+          await exec("rm", ["-f", "--", `${dir}/key`], { timeout: 5000 }).catch(() => {});
+          await exec("rmdir", ["--", dir], { timeout: 5000 }).catch(() => {});
+        }
+        if (action === this.jevCardsAction) {
+          this.jevCardsBusy = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  clearJevCardsKey(cx, id) {
+    if (!JEV_CARD_KEY_SOURCES.includes(id)) return;
+    if (this.showRemoteSetupHint("Clear model source key")) return;
+    if (this.jevCardsBusy) return;
+    const action = ++this.jevCardsAction;
+    const seq = this.beginJevCardsRequest();
+    this.jevCardsBusy = true;
+    this.jevCardsError = "";
+    this.jevCardsNotice = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const cards = await this.target.pool(["jev", "cards", "clear-key", id]);
+        if (seq !== this.jevCardsDataSeq) return;
+        this.applyJevCards(cards, cx);
+        this.jevCardsKeyInputs?.[id]?.set_value("");
+        this.jevCardsNotice = `${jevCardSourceLabel(id)} key cleared.`;
+      } catch (err) {
+        if (seq === this.jevCardsDataSeq) this.jevCardsError = String(err?.message || err);
+      } finally {
+        if (action === this.jevCardsAction) {
+          this.jevCardsBusy = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  // --- Model info preview ---
+
+  openModelInfo(account, model, { space = null, harness: harnessOverride = "" } = {}) {
+    const harness = String(harnessOverride || account?.harness || "");
+    const modelId = String(model?._fid || formatPoolModelId(harness, model) || "").trim();
+    if (!account?.id || !harness || !modelId) return;
+    openOverlay({
+      mod: "usage-bar",
+      kind: "dialog",
+      width: 724,
+      height: 704,
+      props: {
+        view: "model-info",
+        machine: this.target.machine,
+        harness,
+        model: modelId,
+        modelName: String(model?.name || ""),
+        account: { id: account.id, label: account.label || account.id },
+        scope: space ? "space" : "global",
+        space: space ? { id: space.id || "", folder: this.spaceFolder(space) } : null,
+      },
+    });
+  }
+
+  modelInfoArgs() {
+    const args = [
+      "jev", "cards", "show",
+      "--harness", this.miHarness,
+      "--model", this.miModel,
+      "--account", this.miAccount?.id ?? "",
+    ];
+    if (this.miScope === "space") {
+      if (this.miSpace?.folder) args.push("--space", this.miSpace.folder);
+      if (this.miSpace?.id) args.push("--space-id", this.miSpace.id);
+    }
+    return args;
+  }
+
+  loadModelInfo(cx) {
+    if (!this.miAccount?.id || !this.miHarness || !this.miModel) {
+      this.miCard = null;
+      this.miLoading = false;
+      this.miError = "Open model info from a model row to see its card.";
+      cx.notify();
+      return;
+    }
+    const request = ++this.miRequest;
+    ++this.miFillRequest;
+    this.miFillBusy = false;
+    this.resetModelInfoFill();
+    this.miLoading = true;
+    this.miError = "";
+    this.miCard = null;
+    this.miCopied = false;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const card = normalizeModelInfoCard(await this.target.pool(this.modelInfoArgs()));
+        if (request !== this.miRequest) return;
+        this.miCard = card;
+        this.selectInitialModelInfoOption();
+      } catch (err) {
+        if (request !== this.miRequest) return;
+        this.miCard = null;
+        this.miError = String(err?.message || err);
+      } finally {
+        if (request === this.miRequest) {
+          this.miLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  selectInitialModelInfoOption() {
+    const options = this.miCard?.options ?? [];
+    const fixed = String(this.miCard?.fixed_effort || "").trim().toLowerCase();
+    const match = fixed
+      ? options.find((option) => String(option.effort || "").trim().toLowerCase() === fixed)
+      : null;
+    this.miSelectedOption = (match ?? options[0])?._id ?? "";
+  }
+
+  selectModelInfoOption(cx, id) {
+    if (this.miFillBusy || this.miSelectedOption === id) return;
+    if (!this.miCard?.options.some((option) => option._id === id)) return;
+    this.miSelectedOption = id;
+    this.resetModelInfoFill();
+    this.miCopied = false;
+    cx.notify();
+  }
+
+  modelInfoFillFields() {
+    const card = this.miCard;
+    const option = this.selectedModelInfoOption();
+    if (!card?.fill_version || !card.enabled || !option) return [];
+    const fields = [];
+    const add = (field, label, current, marked, type = "number") => {
+      const manual = marked.includes(field);
+      if (current === "?" || current == null || manual) fields.push({ field, label, current, manual, type });
+    };
+    add("tools", "Tools", card.ref.tools, card.manual, "flag");
+    add("json", "JSON", card.ref.json, card.manual, "flag");
+    for (const field of ["code", "agent", "reason", "follow"]) {
+      add(field, field[0].toUpperCase() + field.slice(1), card.base[field], card.manual);
+    }
+    if (option.effort || card.fixed_effort) {
+      add("aa5", "AA5", option.aa5, option.manual);
+      if (card.harness === "codex") add("fc2", "FC2", option.fc2, option.manual);
+    }
+    return fields;
+  }
+
+  resetModelInfoFill() {
+    this.miFillOpen = false;
+    this.miFillDraft = {};
+    this.miFillError = "";
+    for (const input of Object.values(this.miFillInputs ?? {})) {
+      try { input.release?.(); } catch (_e) {}
+    }
+    this.miFillInputs = {};
+  }
+
+  setModelInfoFill(field, value) {
+    if (this.miFillBusy) return;
+    this.miFillError = "";
+    const item = this.modelInfoFillFields().find((item) => item.field === field);
+    if (!item) return;
+    if (value == null || String(value).trim() === "") {
+      if (item.manual) this.miFillDraft[field] = null;
+      else delete this.miFillDraft[field];
+    } else if (item.manual && String(value) === String(item.current)) {
+      delete this.miFillDraft[field];
+    } else {
+      this.miFillDraft[field] = value;
+    }
+  }
+
+  openModelInfoFill(cx) {
+    if (this.miFillBusy || this.miFillOpen) return;
+    this.resetModelInfoFill();
+    for (const item of this.modelInfoFillFields()) {
+      if (item.type !== "number") continue;
+      const input = InputState.new({ placeholder: "0–100" });
+      input.set_value(item.manual ? String(item.current) : "");
+      input.on("change", (_e, cx) => {
+        if (input !== this.miFillInputs[item.field]) return;
+        this.setModelInfoFill(item.field, input.value());
+        cx.notify();
+      });
+      input.on("submit", (_e, cx) => {
+        if (input === this.miFillInputs[item.field]) this.saveModelInfoFill(cx);
+      });
+      this.miFillInputs[item.field] = input;
+    }
+    this.miFillOpen = true;
+    cx.notify();
+  }
+
+  cancelModelInfoFill(cx) {
+    if (this.miFillBusy) return;
+    this.resetModelInfoFill();
+    cx.notify();
+  }
+
+  modelInfoFillPatch(fields) {
+    const patch = {};
+    for (const { field, type, manual } of fields) {
+      if (!Object.hasOwn(this.miFillDraft, field)) continue;
+      const value = this.miFillDraft[field];
+      if (value === null && manual) {
+        patch[field] = null;
+        continue;
+      }
+      const text = String(value).trim().replace(",", ".");
+      if (type === "flag" ? !/^[01]$/.test(text) : !/^\d+(?:\.\d+)?$/.test(text) || Number(text) > 100) return null;
+      patch[field] = Number(text);
+    }
+    return patch;
+  }
+
+  saveModelInfoFill(cx) {
+    const patch = this.modelInfoFillPatch(this.modelInfoFillFields());
+    if (!patch || !Object.keys(patch).length || this.miFillBusy) return;
+    const request = ++this.miFillRequest;
+    const target = this.target;
+    const selected = this.miSelectedOption;
+    const scope = this.modelInfoArgs().slice(3);
+    const args = ["jev", "cards", "fill", ...scope, "--version", this.miCard.fill_version,
+      "--effort", this.selectedModelInfoOption().effort, "--values", JSON.stringify(patch)];
+    const current = () => request === this.miFillRequest && selected === this.miSelectedOption &&
+      target === this.target && JSON.stringify(scope) === JSON.stringify(this.modelInfoArgs().slice(3));
+    this.miFillBusy = true;
+    this.miFillError = "";
+    cx.notify();
+    return cx.spawn(async (cx) => {
+      try {
+        const card = normalizeModelInfoCard(await target.pool(args));
+        if (!current()) return;
+        if (!card || card.model !== this.miModel || card.harness !== this.miHarness) {
+          throw new Error("Unexpected model card response. Reopen this card to check the saved values.");
+        }
+        this.miCard = card;
+        this.miCopied = false;
+        this.resetModelInfoFill();
+        if (!this.selectedModelInfoOption()) this.selectInitialModelInfoOption();
+      } catch (err) {
+        if (current()) this.miFillError = String(err?.message || err);
+      } finally {
+        if (request === this.miFillRequest) {
+          this.miFillBusy = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  selectedModelInfoOption() {
+    return (this.miCard?.options ?? []).find((option) => option._id === this.miSelectedOption) ?? null;
+  }
+
+  modelInfoFragment() {
+    const option = this.selectedModelInfoOption();
+    if (!option?.key) return "";
+    // Same shape as questions.model.criteria: { [option key]: criterion }.
+    return JSON.stringify({ [option.key]: option.criterion }, null, 2);
+  }
+
+  copyModelInfoFragment(cx) {
+    const text = this.modelInfoFragment();
+    if (!text || typeof cx?.write_to_clipboard !== "function") return;
+    try {
+      cx.write_to_clipboard(text);
+      this.miCopied = true;
+      cx.notify();
+      const timer = ++this.miCopyTimer;
+      cx.timer.after(1500, (cx) => {
+        if (this.miCopyTimer !== timer) return;
+        this.miCopied = false;
+        cx.notify();
+      });
+    } catch (_e) {}
+  }
+
   saveJevConfig(cx, flags, noticeText = "") {
     if (this.busy) return;
+    const targetMachine = this.target.machine;
+    const statusSeq = ++this.jevStatusSeq;
     this.busy = true;
     this.busyLabel = "Saving JEV settings…";
     this.jevError = "";
@@ -2513,13 +3502,25 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const st = await this.target.pool(["config", "set", ...flags]);
+        if (targetMachine !== this.target.machine) return;
         if (st.defaults) this.defaults = st.defaults;
         if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
         const rep = await this.target.pool(["jev", "status"]);
+        if (targetMachine !== this.target.machine || statusSeq !== this.jevStatusSeq) return;
         this.jevStatus = rep;
+        if (flags.some((f) => /^--jev-(opencode-key|account|proxy)=/.test(f))) {
+          ++this.jevTestSeq;
+          ++this.jevCardTestSeq;
+          this.jevTestResult = null;
+          this.jevCardTestResult = null;
+          this.jevCardNotice = "";
+          this.jevCardError = "";
+        }
+        await this.refreshLoadedJevPriorities(cx);
         if (noticeText) this.jevNotice = noticeText;
         run("usage-bar.sync");
       } catch (err) {
+        if (targetMachine !== this.target.machine) return;
         this.jevError = String(err?.message || err);
       } finally {
         this.busy = false;
@@ -2544,6 +3545,9 @@ export default class UsageBar extends View {
 
   testJevRouter(cx) {
     if (this.jevTesting) return;
+    const targetMachine = this.target.machine;
+    const seq = ++this.jevTestSeq;
+    const statusSeq = ++this.jevStatusSeq;
     this.jevTesting = true;
     this.jevError = "";
     this.jevNotice = "";
@@ -2553,17 +3557,51 @@ export default class UsageBar extends View {
     cx.spawn(async (cx) => {
       try {
         const res = await this.target.pool(["jev", "test"]);
+        if (targetMachine !== this.target.machine || seq !== this.jevTestSeq) return;
         this.jevTestResult = res;
-        if (res?.status) this.jevStatus = res.status;
+        if (res?.status && statusSeq === this.jevStatusSeq) this.jevStatus = res.status;
         if (res?.ok) {
           this.jevNotice = `JEV OK · ${res.provider} · ${res.model} · ${res.latency_ms}ms (choice: ${res.choice})`;
         } else {
           this.jevError = res?.error || "JEV test failed";
         }
       } catch (err) {
+        if (targetMachine !== this.target.machine || seq !== this.jevTestSeq) return;
         this.jevError = String(err?.message || err);
       } finally {
-        this.jevTesting = false;
+        if (seq === this.jevTestSeq) this.jevTesting = false;
+        cx.notify();
+      }
+    });
+  }
+
+  testJevCardBackend(cx) {
+    if (this.target.machine || this.jevCardTesting) return;
+    const targetMachine = this.target.machine;
+    const seq = ++this.jevCardTestSeq;
+    const statusSeq = ++this.jevStatusSeq;
+    this.jevCardTesting = true;
+    this.jevCardError = "";
+    this.jevCardNotice = "";
+    this.jevCardTestResult = null;
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.target.pool(["jev", "test", "--cards"]);
+        if (targetMachine !== this.target.machine || seq !== this.jevCardTestSeq) return;
+        this.jevCardTestResult = res;
+        if (res?.status && statusSeq === this.jevStatusSeq) this.jevStatus = res.status;
+        if (res?.ok) {
+          this.jevCardNotice = `Backend OK · ${res.provider} · ${res.model} · ${res.latency_ms}ms`;
+        } else {
+          this.jevCardError = res?.error || "Model matching JEV test failed";
+        }
+      } catch (err) {
+        if (targetMachine !== this.target.machine || seq !== this.jevCardTestSeq) return;
+        this.jevCardError = String(err?.message || err);
+      } finally {
+        if (seq === this.jevCardTestSeq) this.jevCardTesting = false;
         cx.notify();
       }
     });
@@ -3687,6 +4725,7 @@ export default class UsageBar extends View {
           run("usage-bar.sync");
         } else if (provider === "typesafe") {
           this.jevStatus = await this.target.pool(["jev", "status"]);
+          await this.refreshLoadedJevPriorities(cx);
         }
       } catch (err) {
         this.apiKeyErrors[provider] = String(err?.message || err);
@@ -3867,35 +4906,6 @@ export default class UsageBar extends View {
     ]), { onSuccess: () => { this.editingQuotaProjectId = null; } });
   }
 
-  jevModelCatalogKey() {
-    const cfg = this.defaults?.jev_config ?? {};
-    return JSON.stringify([cfg.provider || "auto", cfg.account_id || "", cfg.proxy_id || "auto"]);
-  }
-
-  refreshJevModels(cx) {
-    const catalogKey = this.jevModelCatalogKey();
-    const key = `jev:${catalogKey}`;
-    if (this.refreshingModelCatalogs.has(key)) return;
-    this.refreshingModelCatalogs.add(key);
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        const catalog = await this.target.pool(["jev", "models"]);
-        if (!Array.isArray(catalog.models) || catalog.models.length === 0) {
-          throw new Error("Provider returned no System One models.");
-        }
-        if (catalogKey !== this.jevModelCatalogKey()) return;
-        setShared(machineStorageKey("usage-bar.jevModelCatalog", this.target.machine), { catalogKey, ...catalog });
-        notify({ title: "JEV models refreshed", body: `${catalog.models.length} models`, level: "success" });
-      } catch (err) {
-        notify({ title: "Could not refresh JEV models", body: String(err?.message || err), level: "error" });
-      } finally {
-        this.refreshingModelCatalogs.delete(key);
-        cx.notify();
-      }
-    });
-  }
-
   refreshAccountModels(cx, acc) {
     const key = this.modelCatalogKey(acc);
     const apiProvider = this.isAPIKeyWorkerProvider(acc.provider);
@@ -3935,6 +4945,7 @@ export default class UsageBar extends View {
             this.snapshots = { ...this.snapshots, [acc.id]: update(this.snapshots[acc.id]) };
             if (this.view === "space-policy") this.prepareSpacePolicyModelSummaries(cx);
           }
+          if (!this.target.machine) this.target.pool(["jev", "cards", "refresh", "--background", "--due"]).catch(() => {});
         }
         run("usage-bar.sync");
         notify({ title: "Models refreshed", body: acc.label || WORKER_KEY_LABELS.get(acc.provider), level: "success" });
@@ -4802,6 +5813,7 @@ export default class UsageBar extends View {
 
   toggleAccountFlag(cx, account, flagName, nextValue) {
     if (this.busy) return;
+    const target = this.target;
     this.busy = true;
     this.busyLabel = `Updating ${account.label}…`;
     this.settingsError = "";
@@ -4810,18 +5822,52 @@ export default class UsageBar extends View {
 
     const flagArg = flagName === "show_usage"
       ? `--show-usage=${nextValue ? "true" : "false"}`
+      : flagName === "allow_jev"
+      ? `--allow-jev=${nextValue ? "true" : "false"}`
       : `--allow-herdr=${nextValue ? "true" : "false"}`;
 
     cx.spawn(async (cx) => {
       try {
-        const st = await this.target.pool(["set", account.id, flagArg]);
+        const st = await target.pool(["set", account.id, flagArg]);
+        if (this.target !== target) return;
         this.accounts = Array.isArray(st.accounts) ? st.accounts : [];
         this.containers = Array.isArray(st.containers) ? st.containers : [];
         if (Array.isArray(st.proxies)) this.proxies = st.proxies;
-        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false);
+        const snapshots = await fetchAllSnapshots(target, this.containers, this.accounts, false);
+        if (this.target !== target) return;
+        this.snapshots = snapshots;
+        this.settingsError = "";
+        if (flagName === "allow_jev") this.refreshLoadedJevPriorities(cx);
         run("usage-bar.sync");
       } catch (err) {
-        this.settingsError = String(err?.message || err);
+        const message = String(err?.message || err);
+        let detail = "";
+        if (this.target === target) {
+          try {
+            // The write can commit before its reply fails. Re-read the same
+            // target so the switch shows the value the Pool actually has.
+            const st = await target.pool(["status"]);
+            if (this.target === target) {
+              const [accounts, containers] = this.poolRows(st);
+              this.applyPoolTopology(st, accounts, containers);
+              const current = (this.accounts ?? []).find((row) => row.id === account.id);
+              if (!current || typeof current[flagName] !== "boolean") {
+                detail = `Could not verify the current setting for ${account.label}.`;
+              } else {
+                detail = current[flagName] === Boolean(nextValue)
+                  ? `Reloaded status: ${account.label} now shows the requested value.`
+                  : `Reloaded status: ${account.label} still shows the previous value.`;
+              }
+            } else {
+              detail = "Pool target changed; account status was not reloaded.";
+            }
+          } catch (reloadErr) {
+            detail = `Could not reload account status: ${String(reloadErr?.message || reloadErr)}`;
+          }
+        } else {
+          detail = "Pool target changed; account status was not reloaded.";
+        }
+        this.settingsError = [message, detail].filter(Boolean).join(" · ");
       } finally {
         this.busy = false;
         this.busyLabel = "";
@@ -6598,11 +7644,7 @@ export default class UsageBar extends View {
             )
           )
           .child(
-            segBtn("g-jev-open-tab", "Configure JEV…", false, (_e, cx) => {
-              this.settingsTab = "jev";
-              this.refreshJevStatus(cx);
-              cx.notify();
-            })
+            segBtn("g-jev-open-tab", "Configure JEV…", false, (_e, cx) => this.selectSettingsTab("jev", cx))
           )
       );
 
@@ -8114,9 +9156,11 @@ export default class UsageBar extends View {
       t,
       `api-key-chk-${rowID}`,
       acc ? Boolean(acc.allow_herdr) : Boolean(k.enabled),
-      acc ? "Herdr" : "",
+      acc ? "Herdr" : provider === "typesafe" ? "JEV" : "",
       googleKey && k.pending ? "Update Herdr Pool to change access before filling a pending key"
-        : acc ? "Allow Herdr agents to use this key via OpenCode" : "Enable or disable this API key",
+        : acc ? "Allow Herdr agents to use this key via OpenCode"
+        : provider === "typesafe" ? "Allow JEV Router and Model Info to use this TypeSafe key"
+        : "Enable or disable this API key",
       this.apiKeyBusy || this.busy || (googleKey && k.pending),
       (_e, cx) => acc ? this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
         : this.editAPIKey(cx, provider, scope, k, "set", `--enabled=${!k.enabled}`)
@@ -8467,7 +9511,7 @@ export default class UsageBar extends View {
       .child(
         h_flex().w_full().items_center().gap(7)
           .child(this.renderAPIKeyDisclosureHeader(t, `api-key-card-toggle-${provider}-${scope}`,
-            shared ? `${label} (${keys.length})` : provider === "openrouter" ? `OpenRouter · Hindsight override keys (${keys.length})` : `${label} API Keys (${keys.length})`,
+            shared ? `${label} (${keys.length})` : provider === "openrouter" ? `OpenRouter · Hindsight override keys (${keys.length})` : `${label} · JEV override keys (${keys.length})`,
             expanded, (_e, cx) => {
               this.apiKeyCardExpanded[cardKey] = !expanded;
               cx.notify();
@@ -8846,16 +9890,310 @@ export default class UsageBar extends View {
       );
   }
 
+  renderJevCardsSource(t, source, actionBtn) {
+    const credentials = this.settingsTab === "credentials";
+    const local = !this.target.machine;
+    const id = String(source?.id || "");
+    const label = jevCardSourceLabel(id);
+    const keyed = JEV_CARD_KEY_SOURCES.includes(id);
+    const configured = source?.configured === true;
+    const coverage = jevCardCoverage(source);
+    const detail = [
+      source?.last_success ? `last success ${formatAgo(source.last_success)}` : "",
+      source?.next_check ? `next check ${formatUntil(source.next_check)}` : "",
+      jevCardLimit(source),
+    ].filter(Boolean).join(" · ");
+    const chip = (text, color = t.muted) =>
+      div().px(5).py(1).rounded(4).bg(t.background).text_size(9).text_color(color).child(text);
+    const input = this.jevCardsKeyInputs?.[id];
+    const focused = this.jevCardsKeyFocused?.[id] === true;
+    return v_flex()
+      .id(`jev-cards-source-${id}`)
+      .w_full()
+      .gap(credentials ? 6 : 4)
+      .p(8)
+      .rounded(6)
+      .bg(t.background)
+      .border_1()
+      .border_color(source?.error ? t.blocked : t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .gap(6)
+          .items_center()
+          .flex_wrap()
+          .child(div().text_size(credentials ? 12 : 10.5).font_semibold().text_color(t.foreground).child(label))
+          .child(!keyed ? chip("Built in")
+            : configured ? chip("Key saved", t.done)
+            : credentials ? chip("Not set")
+            : chip("Key needed", t.working))
+          .when(Boolean(source?.error), (el) => el.child(chip("Error", t.blocked)))
+          .when(credentials, (el) => el.child(
+            div().text_size(10.5).text_color(t.muted).child(id === "benchlm"
+              ? "Coding, agent tasks, reasoning and instruction following"
+              : "Intelligence Index by reasoning level")
+          ))
+          .child(div().flex_1())
+          .when(credentials && local && Boolean(JEV_CARD_ACCOUNT_URLS[id]), (el) => el.child(
+            h_flex()
+              .id(`jev-cards-account-${id}`)
+              .h(22)
+              .px(7)
+              .items_center()
+              .rounded(3)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.surface)
+              .text_size(10.5)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip(`Open ${label} account`)
+              .on_click(() => {
+                exec("xdg-open", [JEV_CARD_ACCOUNT_URLS[id]], { timeout: 10000 }).catch(() => {});
+              })
+              .child("Get key ↗")
+          ))
+          .when(!credentials && Boolean(coverage), (el) => el.child(div().text_size(9.5).text_color(t.muted).child(coverage)))
+      )
+      .when(!credentials && Boolean(detail), (el) => el.child(div().text_size(9).text_color(t.dim).child(detail)))
+      .when(Boolean(source?.error), (el) => el.child(
+        div().text_size(9.5).text_color(t.blocked).child(String(source.error))
+      ))
+      .when(credentials && keyed && local && Boolean(input), (el) => el.child(
+        h_flex()
+          .w_full()
+          .gap(6)
+          .items_center()
+          .child(
+            Input.new(input)
+              .id(`jev-cards-key-${id}`)
+              .flex_1()
+              .min_w(0)
+              .h(28)
+              .px(7)
+              .rounded(5)
+              .border_1()
+              .border_color(focused ? t.accent : t.input)
+              .bg(t.surface)
+              .text_color(t.foreground)
+              .text_size(11.5)
+          )
+          .child(actionBtn(`jev-cards-save-${id}`, configured ? "Replace" : "Save", true, this.jevCardsBusy, (_e, cx) =>
+            this.saveJevCardsKey(cx, id)
+          ))
+          .when(configured, (row) => row.child(
+            actionBtn(`jev-cards-clear-${id}`, "Clear", false, this.jevCardsBusy, (_e, cx) =>
+              this.clearJevCardsKey(cx, id)
+            ).tooltip(`Remove the ${label} key and its cached scores`)
+          ))
+      ));
+  }
+
+  renderJevCardsPanel(t, actionBtn) {
+    const cards = this.jevCards;
+    const credentials = this.settingsTab === "credentials";
+    const sources = Array.isArray(cards?.sources) ? cards.sources : [];
+    const visibleSources = credentials ? sources.filter((source) => JEV_CARD_KEY_SOURCES.includes(source.id)) : sources;
+    const count = Number(cards?.enabled_models);
+    const summary = cards ? `${Number.isFinite(count) ? count : 0} enabled model${count === 1 ? "" : "s"}` : "";
+    const panel = v_flex()
+      .id("jev-cards-panel")
+      .w_full()
+      .flex_shrink_0()
+      .p(10)
+      .gap(8)
+      .rounded(7)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .flex_wrap()
+              .child(div().text_size(12).font_semibold().text_color(t.foreground)
+                .child(credentials ? "Model source API keys" : "Model Knowledge Sources"))
+              .when(!credentials && Boolean(summary), (el) => el.child(div().text_size(9.5).text_color(t.dim).child(summary)))
+              .when(Boolean(cards?.running), (el) => el.child(
+                div().px(5).py(1).rounded(4).bg(t.selected).text_size(9).text_color(t.accent).child("Refreshing…")
+              ))
+          )
+          .when(!credentials, (el) => el.child(
+            h_flex().gap(6).items_center()
+              .child(actionBtn("jev-cards-manage-keys", "Manage keys", false, false,
+                (_e, cx) => this.selectSettingsTab("credentials", cx)))
+              .child(actionBtn("jev-cards-refresh-btn", this.jevCardsBusy ? "Refreshing…" : "Refresh", false,
+                this.jevCardsBusy || !cards || cards.running, (_e, cx) => this.refreshJevCards(cx))
+                .tooltip("Refresh enabled models now. This can use source API quota."))
+          ))
+      );
+
+    if (!cards && this.jevCardsLoadFailed) {
+      panel.child(h_flex().gap(8).items_center()
+        .child(div().text_size(10.5).text_color(t.blocked).child("Could not load model sources from Herdr Pool."))
+        .child(actionBtn("jev-cards-retry", "Retry", false, false, (_e, cx) => this.refreshJevStatus(cx))));
+    } else if (!cards) {
+      panel.child(
+        div()
+          .text_size(10.5)
+          .text_color(t.dim)
+          .child(this.jevCardsKnown
+            ? "Model knowledge sources are unavailable. Update Herdr Pool on this machine to manage them."
+            : "Loading model knowledge sources…")
+      );
+    } else {
+      panel.child(
+        div()
+          .text_size(10.5)
+          .text_color(t.muted)
+          .child(credentials
+            ? this.target.machine
+              ? "Source keys are stored on the local machine. Open Model Info on that computer to change them."
+              : "Both keys are optional. Models.dev is built in and needs no key."
+            : "Coverage shows how completely each source describes your enabled models.")
+      );
+      if (!visibleSources.length) {
+        panel.child(div().text_size(10.5).text_color(t.dim).child("No model knowledge sources reported."));
+      } else {
+        for (const source of visibleSources) panel.child(this.renderJevCardsSource(t, source, actionBtn));
+      }
+    }
+
+    if (this.jevCardsError) {
+      panel.child(
+        div()
+          .px(8)
+          .py(5)
+          .rounded(5)
+          .bg(t.background)
+          .border_1()
+          .border_color(t.blocked)
+          .text_size(10.5)
+          .text_color(t.blocked)
+          .child(this.jevCardsError)
+      );
+    }
+    if (this.jevCardsNotice) {
+      panel.child(
+        div()
+          .px(8)
+          .py(5)
+          .rounded(5)
+          .bg(t.background)
+          .border_1()
+          .border_color(t.done)
+          .text_size(10.5)
+          .text_color(t.done)
+          .child(this.jevCardsNotice)
+      );
+    }
+    return panel;
+  }
+
+  renderJevCardPrioritySection(t, actionBtn) {
+    const remote = Boolean(this.target.machine);
+    return v_flex()
+      .id("jev-card-priority-section")
+      .w_full()
+      .flex_shrink_0()
+      .gap(7)
+      .child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(8)
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Model matching JEV priority"))
+          .when(!remote, (el) => el.child(
+            actionBtn("jev-card-test-btn", this.jevCardTesting ? "Testing…" : "Test JEV", true,
+              this.busy || this.jevCardTesting || this.jevCardsPriority.saving, (_e, cx) => this.testJevCardBackend(cx))
+          ))
+      )
+      .when(Boolean(this.jevCardError), (el) => el.child(
+        div()
+          .id("jev-card-backend-error")
+          .px(8)
+          .py(5)
+          .rounded(5)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.blocked)
+          .text_size(10.5)
+          .text_color(t.blocked)
+          .child(this.jevCardError)
+      ))
+      .when(Boolean(this.jevCardNotice), (el) => el.child(
+        div()
+          .id("jev-card-backend-notice")
+          .px(8)
+          .py(5)
+          .rounded(5)
+          .bg(t.surface)
+          .border_1()
+          .border_color(PROXY_COLORS.green)
+          .text_size(10.5)
+          .text_color(PROXY_COLORS.green)
+          .child(this.jevCardNotice)
+      ))
+      .child(this.jevCardsPanel.render(t))
+      .when(remote, (el) => el.child(
+        div().text_size(10).text_color(t.muted).child("Remote settings are read only. Open Model Info on this computer to change JEV priority.")
+      ));
+  }
+
+  renderJevPrompts(t, actionBtn) {
+    const dirty = this.jevPromptDirty.profile || this.jevPromptDirty.model;
+    const remote = Boolean(this.target.machine);
+    const disabled = this.busy || !dirty || remote;
+    const field = (key, input, height) => {
+      if (remote) {
+        return div().w_full().p(8).rounded(6).bg(t.background).text_size(11.5)
+          .text_color(t.foreground).child(this.jevPromptSaved[key] || "Default");
+      }
+      return Textarea.new(input).w_full().h(height).p(8).rounded(6).border_1()
+        .border_color(this.jevPromptFocus === key ? t.accent : t.input)
+        .bg(t.background).text_color(t.foreground).text_size(11.5);
+    };
+    return v_flex().w_full().p(10).gap(8).rounded(7).bg(t.surface).border_1().border_color(t.border)
+      .flex_shrink_0()
+      .child(h_flex().w_full().items_center().justify_between()
+        .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Routing prompts"))
+        .child(div().text_size(10).text_color(dirty ? t.accent : t.muted)
+          .child(remote ? "Read only" : dirty ? "Unsaved changes" : "Saved")))
+      .child(div().text_size(10.5).text_color(t.muted).child("Only JEV Router receives these instructions. Leave blank to use defaults."))
+      .child(div().text_size(11).text_color(t.dim).child("Profile prompt · profile and harness"))
+      .child(field("profile", this.jevProfilePromptInput, 72))
+      .child(div().text_size(11).text_color(t.dim).child("Model prompt · model and reasoning effort"))
+      .child(field("model", this.jevModelPromptInput, 124))
+      .when(Boolean(this.jevPromptDraft.model.trim()), (el) => el.child(
+        div().text_size(10.5).text_color(t.muted)
+          .child("For free models, highest=1 marks the highest available effort. All listed levels stay selectable.")))
+      .when(Boolean(this.jevPromptError), (el) => el.child(
+        div().text_size(11).text_color(t.blocked).child(this.jevPromptError)))
+      .when(!remote, (el) => el.child(h_flex().gap(6)
+        .child(actionBtn("jev-prompts-save", "Save prompts", true, disabled, (_e, cx) => this.saveJevPrompts(cx)))
+        .child(actionBtn("jev-prompts-reset", "Discard changes", false, disabled, (_e, cx) => {
+          this.jevPromptError = "";
+          this.reconcileJevPromptDefaults(this.defaults, true);
+          cx.notify();
+        }))));
+  }
+
   renderJevTab(t, actionBtn) {
     const defs = this.defaults ?? {};
     const cfg = defs.jev_config ?? {};
     const rep = this.jevStatus ?? {};
     const curEnabled = defs.jev_auto_select !== false;
-    const curProvider = cfg.provider || "auto";
-    const curModel = cfg.model || "";
     const curAccount = cfg.account_id || "";
     const curProxy = cfg.proxy_id || "auto";
-    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && !a.auth_provider && !this.isAPIKeyWorkerProvider(a.provider));
+    const opencodeAccounts = (this.accounts ?? []).filter((a) => a.harness === "opencode" && !a.auth_provider && !a.provider && !a.pending && a.allow_jev !== false);
 
     const segBtn = (id, label, active, onClick) =>
       h_flex()
@@ -8874,48 +10212,18 @@ export default class UsageBar extends View {
         )
         .child(label);
 
-    const fallbackModelPresets =
-      curProvider === "typesafe"
-        ? [
-            { id: "", label: "Auto (jev-1.14.0)" },
-            { id: "jev-1.14.0", label: "jev-1.14.0" },
-            { id: "jev-1.13.0", label: "jev-1.13.0" },
-            { id: "jev-latest", label: "jev-latest" },
-          ]
-        : curProvider === "opencode_go"
-        ? [
-            { id: "", label: "Auto (jev-1.14)" },
-            { id: "jev-1.14", label: "jev-1.14" },
-          ]
-        : [
-            { id: "", label: curProvider === "opencode_zen" ? "Auto (jev-1.13-free)" : "Auto" },
-            { id: "jev-1.13-free", label: "jev-1.13-free (Free)" },
-            { id: "jev-1.14", label: "jev-1.14" },
-            { id: "jev-1.13", label: "jev-1.13" },
-          ];
-
-    const catalogKey = this.jevModelCatalogKey();
-    const liveCatalog = shared(machineStorageKey("usage-bar.jevModelCatalog", this.target.machine));
-    const modelPresets = liveCatalog?.catalogKey === catalogKey &&
-      (!rep.effective_provider || liveCatalog.provider === rep.effective_provider) &&
-      Array.isArray(liveCatalog.models)
-      ? [fallbackModelPresets[0], ...liveCatalog.models.map((m) => ({ id: m.id, label: m.name || m.id }))]
-      : fallbackModelPresets;
-    if (curModel && !modelPresets.some((m) => m.id === curModel)) {
-      modelPresets.push({ id: curModel, label: `${curModel} (selected)` });
-    }
-
     const statusDotColor = rep.ready ? PROXY_COLORS.green : PROXY_COLORS.red;
     const statusSummary = rep.ready
       ? `Active: ${rep.effective_provider || "?"} · ${rep.effective_model || "?"} (${rep.source || "configured"})`
       : rep.error || "Checking JEV status…";
 
-    return v_flex()
-      .id("jev-tab-scroll")
-      .w_full()
-      .flex_1()
-      .min_h(0)
-      .overflow_y_scroll()
+    return this.jevRouterPanel.observeViewport(
+      v_flex()
+        .id("jev-tab-scroll")
+        .w_full()
+        .flex_1()
+        .min_h(0)
+        .overflow_y_scroll())
       .gap(10)
       .pb(4)
       .child(
@@ -8939,14 +10247,14 @@ export default class UsageBar extends View {
                   .gap(7)
                   .items_center()
                   .child(div().size(8).rounded_full().bg(statusDotColor).flex_none())
-                  .child(div().text_size(12).font_semibold().text_color(t.foreground).child("TypeSafe JEV Smart Router"))
+                  .child(div().text_size(12).font_semibold().text_color(t.foreground).child("JEV Router"))
               )
               .child(
                 h_flex()
                   .gap(6)
                   .items_center()
                   .child(
-                    actionBtn("jev-test-btn", this.jevTesting ? "Testing…" : "Test JEV", true, this.busy || this.jevTesting, (_e, cx) =>
+                    actionBtn("jev-test-btn", this.jevTesting ? "Testing…" : "Test JEV", true, this.busy || this.jevTesting || this.jevRouterPriority.saving, (_e, cx) =>
                       this.testJevRouter(cx)
                     )
                   )
@@ -8998,6 +10306,8 @@ export default class UsageBar extends View {
             .child(this.jevNotice)
         )
       )
+      .child(this.jevRouterPanel.render(t))
+      .child(this.renderJevPrompts(t, actionBtn))
       .child(
         v_flex()
           .w_full()
@@ -9008,35 +10318,8 @@ export default class UsageBar extends View {
           .bg(t.surface)
           .border_1()
           .border_color(t.border)
-          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Backend Provider & Model"))
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .flex_wrap()
-              .child(div().w(90).flex_none().text_size(11).text_color(t.dim).child("Provider:"))
-              .child(segBtn("jev-prov-auto", "Auto", curProvider === "auto", (_e, cx) => this.saveJevConfig(cx, ["--jev-provider=auto"])))
-              .child(segBtn("jev-prov-ts", "Typesafe API", curProvider === "typesafe", (_e, cx) => this.saveJevConfig(cx, ["--jev-provider=typesafe"])))
-              .child(segBtn("jev-prov-zen", "OpenCode Zen", curProvider === "opencode_zen", (_e, cx) => this.saveJevConfig(cx, ["--jev-provider=opencode_zen"])))
-              .child(segBtn("jev-prov-go", "OpenCode Go", curProvider === "opencode_go", (_e, cx) => this.saveJevConfig(cx, ["--jev-provider=opencode_go"])))
-          )
-          .child(
-            h_flex()
-              .gap(6)
-              .items_center()
-              .flex_wrap()
-              .child(div().w(90).flex_none().text_size(11).text_color(t.dim).child("JEV model:"))
-              .children(
-                modelPresets.map((mp) =>
-                  segBtn(`jev-mod-${mp.id || "auto"}`, mp.label, curModel === mp.id, (_e, cx) =>
-                    this.saveJevConfig(cx, [`--jev-model=${mp.id || "auto"}`])
-                  )
-                )
-              )
-              .child(this.renderModelRefreshButton(t, "jev-model-refresh", `jev:${catalogKey}`,
-                (_e, cx) => this.refreshJevModels(cx), "Fetch System One models from the active JEV provider"))
-          )
-          .when(opencodeAccounts.length > 0, (el) =>
+          .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("Account & Proxy"))
+          .when(opencodeAccounts.length > 0 || Boolean(curAccount), (el) =>
             el.child(
               h_flex()
                 .gap(6)
@@ -9073,7 +10356,7 @@ export default class UsageBar extends View {
       .child(this.renderAPIKeyCard(t, actionBtn, "typesafe", "override", this.jevStatus ? {
         source: rep.typesafe_source,
         keys: rep.typesafe_keys,
-        inactive: rep.effective_provider && rep.effective_provider !== "typesafe" ? "TypeSafe not active" : "",
+        inactive: "",
       } : null))
       .child(
         v_flex()
@@ -9090,7 +10373,7 @@ export default class UsageBar extends View {
               .w_full()
               .items_center()
               .justify_between()
-              .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("OpenCode Zen / Go API Key (optional override)"))
+              .child(div().text_size(11.5).font_semibold().text_color(t.foreground).child("OpenCode key override for both JEV lists"))
               .child(
                 div()
                   .text_size(10)
@@ -9137,7 +10420,8 @@ export default class UsageBar extends View {
               .text_color(t.dim)
               .child("In Auto mode, JEV prefers enabled TypeSafe keys. If none are available, it uses OpenCode Zen.")
           )
-      );
+      )
+      .child(this.renderJevCardsPanel(t, actionBtn));
   }
 
   renderSpaceAPIModelSharing(t, segBtn, provider) {
@@ -10227,6 +11511,7 @@ export default class UsageBar extends View {
                                                     )
                                                     .child(div().flex_1())
                                                     .when(Boolean(tierBadge), (e3) => e3.child(renderTierBadgeEl(tierBadge)))
+                                                    .child(this.renderModelInfoButton(t, `sp-mod-info-${acc.id}-${mIdx}`, acc, m, { space: this.spaceInfo }))
                                                     .when(differsFromGlobal, (e3) =>
                                                       e3.child(
                                                         div()
@@ -10255,8 +11540,8 @@ export default class UsageBar extends View {
                                                         .hover((s) => s.bg(t.hover).text_color(t.foreground))
                                                         .tooltip(
                                                           effNote
-                                                            ? `Priority routing note: ${effNote}`
-                                                            : "Add priority routing note for JEV / Orchestrator (Space override)"
+                                                            ? `Personal note, private from JEV: ${effNote}`
+                                                            : "Add a personal note, private from JEV (Space override)"
                                                         )
                                                         .on_click((_e, cx) =>
                                                           isEditingNote
@@ -10433,6 +11718,31 @@ export default class UsageBar extends View {
       "Fetch the latest model list from the provider without changing model selections");
   }
 
+  renderModelInfoButton(t, id, account, model, { space = null, harness = "" } = {}) {
+    return h_flex()
+      .id(id)
+      .h(18)
+      .px(5)
+      .items_center()
+      .justify_center()
+      .flex_none()
+      .rounded(3)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
+      .text_size(9)
+      .font_medium()
+      .text_color(t.dim)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip("Model info · effort options, exact keys, limits and source freshness")
+      .on_click((_e, cx) => {
+        cx.stop_propagation?.();
+        this.openModelInfo(account, model, { space, harness });
+      })
+      .child("Info");
+  }
+
   renderModelsToggle(t, acc, { models, enabled }) {
     const open = this.expandedAccountModelsId === acc.id;
     return h_flex()
@@ -10490,7 +11800,7 @@ export default class UsageBar extends View {
               div().min_w(0).flex_1()
                 .text_size(10)
                 .text_color(t.dim)
-                .child(`${acc.share_models ? `Shared models · ${providerLabel || acc.provider}` : `Global models on ${acc.label}`} (${enabledModelCount}/${accModels.length} enabled · notes are prioritized by JEV or shown to Orchestrator)`)
+                .child(`${acc.share_models ? `Shared models · ${providerLabel || acc.provider}` : `Global models on ${acc.label}`} (${enabledModelCount}/${accModels.length} enabled · notes are private from JEV)`)
             )
             .child(
               h_flex()
@@ -10674,6 +11984,7 @@ export default class UsageBar extends View {
                           )
                           .child(div().flex_1())
                           .when(Boolean(tierBadge), (e3) => e3.child(renderTierBadgeEl(tierBadge)))
+                          .child(this.renderModelInfoButton(t, `settings-mod-info-${acc.id}-${mIdx}`, acc, m))
                           .child(
                             h_flex()
                               .id(`settings-mod-note-btn-${acc.id}-${mIdx}`)
@@ -10690,8 +12001,8 @@ export default class UsageBar extends View {
                               .hover((s) => s.bg(t.hover).text_color(t.foreground))
                               .tooltip(
                                 globNote
-                                  ? `Priority routing note: ${globNote}`
-                                  : "Add priority routing note (prioritized by JEV or shown to Orchestrator)"
+                                  ? `Personal note, private from JEV: ${globNote}`
+                                  : "Add a personal note, private from JEV (not used for routing)"
                               )
                               .on_click((_e, cx) =>
                                 isEditingNote
@@ -11201,6 +12512,30 @@ export default class UsageBar extends View {
       .child(list);
   }
 
+  selectSettingsTab(tabKey, cx) {
+    if (this.syncBusy) return;
+    this.hsPanel.cancelDrag(cx);
+    this.jevRouterPanel?.cancelDrag(cx);
+    this.jevCardsPanel?.cancelDrag(cx);
+    this.settingsTab = tabKey;
+    this.addHarnessMenu = null;
+    this.proxyPickerAccountId = null;
+    this.profileAccPickerId = null;
+    this.profileProxyPickerId = null;
+    this.apiKeyProxyPickerId = null;
+    this.apiKeyAddMenus = Object.create(null);
+    this.apiKeyConfirmDeleteId = null;
+    if (tabKey !== "sync" && tabKey !== "credentials") this.refreshAPIKeyConfigs(cx);
+    if (tabKey === "hindsight") this.refreshHindsightStatus(cx, true);
+    if (tabKey === "jev" || tabKey === "credentials") this.refreshJevStatus(cx);
+    if (tabKey === "jev") this.refreshJevPriority(cx, "router");
+    if (tabKey === "credentials") {
+      this.refreshJevPriority(cx, "cards");
+      this.refreshJevAliases(cx, { force: true });
+    }
+    cx.notify();
+  }
+
   renderSettingsDialog(cx) {
     const t = theme();
     if (this.poolMissing && this.target.machine && this.settingsTab !== "sync") return this.renderPoolSetup(t);
@@ -11345,6 +12680,19 @@ export default class UsageBar extends View {
                 "Allow Herdr orchestrator to use this account",
                 this.busy,
                 (_e, cx) => this.toggleAccountFlag(cx, acc, "allow_herdr", !acc.allow_herdr)
+              )
+            )
+            .when(typeof acc.allow_jev === "boolean", (el) =>
+              el.child(
+                this.renderCheckbox(
+                  t,
+                  `chk-jev-${acc.id}`,
+                  Boolean(acc.allow_jev),
+                  "JEV",
+                  "Allow JEV Router and Model Info to use this OpenCode account",
+                  this.busy,
+                  (_e, cx) => this.toggleAccountFlag(cx, acc, "allow_jev", !acc.allow_jev)
+                )
               )
             )
             .when(acc.active && status === "unauthenticated", (el) =>
@@ -11559,24 +12907,9 @@ export default class UsageBar extends View {
         .text_color(active ? t.foreground : t.muted)
         .cursor_pointer()
         .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => {
-          if (this.syncBusy) return;
-          this.hsPanel.cancelDrag(cx);
-          this.settingsTab = tabKey;
-          this.addHarnessMenu = null;
-          this.proxyPickerAccountId = null;
-          this.profileAccPickerId = null;
-          this.profileProxyPickerId = null;
-          this.apiKeyProxyPickerId = null;
-          this.apiKeyAddMenus = Object.create(null);
-          this.apiKeyConfirmDeleteId = null;
-          if (tabKey !== "sync") this.refreshAPIKeyConfigs(cx);
-          if (tabKey === "hindsight") this.refreshHindsightStatus(cx, true);
-          if (tabKey === "jev") this.refreshJevStatus(cx);
-          cx.notify();
-        })
+        .on_click((_e, cx) => this.selectSettingsTab(tabKey, cx))
         .child(title)
-        .child(
+        .when(count != null, (el) => el.child(
           div()
             .px(5)
             .py(1)
@@ -11585,7 +12918,7 @@ export default class UsageBar extends View {
             .text_size(9.5)
             .text_color(t.dim)
             .child(String(count))
-        );
+        ));
     };
 
     const renderAccountsTab = () => v_flex()
@@ -11736,11 +13069,13 @@ export default class UsageBar extends View {
               .w_full()
               .gap(6)
               .items_center()
+              .flex_wrap()
               .child(tabBtn("accounts", "Accounts", oauthAccounts.length))
               .child(tabBtn("sync", "Sync", "⇄"))
               .child(tabBtn("proxies", "Proxy Pools", this.proxies.length))
               .child(tabBtn("profiles", "Profiles", this.profiles.length))
               .child(tabBtn("jev", "JEV Router", this.defaults?.jev_auto_select !== false ? "ON" : "OFF"))
+              .child(tabBtn("credentials", "Model Info"))
               .child(tabBtn("hindsight", "Hindsight", this.hsHealthOk ? "ON" : "OFF"))
           )
       )
@@ -11763,6 +13098,14 @@ export default class UsageBar extends View {
       .when(this.settingsTab === "proxies", (el) => el.child(renderProxiesTab()))
       .when(this.settingsTab === "profiles", (el) => el.child(this.renderProfilesTab(t, actionBtn)))
       .when(this.settingsTab === "jev", (el) => el.child(this.renderJevTab(t, actionBtn)))
+      .when(this.settingsTab === "credentials", (el) => el.child(
+        this.jevCardsPanel.observeViewport(
+          v_flex().id("credentials-tab-scroll").w_full().flex_1().min_h(0).overflow_y_scroll())
+          .gap(8)
+          .child(this.renderJevCardsPanel(t, actionBtn))
+          .child(this.renderJevCardPrioritySection(t, actionBtn))
+          .child(this.renderJevAliases(t, actionBtn))
+      ))
       .when(this.settingsTab === "hindsight", (el) => el.child(this.renderHindsightTab(t, actionBtn)))
       .child(
         h_flex()
@@ -11781,7 +13124,9 @@ export default class UsageBar extends View {
                   : this.settingsTab === "hindsight"
                   ? "Router (:8787) · Hindsight (:8888 MCP / :9999 UI)"
                   : this.settingsTab === "jev"
-                  ? "TypeSafe JEV System One auto-router · Typesafe API or OpenCode Zen/Go · per-Space override in Space Policy"
+                  ? "Set account permissions in Accounts. Choose the routing policy for each Space in Space Policy."
+                  : this.settingsTab === "credentials"
+                  ? "Source keys and aliases stay on this machine and are excluded from Sync."
                   : this.settingsTab === "profiles"
                   ? "Profiles live in ~/.config/herdr-pool/harnesses/ · OAuth never leaks into profiles"
                   : this.settingsTab === "proxies"
@@ -12466,6 +13811,9 @@ export default class UsageBar extends View {
                 .child(ctxShort)
             )
           )
+          .child(
+            this.renderModelInfoButton(t, `popup-model-info-${idx}-${id}`, this.account, m, { harness })
+          )
       );
   }
 
@@ -12929,6 +14277,388 @@ export default class UsageBar extends View {
                 )
             );
         })()
+      );
+  }
+
+  // One labelled value in a compact metric row. Values wrap instead of
+  // clipping; "?" is dimmed but 0 is shown as a real value.
+  renderModelInfoCell(t, id, label, value, hint = "") {
+    const text = modelInfoOrUnknown(value);
+    return v_flex()
+      .id(id)
+      .flex_1()
+      .min_w(0)
+      .gap(1)
+      .when(Boolean(hint), (el) => el.tooltip(hint))
+      .child(div().text_size(10).text_color(t.dim).child(label))
+      .child(div().w_full().min_w(0).text_size(12).font_medium()
+        .text_color(text === "?" ? t.dim : t.foreground).child(text));
+  }
+
+  renderModelInfoSection(t, id, title, extra = null) {
+    return v_flex()
+      .id(id)
+      .flex_none()
+      .w_full()
+      .min_w(0)
+      .gap(6)
+      .px(10)
+      .py(8)
+      .rounded(6)
+      .bg(t.surface)
+      .border_1()
+      .border_color(t.border)
+      .child(
+        h_flex().w_full().min_w(0).items_center().justify_between().gap(8)
+          .child(div().flex_none().text_size(11).font_semibold().text_color(t.foreground).child(title))
+          .when(Boolean(extra), (el) => el.child(extra))
+      );
+  }
+
+  renderModelInfoChip(t, option, fixed) {
+    const selected = this.miSelectedOption === option._id;
+    const auto = option.effort === "";
+    const isFixed = Boolean(fixed) && (auto || String(option.effort).trim().toLowerCase() === fixed);
+    const label = isFixed ? `${fixed} · fixed` : modelInfoEffortLabel(option.effort);
+    return h_flex()
+      .id(`model-info-option-${option._id}`)
+      .flex_none()
+      .h(24)
+      .px(10)
+      .items_center()
+      .rounded(12)
+      .border_1()
+      .border_color(selected ? t.accent : t.border)
+      .bg(selected ? t.selected : t.background)
+      .text_size(11.5)
+      .when(selected, (el) => el.font_medium())
+      .when(auto && !selected, (el) => el.italic())
+      .text_color(selected ? t.accent : t.foreground)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(modelInfoEffortHint(option.effort, fixed))
+      .on_click((_e, cx) => this.selectModelInfoOption(cx, option._id))
+      .child(label);
+  }
+
+  renderModelInfoSourceLine(t, source) {
+    const published = source.published ?? [];
+    const hasReferenceMetrics = (item) => source.id === "aa" ? Boolean(item.aa5)
+      : ["code", "agent", "reason", "follow"].some((key) => Boolean(item.base[key]));
+    const visiblePublished = published.filter(hasReferenceMetrics);
+    const showReferenceStatus = source.status === "missing" && visiblePublished.length > 0;
+    const color = showReferenceStatus || source.status === "partial" || source.status === "stale" ? t.working
+      : source.status === "full" ? t.done
+        : source.status === "missing" ? t.blocked : t.dim;
+    const checked = formatAgo(source.checked);
+    const next = formatUntil(source.next_check);
+    const facts = [
+      checked ? `checked ${checked}` : "",
+      next ? (next === "due" ? "next check due" : `next check in ${next}`) : "",
+      source.alias ? `alias · ${source.alias}` : "",
+      source.configured ? "" : "not configured · add key in Model Info",
+    ].filter(Boolean).join(" · ");
+    const reasons = {
+      release_mismatch: "Catalog and benchmark dates differ",
+      creator_mismatch: "Creator could not be matched",
+      no_scores: "No source scores were reported for this match",
+      no_matching_effort: "No source score was reported for the selected effort",
+      not_listed: "This ID has no listed benchmark entry",
+      no_release: "No release was reported for this match",
+      no_effort: "No explicit effort on this route",
+      no_reference: "No verified public reference is available",
+      private_model: "No verified public match was found",
+      rolling_id: "No confirmed current release for this rolling ID",
+      conflicting_releases: "Multiple public releases match this name; JEV could not disambiguate them.",
+      no_candidate: "No public model candidate was reported for this ID.",
+      match_failed: "JEV could not verify the match. A retry is scheduled.",
+      match_declined: "JEV could not confirm a public match for this ID.",
+      unverified: "This match is unverified",
+    };
+    const selected = this.selectedModelInfoOption();
+    const effortOrder = ["minimal", "low", "medium", "high", "xhigh", "max", "off"];
+    const aaEfforts = new Set(source.id === "aa" ? source.available_efforts : []);
+    if (source.id === "aa") {
+      for (const option of this.miCard?.options ?? []) {
+        const effort = String(option.effort || "").trim().toLowerCase();
+        if (!option.manual.includes("aa5") && option.aa5 != null && Number.isFinite(Number(option.aa5)) && option.aa5 !== "" && effortOrder.includes(effort)) aaEfforts.add(effort);
+      }
+    }
+    const selectedHasScore = selected && !selected.manual.includes("aa5") && selected.aa5 != null && selected.aa5 !== "" && Number.isFinite(Number(selected.aa5));
+    const coveredEfforts = effortOrder.filter((effort) => aaEfforts.has(effort));
+    const effortExplanation = coveredEfforts.length && !(source.id === "aa" && selectedHasScore)
+      ? `${source.id === "aa" ? "AA scores" : "Scores"} available for ${coveredEfforts.join(", ")}${coveredEfforts.length === 1 ? " effort" : " efforts"}.` : "";
+    const reasonExplanation = source.reason === "not_listed" && published?.length ? ""
+      : source.reason === "no_matching_effort"
+      ? source.id !== "aa" || selectedHasScore ? "" : effortExplanation || reasons[source.reason]
+      : reasons[source.reason];
+    const explanation = reasonExplanation || effortExplanation;
+    const detail = [explanation, source.source_release ? `source release ${source.source_release}` : ""].filter(Boolean).join(" · ");
+    const metricText = (score) => `${score.estimated ? "~" : ""}${score.value}${score.sensitive ? "*" : ""}`;
+    const referenceLines = visiblePublished.map((item) => {
+      const metrics = source.id === "aa"
+        ? item.aa5 ? [`AA5 ${metricText(item.aa5)}`] : []
+        : ["code", "agent", "reason", "follow"].filter((key) => item.base[key]).map((key) => `${key} ${metricText(item.base[key])}`);
+      const effort = source.id === "aa" ? ` · ${item.effort ?? "effort unspecified"}` : "";
+      return `${item.key} · ${item.release}${effort}${metrics.length ? ` · ${metrics.join(", ")}` : ""}`;
+    });
+    const datesDiffer = visiblePublished.some((item) => this.miCard?.release && item.release !== this.miCard.release);
+    const dateLine = datesDiffer && source.reason !== "release_mismatch" ? "Catalog and benchmark dates differ" : "";
+    const reference = referenceLines.length
+      ? ["Reference only · excluded from JEV", dateLine, ...referenceLines].filter(Boolean).join("\n") : "";
+    const provenance = [source.as_of, source.method, source.attribution].filter(Boolean).join("\n");
+    return h_flex()
+      .id(`model-info-source-${source.id}`)
+      .when(Boolean(provenance), (el) => el.tooltip(provenance))
+      .flex_none()
+      .w_full()
+      .min_w(0)
+      .gap(6)
+      .items_start()
+      .text_size(11)
+      .child(div().flex_none().w(124).text_color(t.foreground).child(jevCardSourceLabel(source.id)))
+      .child(div().flex_none().w(52).text_color(color).child(source.configured ? showReferenceStatus ? "reference" : source.status || "?" : "off"))
+      .child(
+        v_flex().flex_1().min_w(0).text_color(t.dim)
+          .child(div().w_full().min_w(0).child(facts || "—"))
+          .when(Boolean(detail), (el) => el.child(div().w_full().min_w(0).child(detail)))
+          .when(Boolean(reference), (el) => el.child(div().id(`model-info-published-${source.id}`).w_full().min_w(0).max_h(112).overflow_y_scroll().text_color(t.muted).child(reference)))
+          .when(Boolean(source.error), (el) => el.child(
+            div().w_full().min_w(0).text_color(t.blocked).child(source.error)))
+      );
+  }
+
+  renderModelInfoDialog(cx) {
+    const t = theme();
+    const card = this.miCard;
+    const close = () => {
+      if (this.overlayId) closeOverlay(this.overlayId);
+    };
+    const action = (id, label, onClick, disabled = false) => h_flex()
+      .id(id).flex_none().h(24).px(9).items_center().rounded(5).border_1()
+      .border_color(t.input).bg(t.raised)
+      .text_size(11).font_medium().text_color(t.foreground)
+      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88)).on_click(onClick))
+      .when(disabled, (el) => el.opacity(0.45)).child(label);
+    const notice = (id, title, titleColor, detail, retryId) =>
+      v_flex().id(id).flex_none().w_full().min_w(0).gap(6).p(10).rounded(6).bg(t.surface)
+        .border_1().border_color(t.border)
+        .child(div().text_size(12).font_medium().text_color(titleColor).child(title))
+        .child(div().w_full().min_w(0).text_size(11).text_color(t.muted).child(detail))
+        .child(h_flex().gap(6).child(action(retryId, "Retry", (_e, cx) => this.loadModelInfo(cx))));
+
+    const context = [
+      this.target.label,
+      this.miAccount?.label || this.miAccount?.id || "",
+      this.miScope === "space"
+        ? `Space ${this.miSpace?.folder || "?"}${this.miSpace?.id ? ` (${this.miSpace.id})` : ""}`
+        : "Global",
+    ].filter(Boolean).join(" · ");
+
+    let status = null;
+    if (card) {
+      const live = card.enabled && card.available;
+      const why = !card.enabled && !card.available ? "disabled and unavailable"
+        : !card.available ? "unavailable" : "disabled";
+      status = h_flex()
+        .id(live ? "model-info-status" : "model-info-preview")
+        .flex_none().h(20).px(7).items_center().rounded(10).border_1()
+        .border_color(t.border).bg(live ? t.surface : t.selected)
+        .text_size(10.5).font_medium().text_color(live ? t.done : t.working)
+        .tooltip(live
+          ? "Enabled and available on this account"
+          : `Preview · ${why} on this account. This model is currently excluded from selection.`)
+        .child(live ? "Enabled" : `Preview · ${why}`);
+    }
+
+    const displayModel = card?.provider_label && card.model.startsWith(`${card.provider}/`)
+      ? card.provider_label + card.model.slice(card.provider.length) : card?.model;
+    const facts = card ? [
+      ["harness", card.harness || this.miHarness],
+      ["provider", card.provider_label || card.provider],
+      ["canonical", card.canonical],
+      ["release", card.release],
+      ["fixed effort", card.fixed_effort],
+    ].filter(([, value]) => modelInfoHas(value)) : [];
+
+    const body = [];
+    const fillFields = card ? this.modelInfoFillFields() : [];
+    if (this.miLoading && !card) {
+      body.push(div().id("model-info-loading").flex_none().text_size(11.5).text_color(t.muted).child("Loading model info…"));
+    }
+    if (this.miError) {
+      const unsupported = /unknown command|unsupported|not found|no such|invalid/i.test(this.miError);
+      body.push(notice("model-info-error",
+        unsupported ? "Model info is not available on this Pool version." : "Could not load model info.",
+        unsupported ? t.working : t.blocked, this.miError, "model-info-retry"));
+    }
+    if (!this.miLoading && !this.miError && !card) {
+      body.push(notice("model-info-empty", "No model card for this model yet.", t.muted,
+        "The Pool may not know this model, or this version may not support model info.", "model-info-retry-empty"));
+    }
+    if (card) {
+      if (fillFields.length && this.miFillOpen) {
+        const hasMode = fillFields.some((item) => item.field === "aa5" || item.field === "fc2");
+        const effortName = hasMode && (this.selectedModelInfoOption()?.effort || card.fixed_effort);
+        const editor = this.renderModelInfoSection(t, "model-info-fill", `Fill missing${effortName ? ` · ${effortName}` : ""}`);
+        editor.child(div().text_size(10).text_color(t.muted).child("Published values replace manual entries one field at a time. Missing data keeps your entries."));
+        for (const item of fillFields) {
+          const id = `model-info-fill-${item.field}`;
+          const input = this.miFillInputs?.[item.field];
+          const currentValue = Object.hasOwn(this.miFillDraft, item.field) ? this.miFillDraft[item.field] : item.current;
+          const selectedFlag = String(currentValue ?? "");
+          const row = h_flex().id(id).w_full().items_center().gap(6)
+            .child(div().w(64).text_size(11).child(item.label));
+          if (item.type === "number" && input) {
+            row.child(Input.new(input).id(`${id}-input`).w(100).h(26).px(7).rounded(5)
+              .border_1().border_color(t.input).bg(t.background).text_color(t.foreground).text_size(11));
+          }
+          if (item.type === "flag") {
+            const flagButton = (value, label) => action(`${id}-${label.toLowerCase()}`, label,
+              (_e, cx) => { this.setModelInfoFill(item.field, value); cx.notify(); }, this.miFillBusy)
+              .when(selectedFlag === value, (el) => el.border_color(t.accent).text_color(t.accent));
+            row.child(flagButton("1", "Yes")).child(flagButton("0", "No"));
+          }
+          const scope = item.field === "aa5" || item.field === "fc2" ? effortName : "All efforts";
+          row.child(div().text_size(10).text_color(item.manual ? t.accent : t.dim)
+            .child(item.manual ? `Manual · ${scope}` : scope));
+          if (item.manual) row.child(action(`${id}-clear`, this.miFillDraft[item.field] === null ? "Reset pending" : "Clear",
+            (_e, cx) => {
+              input?.set_value("");
+              this.setModelInfoFill(item.field, null);
+              cx.notify();
+            }, this.miFillBusy || this.miFillDraft[item.field] === null));
+          editor.child(row);
+        }
+        const patch = this.modelInfoFillPatch(fillFields);
+        const invalid = patch === null;
+        const dirty = !invalid && Object.keys(patch).length > 0;
+        editor.child(h_flex().gap(6)
+          .child(action("model-info-fill-save", this.miFillBusy ? "Saving…" : "Save", (_e, cx) => this.saveModelInfoFill(cx), !dirty || invalid || this.miFillBusy))
+          .child(action("model-info-fill-cancel", "Cancel", (_e, cx) => this.cancelModelInfoFill(cx), this.miFillBusy)));
+        if (this.miFillError) editor.child(h_flex().gap(6).items_center()
+          .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.blocked).child(this.miFillError))
+          .child(action("model-info-fill-reload", "Reload card", (_e, cx) => this.loadModelInfo(cx))));
+        else if (invalid) editor.child(div().text_size(10).text_color(t.blocked).child("Enter a number from 0 to 100 for each edited score."));
+        body.push(editor);
+      }
+      body.push(
+        this.renderModelInfoSection(t, "model-info-scores", "Capabilities & base scores",
+          !this.miFillOpen && fillFields.length
+            ? action("model-info-fill-toggle", "Fill missing", (_e, cx) => this.openModelInfoFill(cx), this.miFillBusy)
+            : null)
+          .child(
+            h_flex().w_full().min_w(0).gap(8).items_start()
+              .child(this.renderModelInfoCell(t, "model-info-ref-tools", "Tools", modelInfoFlag(card.ref.tools)).when(card.manual.includes("tools"), (el) => el.tooltip("Manual value")))
+              .child(this.renderModelInfoCell(t, "model-info-ref-json", "JSON", modelInfoFlag(card.ref.json)).when(card.manual.includes("json"), (el) => el.tooltip("Manual value")))
+              .child(this.renderModelInfoCell(t, "model-info-base-code", "Code", card.base.code).when(card.manual.includes("code"), (el) => el.tooltip("Manual value")))
+              .child(this.renderModelInfoCell(t, "model-info-base-agent", "Agent", card.base.agent).when(card.manual.includes("agent"), (el) => el.tooltip("Manual value")))
+              .child(this.renderModelInfoCell(t, "model-info-base-reason", "Reason", card.base.reason).when(card.manual.includes("reason"), (el) => el.tooltip("Manual value")))
+              .child(this.renderModelInfoCell(t, "model-info-base-follow", "Follow", card.base.follow).when(card.manual.includes("follow"), (el) => el.tooltip("Manual value")))
+          )
+          .child(div().text_size(10).text_color(t.dim).child("? unknown · ~ estimated · * configuration-sensitive"))
+          .when(card.manual.some((field) => ["tools", "json", "code", "agent", "reason", "follow"].includes(field)), (el) => el.child(div().text_size(10).text_color(t.accent).child(`Manual: ${card.manual.filter((field) => ["tools", "json", "code", "agent", "reason", "follow"].includes(field)).join(", ")}`)))
+      );
+
+      const option = this.selectedModelInfoOption();
+      const fixed = String(card.fixed_effort || "").trim().toLowerCase();
+      const fragment = this.modelInfoFragment();
+      const copy = h_flex().id("model-info-copy").flex_none().h(20).px(7).items_center().rounded(4).border_1()
+        .border_color(this.miCopied ? t.accent : t.border)
+        .bg(this.miCopied ? t.selected : t.background)
+        .text_size(10.5).text_color(this.miCopied ? t.accent : fragment ? t.muted : t.dim)
+        .when(Boolean(fragment), (el) => el.cursor_pointer()
+          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => this.copyModelInfoFragment(cx)))
+        .child(this.miCopied ? "Copied" : "Copy JSON");
+      const effort = this.renderModelInfoSection(t, "model-info-effort",
+        card.options.length ? `Effort (${card.options.length})` : "Effort");
+      if (card.options.length === 0) {
+        effort.child(div().text_size(11).text_color(t.dim).child("No effort options reported."));
+      } else {
+        effort
+          .child(h_flex().w_full().min_w(0).gap(6).flex_wrap()
+            .children(card.options.map((item) => this.renderModelInfoChip(t, item, fixed))))
+          .when(Boolean(option), (el) => el
+            .child(div().id("model-info-effort-hint").text_size(10.5).text_color(t.muted)
+              .child(modelInfoEffortHint(option.effort, fixed)))
+            .child(
+              h_flex().id("model-info-metrics").w_full().min_w(0).gap(8).items_start()
+                .child(this.renderModelInfoCell(t, "model-info-tier", "Tier", option.tier))
+                .when(modelInfoHas(option.ctx) || !modelInfoHas(option.in), (row) =>
+                  row.child(this.renderModelInfoCell(t, "model-info-ctx", "Context", option.ctx, "Context window in tokens")))
+                .when(modelInfoHas(option.in), (row) =>
+                  row.child(this.renderModelInfoCell(t, "model-info-in", "Input", option.in, "Maximum input tokens")))
+                .child(this.renderModelInfoCell(t, "model-info-out", "Output", option.out, "Maximum output tokens"))
+                .child(this.renderModelInfoCell(t, "model-info-image", "Image", modelInfoFlag(option.image)))
+                .child(this.renderModelInfoCell(t, "model-info-aa5", "AA5", option.aa5, "Artificial Analysis Intelligence Index v5 for this effort"))
+                .child(this.renderModelInfoCell(t, "model-info-fc2", "FC2", option.fc2, "FrontierCode 2.0 in Codex for this effort (%)"))
+            )
+            .when(option.manual.length > 0, (el) => el.child(div().text_size(10).text_color(t.accent).child(`Manual for ${option.effort || "this effort"}: ${option.manual.join(", ")}`)))
+            .child(
+              v_flex().w_full().min_w(0).gap(4)
+                .child(h_flex().w_full().items_center().justify_between().gap(8)
+                  .child(div().text_size(10.5).text_color(t.dim).child("questions.model.criteria"))
+                  .child(copy))
+                .child(fragment
+                  ? v_flex().id("model-info-json").w_full().min_w(0).px(8).py(6).gap(1).rounded(5)
+                    .bg(t.background).border_1().border_color(t.border).font_family("monospace")
+                    .children(fragment.split("\n").map((line) =>
+                      div().w_full().min_w(0).text_size(11).text_color(t.foreground).child(line || " ")))
+                  : div().text_size(11).text_color(t.dim).child("This option has no key."))
+            ));
+      }
+      body.push(effort);
+
+      body.push(
+        this.renderModelInfoSection(t, "model-info-sources", "Sources")
+          .when(card.sources.length === 0, (el) =>
+            el.child(div().text_size(11).text_color(t.dim).child("No knowledge sources reported.")))
+          .children(card.sources.map((source) => this.renderModelInfoSourceLine(t, source)))
+      );
+    }
+
+    return v_flex()
+      .id("usage-model-info-dialog")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key !== "escape") return;
+        close();
+        cx.stop_propagation?.();
+      })
+      .size_full()
+      .px(14)
+      .py(12)
+      .gap(8)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(
+        v_flex().id("model-info-header").flex_none().w_full().min_w(0).gap(3)
+          .child(
+            h_flex().w_full().min_w(0).items_start().gap(8)
+              .child(div().id("model-info-title").flex_1().min_w(0).text_size(14).font_semibold()
+                .when(Boolean(this.miModelName) && this.miModelName !== this.miModel, (el) => el.tooltip(this.miModelName))
+                .child(displayModel || this.miModel || this.miModelName || "No model selected"))
+              .when(Boolean(status), (el) => el.child(status))
+              .child(action("model-info-close", "Close", () => close()))
+          )
+          .child(div().id("model-info-context").w_full().min_w(0).text_size(11).text_color(t.muted).child(context))
+          .when(facts.length > 0, (el) => el.child(
+            h_flex().id("model-info-facts").w_full().min_w(0).flex_wrap().gap_x(12).gap_y(2).text_size(11)
+              .children(facts.map(([label, value]) => h_flex().min_w(0).gap(4)
+                .child(div().flex_none().text_color(t.dim).child(label))
+                .child(div().min_w(0).text_color(t.muted).child(value))))
+          ))
+      )
+      .child(
+        v_flex()
+          .id("model-info-scroll")
+          .flex_1()
+          .min_h(0)
+          .w_full()
+          .overflow_y_scroll()
+          .gap(8)
+          .children(body)
       );
   }
 
@@ -13464,6 +15194,7 @@ export default class UsageBar extends View {
                                   .on_click((_e, cx) => this.copyModelId(cx, id))
                                   .child(copied ? "Copied" : "Copy")
                               )
+                              .child(this.renderModelInfoButton(t, `limits-mod-info-${acc.id}-${mIdx}`, acc, m))
                           )
                           .when(lvls.length > 0 && enabled, (e3) =>
                             e3.child(
@@ -14174,7 +15905,8 @@ export default class UsageBar extends View {
 
   render(cx) {
     if (this.view === "orchestrator-launcher") this.syncWorkerHistoryContext();
-    if (this.view !== "space-policy" && this.target.machine !== selectedMachine(spaces())) {
+    if (this.view !== "space-policy" && this.view !== "model-info" &&
+        this.target.machine !== selectedMachine(spaces())) {
       const t = theme();
       return div().size_full().p(8).text_size(11).text_color(t.dim)
         .child(this.view === "bar" ? "Loading Pool…" : "Machine changed. Reopen this Pool view.");
@@ -14185,6 +15917,7 @@ export default class UsageBar extends View {
     if (this.view === "space-policy") return this.renderSpacePolicyDialog(cx);
     if (this.view === "settings") return this.renderSettingsDialog(cx);
     if (this.view === "orchestrator-launcher") return this.renderOrchestratorLauncher(cx);
+    if (this.view === "model-info") return this.renderModelInfoDialog(cx);
     if (this.view === "limits") return this.renderLimitsDialog(cx);
     if (this.view === "popup") return this.renderPopup(cx);
     return this.renderBar(cx);

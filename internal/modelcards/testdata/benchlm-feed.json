@@ -1,0 +1,64 @@
+{
+  "dataAsOf": "2026-12-16",
+  "attribution": "Data from BenchLM.ai; retain supplied publisher attribution and license notices",
+  "methodologyVersion": "bench-align-v6.0-2026-11-19",
+  "items": [
+    {
+      "modelKey": "gemini-3-8-flash",
+      "name": "Gemini 3.8 Flash",
+      "creator": "Google",
+      "releaseDate": "2026-09-02",
+      "surfaces": {
+        "coding": {
+          "score": 65.2,
+          "evidenceStatus": "supported"
+        },
+        "agentic": {
+          "score": 0,
+          "evidenceStatus": "estimated"
+        },
+        "reasoning": {
+          "score": null,
+          "evidenceStatus": "insufficient"
+        },
+        "instructionFollowing": {
+          "score": 65.7,
+          "evidenceStatus": "estimated",
+          "configurationSensitive": true
+        }
+      }
+    },
+    {
+      "modelKey": "gpt-6-luna",
+      "name": "GPT-6 Luna",
+      "creator": "OpenAI",
+      "releaseDate": "2026-09-22",
+      "surfaces": {
+        "coding": {
+          "score": 62.5,
+          "evidenceStatus": "supported"
+        },
+        "agentic": {
+          "score": 63.3,
+          "evidenceStatus": "supported"
+        },
+        "reasoning": {
+          "score": 56.8,
+          "evidenceStatus": "supported"
+        },
+        "instructionFollowing": {
+          "score": 57.2,
+          "evidenceStatus": "supported",
+          "configurationSensitive": true
+        }
+      }
+    }
+  ],
+  "unmatchedModelKeys": [],
+  "pagination": {
+    "offset": 0,
+    "limit": 100,
+    "total": 2,
+    "nextOffset": null
+  }
+}

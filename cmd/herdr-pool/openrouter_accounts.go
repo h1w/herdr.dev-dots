@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"herdr-pool/internal/hindroute"
+	"herdr-pool/internal/modelcards"
 )
 
 const openRouterProvider = "openrouter"
@@ -206,14 +207,16 @@ func fetchOpenRouterCatalog(ctx context.Context, client *http.Client, url string
 	var index struct {
 		Data []struct {
 			ID, Name      string
-			ContextLength int64    `json:"context_length"`
-			Parameters    []string `json:"supported_parameters"`
+			AliasTarget   json.RawMessage `json:"alias_target"`
+			ContextLength int64           `json:"context_length"`
+			Parameters    []string        `json:"supported_parameters"`
 			Pricing       struct {
 				Prompt     string `json:"prompt"`
 				Completion string `json:"completion"`
 			}
 			Architecture struct {
-				OutputModalities []string `json:"output_modalities"`
+				InputModalities  json.RawMessage `json:"input_modalities"`
+				OutputModalities []string        `json:"output_modalities"`
 			}
 		}
 	}
@@ -230,6 +233,22 @@ func fetchOpenRouterCatalog(ctx context.Context, client *http.Client, url string
 	}
 	models := make([]ModelInfoSnap, 0, len(index.Data))
 	seen := map[string]bool{}
+	textIDs := map[string]bool{}
+	aliasIDs := map[string]bool{}
+	counts := map[string]int{}
+	for _, entry := range index.Data {
+		id := strings.TrimSpace(entry.ID)
+		counts[id]++
+		if id != entry.ID {
+			continue
+		}
+		if len(entry.AliasTarget) > 0 && string(entry.AliasTarget) != "null" {
+			aliasIDs[id] = true
+		}
+		if len(entry.Architecture.OutputModalities) == 0 || slices.Contains(entry.Architecture.OutputModalities, "text") {
+			textIDs[id] = true
+		}
+	}
 	for _, entry := range index.Data {
 		id := strings.TrimSpace(entry.ID)
 		if !strings.Contains(id, "/") || seen[id] ||
@@ -240,9 +259,19 @@ func fetchOpenRouterCatalog(ctx context.Context, client *http.Client, url string
 		input, output := cost(entry.Pricing.Prompt), cost(entry.Pricing.Completion)
 		free := strings.HasSuffix(id, ":free") || (input != nil && output != nil && *input == 0 && *output == 0)
 		m := ModelInfoSnap{ID: openRouterProvider + "/" + id, Name: entry.Name, Group: "OpenRouter",
-			IsFree: &free, InputPricePer1M: input, OutputPricePer1M: output, ContextWindow: entry.ContextLength}
+			IsFree: &free, InputPricePer1M: input, OutputPricePer1M: output, ContextWindow: entry.ContextLength,
+			InputModalities: safeInputModalities(entry.Architecture.InputModalities)}
 		if slices.Contains(entry.Parameters, "reasoning_effort") {
 			m.ReasoningLevels = []string{"low", "medium", "high"}
+		}
+		var alias struct {
+			Slug string `json:"slug"`
+		}
+		if len(entry.AliasTarget) > 0 && json.Unmarshal(entry.AliasTarget, &alias) == nil {
+			target := modelcards.OpenRouterRedirect(id, alias.Slug)
+			if id == entry.ID && counts[id] == 1 && target != "" && counts[target] == 1 && textIDs[target] && !aliasIDs[target] {
+				m.AliasTarget = openRouterProvider + "/" + target
+			}
 		}
 		models = append(models, m)
 	}

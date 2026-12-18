@@ -61,6 +61,11 @@ func NewCommandCodeDriver(slot SlotConfig, execTimeout time.Duration) *CommandCo
 
 func (d *CommandCodeDriver) ProviderName() string { return commandcode.Provider }
 
+// Keep the retry local to the failed GET. The monitor sees a sanitized
+// message and must not repeat all the successful requests in this poll.
+var errCommandCodeTransport = errors.New("Command Code network request failed")
+var errCommandCodeCanceled = errors.New("Command Code request canceled")
+
 // Never propagate a response body or transport error containing request
 // details into the logs, the usage snapshot or an authentication dialog.
 func (d *CommandCodeDriver) getJSON(ctx context.Context, endpoint, key string, dst any) (int, time.Duration, error) {
@@ -73,17 +78,44 @@ func (d *CommandCodeDriver) getJSON(ctx context.Context, endpoint, key string, d
 	}
 	req.Header.Set("User-Agent", "cli")
 	req.Header.Set("Accept", "application/json")
+	status, retry, err := d.getJSONOnce(req, dst)
+	if !errors.Is(err, errCommandCodeTransport) {
+		return status, retry, err
+	}
+	d.httpClient.CloseIdleConnections()
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return 0, 0, errCommandCodeCanceled
+	case <-timer.C:
+	}
+	return d.getJSONOnce(req.Clone(ctx), dst)
+}
+
+func (d *CommandCodeDriver) getJSONOnce(req *http.Request, dst any) (int, time.Duration, error) {
+	if req.Context().Err() != nil {
+		return 0, 0, errCommandCodeCanceled
+	}
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		d.httpClient.CloseIdleConnections()
-		return 0, 0, errors.New("Command Code network request failed")
+		if req.Context().Err() != nil {
+			return 0, 0, errCommandCodeCanceled
+		}
+		return 0, 0, errCommandCodeTransport
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After")), fmt.Errorf("Command Code returned HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil || json.Unmarshal(body, dst) != nil {
+	if err != nil {
+		if req.Context().Err() != nil {
+			return 0, 0, errCommandCodeCanceled
+		}
+		return 0, 0, errCommandCodeTransport
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
 		return resp.StatusCode, 0, errors.New("invalid Command Code response")
 	}
 	return http.StatusOK, 0, nil

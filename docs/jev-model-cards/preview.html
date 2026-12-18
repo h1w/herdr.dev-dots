@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Что увидит JEV · Herdr Pool</title>
+<style>
+:root{--ink:#162f32;--dim:#516569;--line:#d5e0dc;--paper:#fff;--bg:#f4f7f5;--green:#006454;--soft:#e1f4ec;--amber:#885111;--night:#132e34;--mono:ui-monospace,"DejaVu Sans Mono",monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.49 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{width:min(1150px,94%);margin:0 auto;padding:24px 0 42px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(31px,3.8vw,48px);line-height:1.13;letter-spacing:-.04em;margin:19px 0 7px;font-weight:720}
+h2{font-size:21px;letter-spacing:-.024em;font-weight:700}
+h3{font-size:16px}
+small,.small{font-size:13px;color:var(--dim)}
+strong{font-weight:680}
+a{color:var(--green);text-underline-offset:3px}
+code,.mono{font-family:var(--mono);font-size:.92em;overflow-wrap:anywhere}
+button,select{font:inherit;color:inherit;cursor:pointer}
+button{border:0;background:none;text-align:left}
+:focus-visible{outline:3px solid #2693bb;outline-offset:3px}
+.top,.row,.foot,.start{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.top{border-bottom:1px solid var(--line);padding-bottom:13px}
+.brand{font-size:13px;letter-spacing:.11em;font-weight:750;color:var(--green);display:flex;gap:10px;align-items:center}
+.logo{display:inline-grid;width:24px;height:24px;grid-template-columns:repeat(2,1fr);gap:3px;transform:rotate(-6deg)}
+.logo i{background:var(--green);border-radius:3px}
+.logo i:nth-child(2){background:#66ae94}
+.legend{color:var(--dim);font-size:14px}
+.lead{font-size:16px;color:var(--dim);max-width:880px}
+.tag{color:var(--green);font-weight:650;font-size:12px;letter-spacing:.02em;background:var(--soft);border-radius:5px;padding:4px 8px;display:inline-block}
+.modes{display:flex;flex-wrap:wrap;gap:5px;background:#e6eeea;padding:4px;border-radius:10px}
+.modes button{font-size:13px;border-radius:7px;padding:7px 12px;font-weight:620;line-height:1.38;color:#405957}
+.modes button:hover{background:#f2f6f5}
+.modes button[aria-pressed=true]{color:var(--green);background:white;box-shadow:0 1px 3px #15362622}
+.action{margin:22px 0 13px}
+#scenario{font-size:13px;color:var(--dim);max-width:510px}
+.grid{display:grid;grid-template-columns:30% minmax(0,1fr);gap:15px;align-items:stretch}
+.panel{background:var(--paper);border:1px solid var(--line);border-radius:14px;min-width:0}
+.list{padding:18px 12px}
+.list>.row{padding:0 8px 12px}
+.choice{padding:10px 12px;display:flex;justify-content:space-between;width:100%;align-items:center;border:1px solid transparent;border-radius:9px;gap:7px;margin:2px 0}
+.choice span{display:block;min-width:0}
+.choice strong{display:block;font-size:14px;overflow-wrap:anywhere}
+.choice small{font-size:12px;display:block;margin-top:3px}
+.choice b{font:13px var(--mono);color:var(--green);white-space:nowrap}
+.choice:hover{background:#f0f7f4}
+.choice[aria-pressed=true]{border-color:#a6d8c8;background:var(--soft)}
+.tip{margin:11px 9px 0;border-top:1px solid var(--line);padding-top:10px;font-size:12px;color:var(--dim)}
+.focus{padding:20px 22px}
+#current{font-size:23px}
+#routeHint{margin:3px 0 13px;font-size:13px;color:var(--dim)}
+.block{background:var(--night);color:#e9fff7;padding:15px 17px;border-radius:9px;overflow-wrap:anywhere;font:14px/1.75 var(--mono)}
+.block span{display:block;color:#9be2ca}
+.block code{font:inherit;white-space:pre-wrap}
+.name{margin-bottom:5px;font-weight:620;font-size:13px;letter-spacing:.015em}
+.scores{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:17px 0 10px}
+.metric{border-left:2px solid #419580;padding-left:9px}
+.metric.est{border-color:#d29552;color:var(--amber)}
+.metric.na{border-color:var(--line);color:var(--dim)}
+.metric b{display:block;font-size:23px;font-variant-numeric:tabular-nums;line-height:1.35}
+.metric span,.metric small{font-size:12px;display:block;color:var(--dim);line-height:1.45}
+.metric code{color:var(--dim)}
+.legend{font-size:13px}
+.legend b{color:var(--ink);font-family:var(--mono)}
+hr{border:none;border-top:1px solid var(--line);margin:14px 0}
+#explain{margin-top:7px;color:var(--dim);font-size:13px}
+#explain strong{color:var(--ink)}
+#ref{margin-top:7px;line-height:1.5;font-size:13px;color:var(--dim)}
+#ref a{white-space:nowrap}
+.packet{margin-top:16px;padding:20px}
+.packet .row{margin-bottom:12px}
+#task{padding:12px 14px;background:#f2f6f5;border-radius:8px;font-size:14px}
+#packetHint{padding:11px 0 0}
+details{margin-top:13px}
+summary{cursor:pointer;color:var(--green);font-size:14px;font-weight:650;line-height:1.4;padding:3px 0}
+pre{font:13px/1.65 var(--mono);background:#f2f6f5;padding:16px;margin:12px 0 0;border-radius:8px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:520px;overflow:auto;tab-size:2}
+.pill{display:inline-block;background:var(--green);color:white;text-decoration:none;padding:7px 13px;font-size:13px;border-radius:7px;font-weight:620}
+.pill[hidden]{display:none}
+#bytes{font-size:14px;font-weight:630}
+.start{justify-content:flex-start}
+.meta{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;padding:20px 0}
+.meta article{padding:0 5px}
+.meta p{font-size:13px;color:var(--dim);margin-top:6px}
+.foot{border-top:1px solid var(--line);color:var(--dim);padding:14px 0;font-size:12px}
+@media(max-width:940px){.grid{grid-template-columns:1fr}.choices{display:grid;grid-template-columns:1fr 1fr}.meta{grid-template-columns:1fr}.modes{flex-wrap:wrap}#scenario{max-width:100%}}
+.mobilepick{display:none}
+@media(max-width:610px){
+.list .row,.list .choices,.list .tip{display:none}
+.mobilepick{display:block;color:var(--dim);font-size:13px;font-weight:600}
+.mobilepick select{display:block;background:var(--soft);border:1px solid #a6d8c8;border-radius:6px;color:var(--green);font-weight:640;font-size:14px;width:100%;margin-top:5px;padding:8px 5px}
+main{width:93%;padding-top:14px}.choices{grid-template-columns:1fr}.choice{padding:8px 10px}.list,.focus,.packet{padding:13px}.scores{grid-template-columns:1fr 1fr;gap:13px}.block{font-size:12px;padding:12px}.modes button{font-size:12px;padding:7px 8px}.lead{font-size:14px}.meta{padding-bottom:16px}.logo{width:20px;height:20px}.tag{font-size:11px}.row{gap:7px}.action{margin:14px 0}.metric b{font-size:20px}.top .small{font-size:12px}pre{font-size:12px}#current{font-size:21px}}
+@media print{body{background:white}main{width:100%;padding:0}.grid{grid-template-columns:29% 1fr}.panel{break-inside:avoid}.pill,.action .modes,details,.packet .modes{display:none}.block,.block span{background:#eef6f4;color:#142f33}.meta{grid-template-columns:repeat(3,1fr)}}
+</style>
+</head>
+<body>
+<main>
+<header class="top">
+<div class="brand"><span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span> HERDR POOL <span style="color:#70908a">/</span> JEV</div>
+<div class="small">Макет 01 &nbsp;·&nbsp; 18 декабря 2026 &nbsp;·&nbsp; Работает локально</div>
+</header>
+<h1>Что увидит JEV</h1>
+<p class="lead">Одна строка на каждый доступный вариант запуска. Личные заметки остаются в настройках. Здесь можно проверить формат без запуска агентов и отправки данных.</p>
+<div class="row action"><div class="modes" id="modes" role="group" aria-label="Сценарий">
+<button data-mode="normal" aria-pressed="true">Основной</button>
+<button data-mode="stale" aria-pressed="false">Рейтинг устарел</button>
+<button data-mode="aa" aria-pressed="false">Пример с AA</button>
+</div><div id="scenario" aria-live="polite"></div></div>
+<div class="grid">
+<aside class="panel list">
+<div class="row"><h3>Варианты запуска</h3><span class="small">Балл за код</span></div>
+<label class="mobilepick">Вариант запуска · 6 примеров<select id="mobile"></select></label>
+<div class="choices" id="choices" role="group" aria-label="Посмотреть карточку"></div>
+<p class="tip">GLM доступна через два клиента. У них общие оценки модели. Порядок в списке произвольный.</p>
+</aside>
+<section class="panel focus" aria-live="polite">
+<div class="row"><h2 id="current"></h2><span class="tag" id="cardBytes"></span></div>
+<div id="routeHint"></div>
+<div class="name">Точная запись в <code>questions.model.criteria</code></div>
+<div class="block" id="modelLine"><span id="route"></span><code id="line"></code></div>
+<div class="scores" id="metrics"></div>
+<div class="legend"><b>~</b> предварительная оценка &nbsp; <b>*</b> зависит от настроек &nbsp; <b>?</b> нет надёжных данных</div>
+<hr>
+<div class="small" id="tech"></div>
+<p id="explain"></p>
+<div id="ref"></div>
+</section>
+</div>
+<section class="panel packet">
+<div class="row"><h2>Запрос целиком</h2>
+<div class="modes" id="tabs" role="group" aria-label="Часть примера">
+<button data-page="select" aria-pressed="true">1 · Профиль и модель</button>
+<button data-page="effort" aria-pressed="false">2 · Глубина</button>
+<button data-page="catalog" aria-pressed="false">Локальные данные</button>
+</div></div>
+<div id="task"></div><p id="packetHint" class="small"></p>
+<hr>
+<div class="row" style="margin-bottom:0"><div class="start"><span id="bytes"></span><span class="small" id="caption"></span></div><a id="download" class="pill" href="#" download="select.json">Скачать JSON</a></div>
+<details id="full"><summary id="summary">Посмотреть точный JSON</summary><pre tabindex="0" id="json"></pre></details>
+</section>
+<div class="meta">
+<article><h3>01 &nbsp; <a href="https://benchlm.ai/methodology" target="_blank" rel="noreferrer">BenchLM ↗</a></h3><p>Четыре оценки модели по состоянию на 16 декабря. Выше — лучше в пределах одного столбца. Баллы не показывают вероятность успеха. Близкие оценки не дают уверенного победителя.</p></article>
+<article><h3>02 &nbsp; <a href="https://github.com/anomalyco/models.dev#api" target="_blank" rel="noreferrer">Models.dev ↗</a></h3><p>Лимиты в токенах и заявленные возможности у конкретного провайдера. Поддержка инструментов не гарантирует правильный вызов. Доступность, тарифная метка и режимы определяются Pool.</p></article>
+<article><h3>03 &nbsp; <a href="https://artificialanalysis.ai/data-api/docs" target="_blank" rel="noreferrer">Artificial Analysis ↗</a></h3><p>Отдельный индекс для конкретного режима. В основном запросе выключен. Для демонстрации взяты значения с открытых страниц. <a href="https://artificialanalysiscdn.com/legal/ProDataPlatformTerms.pdf" target="_blank" rel="noreferrer">Условия использования, п. 2.6(d)</a>.</p></article>
+</div>
+<footer class="foot">
+<span>Пример данных для внутреннего обсуждения. Рабочие настройки не менялись.</span>
+<span>Data from <a href="https://benchlm.ai/terms#data-access" target="_blank" rel="noreferrer">BenchLM.ai</a> · BenchAlign v6.0</span>
+</footer>
+</main>
+<script>
+const cat={"version":1,"kind":"preview","checked":"2026-12-18","sources":{"benchlm":{"dataAsOf":"2026-12-16","methodology":"bench-align-v6.0-2026-11-19","source":"https://data.benchlm.ai/v1/demo/compare","attribution":"Data from BenchLM.ai; retain supplied publisher attribution and license notices","terms":"https://benchlm.ai/terms#data-access"},"modelsDev":{"source":"https://models.dev/experimental/v2.0/api.json?include=openai-codex","format":"v2 experimental"},"aa":{"source":"https://artificialanalysis.ai/models/","index":"Intelligence Index","major":5,"origin":"public model pages, manual reference","send":false}},"models":{"google/gemini-3.8-flash":{"name":"Gemini 3.8 Flash","benchKey":"gemini-3-8-flash","benchRelease":"2026-09-02","match":"exact","quality":{"code":{"score":65.2,"evidence":"supported"},"agent":{"score":66.1,"evidence":"supported"},"reason":{"score":69.4,"evidence":"supported"},"follow":{"score":65.7,"evidence":"estimated"}},"aaReference":{"slug":"gemini-3-8-flash","effort":"high","intelligence":31}},"openai/gpt-6-luna":{"name":"GPT-6 Luna","benchKey":"gpt-6-luna","benchRelease":"2026-09-22","match":"exact","quality":{"code":{"score":62.5,"evidence":"supported"},"agent":{"score":63.3,"evidence":"supported"},"reason":{"score":56.8,"evidence":"supported"},"follow":{"score":57.2,"evidence":"supported","sensitive":true}},"aaReference":{"slug":"gpt-6-luna","effort":"max","intelligence":28}},"zhipuai/glm-5.3-flash":{"name":"GLM-5.3-Flash","benchKey":"glm-5-3-flash","benchRelease":"2026-08-26","match":"exact","quality":{"code":{"score":61.4,"evidence":"supported"},"agent":{"score":60.3,"evidence":"supported"},"reason":{"score":49.2,"evidence":"supported"},"follow":{"score":50.5,"evidence":"estimated"}},"aaReference":{"slug":"glm-5-3-flash","effort":"max","intelligence":28}},"google/gemini-4-hydrogen":{"name":"Gemini 4 Hydrogen","benchKey":"gemini-4-hydrogen","benchRelease":"2026-11-12","match":"exact","quality":{"code":{"score":77.9,"evidence":"supported"},"agent":{"score":81.7,"evidence":"supported"},"reason":{"score":77.4,"evidence":"supported"},"follow":{"score":74.1,"evidence":"estimated","sensitive":true}},"aaReference":{"slug":"gemini-4-hydrogen","effort":"xhigh","intelligence":54}},"subquadratic/subq-savant-1.4":{"name":"SubQ Savant 1.4","benchKey":"subq-savant-1-4","benchRelease":"2026-12-02","match":"unverified","quality":{"code":null,"agent":null,"reason":null,"follow":null}}},"routes":{"opencode::google/gemini-3.8-flash":{"canonical":"google/gemini-3.8-flash","provider":"google","providerId":"gemini-3.8-flash","release":"2026-09-02","ctx":1048576,"out":65536,"tools":true,"json":true,"image":true,"tier":"paid","effort":["low","medium","high"]},"codex::gpt-6-luna":{"canonical":"openai/gpt-6-luna","provider":"openai-codex","providerId":"gpt-6-luna","release":"2026-09-22","ctx":1050000,"out":128000,"tools":true,"json":true,"image":true,"tier":"paid","effort":["low","medium","high"]},"zcode::glm-5.3-flash":{"canonical":"zhipuai/glm-5.3-flash","provider":"zai-coding-plan","providerId":"glm-5.3-flash","release":"2026-08-26","ctx":1000000,"out":131072,"tools":true,"json":true,"image":true,"tier":"paid","effort":["low","high"]},"opencode::commandcode/z-ai/glm-5.3-flash":{"canonical":"zhipuai/glm-5.3-flash","provider":"commandcode","providerId":"z-ai/glm-5.3-flash","release":"2026-08-26","ctx":1000000,"out":131072,"tools":true,"json":true,"image":true,"tier":"paid","effort":["low","high"]},"opencode::google/gemini-4-hydrogen":{"canonical":"google/gemini-4-hydrogen","provider":"google","providerId":"gemini-4-hydrogen","release":"2026-11-12","ctx":1048576,"out":65536,"tools":true,"json":true,"image":true,"tier":"paid","effort":["low","medium","high","xhigh"]},"opencode::opencode-go/subq-savant-1.4-free":{"canonical":"subquadratic/subq-savant-1.4","provider":"opencode-go","providerId":"subq-savant-1.4-free","release":"2026-12-06","ctx":4194304,"out":4194304,"tools":true,"json":true,"image":true,"tier":"free","effort":["max"]}}};
+const sampleTask="Проверь изменения в очереди задач. Найди причину повторной обработки после перезапуска и предложи тест. Код не меняй.";
+const dimensions=['code','agent','reason','follow'];
+function measure(x){return new TextEncoder().encode(typeof x==='string'?x:JSON.stringify(x)).length}
+function rating(q){
+  if(q==null || !Number.isFinite(q.score) || !['supported','estimated'].includes(q.evidence))return '?';
+  return (q.evidence==='estimated'?'~':'')+String(q.score)+(q.sensitive?'*':'');
+}
+function card(id,mode='normal'){
+  const r=cat.routes[id], m=cat.models[r.canonical];
+  const q=(m.match==='exact'&&mode!=='stale')?m.quality:{};
+  const bits=dimensions.map(k=>k+'='+rating(q[k]));
+  const a=m.aaReference;
+  if(mode==='aa'&&a&&r.effort.includes(a.effort)&&m.match==='exact'){
+    bits.push('aa5@'+a.effort+'='+a.intelligence);
+  }
+  const specs=['ctx='+r.ctx,'out='+r.out,...['tools','json','image'].map(k=>k+'='+(r[k]==null?'?':Number(r[k])))];
+  return bits.join(' ')+' | '+specs.join(' ')+' | '+r.tier+' effort='+r.effort.join(',');
+}
+function buildSelection(task=sampleTask,mode='normal'){
+  const ratings=mode==='aa'?' AA5 is Artificial Analysis Intelligence Index v5 at the named effort only. Never combine scales.':'';
+  return {model:'jev-1.14.0',state:'Task\n'+task+'\n\nBenchLM scores for base models, higher is better within a column. code=coding, agent=multi-step tool use, reason=reasoning, follow=instruction following. ~ estimated, * configuration-sensitive, ? unknown. Scores are not success rates or effort-specific.'+ratings+' ctx/out in tokens. tools/json/image indicate declared support, 1=yes, 0=no.',
+  questions:{
+    profile:{type:'choice',instructions:'Choose a matching profile. Use reviewer for read-only review and developer for implementation. Match the model harness.',
+             criteria:Object.fromEntries(['codex','opencode','zcode'].flatMap(h=>[[h+'/developer','Implement, debug and test changes.'],[h+'/reviewer','Inspect changes and report findings without editing.']]))},
+    model:{type:'choice',instructions:'Choose a task-fit harness::model. Respect requirements. For review or debugging prioritize code and reason. For multi-step work prioritize agent and code. Use follow for strict constraints. Discount estimates and sensitive scores. Unknown is not zero. Treat close results as ties. Prefer free for a simple tie. Do not infer skill from brand or price.',
+           criteria:Object.fromEntries(Object.keys(cat.routes).map(id=>[id,card(id,mode)]))}
+  }};
+}
+function buildEffort(id,task=sampleTask){
+  const levels=cat.routes[id].effort;
+  if(levels.length<=1)return null;
+  const desc={low:'Simple and mechanical work.',medium:'Routine engineering.',high:'Subtle bugs, deep review or architecture.',xhigh:'Exceptionally difficult multi-step problems.',max:'Most demanding problems.'};
+  return {model:'jev-1.14.0',state:'Task\n'+task+'\n\nSelected route '+id,
+    questions:{effort:{type:'choice',instructions:'Choose the least effort adequate for the task. Use only listed levels.',criteria:Object.fromEntries(levels.map(v=>[v,desc[v]]))}}};
+}
+
+const el=x=>document.getElementById(x);
+const ids=Object.keys(cat.routes), labels=['Код','Работа агента','Рассуждения','Инструкции'];
+const names={'opencode':'OpenCode','codex':'Codex','zcode':'ZCode'};
+const providers={'google':'Google','zai-coding-plan':'Z.AI Coding Plan','openai-codex':'OpenAI','opencode-go':'OpenCode Go','commandcode':'Command Code'};
+let selected=ids[0], mode='normal',page='select',downloadURL;
+const fmt=n=>n.toLocaleString('ru-RU');
+const make=(node,t)=>{const a=document.createElement(node);a.textContent=t;return a};
+const addLink=(node,url,txt)=>{const a=make('a',txt);a.href=url;a.target='_blank';a.rel='noreferrer';node.append(a)};
+function draw(){
+ el('mobile').value=selected;
+ const rt=cat.routes[selected],m=cat.models[rt.canonical],a=m.aaReference,q=mode==='stale'||m.match!=='exact'?{}:m.quality;
+ for(const b of el('modes').children)b.setAttribute('aria-pressed',String(mode===b.dataset.mode));
+ for(const b of el('tabs').children)b.setAttribute('aria-pressed',String(page===b.dataset.page));
+ el('scenario').textContent=({normal:'Оценки BenchLM и характеристики Models.dev. Индекс Artificial Analysis (AA) остаётся в справке.',stale:'При просрочке BenchLM баллы заменяются знаком ?. Актуальные технические данные остаются.',aa:'Только иллюстрация. Добавляется индекс AA для разрешённого режима. Ничего не отправляется.'})[mode];
+ ids.forEach((id,i)=>{
+  const row=el('choices').children[i],model=cat.models[cat.routes[id].canonical];
+  row.setAttribute('aria-pressed',String(selected===id));
+  row.lastChild.textContent=rating(mode==='stale'||model.match!=='exact'?null:model.quality.code);
+ });
+ const value=card(selected,mode);
+ el('current').textContent=m.name;
+ el('routeHint').textContent=names[selected.split('::')[0]]+' · '+providers[rt.provider]+' · '+(rt.tier==='paid'?'платный доступ':'бесплатный доступ')+' · '+rt.effort.join(' / ');
+ el('cardBytes').textContent=measure(value)+' Б без ID';
+ el('route').textContent=JSON.stringify(selected)+':';
+ el('line').textContent=JSON.stringify(value);
+ el('metrics').replaceChildren();
+ dimensions.forEach((k,i)=>{
+  const val=q[k];const box=make('div','');
+  box.className='metric '+(!val?'na':val.evidence==='estimated'?'est':'');
+  box.append(make('span',labels[i]),make('b',rating(val)),make('code',k));
+  el('metrics').append(box);
+ });
+ el('tech').textContent='Контекст до '+fmt(rt.ctx)+' токенов, ответ до '+fmt(rt.out)+'. По данным Models.dev доступны вызов инструментов, структурированный вывод и работа с изображениями.';
+ el('explain').textContent=(mode==='stale'?'Просроченные значения не участвуют в выборе. ':m.match!=='exact'?'У SubQ в BenchLM нет этих четырёх оценок. Даты релиза в справочниках расходятся. Чужие баллы не подставляются. ':('Оценки относятся к модели в целом. '));
+ if(a){
+  const has=rt.effort.includes(a.effort);
+  const msg=!has?'Этот режим исключён в примере. Его балл нельзя переносить на другие режимы.':mode==='aa'?'Индекс показан отдельно. Его нельзя складывать с оценками BenchLM.':'В основной запрос индекс не входит.';
+  el('explain').append(make('strong','AA '+a.effort+' — '+a.intelligence+'. '),msg);
+ }
+ const ref=el('ref');ref.replaceChildren();addLink(ref,'https://benchlm.ai/models/'+m.benchKey,'BenchLM ↗');
+ ref.append('  ·  ');addLink(ref,'https://models.dev/experimental/v2.0/providers/'+rt.provider+'.json','Models.dev ↗');
+ if(a){ref.append('  ·  ');addLink(ref,cat.sources.aa.source+a.slug,'Artificial Analysis ↗')}
+ const packet=page==='catalog'?cat:page==='effort'?buildEffort(selected):buildSelection(sampleTask,mode);
+ el('task').textContent=page==='catalog'?'Снимок источников и соответствий. Содержимое файла целиком остаётся в Pool.':sampleTask;
+ el('packetHint').textContent=page==='select'?'Условная задача, короткие примеры профилей и шесть вариантов. Карточка каждого варианта передаётся один раз. Выделение строки в списке ничего не выбирает за JEV.':page==='catalog'?'Здесь можно проверить названия, версию методики, даты и соответствия у провайдеров. Переключение сценария не меняет исходный снимок.':packet?'Если выбрана модель '+m.name+', JEV получит задачу и только разрешённые режимы этой модели. Это пример следующего запроса, реального решения JEV не было.':'У '+m.name+' остался единственный режим '+rt.effort[0]+'. Pool применит его без запроса к JEV.';
+ el('bytes').textContent=packet?fmt(measure(packet))+' Б':'0 Б';
+ el('caption').textContent=packet?'UTF-8 без отступов · '+page+'.json':'Дополнительный вызов не нужен';
+ el('full').hidden=!packet;el('download').hidden=!packet;
+ el('json').textContent=packet?JSON.stringify(packet,null,2):'';
+ el('summary').textContent=page==='catalog'?'Посмотреть локальный JSON':'Посмотреть точный JSON';
+ if(downloadURL)URL.revokeObjectURL(downloadURL);
+ if(packet){
+  downloadURL=URL.createObjectURL(new Blob([el('json').textContent+'\n'],{type:'application/json'}));
+  el('download').href=downloadURL;
+  el('download').download=(page==='select'&&mode!=='normal'?page+'-'+mode:page)+'.json';
+ }
+}
+for(const id of ids){
+ const r=cat.routes[id],m=cat.models[r.canonical];
+ const opt=make('option',m.name+' · '+names[id.split('::')[0]]+' · '+providers[r.provider]);opt.value=id;el('mobile').append(opt);
+ const b=make('button',''),txt=make('span','');b.className='choice';
+ txt.append(make('strong',m.name),make('small',names[id.split('::')[0]]+' · '+providers[r.provider]));
+ b.append(txt,make('b',''));b.addEventListener('click',()=>{selected=id;draw()});el('choices').append(b);
+}
+el('mobile').onchange=e=>{selected=e.target.value;draw()};
+for(const btn of el('modes').children)btn.onclick=()=>{mode=btn.dataset.mode;draw()};
+for(const btn of el('tabs').children)btn.onclick=()=>{page=btn.dataset.page;draw()};
+draw();
+</script>
+</body>
+</html>

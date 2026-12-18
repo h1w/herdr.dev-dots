@@ -1,0 +1,25 @@
+{
+  "tier": "free",
+  "intelligence_index_version": 5,
+  "pagination": {
+    "page": 2,
+    "page_size": 4,
+    "total_pages": 2,
+    "has_more": false
+  },
+  "data": [
+    {
+      "id": "m-mystery-low",
+      "name": "Mystery Model (Low)",
+      "slug": "mystery-model",
+      "release_date": null,
+      "model_creator": {
+        "id": "c-mystery",
+        "name": "Mystery"
+      },
+      "evaluations": {
+        "artificial_analysis_intelligence_index": null
+      }
+    }
+  ]
+}

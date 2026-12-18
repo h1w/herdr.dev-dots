@@ -15,6 +15,34 @@ import (
 	"herdr-pool/internal/hindroute"
 )
 
+func catalogPositiveInt64(raw json.RawMessage) int64 {
+	var value int64
+	if len(raw) == 0 || json.Unmarshal(raw, &value) != nil || value < 1 {
+		return 0
+	}
+	return value
+}
+
+func safeInputModalities(raw json.RawMessage) []string {
+	var values []json.RawMessage
+	if len(raw) == 0 || json.Unmarshal(raw, &values) != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	result := make([]string, 0, len(values))
+	for _, rawValue := range values {
+		var value string
+		if json.Unmarshal(rawValue, &value) != nil {
+			continue
+		}
+		if (value == "text" || value == "image") && !seen[value] {
+			seen[value] = true
+			result = append(result, value)
+		}
+	}
+	return result
+}
+
 const registeredProviderCatalogDir = "registered-api-models"
 
 type registeredProviderCatalogCache struct {
@@ -79,16 +107,18 @@ func fetchRegisteredProviderCatalog(ctx context.Context, client *http.Client, en
 	}
 	var response struct {
 		Data []struct {
-			ID               string   `json:"id"`
-			Name             string   `json:"name"`
-			Type             string   `json:"type"`
-			Group            string   `json:"group"`
-			IsFree           *bool    `json:"is_free"`
-			InputPricePer1M  *float64 `json:"input_price_per_1m"`
-			OutputPricePer1M *float64 `json:"output_price_per_1m"`
-			ContextWindow    int64    `json:"context_window"`
-			ReasoningDefault string   `json:"reasoning_default"`
-			ReasoningLevels  []string `json:"reasoning_levels"`
+			ID               string          `json:"id"`
+			Name             string          `json:"name"`
+			Type             string          `json:"type"`
+			Group            string          `json:"group"`
+			IsFree           *bool           `json:"is_free"`
+			InputPricePer1M  *float64        `json:"input_price_per_1m"`
+			OutputPricePer1M *float64        `json:"output_price_per_1m"`
+			ContextWindow    int64           `json:"context_window"`
+			MaxOutputTokens  json.RawMessage `json:"max_output_tokens"`
+			InputModalities  json.RawMessage `json:"input_modalities"`
+			ReasoningDefault string          `json:"reasoning_default"`
+			ReasoningLevels  []string        `json:"reasoning_levels"`
 		} `json:"data"`
 	}
 	if json.Unmarshal(body, &response) != nil {
@@ -116,6 +146,7 @@ func fetchRegisteredProviderCatalog(ctx context.Context, client *http.Client, en
 		models = append(models, ModelInfoSnap{ID: provider.ID + "/" + item.ID, Name: name,
 			Type: safeCatalogText(item.Type, key), Group: safeCatalogText(item.Group, key), IsFree: item.IsFree, InputPricePer1M: item.InputPricePer1M,
 			OutputPricePer1M: item.OutputPricePer1M, ContextWindow: item.ContextWindow,
+			MaxOutputTokens: catalogPositiveInt64(item.MaxOutputTokens), InputModalities: safeInputModalities(item.InputModalities),
 			ReasoningDefault: safeCatalogText(item.ReasoningDefault, key), ReasoningLevels: reasoningLevels})
 	}
 	if len(models) == 0 {
@@ -172,6 +203,13 @@ func refreshRegisteredProviderCatalog(p Paths, provider apiKeyProvider, keyID st
 		client := &http.Client{Transport: transport, Timeout: 10 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		models, fetchErr := fetchRegisteredProviderCatalog(ctx, client, strings.TrimRight(provider.BaseURL, "/")+"/models", key.APIKey, provider)
+		if fetchErr == nil && provider.BaseURL == sandbaseOfficialBaseURL {
+			selected := key.EnabledModels
+			if reg.sharesAPIModels(provider.ID) {
+				selected = reg.sharedAPIModels(provider.ID)
+			}
+			enrichSandbaseModels(ctx, client, key.APIKey, provider, selected, models)
+		}
 		transport.CloseIdleConnections()
 		if fetchErr != nil {
 			lastErr = fmt.Errorf("%s: %w", key.ID, fetchErr)

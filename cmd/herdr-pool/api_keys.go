@@ -168,7 +168,9 @@ func (cfg APIKeyConfig) effective(provider apiKeyProvider) ([]APIKeyEntry, strin
 			active = append(active, k)
 		}
 	}
-	if len(active) == 0 && !cfg.OverrideEnabled {
+	// An explicit JEV opt-out in Accounts also wins over a process
+	// environment variable containing the same (or another) TypeSafe key.
+	if len(active) == 0 && !cfg.OverrideEnabled && (provider.ID != typesafeKeys.ID || len(keys) == 0) {
 		if key := strings.TrimSpace(os.Getenv(provider.Env)); key != "" {
 			return []APIKeyEntry{{ID: provider.Prefix + "-env", Label: provider.Env, APIKey: key, Enabled: true}}, "env"
 		}

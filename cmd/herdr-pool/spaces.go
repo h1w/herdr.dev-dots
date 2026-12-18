@@ -33,12 +33,14 @@ const (
 )
 
 type JevConfig struct {
-	Provider    string `json:"provider,omitempty"`         // "auto" | "typesafe" | "opencode_zen" | "opencode_go"
-	Model       string `json:"model,omitempty"`            // "" (auto) or explicit model ID (e.g. "jev-1.13-free", "jev-1.14", "jev-1.14.0")
-	TypesafeKey string `json:"typesafe_api_key,omitempty"` // legacy shared key, migrated to typesafe.json (never public)
-	OpencodeKey string `json:"opencode_api_key,omitempty"` // optional direct OpenCode Zen/Go key; stripped in public JSON
-	AccountID   string `json:"account_id,omitempty"`       // optional specific opencode-* account ID ("" = auto)
-	ProxyID     string `json:"proxy_id,omitempty"`         // ""/"auto" | "direct" | "<proxy-id>"
+	ProfilePrompt string `json:"profile_prompt,omitempty"`
+	ModelPrompt   string `json:"model_prompt,omitempty"`
+	Provider      string `json:"provider,omitempty"`         // "auto" | "typesafe" | "opencode_zen" | "opencode_go"
+	Model         string `json:"model,omitempty"`            // "" (auto) or explicit model ID (e.g. "jev-1.13-free", "jev-1.14", "jev-1.14.0")
+	TypesafeKey   string `json:"typesafe_api_key,omitempty"` // legacy shared key, migrated to typesafe.json (never public)
+	OpencodeKey   string `json:"opencode_api_key,omitempty"` // optional direct OpenCode Zen/Go key; stripped in public JSON
+	AccountID     string `json:"account_id,omitempty"`       // optional specific opencode-* account ID ("" = auto)
+	ProxyID       string `json:"proxy_id,omitempty"`         // ""/"auto" | "direct" | "<proxy-id>"
 	// Computed/sanitized fields populated only in public API output (never persisted):
 	HasTypesafeKey    bool   `json:"has_typesafe_key,omitempty"`
 	TypesafeKeyMasked string `json:"typesafe_key_masked,omitempty"`
@@ -272,12 +274,14 @@ func normalizeJevProvider(s string) (string, error) {
 
 func normalizeJevConfig(cfg JevConfig, proxies []ProxyEntry) JevConfig {
 	out := JevConfig{
-		Provider:    JevProviderAuto,
-		Model:       strings.TrimSpace(cfg.Model),
-		TypesafeKey: strings.TrimSpace(cfg.TypesafeKey),
-		OpencodeKey: strings.TrimSpace(cfg.OpencodeKey),
-		AccountID:   strings.TrimSpace(cfg.AccountID),
-		ProxyID:     "auto",
+		Provider:      JevProviderAuto,
+		Model:         strings.TrimSpace(cfg.Model),
+		TypesafeKey:   strings.TrimSpace(cfg.TypesafeKey),
+		OpencodeKey:   strings.TrimSpace(cfg.OpencodeKey),
+		AccountID:     strings.TrimSpace(cfg.AccountID),
+		ProxyID:       "auto",
+		ProfilePrompt: strings.TrimSpace(cfg.ProfilePrompt),
+		ModelPrompt:   strings.TrimSpace(cfg.ModelPrompt),
 	}
 	if p, err := normalizeJevProvider(cfg.Provider); err == nil {
 		out.Provider = p
@@ -1220,7 +1224,7 @@ func cmdConfigModelNote(p Paths, args []string) {
 		fatal("model ID is required")
 	}
 	fs := flag.NewFlagSet("config model-note", flag.ExitOnError)
-	noteFlag := fs.String("note", "", "priority routing note / comment for this model (empty to clear)")
+	noteFlag := fs.String("note", "", "personal model note excluded from JEV (empty to clear)")
 	clearFlag := fs.Bool("clear", false, "clear global note for this model")
 	_ = fs.Parse(args[2:])
 
@@ -1270,6 +1274,8 @@ func cmdConfigSet(p Paths, args []string) {
 	jevOpencodeKeyFlag := fs.String("jev-opencode-key", "", "optional OpenCode Zen/Go API key for JEV (or 'none' to clear)")
 	jevAccountFlag := fs.String("jev-account", "", "optional opencode account ID to use for JEV (or 'auto')")
 	jevProxyFlag := fs.String("jev-proxy", "", "proxy for JEV requests: auto, direct, or <proxy-id>")
+	jevProfilePromptFlag := fs.String("jev-profile-prompt", "", "custom JEV profile selection instructions (empty to clear)")
+	jevModelPromptFlag := fs.String("jev-model-prompt", "", "custom JEV model selection instructions (empty to clear)")
 	extraROFlag := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none' to clear)")
 	extraRWFlag := fs.String("extra-rw", "", "comma-separated extra read-write host paths (or 'none' to clear)")
 	_ = fs.Parse(args)
@@ -1281,6 +1287,8 @@ func cmdConfigSet(p Paths, args []string) {
 	jevTypesafeKeySet := false
 	jevOpencodeKeySet := false
 	jevAccountSet := false
+	jevProfilePromptSet := false
+	jevModelPromptSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "extra-ro":
@@ -1297,6 +1305,10 @@ func cmdConfigSet(p Paths, args []string) {
 			jevOpencodeKeySet = true
 		case "jev-account":
 			jevAccountSet = true
+		case "jev-profile-prompt":
+			jevProfilePromptSet = true
+		case "jev-model-prompt":
+			jevModelPromptSet = true
 		}
 	})
 
@@ -1355,6 +1367,15 @@ func cmdConfigSet(p Paths, args []string) {
 			}
 			defs.JevAutoSelect = boolPtr(v)
 		}
+		if jevModelSet || strings.TrimSpace(*jevProviderFlag) != "" {
+			priority, err := jevPriorityFor(p, reg, false)
+			if err != nil {
+				return err
+			}
+			if priority.Revision > 0 {
+				return errors.New("JEV Router uses a saved model list. Edit it with jev set-priority --scope=router")
+			}
+		}
 		if strings.TrimSpace(*jevProviderFlag) != "" {
 			prov, err := normalizeJevProvider(*jevProviderFlag)
 			if err != nil {
@@ -1385,6 +1406,12 @@ func cmdConfigSet(p Paths, args []string) {
 			} else {
 				defs.JevConfig.AccountID = raw
 			}
+		}
+		if jevProfilePromptSet {
+			defs.JevConfig.ProfilePrompt = *jevProfilePromptFlag
+		}
+		if jevModelPromptSet {
+			defs.JevConfig.ModelPrompt = *jevModelPromptFlag
 		}
 		if strings.TrimSpace(*jevProxyFlag) != "" {
 			px := strings.TrimSpace(*jevProxyFlag)
@@ -1484,7 +1511,7 @@ func cmdSpaceModelNote(p Paths, args []string) {
 	}
 	fs := flag.NewFlagSet("space model-note", flag.ExitOnError)
 	spaceIDFlag := fs.String("space-id", "", "Herdr Space ID; use its ID-scoped policy")
-	noteFlag := fs.String("note", "", "Space-specific model routing note")
+	noteFlag := fs.String("note", "", "Space-specific model note excluded from JEV")
 	clearFlag := fs.Bool("clear", false, "explicitly suppress any global note for this model in this Space")
 	inheritFlag := fs.Bool("inherit", false, "remove Space override and inherit global model note")
 	_ = fs.Parse(args[3:])

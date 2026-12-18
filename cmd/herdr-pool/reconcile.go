@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,9 +25,11 @@ const (
 )
 
 type podmanPSItem struct {
-	Names  []string          `json:"Names"`
-	State  string            `json:"State"`
-	Labels map[string]string `json:"Labels"`
+	Names   []string          `json:"Names"`
+	State   string            `json:"State"`
+	Labels  map[string]string `json:"Labels"`
+	ImageID string            `json:"ImageID"`
+	Image   string            `json:"Image"`
 }
 
 func envWithout(env []string, keys ...string) []string {
@@ -73,6 +77,49 @@ func inspectImageID(image string) (string, error) {
 		return "", fmt.Errorf("podman image inspect returned no ID for %q", image)
 	}
 	return id, nil
+}
+
+// Removing a temporary build tag can also untag :latest while every
+// streamer still uses its image. Only reuse a unanimous, locally verified
+// image from our own streamers. Never guess from dangling images or pull.
+func retainedStreamerImage(image string, existing map[string]podmanPSItem) string {
+	if image != defaultStreamerImage {
+		return ""
+	}
+	var missing *exec.ExitError
+	if _, err := podmanOutput("image exists", "image", "exists", image); !errors.As(err, &missing) || missing.ExitCode() != 1 {
+		return ""
+	}
+	var id string
+	for name, item := range existing {
+		if !strings.HasPrefix(name, "usage-streamer-") || item.Labels["herdr.pool.managed"] != "true" {
+			continue
+		}
+		if item.Image != image && item.Image != item.ImageID || id != "" && item.ImageID != id {
+			return ""
+		}
+		if raw, err := hex.DecodeString(item.ImageID); err != nil || len(raw) != 32 {
+			return ""
+		}
+		id = item.ImageID
+	}
+	if id == "" {
+		return ""
+	}
+	out, err := podmanOutput("image inspect", "image", "inspect", id)
+	var images []struct {
+		ID           string
+		NamesHistory []string
+		Labels       map[string]string
+	}
+	if err != nil || json.Unmarshal(out, &images) != nil || len(images) != 1 ||
+		images[0].ID != id || images[0].Labels["dev.herdr.usage-streamer.auth-providers"] != "1" {
+		return ""
+	}
+	if slices.Contains(images[0].NamesHistory, image) {
+		return id
+	}
+	return ""
 }
 
 func listManagedContainers() (map[string]podmanPSItem, error) {
@@ -178,11 +225,26 @@ func reconcile(p Paths, reg Registry) (PoolStatus, error) {
 }
 
 func reconcilePool(p Paths, reg Registry, opts reconcileOptions) (PoolStatus, error) {
-	imageID, err := inspectImageID(reg.Image)
+	existing, err := listManagedContainers()
 	if err != nil {
 		return PoolStatus{}, err
 	}
+	var imageID string
+	runImage := reg.Image
+	if slices.ContainsFunc(reg.Accounts, Account.IsActive) {
+		imageID, err = inspectImageID(reg.Image)
+		if err != nil {
+			imageID = retainedStreamerImage(reg.Image, existing)
+			if imageID == "" {
+				return PoolStatus{}, err
+			}
+			runImage = imageID
+		}
+	}
 	plans, byAccount := computePlans(p, reg, imageID)
+	// Keep the configured name in the plan hash. Pin a retained image by
+	// ID for the run only, without modifying tags or saved settings.
+	reg.Image = runImage
 	desired := make(map[string]ContainerPlan, len(plans))
 	for _, plan := range plans {
 		desired[plan.Name] = plan
@@ -195,11 +257,6 @@ func reconcilePool(p Paths, reg Registry, opts reconcileOptions) (PoolStatus, er
 		}
 		selected = []ContainerPlan{plan}
 	}
-	existing, err := listManagedContainers()
-	if err != nil {
-		return PoolStatus{}, err
-	}
-
 	var failures []error
 	if opts.target == "" {
 		var surplus []string

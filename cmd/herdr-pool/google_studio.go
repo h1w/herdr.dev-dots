@@ -61,6 +61,7 @@ func fetchGoogleStudioCatalog(ctx context.Context, client *http.Client, endpoint
 			Models []struct {
 				Name, DisplayName          string
 				InputTokenLimit            int64
+				OutputTokenLimit           json.RawMessage `json:"outputTokenLimit"`
 				SupportedGenerationMethods []string
 			}
 			NextPageToken string
@@ -83,7 +84,7 @@ func fetchGoogleStudioCatalog(ctx context.Context, client *http.Client, endpoint
 			}
 			seenModels[id] = true
 			models = append(models, ModelInfoSnap{ID: id, Name: model.DisplayName, Type: "chat",
-				Group: googleStudioKeys.Label, ContextWindow: model.InputTokenLimit})
+				Group: googleStudioKeys.Label, ContextWindow: model.InputTokenLimit, MaxOutputTokens: catalogPositiveInt64(model.OutputTokenLimit)})
 		}
 		token = page.NextPageToken
 		if token == "" {

@@ -86,12 +86,15 @@ function expandSpaceAPIProvider(view, cx, provider) {
 async function fixture(props = {}) {
   let active = [{ id: "local-space", active: true, machine: null, folder: "/projects/repo" }];
   let livePanes = [];
+  let windowVisible = true;
   const calls = [];
   const refs = new Map();
   const tasks = [];
   const overlays = [];
+  const closedOverlays = [];
   const commands = [];
   const notifications = [];
+  const writes = [];
   const built = [];
   const build = (id) => {
     const node = element(id);
@@ -99,7 +102,8 @@ async function fixture(props = {}) {
     return node;
   };
   const input = (state) => Object.assign(build(), { inputState: state });
-  const inputState = () => ({ text: "", handlers: {}, on(name, callback) { this.handlers[name] = callback; },
+  const inputState = (options = {}) => ({ placeholder: options.placeholder, text: "", handlers: {},
+    on(name, callback) { this.handlers[name] = callback; },
     set_value(value) { this.text = value; }, value() { return this.text; }, set_masked(value) { this.masked = value; }, focus() { this.focused = true; } });
   const stubs = {
     status: (on) => ok(topology(on ? "VPS" : "Laptop")),
@@ -110,12 +114,13 @@ async function fixture(props = {}) {
   const api = {
     appHome: () => `${LOCAL_HOME}/.config/herdr-app`,
     checking: () => true,
-    closeOverlay() {},
+    closeOverlay: (id) => closedOverlays.push(id),
     exec: async (command, args, options) => {
       const on = options?.on ?? null;
       calls.push({ command, args, on });
       if (command === "mktemp") return { code: 0, stdout: "/tmp/private-key-dir\n", stderr: "" };
       if (command === "rm" || command === "rmdir") return { code: 0, stdout: "", stderr: "" };
+      if (command === "xdg-open") return { code: 0, stdout: "", stderr: "" };
       if (command === "curl") return stubs.remoteRequest(args.at(-1), on);
       if (command === "bash") {
         if (args[2] === "sync-api-key" && stubs.transferAPIKey) return stubs.transferAPIKey(args);
@@ -140,8 +145,8 @@ async function fixture(props = {}) {
     machines: () => [{ name: "vps" }, { name: "office" }],
     spaces: () => active,
     theme: () => ({}),
-    window: () => ({ visible: true }),
-    writeTextFile() {},
+    window: () => ({ visible: windowVisible }),
+    writeTextFile: (path, content, mode) => { writes.push({ path, content, mode }); },
   };
   const fetch = async (url, options) => {
     calls.push({ fetch: url });
@@ -184,7 +189,7 @@ async function fixture(props = {}) {
   const view = new bar.namespace.default();
   view.init(props, cx);
   return {
-    view, cx, built, calls, refs, stubs, tasks, overlays, commands, notifications, machineMod: machine.namespace,
+    view, cx, built, calls, refs, stubs, tasks, overlays, closedOverlays, commands, notifications, writes, machineMod: machine.namespace,
     target: (on) => machine.namespace.createPoolMachine(on, { ...api, fetch }),
     select(on) {
       active = [{ id: on ? `${on}/space` : "local-space", active: true, machine: on, folder: "/projects/repo" }];
@@ -199,6 +204,9 @@ async function fixture(props = {}) {
     setPanes(tabs, panes) {
       active[0].tabs = tabs;
       livePanes = panes;
+    },
+    setVisible(value) {
+      windowVisible = value;
     },
   };
 }
@@ -3486,6 +3494,62 @@ test("Space custom provider model refresh uses Space status and skips Hindsight 
   assert.equal(hindsightRefreshes, 0);
 });
 
+test("withdrawn free model disappears from refreshed JEV options while its paid twin stays unselected", async () => {
+  const f = await fixture({ view: "settings", tab: "accounts" });
+  const free = "openrouter/vendor/model:free";
+  const paid = "openrouter/vendor/model";
+  const account = { id: "or-withdrawn", provider: "openrouter", harness: "opencode", active: true,
+    enabled_models: [free], catalog_models: [{ id: free }, { id: paid }] };
+  f.view.accounts = [account];
+  f.view.apiKeyConfigs.openrouter = { keys: [{ id: account.id, label: "Fixture", key_masked: "mock", enabled: true }] };
+  expandAPIKeyCard(f.view, f.cx, "openrouter");
+  const response = () => findNode(f.view.render(f.cx), "settings-acc-models-or-withdrawn");
+  assert.ok(response().items.includes("Models 1/2"));
+  f.view.accounts = [{ ...account, catalog_models: [{ id: paid }] }];
+  assert.ok(response().items.includes("Models 0/1"));
+  assert.deepEqual(f.view.accounts[0].enabled_models, [free], "saved selection is preserved and paid twin stays unselected");
+});
+
+test("launchers require a listed model for a key, including Space selections and restored free IDs", async () => {
+  const f = await fixture();
+  f.view.spaceIdPolicies = true;
+  f.setSpace("withdrawn", "/projects/repo");
+  const free = "openrouter/vendor/model:free";
+  const paid = "openrouter/vendor/model";
+  const account = { id: "or-key", provider: "openrouter", harness: "opencode", allow_herdr: true, enabled_models: [free] };
+  const shown = (ids, policy) => {
+    f.view.accounts = [{ ...account, catalog_models: ids.map((id) => ({ id })) }];
+    f.view.updateLaunchModes(policy ? { "id:withdrawn": policy } : {});
+    return f.view.orchestratorAccounts("opencode").length;
+  };
+  for (const policy of [undefined, { effective_enabled_models: { "or-key": [free] } }]) {
+    assert.equal(shown([paid, free], policy), 1);
+    assert.equal(shown([paid], policy), 0);
+    assert.equal(shown([], policy), 0);
+    assert.equal(shown([free], policy), 1);
+  }
+  assert.equal(shown([paid], { effective_enabled_models: { "or-key": [paid] } }), 1);
+  assert.deepEqual(account.enabled_models, [free]);
+});
+
+test("successful local OAuth model refresh schedules one quiet JEV cards refresh", async () => {
+  const f = await fixture({ view: "settings", tab: "accounts" });
+  const account = { id: "oauth-withdrawn", label: "OAuth account", harness: "codex", base_url: "http://streamer" };
+  f.view.accounts = [account];
+  const calls = [];
+  f.view.target.machine = null;
+  f.view.target.pool = async (args) => {
+    calls.push(Array.from(args));
+    if (args[0] === "jev") throw new Error("maintenance unavailable");
+    return {};
+  };
+  f.view.target.request = async () => ({ ok: true, json: async () => ({ account_id: account.id, models: [{ id: "codex/new" }] }) });
+  f.view.refreshAccountModels(f.cx, account);
+  await Promise.all(f.tasks);
+  assert.deepEqual(calls, [["jev", "cards", "refresh", "--background", "--due"]]);
+  assert.equal(f.view.snapshots[account.id].models[0].id, "codex/new");
+});
+
 test("native grip handlers mark insertion during motion and save exactly once on a valid release", async () => {
   const f = await fixture({ view: "settings", tab: "hindsight" });
   const state = f.view.hsPriority;
@@ -4204,4 +4268,1523 @@ test("Command Code API keys sync as OpenCode accounts with auth-provider identit
   await assert.rejects(() => machineMod.transferAPIKey("source", "destination", {
     kind: "account", harness: "agy", auth_provider: "commandcode", id: "commandcode-1",
   }, { exec: async () => assert.fail("invalid destination identity must be rejected before transfer") }), /Invalid account auth provider/);
+});
+
+test("JEV model knowledge panel renders source state, coverage, errors and limits", async () => {
+  const f = await fixture({ view: "settings", tab: "jev" });
+  const soon = new Date(Date.now() + 90 * 60_000).toISOString();
+  const before = new Date(Date.now() - 5 * 60_000).toISOString();
+  f.view.jevCardsKnown = true;
+  f.view.jevCards = {
+    enabled_models: 14,
+    running: true,
+    sources: [
+      { id: "modelsdev", configured: true, full: 8, partial: 2, missing: 1, pending: 1, last_success: before, next_check: soon },
+      { id: "benchlm", configured: false, full: 0, partial: 0, missing: 0, pending: 0,
+        error: "BenchLM key missing", used: 5, limit: 20, reset_at: soon },
+      { id: "aa", configured: true, full: 10, partial: 0, missing: 0, pending: 0, used: 1, limit: 10 },
+    ],
+  };
+  const tree = f.view.render(f.cx);
+  assert.ok(findNode(tree, "jev-cards-panel"));
+  assert.ok(findNode(tree, "jev-cards-source-modelsdev"));
+  assert.ok(hasText(tree, "Models.dev"));
+  assert.ok(hasText(tree, "BenchLM"));
+  assert.ok(hasText(tree, "Artificial Analysis"));
+  assert.ok(hasText(tree, "14 enabled models"));
+  assert.ok(hasText(tree, "Refreshing…"));
+  assert.ok(hasText(tree, "8 full · 2 partial · 1 missing · 1 pending"));
+  assert.ok(containsText(tree, "5 / 20"));
+  assert.ok(containsText(tree, "resets in"));
+  assert.ok(containsText(tree, "BenchLM key missing"));
+  assert.ok(hasText(tree, "Key needed"));
+  assert.ok(hasText(tree, "Key saved"));
+  assert.ok(hasText(tree, "Built in"));
+  assert.ok(containsText(tree, "next check"));
+  assert.ok(containsText(tree, "last success"));
+  assert.ok(containsText(tree, "Coverage shows"));
+  assert.ok(findNode(tree, "jev-cards-refresh-btn"));
+  assert.equal(findNode(tree, "jev-cards-key-benchlm"), undefined);
+  assert.equal(findNode(tree, "jev-cards-key-aa"), undefined);
+  f.view.target.pool = async () => ({ cards: f.view.jevCards });
+  eventFor(tree, "jev-cards-manage-keys", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(f.view.settingsTab, "credentials");
+  assert.ok(findNode(f.view.render(f.cx), "jev-cards-key-benchlm"));
+});
+
+test("global Model Info shows read-only automatic matches with filters and search", async () => {
+  const f = await fixture({ view: "settings" });
+  const requests = [];
+  f.view.target.pool = async (args) => {
+    requests.push([...args]);
+    if (args[1] === "priority") return { revision: 1, entries: [], providers: [] };
+    if (args[2] === "aliases") return { aliases: [
+      { source:"benchlm", from:"vendor/model@2026-06-04", to:"mapped/model", origin:"jev", active:true, status:"partial", version:"v1" },
+      { source:"aa", from:"vendor/missing@2026-06-04", to:"", automatic:"attempted/model", reason:"conflicting_releases", origin:"auto", active:true, status:"missing", version:"v2" },
+      { source:"aa", from:"deepseek/r1@2026-01-01", to:"public/deepseek-r1", origin:"jev", active:true, status:"full", version:"v4" },
+      { source:"benchlm", from:"vendor/direct-no-reference", to:"vendor/direct-no-reference", origin:"auto", active:true, status:"missing", version:"v8" },
+      { source:"aa", from:"vendor/jev-no-reference", to:"public/jev-no-reference", origin:"jev", active:true, status:"missing", version:"v9" },
+      { source:"modelsdev", from:"provider/model", to:"provider/model", origin:"auto", active:true, status:"full", version:"v5" },
+      { source:"modelsdev", from:"harness::local-model", to:"", automatic:"provider/local-model", origin:"auto", active:true, status:"partial", version:"v3" },
+      { source:"benchlm", from:"old/custom", to:"hidden/model", origin:"custom", active:true, status:"full", version:"v6" },
+      { source:"aa", from:"old/builtin", to:"hidden/builtin", origin:"builtin", active:true, status:"full", version:"v7" },
+    ] };
+    return { cards: { sources: [
+      { id: "modelsdev", configured: true }, { id: "benchlm", configured: false }, { id: "aa", configured: true },
+    ] } };
+  };
+  const settings = f.view.render(f.cx);
+  eventFor(settings, "settings-tab-credentials", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.deepEqual(requests, [["jev", "status"], ["jev", "priority", "--scope=cards"], ["jev", "cards", "aliases"]]);
+  const tree = f.view.render(f.cx);
+  assert.ok(hasText(tree, "Model source API keys"));
+  assert.ok(containsText(tree, "excluded from Sync"));
+  assert.ok(containsText(tree, "Models.dev is built in"));
+  assert.equal(findNode(tree, "jev-cards-key-modelsdev"), undefined);
+  assert.equal(findNode(tree, "jev-cards-refresh-btn"), undefined);
+  for (const id of ["benchlm", "aa"]) {
+    const input = findNode(tree, `jev-cards-key-${id}`).inputState;
+    assert.equal(input.masked, true);
+    assert.equal(input.value(), "");
+  }
+  assert.ok(hasText(findNode(tree, "jev-cards-save-benchlm"), "Save"));
+  assert.equal(findNode(tree, "jev-cards-clear-benchlm"), undefined);
+  assert.ok(hasText(findNode(tree, "jev-cards-save-aa"), "Replace"));
+  assert.ok(hasText(findNode(tree, "jev-cards-clear-aa"), "Clear"));
+  assert.ok(findNode(tree, "jev-cards-account-benchlm"));
+  assert.ok(findNode(tree, "jev-cards-account-aa"));
+  assert.ok(containsText(tree, "vendor/model@2026-06-04 → mapped/model"));
+  assert.ok(containsText(tree, "JEV match · Partial scores"));
+  assert.ok(findNode(tree, "jev-alias-row-aa-v4"), "JEV matches are shown by default");
+  assert.equal(findNode(tree, "jev-alias-to"), undefined);
+  for (const id of ["jev-alias-edit-aa-v4", "jev-alias-disable-aa-v4", "jev-alias-reset-aa-v4", "jev-alias-save-aa-v4"]) assert.equal(findNode(tree, id), undefined);
+  assert.deepEqual(requests.filter((a) => a[2] === "aliases").map((a) => a.length), [3], "viewing and filtering matches does not mutate them");
+
+  eventFor(tree, "jev-alias-filter-jev", "on_click")(null, f.cx);
+  let filtered = f.view.render(f.cx);
+  assert.ok(findNode(filtered, "jev-alias-row-aa-v4"));
+  assert.ok(findNode(filtered, "jev-alias-row-benchlm-v1"));
+  assert.equal(findNode(filtered, "jev-alias-row-aa-v2"), undefined);
+  eventFor(filtered, "jev-alias-filter-unmatched", "on_click")(null, f.cx);
+  filtered = f.view.render(f.cx);
+  assert.ok(findNode(filtered, "jev-alias-row-aa-v2"));
+  assert.ok(findNode(filtered, "jev-alias-row-modelsdev-v3"));
+  assert.equal(findNode(filtered, "jev-alias-row-benchlm-v8"), undefined, "direct matches with no reference stay out of Unmatched");
+  assert.ok(findNode(filtered, "jev-alias-row-aa-v9") === undefined, "JEV matches with no reference stay out of Unmatched");
+  assert.ok(containsText(filtered, "Unmatched · No scores · Multiple releases"));
+  assert.equal(containsText(findNode(filtered, "jev-alias-row-aa-v2"), "→ attempted/model"), false, "attempted IDs are not shown as confirmed destinations");
+  assert.equal(findNode(filtered, "jev-alias-row-modelsdev-v5"), undefined, "exact direct IDs are not unresolved");
+  eventFor(filtered, "jev-alias-filter-all", "on_click")(null, f.cx);
+  filtered = f.view.render(f.cx);
+  assert.ok(findNode(filtered, "jev-alias-row-modelsdev-v5"));
+  assert.ok(findNode(filtered, "jev-alias-row-benchlm-v8"));
+  assert.ok(containsText(findNode(filtered, "jev-alias-row-benchlm-v8"), "Direct ID · No scores"));
+  assert.ok(findNode(filtered, "jev-alias-row-aa-v9"));
+  assert.equal(findNode(filtered, "jev-alias-row-benchlm-v6"), undefined, "legacy custom mappings are hidden");
+  assert.equal(findNode(filtered, "jev-alias-row-aa-v7"), undefined, "legacy builtin mappings are hidden");
+  f.view.jevAliasSearch.set_value("deepseek");
+  f.view.jevAliasSearch.handlers.change(null, f.cx);
+  filtered = f.view.render(f.cx);
+  assert.ok(findNode(filtered, "jev-alias-row-aa-v4"));
+  assert.equal(findNode(filtered, "jev-alias-row-modelsdev-v5"), undefined);
+  assert.equal(requests.some((a) => a[3] === "set" || a[3] === "reset" || a[3] === "disable"), false);
+  eventFor(tree, "jev-cards-account-benchlm", "on_click")(null, f.cx);
+  assert.ok(f.calls.some((call) => call.command === "xdg-open" && call.args[0] === "https://data.benchlm.ai/account"));
+  eventFor(tree, "jev-cards-account-aa", "on_click")(null, f.cx);
+  assert.ok(f.calls.some((call) => call.command === "xdg-open" && call.args[0] === "https://artificialanalysis.ai/api-key-management-redirect"));
+});
+
+test("remote Model Info match list remains read-only and does not call local alias CLI", async () => {
+  const f = await fixture({ view: "settings", tab: "credentials", machine: "VPS" });
+  const calls = [];
+  f.view.target.machine = "VPS";
+  f.view.target.pool = async (args) => { calls.push([...args]); return {}; };
+  f.view.jevAliases = [{ source:"aa", from:"vendor/model@2026-06-04", version:"v1", active:true, origin:"jev", status:"full" }];
+  f.view.jevAliasesLoaded = true;
+  const tree = f.view.render(f.cx);
+  assert.equal(findNode(tree, "jev-aliases-list"), undefined);
+  assert.equal(findNode(tree, "jev-alias-to"), undefined);
+  assert.deepEqual(calls, []);
+});
+
+test("Model Info can retry an initial status error without showing raw command output", async () => {
+  const f = await fixture({ view: "settings", tab: "credentials" });
+  f.view.target.pool = async () => { throw new Error("unfiltered command output"); };
+  f.view.refreshJevStatus(f.cx);
+  await Promise.all(f.tasks);
+  const error = f.view.render(f.cx);
+  assert.ok(containsText(error, "Could not load model sources"));
+  assert.ok(!containsText(error, "unfiltered command output"));
+  f.view.target.pool = async () => ({ cards: { sources: [{ id: "aa", configured: false }] } });
+  eventFor(error, "jev-cards-retry", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  const loaded = f.view.render(f.cx);
+  assert.equal(findNode(loaded, "jev-cards-retry"), undefined);
+  assert.ok(findNode(loaded, "jev-cards-key-aa"));
+  assert.ok(hasText(findNode(loaded, "jev-cards-source-aa"), "Not set"));
+});
+
+test("JEV model knowledge refresh keeps the newest reply and reuses status polling", async () => {
+  const f = await fixture({ view: "settings", tab: "jev" });
+  const pending = [];
+  f.view.target.pool = (args) => new Promise((resolve) => pending.push({ args: [...args], resolve }));
+  f.view.refreshJevStatus(f.cx);
+  f.view.refreshJevCards(f.cx);
+  assert.deepEqual(pending.map((call) => call.args), [
+    ["jev", "status"],
+    ["jev", "cards", "refresh", "--background"],
+  ]);
+  pending[0].resolve({ cards: { enabled_models: 1, sources: [{ id: "modelsdev", full: 1 }] } });
+  await Promise.resolve();
+  pending[1].resolve({ enabled_models: 2, sources: [{ id: "modelsdev", full: 2 }] });
+  await Promise.all(f.tasks);
+  assert.equal(f.view.jevCards.enabled_models, 2);
+  assert.equal(f.view.jevCards.sources[0].full, 2, "the older status reply cannot replace the cards command reply");
+
+  f.view.refreshJevStatus(f.cx);
+  assert.equal(pending.length, 3);
+  pending[2].resolve({ cards: { enabled_models: 3, sources: [{ id: "aa", full: 3 }] } });
+  await Promise.all(f.tasks);
+  assert.equal(f.view.jevCards.enabled_models, 3);
+  assert.equal(f.view.jevCards.sources[0].id, "aa");
+});
+
+test("JEV model source keys are staged privately, never in argv, and cleaned up", async () => {
+  const f = await fixture({ view: "settings", tab: "credentials" });
+  f.view.jevCards = { sources: [{ id: "benchlm", configured: false }] };
+  const calls = [];
+  f.view.target.pool = async (args) => {
+    calls.push([...args]);
+    return { enabled_models: 3, sources: [{ id: "benchlm", configured: true, full: 3 }] };
+  };
+  const input = f.view.jevCardsKeyInputs.benchlm;
+  assert.equal(input.masked, true);
+  input.set_value("  bench-secret  ");
+  eventFor(f.view.render(f.cx), "jev-cards-save-benchlm", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.deepEqual(calls, [["jev", "cards", "set-key", "benchlm", "--file", "/tmp/private-key-dir/key"]]);
+  assert.ok(!JSON.stringify(calls).includes("bench-secret"));
+  assert.deepEqual(f.writes, [{ path: "/tmp/private-key-dir/key", content: "bench-secret", mode: null }]);
+  assert.equal(input.value(), "");
+  assert.equal(f.view.jevCards.sources[0].configured, true);
+  assert.ok(hasText(findNode(f.view.render(f.cx), "jev-cards-save-benchlm"), "Replace"));
+  assert.match(f.view.jevCardsNotice, /BenchLM key saved locally/);
+  const execs = f.calls.filter((call) => ["mktemp", "rm", "rmdir"].includes(call.command))
+    .map((call) => [call.command, Array.from(call.args)]);
+  assert.deepEqual(execs, [
+    ["mktemp", ["-d"]],
+    ["rm", ["-f", "--", "/tmp/private-key-dir/key"]],
+    ["rmdir", ["--", "/tmp/private-key-dir"]],
+  ]);
+});
+
+test("JEV model source key errors hide the pasted secret and keep it for retry", async () => {
+  const f = await fixture({ view: "settings", tab: "credentials" });
+  f.view.target.pool = async () => { throw new Error("rejected bench-secret"); };
+  const input = f.view.jevCardsKeyInputs.benchlm;
+  input.set_value("bench-secret");
+  f.view.saveJevCardsKey(f.cx, "benchlm");
+  await Promise.all(f.tasks);
+  assert.match(f.view.jevCardsError, /rejected/);
+  assert.ok(!f.view.jevCardsError.includes("bench-secret"));
+  assert.match(f.view.jevCardsError, /••••/);
+  assert.equal(input.value(), "bench-secret");
+  assert.ok(f.calls.some((call) => call.command === "rm" && call.args.includes("/tmp/private-key-dir/key")));
+});
+
+test("Model Info accepts Enter to replace a key, rejects empty input, and clears that source alone", async () => {
+  const f = await fixture({ view: "settings", tab: "credentials" });
+  const calls = [];
+  const cards = (aa) => ({ enabled_models: 1, sources: [{ id: "benchlm", configured: true }, { id: "aa", configured: aa }] });
+  f.view.jevCards = cards(true);
+  f.view.target.pool = async (args) => {
+    calls.push([...args]);
+    return cards(args[2] !== "clear-key");
+  };
+  const input = findNode(f.view.render(f.cx), "jev-cards-key-aa").inputState;
+  input.set_value("aa-secret");
+  input.handlers.submit(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(input.value(), "");
+  assert.ok(containsText(f.view.render(f.cx), "Artificial Analysis key saved locally"));
+  input.handlers.submit(null, f.cx);
+  assert.match(f.view.jevCardsError, /Paste your Artificial Analysis API key/);
+  assert.equal(f.view.jevCardsNotice, "");
+  eventFor(f.view.render(f.cx), "jev-cards-clear-aa", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.deepEqual(calls, [
+    ["jev", "cards", "set-key", "aa", "--file", "/tmp/private-key-dir/key"],
+    ["jev", "cards", "clear-key", "aa"],
+  ]);
+  const tree = f.view.render(f.cx);
+  assert.equal(findNode(tree, "jev-cards-clear-aa"), undefined);
+  assert.ok(findNode(tree, "jev-cards-clear-benchlm"));
+  assert.ok(containsText(tree, "Artificial Analysis key cleared"));
+});
+
+test("JEV model source key controls stay on the local machine", async () => {
+  const f = await fixture({ view: "settings", tab: "credentials", machine: "VPS" });
+  f.select("VPS");
+  f.view.target = f.target("VPS");
+  f.view.jevCardsKnown = true;
+  f.view.jevCards = { enabled_models: 1, sources: [{ id: "benchlm", configured: false }] };
+  const tree = f.view.render(f.cx);
+  assert.equal(findNode(tree, "jev-cards-key-benchlm"), undefined);
+  assert.equal(findNode(tree, "jev-cards-save-benchlm"), undefined);
+  assert.equal(findNode(tree, "jev-cards-account-benchlm"), undefined);
+  assert.ok(containsText(tree, "stored on the local machine"));
+
+  const calls = [];
+  f.view.target.pool = async (args) => { calls.push([...args]); return {}; };
+  f.view.jevCardsKeyInputs.benchlm.set_value("remote-secret");
+  f.view.saveJevCardsKey(f.cx, "benchlm");
+  await Promise.all(f.tasks);
+  assert.deepEqual(calls, []);
+  assert.ok(f.notifications.some((note) => /Save model source key on VPS/.test(note.title)));
+  assert.ok(!JSON.stringify(f.notifications).includes("remote-secret"));
+});
+
+test("JEV model knowledge panel stays compatible when the CLI omits cards", async () => {
+  const f = await fixture({ view: "settings", tab: "jev" });
+  f.view.target.pool = async () => ({ ready: true, effective_provider: "typesafe", effective_model: "jev-1.14.0" });
+  f.view.refreshJevStatus(f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(f.view.jevCards, null);
+  assert.equal(f.view.jevCardsKnown, true);
+  const tree = f.view.render(f.cx);
+  assert.ok(containsText(tree, "Update Herdr Pool"));
+  assert.equal(findNode(tree, "jev-cards-key-benchlm"), undefined);
+  eventFor(tree, "settings-tab-credentials", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  const credentials = f.view.render(f.cx);
+  assert.ok(containsText(credentials, "Update Herdr Pool"));
+  assert.equal(findNode(credentials, "jev-cards-key-aa"), undefined);
+});
+
+test("usage-bar model notes are private from JEV while API key notes stay unchanged", async () => {
+  const settings = await fixture({ view: "settings", tab: "accounts" });
+  assert.match(settings.view.modelNoteInput.placeholder, /private from JEV/i);
+  assert.doesNotMatch(settings.view.modelNoteInput.placeholder, /JEV \/ Orchestrator/);
+  const space = await fixture({ view: "space-policy", space: { id: "space-1", name: "Project", folder: "/projects/repo" } });
+  assert.match(space.view.modelNoteInput.placeholder, /private from JEV/i);
+  assert.doesNotMatch(space.view.modelNoteInput.placeholder, /JEV \/ Orchestrator/);
+
+  const account = {
+    id: "acc-1", harness: "codex", label: "Codex", allow_herdr: true,
+    enabled_models: ["model-1"], disabled_models: [], disabled_efforts: {},
+    catalog_models: [{ id: "model-1", _fid: "model-1" }],
+  };
+  const f = await fixture({ view: "settings", tab: "accounts", accounts: [account] });
+  f.view.defaults = { ...f.view.defaults, model_notes: { "codex:model-1": "Keep for reviews" } };
+  const tree = f.view.renderGlobalModelEditor({}, account, account.catalog_models);
+  const noteBtn = findNode(tree, `settings-mod-note-btn-${account.id}-0`);
+  assert.match(noteBtn.tooltipText, /private from JEV/i);
+  assert.match(noteBtn.tooltipText, /Keep for reviews/);
+  assert.doesNotMatch(noteBtn.tooltipText, /prioritized by JEV|routing note/i);
+  assert.ok(containsText(tree, "notes are private from JEV"));
+  assert.ok(!containsText(tree, "prioritized by JEV"));
+
+  const keyRow = f.view.renderAPIKeyRow({}, "openrouter", "shared", { id: "key-1", label: "Key", enabled: true });
+  assert.equal(
+    findNode(keyRow, "api-key-note-openrouter-shared-key-1").tooltipText,
+    "Personal note for this key. Does not affect routing."
+  );
+});
+
+test("footer refreshes due JEV cards at startup and every 15 minutes only when supported and visible", async () => {
+  const f = await fixture();
+  const cardsCalls = [];
+  f.view.target.pool = async (args) => {
+    if (args[0] === "jev") { cardsCalls.push([...args]); return { enabled_models: 0, sources: [] }; }
+    if (args[0] === "reconcile" || args[0] === "status") {
+      return { supports_model_cards: true, accounts: [], containers: [] };
+    }
+    return {};
+  };
+
+  f.view.bootAndRefresh(f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(f.view.supportsModelCards, true);
+  assert.deepEqual(cardsCalls, [["jev", "cards", "refresh", "--due", "--background"]]);
+
+  const scheduled = [];
+  f.view.scheduleModelCardsAutoRefresh({ timer: { every(ms, cb) { scheduled.push([ms, cb]); } } });
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0][0], 15 * 60 * 1000);
+  f.view.modelCardsLastRefreshAt = 0;
+  scheduled[0][1](f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(cardsCalls.length, 2, "the 15-minute timer asks the Pool for due work");
+
+  f.setVisible(false);
+  f.view.modelCardsLastRefreshAt = 0;
+  f.view.refreshDueJevCards(f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(cardsCalls.length, 2, "a hidden footer does not refresh");
+
+  f.setVisible(true);
+  f.view.target = f.target("VPS");
+  f.view.modelCardsLastRefreshAt = 0;
+  f.view.refreshDueJevCards(f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(cardsCalls.length, 2, "a remote target does not refresh cards");
+
+  f.view.target = f.target(null);
+  f.view.supportsModelCards = false;
+  f.view.modelCardsLastRefreshAt = 0;
+  f.view.refreshDueJevCards(f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(cardsCalls.length, 2, "an older Pool without supports_model_cards is skipped");
+});
+
+test("a rejected account switch reloads the same target and shows the committed value", async () => {
+  const account = {
+    id: "acc-1", harness: "codex", label: "Codex", show_usage: false, allow_herdr: false,
+    enabled_models: ["model-1"], catalog_models: [{ id: "model-1" }],
+  };
+  const f = await fixture({ view: "settings", tab: "accounts", accounts: [account] });
+  const calls = [];
+  f.view.target.pool = async (args) => {
+    calls.push([...args]);
+    if (args[0] === "set") throw new Error("Pool write failed");
+    if (args[0] === "status") return { accounts: [{ ...account, show_usage: true }], containers: [] };
+    return {};
+  };
+
+  f.view.toggleAccountFlag(f.cx, account, "show_usage", true);
+  await Promise.all(f.tasks);
+  assert.deepEqual(calls, [["set", "acc-1", "--show-usage=true"], ["status"]]);
+  assert.equal(f.view.accounts.find((row) => row.id === "acc-1").show_usage, true);
+  assert.match(f.view.settingsError, /Pool write failed/);
+  assert.match(f.view.settingsError, /now shows the requested value/);
+  assert.ok(hasText(findNode(f.view.render(f.cx), "chk-usage-acc-1"), "✓"), "the reloaded value renders without reopening");
+
+  f.view.target.pool = async (args) => {
+    calls.push([...args]);
+    if (args[0] === "set") return { accounts: [{ ...account, show_usage: true, allow_herdr: true }], containers: [] };
+    return {};
+  };
+  f.view.toggleAccountFlag(f.cx, { ...account, show_usage: true }, "allow_herdr", true);
+  await Promise.all(f.tasks);
+  assert.equal(f.view.settingsError, "", "a later successful action clears the obsolete warning");
+});
+
+test("a rejected account switch does not apply a reload from a replaced target", async () => {
+  const account = { id: "acc-1", harness: "codex", label: "Codex", show_usage: false, allow_herdr: false,
+    enabled_models: [], catalog_models: [] };
+  const f = await fixture({ view: "settings", tab: "accounts", accounts: [account] });
+  let resolveStatus;
+  let statusStarted;
+  const started = new Promise((resolve) => { statusStarted = resolve; });
+  f.view.target.pool = async (args) => {
+    if (args[0] === "set") throw new Error("write failed");
+    if (args[0] === "status") {
+      statusStarted();
+      return new Promise((resolve) => { resolveStatus = resolve; });
+    }
+    return {};
+  };
+
+  f.view.toggleAccountFlag(f.cx, account, "allow_herdr", true);
+  await started;
+  f.view.target = f.target("VPS");
+  resolveStatus({ accounts: [{ ...account, allow_herdr: true }], containers: [] });
+  await Promise.all(f.tasks);
+  assert.equal(f.view.accounts.find((row) => row.id === "acc-1").allow_herdr, false);
+  assert.match(f.view.settingsError, /write failed/);
+  assert.match(f.view.settingsError, /Pool target changed/);
+});
+
+test("Info controls open a model info overlay without taking over row actions", async () => {
+  const stopCx = (cx, state) => ({ ...cx, stop_propagation() { state.stopped = true; } });
+
+  const account = { id: "oc", label: "Fixture", harness: "opencode", active: true };
+  const popup = await fixture({ view: "popup", account, snapshot: { status: "ok", models: [] } });
+  let copied = null;
+  popup.view.copyModelId = (_cx, id) => { copied = id; };
+  const row = popup.view.renderPopupModelRow({}, { id: "provider/model", group: "OpenRouter" }, 0, new Set());
+  assert.equal(typeof row.events.on_click, "function", "the row keeps its copy action");
+  const popupState = { stopped: false };
+  eventFor(row, "popup-model-info-0-provider/model", "on_click")(null, stopCx(popup.cx, popupState));
+  assert.equal(popupState.stopped, true, "Info stops the row copy action");
+  assert.equal(copied, null);
+  assert.equal(popup.overlays.at(-1).props.view, "model-info");
+  assert.equal(popup.overlays.at(-1).props.harness, "opencode");
+  assert.equal(popup.overlays.at(-1).props.model, "provider/model");
+  assert.deepEqual(JSON.parse(JSON.stringify(popup.overlays.at(-1).props.account)), { id: "oc", label: "Fixture" });
+  assert.equal(popup.overlays.at(-1).props.scope, "global");
+  assert.equal(popup.overlays.at(-1).props.space, null);
+  row.events.on_click(null, popup.cx);
+  assert.equal(copied, "provider/model", "the row copy action still works");
+
+  const apiAccount = { id: "or-1", label: "OpenRouter key", harness: "opencode", provider: "openrouter" };
+  const settings = await fixture({ view: "settings", tab: "accounts", accounts: [apiAccount] });
+  const models = [{ id: "openrouter/vendor/model", _fid: "openrouter/vendor/model" }];
+  const editor = settings.view.renderGlobalModelEditor({}, apiAccount, models);
+  assert.ok(findNode(editor, `settings-mod-note-btn-${apiAccount.id}-0`), "the Note action remains");
+  const settingsState = { stopped: false };
+  eventFor(editor, `settings-mod-info-${apiAccount.id}-0`, "on_click")(null, stopCx(settings.cx, settingsState));
+  assert.equal(settingsState.stopped, true);
+  assert.equal(settings.overlays.at(-1).props.account.id, "or-1");
+  assert.equal(settings.overlays.at(-1).props.model, "openrouter/vendor/model");
+  assert.equal(settings.overlays.at(-1).props.scope, "global");
+});
+
+test("Info controls in Limits and Space editors carry the row model and Space scope", async () => {
+  const limitsAccount = {
+    id: "oc", harness: "opencode", active: true, disabled_models: [],
+    catalog_models: [{ id: "openrouter/free", group: "OpenRouter", is_free: true }],
+  };
+  const limits = await fixture({ view: "limits", accounts: [limitsAccount] });
+  let tree = limits.view.render(limits.cx);
+  eventFor(tree, "limits-acc-models-btn-oc", "on_click")(null, limits.cx);
+  tree = limits.view.render(limits.cx);
+  assert.ok(findNode(tree, "limits-mod-copy-oc-0"), "the Copy action remains");
+  eventFor(tree, "limits-mod-info-oc-0", "on_click")(null, { ...limits.cx, stop_propagation() {} });
+  assert.equal(limits.overlays.at(-1).props.model, "openrouter/free");
+  assert.equal(limits.overlays.at(-1).props.scope, "global");
+
+  const space = await fixture({
+    view: "space-policy",
+    space: { id: "space-42", name: "Project", folder: "/work/project" },
+  });
+  space.view.spLoading = false;
+  space.view.spaceInfo = { id: "space-42", name: "Project", folder: "/work/project" };
+  space.view.accounts = [{
+    id: "sp-1", label: "Space key", harness: "opencode", provider: "openrouter",
+    provider_label: "OpenRouter", allow_herdr: true,
+    catalog_models: [{ id: "openrouter/vendor/model" }],
+  }];
+  space.view.policy = {
+    effective_api_key_modes: { "sp-1": "pool" },
+    allowed_accounts: ["sp-1"],
+    effective_disabled_models: {},
+    raw_policy: { use_default_accounts: true, allowed_accounts: [], account_model_overrides: {} },
+  };
+  space.view.defaults = {};
+  space.view.profiles = [];
+  space.view.proxies = [];
+  space.view.containers = [];
+  tree = expandSpaceAPIProvider(space.view, space.cx, "openrouter");
+  eventFor(tree, "sp-acc-models-btn-sp-1", "on_click")(null, space.cx);
+  tree = space.view.render(space.cx);
+  assert.ok(findNode(tree, "sp-mod-note-btn-sp-1-0"), "the Note action remains");
+  eventFor(tree, "sp-mod-info-sp-1-0", "on_click")(null, { ...space.cx, stop_propagation() {} });
+  const opened = space.overlays.at(-1).props;
+  assert.equal(opened.view, "model-info");
+  assert.equal(opened.scope, "space");
+  assert.deepEqual(JSON.parse(JSON.stringify(opened.space)), { id: "space-42", folder: "/work/project" });
+});
+
+test("model info queries its captured machine once, with Space flags only in Space scope", async () => {
+  const card = { harness: "opencode", model: "provider/model", provider: "openrouter", scope: "space",
+    enabled: true, available: true, ref: { tools: "1", json: "?" }, base: {}, options: [], sources: [] };
+  const scoped = await fixture({
+    view: "model-info", machine: "VPS", harness: "opencode", model: "provider/model",
+    account: { id: "oc", label: "Fixture" }, scope: "space",
+    space: { id: "space-42", folder: "/work/project" },
+  });
+  const calls = [];
+  scoped.view.target.pool = async (args) => { calls.push(Array.from(args)); return card; };
+  scoped.view.render(scoped.cx);
+  assert.deepEqual(calls, [], "rendering does not query the Pool");
+  scoped.view.loadModelInfo(scoped.cx);
+  await Promise.all(scoped.tasks);
+  assert.deepEqual(calls, [[
+    "jev", "cards", "show", "--harness", "opencode", "--model", "provider/model",
+    "--account", "oc", "--space", "/work/project", "--space-id", "space-42",
+  ]]);
+  assert.equal(scoped.view.target.machine, "VPS");
+  scoped.view.render(scoped.cx);
+  assert.equal(calls.length, 1, "a redraw reuses the loaded card");
+
+  const global = await fixture({
+    view: "model-info", harness: "codex", model: "codex/gpt",
+    account: { id: "codex-1", label: "Codex" }, scope: "global",
+  });
+  const globalCalls = [];
+  global.view.target.pool = async (args) => { globalCalls.push(Array.from(args)); return { ...card, scope: "global" }; };
+  global.view.loadModelInfo(global.cx);
+  await Promise.all(global.tasks);
+  assert.deepEqual(globalCalls, [[
+    "jev", "cards", "show", "--harness", "codex", "--model", "codex/gpt", "--account", "codex-1",
+  ]]);
+});
+
+test("model info renders a compact card with verbatim metrics, zeroes, effort chips and source freshness", async () => {
+  const f = await fixture({
+    view: "model-info", machine: "VPS", harness: "opencode", model: "provider/model",
+    account: { id: "oc", label: "Fixture" }, scope: "space", space: { id: "space-42", folder: "/work/project" },
+  });
+  const checked = new Date(Date.now() - 5 * 60_000).toISOString();
+  const next = new Date(Date.now() + 90 * 60_000).toISOString();
+  const longCriterion = "harness=opencode | model=provider/model | pricing=paid | reasoning_levels=[low, medium, high]";
+  f.view.target.pool = async () => ({
+    harness: "opencode", model: "provider/model", provider: "openrouter",
+    canonical: "vendor/model-2026", release: "2026-01", scope: "space",
+    enabled: false, available: true, fixed_effort: "",
+    ref: { tools: "1", json: "0" },
+    base: { code: "62.5", agent: "~50.5", reason: "57.2*", follow: "?" },
+    options: [
+      { key: "provider/model", criterion: longCriterion, effort: "", tier: "?", ctx: 0, in: "62.5", out: "~50.5",
+        image: "?", aa5: "57.2*", fc2: 0 },
+      { key: "provider/model@off", criterion: longCriterion, effort: "off", tier: "free", image: "0" },
+      { key: "provider/model@high", criterion: "quality", effort: "high", tier: "paid", ctx: 200000, in: 2, out: 8 },
+    ],
+    sources: [
+      { id: "modelsdev", configured: true, status: "full", alias: "public/model-id", checked, next_check: next },
+      { id: "benchlm", configured: false, status: "missing", error: "BenchLM key missing" },
+    ],
+  });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  const tree = f.view.render(f.cx);
+  const cell = (id) => findNode(tree, id).items.at(-1).items[0];
+
+  // Header: model id title, one context line, short facts, status badge.
+  assert.ok(hasText(findNode(tree, "model-info-title"), "provider/model"));
+  assert.ok(hasText(findNode(tree, "model-info-context"), "VPS · Fixture · Space /work/project (space-42)"));
+  const facts = findNode(tree, "model-info-facts");
+  for (const value of ["opencode", "openrouter", "vendor/model-2026", "2026-01"]) assert.ok(hasText(facts, value));
+  assert.ok(hasText(findNode(tree, "model-info-preview"), "Preview · disabled"));
+  assert.ok(containsText(findNode(tree, "model-info-preview"), "disabled on this account"));
+  assert.equal(findNode(tree, "model-info-status"), undefined);
+
+  // Capabilities and base scores share one row; strings stay verbatim.
+  assert.equal(cell("model-info-ref-tools"), "yes");
+  assert.equal(cell("model-info-ref-json"), "no");
+  assert.equal(cell("model-info-base-code"), "62.5");
+  assert.equal(cell("model-info-base-agent"), "~50.5");
+  assert.equal(cell("model-info-base-reason"), "57.2*");
+  assert.equal(cell("model-info-base-follow"), "?");
+  assert.ok(containsText(findNode(tree, "model-info-scores"), "~ estimated"));
+
+  // Horizontal effort chips: Auto and Off are distinct; Auto is selected first.
+  assert.ok(hasText(findNode(tree, "model-info-option-provider/model"), "Auto"));
+  assert.ok(hasText(findNode(tree, "model-info-option-provider/model@off"), "Off"));
+  assert.ok(hasText(findNode(tree, "model-info-option-provider/model@high"), "high"));
+  assert.ok(containsText(findNode(tree, "model-info-effort-hint"), "automatic (no override)"));
+  assert.equal(cell("model-info-tier"), "?");
+  assert.equal(cell("model-info-ctx"), "0");
+  assert.equal(cell("model-info-in"), "62.5");
+  assert.equal(cell("model-info-out"), "~50.5");
+  assert.equal(cell("model-info-image"), "?");
+  assert.equal(cell("model-info-aa5"), "57.2*");
+  assert.equal(cell("model-info-fc2"), "0");
+
+  // The criterion appears once, in the single selected JSON object.
+  const countText = (node, value) => typeof node === "string" ? (node.includes(value) ? 1 : 0)
+    : (node?.items ?? []).reduce((sum, child) => sum + countText(child, value), 0);
+  assert.equal(countText(tree, "pricing=paid"), 1, "no criterion repeated per option");
+  assert.equal(countText(tree, "Tools"), 1);
+
+  // Sources: one compact line each, flagging only the unusual state.
+  const modelsdev = findNode(tree, "model-info-source-modelsdev");
+  assert.ok(containsText(modelsdev, "alias · public/model-id"));
+  assert.ok(containsText(modelsdev, "checked 5m ago"));
+  assert.ok(containsText(modelsdev, "next check in"));
+  assert.ok(!containsText(modelsdev, "configured"), "configured sources do not repeat the flag");
+  const benchlm = findNode(tree, "model-info-source-benchlm");
+  assert.ok(containsText(benchlm, "not configured"));
+  assert.ok(containsText(benchlm, "BenchLM key missing"));
+
+  // Sections keep their height inside the scroll area; no redundant footer.
+  for (const id of ["model-info-header", "model-info-scores", "model-info-effort", "model-info-sources"]) {
+    assert.ok(findNode(tree, id).styles.has("flex_none"), `${id} does not shrink`);
+  }
+  assert.ok(findNode(tree, "model-info-scroll").styles.has("overflow_y_scroll"));
+  assert.equal(findNode(tree, "model-info-back"), undefined);
+  assert.ok(!findNode(tree, "model-info-title").styles.has("truncate"), "long model ids wrap");
+
+  const copied = [];
+  const copyCx = { ...f.cx, write_to_clipboard: (text) => copied.push(text) };
+  eventFor(tree, "model-info-copy", "on_click")(null, copyCx);
+  assert.deepEqual(JSON.parse(copied[0]), { "provider/model": longCriterion });
+  assert.ok(containsText(findNode(tree, "model-info-json"), '"provider/model": '));
+  eventFor(tree, "model-info-option-provider/model@high", "on_click")(null, f.cx);
+  const selected = f.view.render(f.cx);
+  assert.ok(containsText(findNode(selected, "model-info-effort-hint"), "Effort override: high"));
+  assert.equal(findNode(selected, "model-info-ctx").items.at(-1).items[0], "200000");
+  eventFor(selected, "model-info-copy", "on_click")(null, copyCx);
+  assert.deepEqual(JSON.parse(copied[1]), { "provider/model@high": "quality" });
+  eventFor(selected, "model-info-option-provider/model@off", "on_click")(null, f.cx);
+  const off = f.view.render(f.cx);
+  assert.ok(containsText(findNode(off, "model-info-effort-hint"), "explicitly off"));
+  assert.equal(findNode(off, "model-info-image").items.at(-1).items[0], "no");
+});
+
+test("Fill missing edits eligible fields with flat numeric scoped patches and protects stale replies", async () => {
+  const f = await fixture({ view: "model-info", harness: "codex", model: "codex/gpt", account: { id: "acct" }, scope: "space", space: { id: "sp", folder: "/p" } });
+  f.view.target.pool = async () => ({ harness: "codex", model: "codex/gpt", enabled: true, available: false, fill_version: "v1", ref: { tools: "?", json: "1" }, base: { code: "?", agent: 0, reason: "?", follow: "?" }, manual: ["follow"], options: [{ key: "k", effort: "high", aa5: "?", fc2: "?", manual: ["aa5"] }], sources: [] });
+  f.view.loadModelInfo(f.cx); await Promise.all(f.tasks);
+  const tree = f.view.render(f.cx);
+  eventFor(tree, "model-info-fill-toggle", "on_click")(null, f.cx);
+  const opened = f.view.render(f.cx);
+  assert.ok(findNode(opened, "model-info-fill-tools")); assert.equal(findNode(opened, "model-info-fill-json"), undefined);
+  assert.equal(findNode(opened, "model-info-fill-agent"), undefined); assert.ok(findNode(opened, "model-info-fill-aa5"));
+  assert.ok(findNode(opened, "model-info-fill-fc2"), "FC2 is editable for codex with an effort"); assert.ok(containsText(findNode(opened, "model-info-fill"), "Manual"));
+  f.view.setModelInfoFill("code", "0"); f.view.setModelInfoFill("tools", "1"); f.view.setModelInfoFill("follow", null);
+  let call; f.view.target.pool = async (args) => { call = [...args]; return { harness: "codex", model: "codex/gpt", enabled: true, fill_version: "v2", ref: {}, base: {}, options: [], sources: [] }; };
+  await f.view.saveModelInfoFill(f.cx);
+  assert.deepEqual(call, ["jev", "cards", "fill", "--harness", "codex", "--model", "codex/gpt", "--account", "acct", "--space", "/p", "--space-id", "sp", "--version", "v1", "--effort", "high", "--values", JSON.stringify({ tools: 1, code: 0, follow: null })]);
+});
+
+test("Fill missing rejects invalid patches and ignores stale save responses", async () => {
+  const f = await fixture({ view: "model-info", harness: "opencode", model: "m", account: { id: "a" } });
+  f.view.target.pool = async () => ({ harness: "opencode", model: "m", enabled: true, fill_version: "v", ref: { tools: "?" }, base: { code: "?" }, options: [{ key: "k", effort: "high" }], sources: [] });
+  f.view.loadModelInfo(f.cx); await Promise.all(f.tasks); let calls = 0;
+  f.view.target.pool = async () => { calls++; return {}; };
+  f.view.setModelInfoFill("code", "101"); f.view.setModelInfoFill("tools", "1"); await f.view.saveModelInfoFill(f.cx); assert.equal(calls, 0);
+  f.view.setModelInfoFill("code", "0"); let resolve; f.view.target.pool = () => { calls++; return new Promise((r) => { resolve = r; }); };
+  const saving = f.view.saveModelInfoFill(f.cx); assert.equal(f.view.miFillBusy, true); f.view.miSelectedOption = "other";
+  resolve({ harness: "opencode", model: "m", enabled: true, fill_version: "v2", base: { code: "99" } }); await saving;
+  assert.equal(f.view.miCard.base.code, "?");
+});
+
+test("Fill missing popup opens on demand, edits omitted effort metrics, validates and clears manual values", async () => {
+  const f = await fixture({ view: "model-info", harness: "codex", model: "codex/gpt", account: { id: "a" } });
+  f.view.target.pool = async () => ({ harness: "codex", model: "codex/gpt", enabled: true, fill_version: "v1", fixed_effort: "high",
+    ref: { tools: "?", json: "0" }, base: { code: "?", agent: "0", reason: "?", follow: "?" }, manual: ["follow"],
+    options: [{ key: "k", effort: "high", manual: ["aa5"] }, { key: "low", effort: "low", aa5: 0, fc2: 0 }], sources: [] });
+  f.view.loadModelInfo(f.cx); await Promise.all(f.tasks);
+  let tree = f.view.render(f.cx);
+  assert.equal(findNode(tree, "model-info-fill"), undefined, "editor starts closed");
+  assert.ok(findNode(tree, "model-info-fill-toggle"));
+  assert.ok(containsText(findNode(tree, "model-info-scores"), "Manual: follow"));
+  assert.ok(containsText(findNode(tree, "model-info-effort"), "Manual for high: aa5"));
+  eventFor(tree, "model-info-fill-toggle", "on_click")(null, f.cx);
+  tree = f.view.render(f.cx);
+  assert.ok(findNode(tree, "model-info-fill-aa5"), "omitted AA5 is unknown and editable");
+  assert.ok(findNode(tree, "model-info-fill-fc2"), "omitted FC2 is unknown and editable at the fixed effort");
+  assert.ok(findNode(tree, "model-info-fill-tools-yes"));
+  assert.equal(findNode(tree, "model-info-fill-tools").items.some((item) => item.key === "model-info-fill-tools-input"), false, "flags have no numeric input");
+  eventFor(tree, "model-info-fill-aa5-clear", "on_click")(null, f.cx);
+  assert.ok(Object.hasOwn(f.view.miFillDraft, "aa5"), "clearing a manual value is a pending delete");
+  eventFor(f.view.render(f.cx), "model-info-fill-cancel", "on_click")(null, f.cx);
+  assert.equal(f.view.miFillOpen, false);
+
+  eventFor(f.view.render(f.cx), "model-info-fill-toggle", "on_click")(null, f.cx);
+  f.view.setModelInfoFill("aa5", "bad");
+  tree = f.view.render(f.cx);
+  assert.equal(findNode(tree, "model-info-fill-save").events.on_click, undefined, "invalid draft disables save");
+});
+
+test("Fill missing does not offer a fixed-level edit for non-Codex FC2 or automatic zeroes", async () => {
+  const f = await fixture({ view: "model-info", harness: "opencode", model: "m", account: { id: "a" } });
+  f.view.target.pool = async () => ({ harness: "opencode", model: "m", enabled: true, fill_version: "v", fixed_effort: "high",
+    ref: {}, base: {}, options: [{ key: "k", effort: "high", aa5: 0, fc2: 0 }], sources: [] });
+  f.view.loadModelInfo(f.cx); await Promise.all(f.tasks);
+  assert.equal(findNode(f.view.render(f.cx), "model-info-fill-toggle"), undefined);
+});
+
+test("Fill missing uses the host task context to redraw after save, retry and clear", async () => {
+  const f = await fixture({ view: "model-info", harness: "agy", model: "gpt-6-high", account: { id: "a" } });
+  const original = {
+    harness: "agy", model: "gpt-6-high", enabled: true, available: true, fill_version: "v1", fixed_effort: "high",
+    ref: { tools: "0", json: "1" }, base: { code: "~80*", reason: "?", agent: "0", follow: "91" },
+    sources: [], options: [{ key: "k", effort: "", criterion: "mode(?)" }],
+  };
+  f.view.target.pool = async () => original;
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  const click = (id) => eventFor(f.view.render(f.cx), "model-info-fill-" + id, "on_click")(null, f.cx);
+  click("toggle");
+  assert.deepEqual(Object.keys(f.view.miFillInputs), ["reason", "aa5"]);
+  const input = f.view.miFillInputs.reason;
+  input.set_value("72,5");
+  input.handlers.change(null, f.cx);
+  let notifications = 0;
+  const pending = [];
+  // The host invalidates the click context as soon as the callback returns.
+  f.cx.spawn = (fn) => pending.push(fn({ notify() { notifications++; } }));
+  f.view.target.pool = async () => { throw new Error("refresh in progress"); };
+  click("save");
+  assert.equal(pending.length, 1);
+  await pending.pop();
+  assert.equal(f.view.miFillBusy, false);
+  assert.ok(containsText(f.view.render(f.cx), "refresh in progress"));
+  assert.equal(f.view.miFillInputs.reason.value(), "72,5");
+  f.view.target.pool = async (args) => {
+    assert.equal(args[args.indexOf("--effort") + 1], "");
+    assert.deepEqual(JSON.parse(args.at(-1)), { reason: 72.5 });
+    return { ...original, fill_version: "v2", base: { ...original.base, reason: "72.5" }, manual: ["reason"] };
+  };
+  click("save");
+  await pending.pop();
+  assert.equal(notifications, 2);
+  assert.equal(f.view.miFillOpen, false);
+  assert.equal(f.view.miCard.base.reason, "72.5");
+  click("toggle");
+  assert.equal(f.view.miFillInputs.reason.value(), "72.5");
+  click("reason-clear");
+  assert.equal(f.view.miFillInputs.reason.value(), "");
+  f.view.target.pool = async (args) => {
+    assert.deepEqual(JSON.parse(args.at(-1)), { reason: null });
+    return original;
+  };
+  click("save");
+  await pending.pop();
+  assert.equal(f.view.miCard.base.reason, "?");
+  assert.equal(f.view.miFillBusy, false);
+  assert.equal(notifications, 3);
+});
+
+test("Fill missing cancel and effort changes reset numeric input state when reopened", async () => {
+  const f = await fixture({ view: "model-info", harness: "codex", model: "m", account: { id: "a" } });
+  f.view.target.pool = async () => ({ harness: "codex", model: "m", enabled: true, fill_version: "v", options: [
+    { key: "low", effort: "low", aa5: "?" }, { key: "high", effort: "high", aa5: "?" },
+  ], ref: {}, base: {}, sources: [] });
+  f.view.loadModelInfo(f.cx); await Promise.all(f.tasks);
+  let tree = f.view.render(f.cx);
+  eventFor(tree, "model-info-fill-toggle", "on_click")(null, f.cx);
+  let opened = f.view.render(f.cx);
+  const input = f.view.miFillInputs.aa5;
+  input.set_value("37"); input.handlers.change(null, f.cx);
+  assert.equal(f.view.miFillDraft.aa5, "37");
+  f.view.cancelModelInfoFill(f.cx);
+  assert.equal(f.view.miFillOpen, false);
+  eventFor(f.view.render(f.cx), "model-info-option-high", "on_click")(null, f.cx);
+  tree = f.view.render(f.cx);
+  eventFor(tree, "model-info-fill-toggle", "on_click")(null, f.cx);
+  opened = f.view.render(f.cx);
+  assert.equal(f.view.miFillInputs.aa5.value(), "", "unknown effort starts empty after reopening");
+  assert.equal(Object.hasOwn(f.view.miFillDraft, "aa5"), false);
+  assert.ok(containsText(findNode(opened, "model-info-fill"), "high"));
+});
+
+test("model info marks enabled cards and a fixed effort without a preview badge", async () => {
+  const f = await fixture({
+    view: "model-info", harness: "codex", model: "codex/gpt", account: { id: "codex-1", label: "Codex" },
+  });
+  f.view.target.pool = async () => ({
+    harness: "codex", model: "codex/gpt", provider: "openai", scope: "global", enabled: true, available: true,
+    fixed_effort: "medium", ref: {}, base: {},
+    options: [
+      { key: "codex/gpt", criterion: "auto", effort: "" },
+      { key: "codex/gpt@medium", criterion: "medium", effort: "medium" },
+    ],
+    sources: [],
+  });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  const tree = f.view.render(f.cx);
+  assert.ok(hasText(findNode(tree, "model-info-status"), "Enabled"));
+  assert.equal(findNode(tree, "model-info-preview"), undefined);
+  assert.ok(hasText(findNode(tree, "model-info-context"), "This computer · Codex · Global"));
+  assert.ok(hasText(findNode(tree, "model-info-option-codex/gpt@medium"), "medium · fixed"));
+  assert.ok(findNode(tree, "model-info-option-codex/gpt@medium").styles.has("font_medium"), "fixed effort starts selected");
+  assert.equal(findNode(tree, "model-info-ref-tools").items.at(-1).items[0], "?");
+  assert.ok(containsText(tree, "No knowledge sources reported."));
+});
+
+test("DeepSeek source explanations distinguish release and effort coverage", async () => {
+  const f = await fixture({ view: "model-info", harness: "opencode", model: "deepseek/deepseek-r1", account: { id: "ds" } });
+  f.view.target.pool = async () => ({
+    harness: "opencode", model: "deepseek/deepseek-r1", provider: "deepseek", enabled: true, available: true,
+    ref: {}, base: {}, options: [
+      { key: "deepseek/deepseek-r1", criterion: "default", effort: "" },
+      { key: "deepseek/deepseek-r1@off", criterion: "off", effort: "off" },
+      { key: "deepseek/deepseek-r1@low", criterion: "low", effort: "low" },
+      { key: "deepseek/deepseek-r1@medium", criterion: "medium", effort: "medium", aa5: 68 },
+      { key: "deepseek/deepseek-r1@high", criterion: "high", effort: "high", aa5: "72.1" },
+      { key: "deepseek/deepseek-r1@xhigh", criterion: "xhigh", effort: "xhigh", aa5: 74 },
+      { key: "deepseek/deepseek-r1@max", criterion: "max", effort: "max" },
+      { key: "deepseek/deepseek-r1@minimal", criterion: "minimal", effort: "minimal", aa5: 65 },
+    ],
+    sources: [
+      { id: "benchlm", configured: true, status: "partial", reason: "release_mismatch", source_release: "2025-12-01" },
+      { id: "aa", configured: true, status: "partial", available_efforts: ["minimal", "high", "xhigh"] },
+      { id: "modelsdev", configured: true, status: "partial", reason: "no_matching_effort", available_efforts: ["low", "high"] },
+      { id: "aa-old-cache", configured: true, status: "partial", available_efforts: ["minimal", "xhigh"] },
+    ],
+  });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  let tree = f.view.render(f.cx);
+  assert.ok(containsText(findNode(tree, "model-info-source-benchlm"), "Catalog and benchmark dates differ"));
+  assert.ok(containsText(findNode(tree, "model-info-source-benchlm"), "source release 2025-12-01"));
+  assert.ok(containsText(findNode(tree, "model-info-source-aa"), "AA scores available for minimal, medium, high, xhigh efforts."));
+  assert.ok(!containsText(findNode(tree, "model-info-source-modelsdev"), "Scores available"), "Models.dev capabilities do not imply measured effort scores");
+
+  for (const [id, expected] of [["deepseek/deepseek-r1@off", "explicitly off"], ["deepseek/deepseek-r1@low", "Effort override: low"], ["deepseek/deepseek-r1", "automatic (no override)"]]) {
+    eventFor(tree, `model-info-option-${id}`, "on_click")(null, f.cx);
+    tree = f.view.render(f.cx);
+    assert.ok(containsText(findNode(tree, "model-info-effort-hint"), expected));
+    assert.ok(containsText(findNode(tree, "model-info-source-aa"), "AA scores available for minimal, medium, high, xhigh efforts."));
+  }
+  eventFor(tree, "model-info-option-deepseek/deepseek-r1@high", "on_click")(null, f.cx);
+  tree = f.view.render(f.cx);
+  assert.ok(!containsText(findNode(tree, "model-info-source-aa"), "AA scores available"));
+  assert.ok(!containsText(findNode(tree, "model-info-source-modelsdev"), "No score matches this effort"));
+
+  const fixed = await fixture({ view: "model-info", harness: "opencode", model: "deepseek/deepseek-r1", account: { id: "ds" } });
+  fixed.view.target.pool = async () => ({
+    harness: "opencode", model: "deepseek/deepseek-r1", provider: "deepseek", enabled: true, available: true,
+    fixed_effort: "high", ref: {}, base: {},
+    options: [{ key: "deepseek/deepseek-r1@high", criterion: "high", effort: "high", aa5: 72 }],
+    sources: [{ id: "aa", configured: true, status: "partial", available_efforts: ["high"] }],
+  });
+  fixed.view.loadModelInfo(fixed.cx);
+  await Promise.all(fixed.tasks);
+  assert.ok(!containsText(findNode(fixed.view.render(fixed.cx), "model-info-source-aa"), "AA scores available"));
+
+  const zero = await fixture({ view: "model-info", harness: "opencode", model: "deepseek/deepseek-r1", account: { id: "ds" } });
+  zero.view.target.pool = async () => ({
+    harness: "opencode", model: "deepseek/deepseek-r1", enabled: true, available: true, fixed_effort: "high",
+    options: [{ key: "deepseek/deepseek-r1@high", criterion: "high", effort: "high", aa5: 0 }],
+    sources: [{ id: "aa", configured: true, reason: "no_matching_effort", available_efforts: ["high"] }],
+  });
+  zero.view.loadModelInfo(zero.cx);
+  await Promise.all(zero.tasks);
+  assert.ok(!containsText(findNode(zero.view.render(zero.cx), "model-info-source-aa"), "No score matches this effort"));
+
+  const unknown = await fixture({ view: "model-info", harness: "opencode", model: "deepseek/deepseek-r1", account: { id: "ds" } });
+  unknown.view.target.pool = async () => ({
+    harness: "opencode", model: "deepseek/deepseek-r1", enabled: true, available: true, fixed_effort: "high",
+    options: [{ key: "deepseek/deepseek-r1@high", criterion: "high", effort: "high", aa5: null }],
+    sources: [{ id: "aa", configured: true, reason: "no_matching_effort", available_efforts: ["high"] }],
+  });
+  unknown.view.loadModelInfo(unknown.cx);
+  await Promise.all(unknown.tasks);
+  assert.ok(containsText(findNode(unknown.view.render(unknown.cx), "model-info-source-aa"), "AA scores available for high effort."));
+});
+
+test("Model Info uses the custom provider's display name while preserving launch IDs and criteria", async () => {
+  const model = "custom-old-id/creator/example-1214";
+  const f = await fixture({ view: "model-info", harness: "opencode", model, account: { id: "oc" } });
+  f.view.target.pool = async () => ({ harness: "opencode", model, provider: "custom-old-id", provider_label: "Sandbase.ai",
+    enabled: true, available: true, options: [{ key: "opencode::" + model, criterion: "mode(?)", effort: "" }] });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  const tree = f.view.render(f.cx);
+  assert.ok(containsText(findNode(tree, "model-info-title"), "Sandbase.ai/creator/example-1214"));
+  assert.ok(containsText(findNode(tree, "model-info-facts"), "Sandbase.ai"));
+  assert.ok(containsText(findNode(tree, "model-info-json"), "opencode::" + model));
+  assert.ok(f.view.modelInfoArgs().includes(model));
+});
+
+test("Model Info describes unmatched IDs as missing benchmark entries", async () => {
+  const f = await fixture({ view: "model-info", harness: "opencode", model: "google/gemini-2.5-flash-lite", account: { id: "oc" } });
+  f.view.target.pool = async () => ({ harness: "opencode", model: "google/gemini-2.5-flash-lite", enabled: true, available: true,
+    options: [{ key: "google/gemini-2.5-flash-lite", criterion: "default", effort: "" }],
+    sources: [{ id: "benchlm", configured: true, status: "missing", reason: "not_listed" }] });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  const source = findNode(f.view.render(f.cx), "model-info-source-benchlm");
+  assert.ok(containsText(source, "This ID has no listed benchmark entry"));
+  assert.ok(!containsText(source, "Model is not listed"));
+});
+
+test("Model Info renders bounded public publication references separately from JEV source scores", async () => {
+  const f = await fixture({ view: "model-info", harness: "opencode", model: "vendor/model", account: { id: "oc" } });
+  f.view.target.pool = async () => ({ harness: "opencode", model: "vendor/model", release: "2026-10-17", enabled: true, available: true,
+    options: [{ key: "vendor/model", criterion: "default", effort: "" }],
+    sources: [{ id: "benchlm", configured: true, status: "partial", source_release: "2026-10-17", published: [
+      { key: "reflection-beam", release: "2026-10-16", base: { code: { value: 31.3, estimated: true }, agent: { value: 51.4, sensitive: true } } },
+      { key: "unknown-effort", release: "2026-10-16", base: { code: 0 } },
+      ...Array.from({ length: 14 }, (_, i) => ({ key: `extra-${i}`, release: "2026-10-16", effort: "max" })),
+    ] }] });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  const source = findNode(f.view.render(f.cx), "model-info-source-benchlm");
+  assert.ok(containsText(source, "Reference only · excluded from JEV"));
+  assert.ok(containsText(source, "reflection-beam · 2026-10-16"));
+  assert.ok(containsText(source, "code ~31.3"));
+  assert.ok(containsText(source, "agent 51.4*"));
+  assert.ok(containsText(source, "Catalog and benchmark dates differ"));
+  assert.equal((findNode(source, "model-info-published-benchlm").items.join("\n").match(/Catalog and benchmark dates differ/g) ?? []).length, 1);
+  assert.ok(containsText(source, "unknown-effort · 2026-10-16"));
+  assert.ok(containsText(source, "code 0"));
+  assert.ok(!containsText(source, "extra-11"), "publication list is capped at twelve entries");
+  assert.ok(!containsText(source, "extra-12"));
+});
+
+test("Model Info publication references keep source-specific metrics, flags, and bounded scroll", async () => {
+  const f = await fixture({ view: "model-info", harness: "opencode", model: "vendor/model", account: { id: "oc" } });
+  f.view.target.pool = async () => ({ harness: "opencode", model: "vendor/model", release: "2026-08-20", enabled: true, available: true,
+    options: [{ key: "vendor/model", criterion: "default", effort: "" }],
+    sources: [
+      { id: "benchlm", configured: true, status: "missing", reason: "release_mismatch", published: [
+        { key: "reflection-beam", release: "2026-08-18", base: {
+          code: { value: 0, estimated: true, sensitive: true }, agent: { value: 51.4 },
+          reason: { value: 17, estimated: true }, follow: { value: 8, sensitive: true },
+        }, aa5: 99 },
+        { key: "INVALID_SLUG", release: "2026-08-18", base: { code: 10 } },
+        { key: "aa-only", release: "2026-08-18", aa5: 22 },
+      ] },
+      { id: "aa", configured: true, status: "partial", published: [
+        { key: "glm-5-3", release: "2026-08-18", effort: "max", aa5: { value: 32, estimated: true, sensitive: true }, base: { code: 99 } },
+        { key: "glm-zero", release: "2026-08-18", aa5: 0 },
+      ] },
+    ] });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  const tree = f.view.render(f.cx);
+  const bench = findNode(tree, "model-info-source-benchlm");
+  const aa = findNode(tree, "model-info-source-aa");
+  assert.ok(containsText(bench, "code ~0*"));
+  assert.ok(containsText(bench, "agent 51.4"));
+  assert.ok(containsText(bench, "reason ~17"));
+  assert.ok(containsText(bench, "follow 8*"));
+  assert.ok(!containsText(bench, "AA5"));
+  assert.ok(!containsText(bench, "aa-only"));
+  assert.ok(hasText(findNode(bench, "model-info-source-benchlm").items[1], "reference"));
+  assert.equal(findNode(bench, "model-info-published-benchlm").styles.has("overflow_y_scroll"), true);
+  assert.ok(!containsText(bench, "not_listed"));
+  assert.ok(!containsText(bench, "INVALID_SLUG"));
+  const benchDetail = findNode(bench, "model-info-published-benchlm");
+  assert.equal((benchDetail.items.join("\n").match(/Catalog and benchmark dates differ/g) ?? []).length, 0, "release mismatch reason is not duplicated in the reference list");
+  assert.ok(containsText(bench, "Catalog and benchmark dates differ"), "source reason carries one date mismatch statement");
+  assert.ok(containsText(aa, "AA5 ~32*"));
+  assert.ok(containsText(aa, "AA5 0"));
+  assert.ok(containsText(aa, "effort unspecified"));
+  assert.ok(!containsText(aa, "code 99"));
+  assert.ok(findNode(bench, "model-info-source-benchlm").items[2].items.some((node) => node.styles.has("overflow_y_scroll")), "reference list scrolls within the source detail row");
+
+  const aaMissingEffort = await fixture({ view: "model-info", harness: "opencode", model: "vendor/model", account: { id: "oc" } });
+  aaMissingEffort.view.target.pool = async () => ({ harness: "opencode", model: "vendor/model", release: "2026-08-18", enabled: true, available: true,
+    options: [{ key: "vendor/model", criterion: "default", effort: "" }],
+    sources: [{ id: "aa", configured: true, status: "partial", published: [{ key: "glm-5-3", release: "2026-08-18", aa5: 32 }] }] });
+  aaMissingEffort.view.loadModelInfo(aaMissingEffort.cx);
+  await Promise.all(aaMissingEffort.tasks);
+  assert.ok(containsText(findNode(aaMissingEffort.view.render(aaMissingEffort.cx), "model-info-source-aa"), "effort unspecified"));
+});
+
+test("model info shows a graceful state for unsupported commands, errors and absent cards", async () => {
+  const f = await fixture({
+    view: "model-info", harness: "opencode", model: "provider/model", account: { id: "oc" },
+  });
+  f.view.target.pool = async () => { throw new Error("unknown command: jev cards show"); };
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  let tree = f.view.render(f.cx);
+  assert.ok(findNode(tree, "model-info-error"));
+  assert.ok(containsText(tree, "not available on this Pool version"));
+
+  f.view.target.pool = async () => { throw new Error("connection refused"); };
+  eventFor(tree, "model-info-retry", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  tree = f.view.render(f.cx);
+  assert.ok(containsText(tree, "Could not load model info."));
+  assert.ok(containsText(tree, "connection refused"));
+
+  f.view.target.pool = async () => null;
+  eventFor(tree, "model-info-retry", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  tree = f.view.render(f.cx);
+  assert.ok(findNode(tree, "model-info-empty"));
+  assert.ok(containsText(tree, "No model card"));
+});
+
+test("model info closes with Escape and Close", async () => {
+  const f = await fixture({
+    view: "model-info", overlay: "overlay-9", harness: "opencode", model: "provider/model",
+    account: { id: "oc" },
+  });
+  f.view.target.pool = async () => ({ harness: "opencode", model: "provider/model", provider: "openrouter",
+    scope: "global", enabled: true, available: true, ref: {}, base: {}, options: [], sources: [] });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  let tree = f.view.render(f.cx);
+  eventFor(tree, "usage-model-info-dialog", "on_key_down")({ key: "escape" }, { ...f.cx, stop_propagation() {} });
+  eventFor(tree, "model-info-close", "on_click")(null, f.cx);
+  assert.deepEqual(f.closedOverlays, ["overlay-9", "overlay-9"]);
+});
+
+test("model info shows the effort embedded in an AGY model ID without adding an override", async () => {
+  const model = "gemini-4-neon-high";
+  const f = await fixture({ view: "model-info", harness: "agy", model, account: { id: "agy-1" } });
+  f.view.target.pool = async () => ({
+    harness: "agy", model, provider: "agy", enabled: true, available: true, fixed_effort: "high",
+    options: [{ key: "agy::gemini-4-neon-high", criterion: "mode(aa5=0 fc2=?)", effort: "", aa5: 0 }],
+  });
+  f.view.loadModelInfo(f.cx);
+  await Promise.all(f.tasks);
+  const tree = f.view.render(f.cx);
+  assert.ok(hasText(findNode(tree, "model-info-option-agy::gemini-4-neon-high"), "high · fixed"));
+  assert.ok(containsText(findNode(tree, "model-info-effort-hint"), "No override is sent"));
+  assert.equal(findNode(tree, "model-info-aa5").items.at(-1).items[0], "0");
+  assert.deepEqual(JSON.parse(f.view.modelInfoFragment()), { "agy::gemini-4-neon-high": "mode(aa5=0 fc2=?)" });
+});
+
+test("a missing account after reload cannot confirm a successful disable", async () => {
+  const account = { id: "gone", harness: "codex", label: "Codex", show_usage: true, allow_herdr: true };
+  const f = await fixture({ view: "settings", tab: "accounts", accounts: [account] });
+  f.view.target.pool = async (args) => {
+    if (args[0] === "set") throw new Error("could not update");
+    return { accounts: [], containers: [] };
+  };
+  f.view.toggleAccountFlag(f.cx, account, "show_usage", false);
+  await Promise.all(f.tasks);
+  assert.match(f.view.settingsError, /Could not verify the current setting/);
+  assert.doesNotMatch(f.view.settingsError, /now shows the requested value/);
+});
+
+test("Accounts shows the JEV checkbox only for eligible native OpenCode accounts and updates allow_jev", async () => {
+  const accounts = [
+    { id: "opencode-1", harness: "opencode", label: "OpenCode 1", show_usage: true, allow_herdr: true, allow_jev: true, active: true },
+    { id: "opencode-2", harness: "opencode", label: "OpenCode 2", show_usage: true, allow_herdr: true, allow_jev: false, active: true },
+    { id: "commandcode-1", harness: "opencode", auth_provider: "commandcode", label: "Command Code", show_usage: true, allow_herdr: true, active: true },
+    { id: "codex-1", harness: "codex", label: "Codex", show_usage: true, allow_herdr: true, active: true },
+  ];
+  const f = await fixture({ view: "settings", tab: "accounts", accounts });
+  let tree = f.view.render(f.cx);
+  const enabled = findNode(tree, "chk-jev-opencode-1");
+  assert.ok(enabled, "eligible OpenCode account renders a JEV checkbox");
+  assert.ok(hasText(enabled, "JEV"));
+  assert.ok(hasText(enabled, "✓"));
+  assert.match(enabled.tooltipText, /JEV/);
+  const disabled = findNode(tree, "chk-jev-opencode-2");
+  assert.ok(disabled, "explicit allow_jev=false still renders the JEV checkbox unchecked");
+  assert.ok(!hasText(disabled, "✓"));
+  assert.equal(findNode(tree, "chk-jev-commandcode-1"), undefined, "Command Code has no JEV checkbox");
+  assert.equal(findNode(tree, "chk-jev-codex-1"), undefined, "non-OpenCode accounts have no JEV checkbox");
+
+  const calls = [];
+  f.view.target.pool = async (args) => {
+    calls.push([...args]);
+    return {
+      accounts: accounts.map((account) => account.id === "opencode-1" ? { ...account, allow_jev: false } : account),
+      containers: [],
+    };
+  };
+  eventFor(tree, "chk-jev-opencode-1", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.deepEqual(calls, [["set", "opencode-1", "--allow-jev=false"]]);
+  tree = f.view.render(f.cx);
+  assert.ok(!hasText(findNode(tree, "chk-jev-opencode-1"), "✓"), "reloaded allow_jev value renders unchecked");
+});
+
+test("TypeSafe key rows label the existing Enabled checkbox as JEV with a tooltip", async () => {
+  const f = await fixture({ view: "settings", tab: "accounts" });
+  const row = f.view.renderAPIKeyRow({}, "typesafe", "shared", {
+    id: "ts-1", label: "TypeSafe", enabled: true, key_masked: "••••",
+  });
+  const checkbox = findNode(row, "api-key-chk-typesafe-shared-ts-1");
+  assert.ok(checkbox);
+  assert.ok(hasText(checkbox, "JEV"));
+  assert.match(checkbox.tooltipText, /JEV/);
+  assert.ok(hasText(checkbox, "✓"));
+
+  const edits = [];
+  f.view.editAPIKey = (_cx, provider, scope, key, action, flag) => {
+    edits.push([provider, scope, key.id, action, flag]);
+  };
+  eventFor(checkbox, "api-key-chk-typesafe-shared-ts-1", "on_click")(null, f.cx);
+  assert.deepEqual(edits, [["typesafe", "shared", "ts-1", "set", "--enabled=false"]]);
+
+  const otherRow = f.view.renderAPIKeyRow({}, "openrouter", "shared", {
+    id: "or-1", label: "OpenRouter", enabled: true, allow_herdr: true,
+  });
+  const otherCheckbox = findNode(otherRow, "api-key-chk-openrouter-shared-or-1");
+  assert.ok(otherCheckbox);
+  assert.ok(hasText(otherCheckbox, "Herdr"));
+  assert.ok(!hasText(otherCheckbox, "JEV"));
+  assert.doesNotMatch(otherCheckbox.tooltipText || "", /JEV/);
+});
+
+test("JEV Router and Model Info use two independent priority lists without effort, manual entry, or Hindsight runtime calls", async () => {
+  const f = await fixture({ view: "settings", tab: "jev" });
+  const routerRequests = [];
+  const poolCalls = [];
+  f.view.target.request = async (url) => {
+    routerRequests.push(url);
+    throw new Error("JEV must not call Hindsight router HTTP");
+  };
+  const makeProviders = () => [
+    { id: "typesafe", label: "TypeSafe API", available: false, models: [{ id: "jev-1.14.0", name: "jev-1.14.0", reasoning_levels: ["low", "high"] }] },
+    { id: "opencode_zen", label: "OpenCode Zen", available: true, models: [{ id: "jev-1.13-free", name: "jev-1.13-free" }, { id: "jev-1.14", name: "jev-1.14" }] },
+    { id: "opencode_go", label: "OpenCode Go", available: true, models: [{ id: "jev-1.14", name: "jev-1.14" }] },
+  ];
+  const stateByScope = {
+    router: {
+      revision: 3,
+      entries: [
+        { id: "r1", provider: "typesafe", model: "jev-1.14.0", enabled: true },
+        { id: "r2", provider: "opencode_zen", model: "jev-1.13-free", enabled: true },
+      ],
+    },
+    cards: {
+      revision: 1,
+      entries: [
+        { id: "c1", provider: "opencode_zen", model: "jev-1.13-free", enabled: true },
+      ],
+    },
+  };
+  f.view.target.pool = async (args) => {
+    poolCalls.push([...args]);
+    if (args[0] === "jev" && args[1] === "status") {
+      return { ready: true, effective_provider: "opencode_zen", effective_model: "jev-1.13-free", cards: { sources: [{ id: "modelsdev", configured: true }] } };
+    }
+    if (args[0] === "jev" && args[1] === "priority") {
+      const scope = args.find((a) => a.startsWith("--scope="))?.split("=")[1];
+      return { revision: stateByScope[scope].revision, entries: stateByScope[scope].entries, providers: makeProviders() };
+    }
+    if (args[0] === "jev" && args[1] === "set-priority") {
+      const scope = args.find((a) => a.startsWith("--scope="))?.split("=")[1];
+      const rev = Number(args.find((a) => a.startsWith("--revision="))?.split("=")[1]);
+      const entries = JSON.parse(args.find((a) => a.startsWith("--entries-json=")).slice("--entries-json=".length));
+      assert.equal(rev, stateByScope[scope].revision);
+      for (const e of entries) assert.equal("effort" in e, false);
+      stateByScope[scope] = { revision: rev + 1, entries };
+      return { revision: stateByScope[scope].revision, entries: stateByScope[scope].entries, providers: makeProviders() };
+    }
+    if (args[0] === "jev" && args[1] === "test") {
+      return args.includes("--cards")
+        ? { ok: true, provider: "opencode_zen", model: "jev-1.13-free", latency_ms: 19 }
+        : { ok: true, provider: "opencode_zen", model: "jev-1.13-free", latency_ms: 25, choice: "opencode::m" };
+    }
+    if (args[0] === "jev" && args[1] === "cards" && args[2] === "aliases") return { aliases: [] };
+    return {};
+  };
+
+  f.view.selectSettingsTab("jev", f.cx);
+  await Promise.all(f.tasks);
+
+  // No Hindsight router status or HTTP calls, no old primary provider/model controls.
+  assert.deepEqual(routerRequests, []);
+  assert.equal(poolCalls.some((c) => c[0] === "router"), false);
+  assert.ok(poolCalls.some((c) => c[0] === "jev" && c[1] === "priority" && c[2] === "--scope=router" && !c.includes("--refresh")));
+
+  let tree = f.view.render(f.cx);
+  assert.equal(findNode(tree, "jev-prov-auto"), undefined);
+  assert.equal(findNode(tree, "jev-mod-auto"), undefined);
+  assert.equal(findNode(tree, "jev-model-refresh"), undefined);
+  assert.ok(findNode(tree, "jev-tab-global-enable"));
+  assert.ok(findNode(tree, "jev-test-btn"));
+  assert.ok(findNode(tree, "jev-px-auto"));
+  assert.ok(findNode(tree, "jev-router-priority-list"));
+  // First available skips unavailable typesafe r1 and highlights opencode_zen r2.
+  assert.ok(containsText(tree, "First available: OpenCode Zen · jev-1.13-free · v3"));
+
+  // Test button in JEV Router calls ["jev", "test"].
+  eventFor(tree, "jev-test-btn", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.ok(poolCalls.some((c) => c[0] === "jev" && c[1] === "test" && !c.includes("--cards")));
+
+  // Explicit catalog refresh adds "--refresh".
+  eventFor(f.view.render(f.cx), "jev-router-refresh-catalog", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.ok(poolCalls.some((c) => c[0] === "jev" && c[1] === "priority" && c[2] === "--scope=router" && c[3] === "--refresh"));
+
+  // Add model on JEV Router: no effort selector, no manual chat-model entry.
+  eventFor(f.view.render(f.cx), "jev-router-add-model", "on_click")(null, f.cx);
+  let editorTree = f.view.render(f.cx);
+  assert.equal(findNode(editorTree, "jev-router-field-reasoning"), undefined);
+  eventFor(editorTree, "jev-router-field-model", "on_click")(null, f.cx);
+  let choicesTree = f.view.render(f.cx);
+  assert.equal(findNode(choicesTree, "jev-router-model-manual-id"), undefined);
+  eventFor(choicesTree, "jev-router-provider-menu", "on_open_change")(true, f.cx);
+  eventFor(f.view.render(f.cx), "jev-router-provider-opencode_go", "on_click")(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-router-field-model", "on_click")(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-router-model-jev-1.14", "on_click")(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-router-editor-save", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(stateByScope.router.revision, 4);
+  assert.equal(stateByScope.router.entries.length, 3);
+  assert.equal(stateByScope.cards.revision, 1);
+
+  // Switch to Model Info and verify independent cards list, drag reorder, disable, remove, and test --cards.
+  eventFor(f.view.render(f.cx), "settings-tab-credentials", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.ok(poolCalls.some((c) => c[0] === "jev" && c[1] === "priority" && c[2] === "--scope=cards" && !c.includes("--refresh")));
+
+  let cardsTree = f.view.render(f.cx);
+  assert.ok(findNode(cardsTree, "jev-card-test-btn"));
+  assert.ok(findNode(cardsTree, "jev-cards-priority-list"));
+  assert.ok(containsText(cardsTree, "First available: OpenCode Zen · jev-1.13-free · v1"));
+
+  eventFor(cardsTree, "jev-card-test-btn", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.ok(poolCalls.some((c) => c[0] === "jev" && c[1] === "test" && c[2] === "--cards"));
+  assert.ok(containsText(findNode(f.view.render(f.cx), "jev-card-backend-notice"), "Backend OK · opencode_zen · jev-1.13-free · 19ms"));
+
+  // Add second entry on cards, then drag-reorder via grip, toggle enable, and remove.
+  eventFor(f.view.render(f.cx), "jev-cards-add-model", "on_click")(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-cards-provider-menu", "on_open_change")(true, f.cx);
+  eventFor(f.view.render(f.cx), "jev-cards-provider-opencode_go", "on_click")(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-cards-field-model", "on_click")(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-cards-model-jev-1.14", "on_click")(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-cards-editor-save", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(stateByScope.cards.entries.length, 2);
+  const secondId = stateByScope.cards.entries[1].id;
+
+  // Drag second entry to top using grip + list window mouse handlers.
+  cardsTree = f.view.render(f.cx);
+  eventFor(cardsTree, "credentials-tab-scroll", "on_window_mouse_move")({ bounds: { x: 0, y: 0, width: 700, height: 500 } }, f.cx);
+  eventFor(cardsTree, `jev-cards-grip-${secondId}`, "on_mouse_down")({ position: { x: 10, y: 60 } }, f.cx);
+  eventFor(cardsTree, "jev-cards-priority-list", "on_window_mouse_move")({ pressed_button: "left", position: { x: 10, y: 5 }, bounds: { x: 0, y: 0, width: 700, height: 84 } }, f.cx);
+  eventFor(cardsTree, "jev-cards-priority-list", "on_window_mouse_up")({ position: { x: 10, y: 5 }, bounds: { x: 0, y: 0, width: 700, height: 84 } }, f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(stateByScope.cards.entries[0].id, secondId);
+  assert.equal(stateByScope.cards.revision, 3);
+
+  // Disable top entry and verify first available falls back to c1.
+  eventFor(f.view.render(f.cx), `jev-cards-enable-${secondId}`, "on_change")(false, f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(stateByScope.cards.entries[0].enabled, false);
+  assert.ok(containsText(f.view.render(f.cx), "First available: OpenCode Zen · jev-1.13-free · v4"));
+
+  // Remove disabled entry via Edit -> Remove.
+  eventFor(f.view.render(f.cx), `jev-cards-edit-${secondId}`, "on_click")(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-cards-editor-remove", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(stateByScope.cards.entries.length, 1);
+  assert.equal(stateByScope.router.revision, 4);
+
+  // Close cleanly releases GPUI InputStates.
+  await f.view.close();
+});
+
+test("JEV Router prompts save independent multiline drafts, clear fields, and reset on machine changes", async () => {
+  const f = await fixture({ view: "settings", tab: "jev" });
+  const calls = [];
+  let config = { profile_prompt: "Saved profile\nline two", model_prompt: "Saved model" };
+  f.view.target.pool = async (args) => {
+    calls.push([...args]);
+    if (args[0] === "jev" && args[1] === "status") return { ready: true };
+    if (args[0] === "config" && args[1] === "set") {
+      for (const arg of args.slice(2)) {
+        const [k, ...v] = arg.slice(2).split("=");
+        if (k === "jev-profile-prompt") config.profile_prompt = v.join("=");
+        if (k === "jev-model-prompt") config.model_prompt = v.join("=");
+      }
+      return { defaults: { jev_config: { ...config } } };
+    }
+    if (args[0] === "jev" && args[1] === "priority") return { revision: 1, entries: [], providers: [] };
+    return {};
+  };
+  f.view.defaults = { jev_config: { ...config } };
+  f.view.reconcileJevPromptDefaults(f.view.defaults, true);
+  f.view.selectSettingsTab("jev", f.cx); await Promise.all(f.tasks);
+  assert.equal(f.view.jevProfilePromptInput.value(), "Saved profile\nline two");
+  assert.equal(f.view.jevModelPromptInput.value(), "Saved model");
+  const tree = f.view.render(f.cx);
+  assert.ok(containsText(tree, "Leave blank to use defaults"));
+  assert.ok(containsText(tree, "highest=1"));
+  f.view.jevProfilePromptInput.set_value("Prefer a matching harness.\nKeep the profile concise.");
+  f.view.jevProfilePromptInput.handlers.change(null, f.cx);
+  f.view.jevModelPromptInput.set_value("Use the task's model needs.\nChoose effort accordingly.");
+  f.view.jevModelPromptInput.handlers.change(null, f.cx);
+  let fail = true;
+  const originalPool = f.view.target.pool;
+  f.view.target.pool = async (args) => { if (args[0] === "config" && fail) throw new Error("save failed"); return originalPool(args); };
+  eventFor(f.view.render(f.cx), "jev-prompts-save", "on_click")(null, f.cx); await Promise.all(f.tasks);
+  assert.equal(f.view.jevPromptDirty.profile, true);
+  assert.match(f.view.jevPromptError, /save failed/);
+  fail = false;
+  eventFor(f.view.render(f.cx), "jev-prompts-save", "on_click")(null, f.cx); await Promise.all(f.tasks);
+  assert.equal(f.view.jevPromptError, "");
+  assert.equal(config.profile_prompt, "Prefer a matching harness.\nKeep the profile concise.");
+  assert.equal(config.model_prompt, "Use the task's model needs.\nChoose effort accordingly.");
+  const set = calls.find((c) => c[0] === "config" && c[1] === "set");
+  assert.equal(set.length, 4);
+  f.view.jevProfilePromptInput.set_value(""); f.view.jevProfilePromptInput.handlers.change(null, f.cx);
+  eventFor(f.view.render(f.cx), "jev-prompts-save", "on_click")(null, f.cx); await Promise.all(f.tasks);
+  assert.equal(config.profile_prompt, ""); assert.match(config.model_prompt, /Choose effort/);
+  assert.deepEqual(calls.at(-1), ["config", "set", "--jev-profile-prompt="]);
+  f.view.jevModelPromptInput.set_value("unsaved machine draft"); f.view.jevModelPromptInput.handlers.change(null, f.cx);
+  f.select("VPS"); f.view.followSelectedMachine(f.cx);
+  assert.equal(f.view.jevModelPromptInput.value(), "");
+  assert.equal(f.view.jevPromptDirty.model, false);
+  assert.ok(containsText(f.view.render(f.cx), "Read only"));
+  await f.view.close();
+});
+
+test("JEV Router retains edits during save and discards to the latest saved values", async () => {
+  const f = await fixture({ view: "settings", tab: "jev" });
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const input = f.view.jevModelPromptInput;
+  const edit = (value) => {
+    input.set_value(value);
+    input.handlers.change(null, f.cx);
+  };
+  f.view.target.pool = async () => pending;
+  edit("only when tier=free");
+  f.view.saveJevPrompts(f.cx);
+  edit("");
+  assert.equal(containsText(f.view.render(f.cx), "highest=1"), false);
+  finish({ defaults: { jev_config: { model_prompt: "only when tier=free" } } });
+  await Promise.all(f.tasks);
+  assert.equal(input.value(), "");
+  assert.ok(f.view.jevPromptDirty.model);
+  const defaults = { jev_config: { profile_prompt: "new role", model_prompt: "updated settings" } };
+  f.view.applyPoolTopology({ defaults }, [], []);
+  assert.equal(f.view.jevProfilePromptInput.value(), "new role");
+  assert.equal(input.value(), "");
+  eventFor(f.view.render(f.cx), "jev-prompts-reset", "on_click")(null, f.cx);
+  assert.equal(input.value(), "updated settings");
+  assert.equal(f.view.jevPromptDirty.model, false);
+  await f.view.close();
+});
+
+test("JEV priority rolls back to server revision on save failure and keeps remote read-only", async () => {
+  const f = await fixture({ view: "settings", tab: "credentials" });
+  const serverSnapshot = {
+    revision: 7,
+    entries: [{ id: "c1", provider: "opencode_zen", model: "jev-1.13-free", enabled: true }],
+    providers: [{ id: "opencode_zen", label: "OpenCode Zen", available: true, models: [{ id: "jev-1.13-free" }] }],
+  };
+  let failSave = true;
+  f.view.target.pool = async (args) => {
+    if (args[1] === "priority") return serverSnapshot;
+    if (args[1] === "set-priority" && failSave) {
+      serverSnapshot.revision = 8;
+      serverSnapshot.entries = [{ id: "c1", provider: "opencode_zen", model: "jev-1.13-free", enabled: false }];
+      throw new Error("revision mismatch");
+    }
+    return {};
+  };
+
+  f.view.selectSettingsTab("credentials", f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(f.view.jevCardsPriority.snapshot.revision, 7);
+
+  // Toggle fails -> saveError shown and snapshot resyncs to server revision 8.
+  eventFor(f.view.render(f.cx), "jev-cards-enable-c1", "on_change")(false, f.cx);
+  await Promise.all(f.tasks);
+  assert.match(f.view.jevCardsPriority.saveError, /revision mismatch/);
+  assert.equal(f.view.jevCardsPriority.snapshot.revision, 8);
+  assert.equal(f.view.jevCardsPriority.snapshot.entries[0].enabled, false);
+  assert.ok(containsText(f.view.render(f.cx), "No available enabled model · v8"));
+
+  // Remote machine is read-only: controls disabled, Test hidden, mutators no-op.
+  f.select("VPS");
+  f.view.followSelectedMachine(f.cx);
+  const remoteCalls = [];
+  f.view.target.pool = async (args) => {
+    remoteCalls.push([...args]);
+    if (args[1] === "priority") return serverSnapshot;
+    return {};
+  };
+  f.view.refreshJevPriority(f.cx, "cards");
+  await Promise.all(f.tasks);
+  const remoteTree = f.view.render(f.cx);
+  assert.equal(findNode(remoteTree, "jev-card-test-btn"), undefined);
+  assert.ok(containsText(remoteTree, "Remote settings are read only"));
+  assert.equal(findNode(remoteTree, "jev-cards-add-model").disabled, true);
+  assert.equal(findNode(remoteTree, "jev-cards-refresh-catalog").disabled, true);
+  assert.equal(remoteCalls.some((c) => c[1] === "set-priority" || c[1] === "test"), false);
+
+  await f.view.close();
+});
+
+test("JEV priority ignores stale A>B>A save replies, refreshes on credential/proxy changes, clears stale test results, and rejects unsupported models", async () => {
+  const f = await fixture({ view: "settings", tab: "jev" });
+  const makeProviders = (tsAvail = false) => [
+    { id: "typesafe", label: "TypeSafe API", available: tsAvail, models: [{ id: "jev-1.14.0", name: "jev-1.14.0", reasoning_levels: ["high"] }] },
+    { id: "opencode_zen", label: "OpenCode Zen", available: true, models: [{ id: "jev-1.13-free", name: "jev-1.13-free" }] },
+  ];
+  let tsAvail = false;
+  let pendingSave = null;
+  let currentRev = 1;
+  const currentEntries = [
+    { id: "r1", provider: "typesafe", model: "jev-1.14.0", enabled: true },
+    { id: "r2", provider: "opencode_zen", model: "jev-1.13-free", enabled: true },
+  ];
+  const calls = [];
+  const mockPool = async (args) => {
+    calls.push([...args]);
+    if (args[0] === "jev" && args[1] === "status") {
+      return { ready: true, effective_provider: tsAvail ? "typesafe" : "opencode_zen", effective_model: tsAvail ? "jev-1.14.0" : "jev-1.13-free" };
+    }
+    if (args[0] === "jev" && args[1] === "priority") {
+      return { revision: currentRev, entries: [...currentEntries], providers: makeProviders(tsAvail) };
+    }
+    if (args[0] === "jev" && args[1] === "set-priority") {
+      if (pendingSave) return pendingSave();
+      const rev = Number(args.find((a) => a.startsWith("--revision="))?.split("=")[1]);
+      const entries = JSON.parse(args.find((a) => a.startsWith("--entries-json=")).slice("--entries-json=".length));
+      currentRev = rev + 1;
+      currentEntries.splice(0, currentEntries.length, ...entries);
+      return { revision: currentRev, entries: [...currentEntries], providers: makeProviders(tsAvail) };
+    }
+    if (args[0] === "jev" && args[1] === "test") {
+      return { ok: true, provider: "opencode_zen", model: "jev-1.13-free", latency_ms: 15, choice: "opencode::m" };
+    }
+    if (args[0] === "config" && args[1] === "set") {
+      tsAvail = true;
+      return { defaults: { jev_auto_select: true, jev_config: { proxy_id: "direct" } } };
+    }
+    if (args[0] === "api-keys") return { keys: [{ id: "ts-1", enabled: true }] };
+    return {};
+  };
+  f.view.target.pool = mockPool;
+
+  f.view.selectSettingsTab("jev", f.cx);
+  await Promise.all(f.tasks);
+
+  // Unsupported model/effort cannot be saved via JEV ModelPriority.save.
+  const rejected = await f.view.jevRouterPriority.save([
+    { id: "bad", provider: "typesafe", model: "manual-unsupported", effort: "high", enabled: true },
+  ]);
+  assert.equal(rejected, false);
+  assert.match(f.view.jevRouterPriority.saveError, /Unsupported model/);
+  assert.equal(calls.some((c) => c[1] === "set-priority"), false);
+
+  // Run Test, then reorder -> outdated Test result is cleared.
+  eventFor(f.view.render(f.cx), "jev-test-btn", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.match(f.view.jevNotice, /JEV OK/);
+  eventFor(f.view.render(f.cx), "jev-router-up-r2", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.equal(f.view.jevNotice, "");
+  assert.equal(f.view.jevTestResult, null);
+  eventFor(f.view.render(f.cx), "jev-router-up-r1", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+
+  // Changing proxy/OC account/credentials refreshes loaded JEV priority availability.
+  eventFor(f.view.render(f.cx), "jev-px-direct", "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.ok(containsText(f.view.render(f.cx), "First available: TypeSafe API · jev-1.14.0"));
+
+  // A > B > A race on ModelPriority.save: old A save resolving/rejecting/finally cannot clobber new A.
+  let resolveOldSave;
+  pendingSave = () => new Promise((resolve) => { resolveOldSave = resolve; });
+  const oldSavePromise = f.view.jevRouterPriority.save([...currentEntries]);
+  // Switch A -> B -> A while oldSavePromise is in flight.
+  f.select("VPS");
+  f.view.followSelectedMachine(f.cx);
+  f.select(null);
+  f.view.followSelectedMachine(f.cx);
+  const newASnapshot = {
+    revision: 99,
+    entries: [{ id: "fresh", provider: "opencode_zen", model: "jev-1.13-free", enabled: true }],
+    providers: makeProviders(true),
+  };
+  f.view.jevRouterPriority.acceptSnapshot(newASnapshot);
+  f.view.jevRouterPriority.saving = true;
+
+  // Old A save resolves with stale revision 2 -> must be ignored (including finally not clearing new A's saving).
+  resolveOldSave({
+    revision: 2,
+    entries: [{ id: "stale", provider: "typesafe", model: "jev-1.14.0", enabled: true }],
+    providers: makeProviders(false),
+  });
+  assert.equal(await oldSavePromise, false);
+  assert.equal(f.view.jevRouterPriority.snapshot.revision, 99);
+  assert.equal(f.view.jevRouterPriority.snapshot.entries[0].id, "fresh");
+  assert.equal(f.view.jevRouterPriority.saving, true);
+  f.view.jevRouterPriority.saving = false;
+
+  // Also verify A > B > A rejection does not set saveError or overwrite new A.
+  f.view.jevRouterPriority.target.pool = mockPool;
+  let rejectOldSave;
+  pendingSave = () => new Promise((_resolve, reject) => { rejectOldSave = reject; });
+  const oldRejectPromise = f.view.jevRouterPriority.save(newASnapshot.entries);
+  f.select("VPS");
+  f.view.followSelectedMachine(f.cx);
+  f.select(null);
+  f.view.followSelectedMachine(f.cx);
+  f.view.jevRouterPriority.acceptSnapshot(newASnapshot);
+  rejectOldSave(new Error("stale failure"));
+  assert.equal(await oldRejectPromise, false);
+  assert.equal(f.view.jevRouterPriority.saveError, "");
+  assert.equal(f.view.jevRouterPriority.snapshot.revision, 99);
+
+  await f.view.close();
 });

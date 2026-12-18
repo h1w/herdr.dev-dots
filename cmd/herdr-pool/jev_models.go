@@ -94,7 +94,7 @@ func fetchJevModels(ctx context.Context, client *http.Client, endpoint string, b
 }
 
 func refreshJevCatalog(p Paths, reg Registry) {
-	backend, err := resolveJevBackend(p, reg)
+	backend, err := resolveJevRoute(p, reg, false)
 	if err != nil {
 		fatal("%v", err)
 	}

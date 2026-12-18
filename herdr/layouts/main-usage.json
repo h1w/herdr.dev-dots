@@ -2,6 +2,7 @@
   "id": "root",
   "type": "column",
   "title": "Herdr + Usage",
+  "link_handlers": ["pool-side"],
   "options": {
     "usage_bar": {
       "kind": "switch",

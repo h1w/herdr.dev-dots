@@ -65,6 +65,20 @@ func openCacheAsset(root, rel string) (*os.File, error) {
 	if !allowedCacheAssetRel(rel, "codex") && !allowedCacheAssetRel(rel, "agy") && !allowedCacheAssetRel(rel, "zcode") {
 		return nil, syscall.EPERM
 	}
+	f, err := openFileNoFollow(root, rel)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := cacheAssetSize(int(f.Fd())); !ok {
+		f.Close()
+		return nil, syscall.EPERM
+	}
+	return f, nil
+}
+
+// Pin each path component before opening the next one. Callers must also
+// check the type of the opened file before reading any data from it.
+func openFileNoFollow(root, rel string) (*os.File, error) {
 	rootFD, err := openDirPath(root)
 	if err != nil {
 		return nil, err
@@ -79,10 +93,6 @@ func openCacheAsset(root, rel string) (*os.File, error) {
 	fileFD, err := syscall.Openat(fd, leaf, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
-	}
-	if _, ok := cacheAssetSize(fileFD); !ok {
-		syscall.Close(fileFD)
-		return nil, syscall.EPERM
 	}
 	return os.NewFile(uintptr(fileFD), rel), nil
 }

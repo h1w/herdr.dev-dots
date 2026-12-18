@@ -24,7 +24,9 @@ func TestGoogleStudioCatalogPaginatesAndFiltersChat(t *testing.T) {
 		switch r.URL.Query().Get("pageToken") {
 		case "":
 			_, _ = io.WriteString(w, `{"nextPageToken":"a+/=","models":[
-			 {"name":"models/gemini-text","displayName":"Gemini Text","inputTokenLimit":32768,"supportedGenerationMethods":["generateContent"]},
+				 {"name":"models/gemini-text","displayName":"Gemini Text","inputTokenLimit":32768,"outputTokenLimit":65536,"extraUnknown":"ignored","supportedGenerationMethods":["generateContent"]},
+				 {"name":"models/gemini-null","outputTokenLimit":null,"supportedGenerationMethods":["generateContent"]},
+				 {"name":"models/gemini-invalid","outputTokenLimit":"65536","supportedGenerationMethods":["generateContent"]},
 			 {"name":"models/gemini-embedding","supportedGenerationMethods":["embedContent"]},
 			 {"name":"models/gemini-text-tts","supportedGenerationMethods":["generateContent"]},
 			 {"name":"models/gemini-text-image","supportedGenerationMethods":["generateContent"]},
@@ -43,9 +45,12 @@ func TestGoogleStudioCatalogPaginatesAndFiltersChat(t *testing.T) {
 	}))
 	defer server.Close()
 	models, err := fetchGoogleStudioCatalog(context.Background(), server.Client(), server.URL+"/v1beta/models", "fixture-google-key")
-	if err != nil || len(models) != 2 || models[0].ID != "google/gemini-text" || models[0].ContextWindow != 32768 ||
-		models[0].Name != "Gemini Text" || models[1].ID != "google/gemma-test-it" || models[0].IsFree != nil {
+	if err != nil || len(models) != 4 || models[0].ID != "google/gemini-text" || models[0].ContextWindow != 32768 ||
+		models[0].Name != "Gemini Text" || models[0].MaxOutputTokens != 65536 || models[3].ID != "google/gemma-test-it" || models[3].MaxOutputTokens != 0 || models[0].IsFree != nil {
 		t.Fatalf("unexpected chat models: %+v, %v", models, err)
+	}
+	if models[2].MaxOutputTokens != 0 || models[3].MaxOutputTokens != 0 {
+		t.Fatalf("null or invalid optional output limits should stay unknown: %+v", models[2:])
 	}
 }
 

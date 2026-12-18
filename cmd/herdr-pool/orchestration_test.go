@@ -1456,7 +1456,7 @@ func TestJevSelectionCoherenceAndSanitizedConfig(t *testing.T) {
 		t.Fatalf("expected space override jev_auto_select=false")
 	}
 
-	// 2. Test JEV System One client with cross-harness conflict -> automatic Call 2 refinement!
+	// 2. Cross-harness mismatch is repaired locally from scored valid pairs.
 	var callCount int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := atomic.AddInt32(&callCount, 1)
@@ -1471,7 +1471,7 @@ func TestJevSelectionCoherenceAndSanitizedConfig(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if n == 1 {
-			// Call 1 returns a cross-harness disagreement: profile=agy/re-cpp (0.99), model=codex::gpt-6.2-sol (0.95)
+			// One response returns a cross-harness disagreement: profile=agy/re-cpp (0.99), model=codex::gpt-6.2-sol (0.95)
 			_ = json.NewEncoder(w).Encode(JevSystemOneResponse{
 				Model: req.Model,
 				Answers: map[string]JevSystemOneAnswer{
@@ -1498,24 +1498,8 @@ func TestJevSelectionCoherenceAndSanitizedConfig(t *testing.T) {
 			})
 			return
 		}
-		// Call 2 is constrained strictly to agy models!
-		if _, hasCodex := req.Questions["model"].Criteria["codex::gpt-6.2-sol"]; hasCodex {
-			t.Errorf("expected Call 2 to constrain models strictly to winning harness agy, got %+v", req.Questions["model"].Criteria)
-		}
-		_ = json.NewEncoder(w).Encode(JevSystemOneResponse{
-			Model: req.Model,
-			Answers: map[string]JevSystemOneAnswer{
-				"model": {
-					Type:       "choice",
-					Choice:     "agy::claude-opus-5-5-high",
-					Confidence: 0.92,
-					Probabilities: map[string]float64{
-						"agy::claude-opus-5-5-high":  0.92,
-						"agy::gemini-4-hydrogen-low": 0.08,
-					},
-				},
-			},
-		})
+		return
+
 	}))
 	defer srv.Close()
 
@@ -1549,8 +1533,8 @@ func TestJevSelectionCoherenceAndSanitizedConfig(t *testing.T) {
 	if sel.Harness != "agy" || sel.Profile != "agy/re-cpp" || sel.Model != "claude-opus-5-5-high" || sel.Free {
 		t.Fatalf("unexpected JEV selection result: %+v", sel)
 	}
-	if sel.Calls != 2 || atomic.LoadInt32(&callCount) != 2 {
-		t.Fatalf("expected 2 JEV calls for cross-harness refinement, got %d", sel.Calls)
+	if sel.Calls != 1 || atomic.LoadInt32(&callCount) != 1 {
+		t.Fatalf("expected one JEV call without refinement, got result=%d HTTP=%d", sel.Calls, callCount)
 	}
 }
 
@@ -1577,40 +1561,26 @@ func TestReasoningLevelsCatalogJevEffortAndLaunchArgs(t *testing.T) {
 	}
 
 	// 3. JEV selects effort when chosen model exposes reasoning_levels
-	var effortCalled int32
+	var combinedCalls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req JevSystemOneRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		if _, hasEffort := req.Questions["effort"]; hasEffort {
-			atomic.AddInt32(&effortCalled, 1)
-			_ = json.NewEncoder(w).Encode(JevSystemOneResponse{
-				Model: req.Model,
-				Answers: map[string]JevSystemOneAnswer{
-					"effort": {
-						Type:          "choice",
-						Choice:        "high",
-						Confidence:    0.88,
-						Probabilities: map[string]float64{"low": 0.05, "medium": 0.07, "high": 0.88},
-					},
-				},
-			})
-			return
+		atomic.AddInt32(&combinedCalls, 1)
+		if _, ok := req.Questions["effort"]; ok {
+			t.Error("unexpected separate effort question")
 		}
-		_ = json.NewEncoder(w).Encode(JevSystemOneResponse{
-			Model: req.Model,
-			Answers: map[string]JevSystemOneAnswer{
-				"model": {
-					Type:          "choice",
-					Choice:        "codex::gpt-6.2-sol",
-					Confidence:    0.95,
-					Probabilities: map[string]float64{"codex::gpt-6.2-sol": 0.95, "codex::gpt-6-luna": 0.05},
-				},
-			},
-		})
+		modelQ, ok := req.Questions["model"]
+		if !ok {
+			t.Fatal("missing combined model question")
+		}
+		if modelQ.Criteria["codex::gpt-6.2-sol@high"] == "" {
+			t.Fatalf("missing effort-specific model option: %+v", modelQ.Criteria)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(JevSystemOneResponse{Model: req.Model, Answers: map[string]JevSystemOneAnswer{"model": {Type: "choice", Choice: "codex::gpt-6.2-sol@high", Confidence: .88, Probabilities: map[string]float64{"codex::gpt-6.2-sol@high": .88, "codex::gpt-6.2-sol@low": .05, "codex::gpt-6.2-sol@medium": .07}}}})
 	}))
 	defer srv.Close()
 
@@ -1635,8 +1605,8 @@ func TestReasoningLevelsCatalogJevEffortAndLaunchArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("selectWithJev failed: %v", err)
 	}
-	if sel.Model != "gpt-6.2-sol" || sel.Effort != "high" || sel.EffortConfidence < 0.8 || atomic.LoadInt32(&effortCalled) != 1 {
-		t.Fatalf("expected effort=high via JEV, got %+v (effortCalled=%d)", sel, effortCalled)
+	if sel.Model != "gpt-6.2-sol" || sel.Effort != "high" || sel.EffortConfidence < 0.8 || sel.Calls != 1 || atomic.LoadInt32(&combinedCalls) != 1 {
+		t.Fatalf("expected effort=high via JEV, got %+v (calls=%d)", sel, combinedCalls)
 	}
 }
 

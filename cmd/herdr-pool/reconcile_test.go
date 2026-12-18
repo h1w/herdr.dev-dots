@@ -332,3 +332,94 @@ func reconcileTestListeners(t *testing.T, n int) []net.Listener {
 	t.Fatal("could not reserve consecutive loopback test ports")
 	return nil
 }
+
+func TestSetActiveSlotDoesNotNeedImage(t *testing.T) {
+	_, _, root, _ := setupPoolReconcileTest(t, []string{"ready"}, false)
+	// A missing build tag must not turn a successfully stored switch
+	// change into an error response after the registry write.
+	if err := os.WriteFile(filepath.Join(root, "podman"), []byte(`#!/bin/sh
+cd "$HERDR_POOL_TEST_PODMAN_DIR"
+if [ "$1" = ps ]; then cat ps.json; exit 0; fi
+echo "$*" >> actions; exit 125
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"--allow-herdr=true", "--show-usage=false", "--enable-model=abc", "--disable-effort=abc:low"} {
+		out, err := exec.Command(os.Args[0], "-test.run=^TestPoolReconcileCommandHelper$", "--", "set", "codex-1", flag).CombinedOutput()
+		var status PoolStatus
+		if err != nil || json.Unmarshal(out, &status) != nil || len(status.Accounts) != 1 || !status.Accounts[0].AllowHerdr || !status.Accounts[0].Active || status.Accounts[0].ShowUsage != (flag == "--allow-herdr=true") {
+			t.Fatalf("%s: %v %s", flag, err, out)
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "actions")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unnecessary podman actions %s: %v", b, err)
+	}
+}
+
+func TestReconcileRetainsVerifiedStreamerWithoutLatestTag(t *testing.T) {
+	p, reg, root, _ := setupPoolReconcileTest(t, []string{"ready"}, false)
+	id := strings.Repeat("a", 64)
+	t.Setenv("TEST_IMAGE_ID", id)
+	if err := os.WriteFile(filepath.Join(root, "podman"), []byte(`#!/bin/sh
+set -eu
+cd "$HERDR_POOL_TEST_PODMAN_DIR"
+case "$1" in
+ ps) cat ps.json ;;
+ image)
+    case "$2" in
+     exists) exit 1 ;;
+     inspect)
+        if [ "$3" = --format ]; then echo "image not known" >&2; exit 125; fi
+        test "$3" = "$TEST_IMAGE_ID"
+        cat inspect.json ;;
+    esac ;;
+ run) for last; do :; done; echo "$last" >> run-image ;;
+ rm) echo "$*" >> removals ;;
+ *) exit 126 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write := func(file string, v any) {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(root, file), b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plans, _ := computePlans(p, reg, id)
+	item := podmanPSItem{Names: []string{plans[0].Name}, Image: reg.Image, ImageID: id, State: "running", Labels: map[string]string{"herdr.pool.managed": "true", "herdr.pool.spec_hash": plans[0].SpecHash}}
+	write("ps.json", []podmanPSItem{item})
+	write("inspect.json", []map[string]any{{"Id": id, "NamesHistory": []string{reg.Image}, "Labels": map[string]string{"dev.herdr.usage-streamer.auth-providers": "1"}}})
+	if _, err := reconcile(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "removals")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("healthy streamer was removed")
+	}
+	reg.Accounts[0].Label = "renamed"
+	if _, err := reconcile(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "run-image")); err != nil || string(b) != id+"\n" {
+		t.Fatalf("unexpected run image: %s %v", b, err)
+	}
+	conflict := item
+	conflict.Names = []string{"usage-streamer-2"}
+	conflict.ImageID = strings.Repeat("b", 64)
+	write("ps.json", []podmanPSItem{item, conflict})
+	if _, err := reconcile(p, reg); err == nil {
+		t.Fatal("used conflicting images")
+	}
+	write("ps.json", []podmanPSItem{item})
+	write("inspect.json", []map[string]any{{"Id": id, "NamesHistory": []string{"other:latest"}, "Labels": map[string]string{"dev.herdr.usage-streamer.auth-providers": "1"}}})
+	if _, err := reconcile(p, reg); err == nil {
+		t.Fatal("used unverified image")
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "run-image")); err != nil || string(b) != id+"\n" {
+		t.Fatalf("unverified image was started: %s %v", b, err)
+	}
+}

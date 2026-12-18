@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -168,4 +170,164 @@ func TestCommandCodeNormalizeAuthAndReadKey(t *testing.T) {
 	if err != nil || key != "cc-key-json" {
 		t.Fatalf("ReadKey failed: %v (key=%q)", err, key)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type closeTrackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (b *closeTrackingBody) Close() error { b.closed = true; return nil }
+
+func TestCommandCodeRetryRecoversFirstPoll(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, commandcode.AuthPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"apiKey":"test-cc-token"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewSlotMonitor(SlotConfig{ID: "test", Harness: "opencode", AuthProvider: "commandcode", Home: home}, time.Minute, time.Minute, time.Minute, 3*time.Second)
+	calls := map[string]int{}
+	m.driver.(*CommandCodeDriver).httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		path := r.URL.RequestURI()
+		calls[path]++
+		public := strings.HasPrefix(path, "/provider/")
+		if public && r.Header.Get("Authorization") != "" || !public && r.Header.Get("Authorization") != "Bearer test-cc-token" {
+			t.Fatal("wrong authentication for endpoint")
+		}
+		var body string
+		switch path {
+		case "/v1/whoami?limits=1":
+			body = `{"user":{"email":"test@example.com"}}`
+		case "/v1/billing/credits":
+			if calls[path] == 1 {
+				return nil, errors.New("temporary network failure")
+			}
+			body = `{"credits":{"planId":"individual-max","monthlyCredits":12}}`
+		case "/provider/v1/models":
+			body = `{"data":[{"id":"lab/alpha","supported_endpoints":["/chat/completions"]}]}`
+		case "/provider/v1/models?view=client":
+			if calls[path] == 1 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			body = `{"data":[{"id":"lab/alpha","inputModalities":["text"]}]}`
+		default:
+			t.Fatalf("unexpected path %s", path)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	got := m.Refresh(context.Background(), true)
+	if got.Status != "ok" || got.RemainingCredits == nil || *got.RemainingCredits != 12 || len(got.Models) != 1 ||
+		calls["/v1/whoami?limits=1"] != 1 || calls["/v1/billing/credits"] != 2 ||
+		calls["/provider/v1/models"] != 1 || calls["/provider/v1/models?view=client"] != 2 {
+		t.Fatalf("unexpected cold start, status %s, models %d, calls %v", got.Status, len(got.Models), calls)
+	}
+}
+
+func TestCommandCodeGetJSONTransportRetryBoundaries(t *testing.T) {
+	t.Run("persistent transport error is bounded and redacted", func(t *testing.T) {
+		calls := 0
+		d := NewCommandCodeDriver(SlotConfig{}, time.Second)
+		d.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.Header.Get("Authorization") != "Bearer top-secret" {
+				t.Error("credential not preserved")
+			}
+			return nil, errors.New("transport leaked top-secret")
+		})
+		_, _, err := d.getJSON(context.Background(), "/x", "top-secret", new(any))
+		if calls != 2 || err == nil || strings.Contains(err.Error(), "top-secret") || isTransientNetworkText(strings.ToLower(err.Error())) {
+			t.Fatalf("calls %d err %v", calls, err)
+		}
+	})
+	t.Run("interrupted body closes and retries once", func(t *testing.T) {
+		calls := 0
+		body := &closeTrackingBody{Reader: failingReader{}}
+		d := NewCommandCodeDriver(SlotConfig{}, time.Second)
+		d.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 2 {
+				if !body.closed {
+					t.Fatal("first response was left open during retry")
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: body, Request: r}, nil
+		})
+		var response struct{ OK bool }
+		_, _, err := d.getJSON(context.Background(), "/x", "", &response)
+		if calls != 2 || err != nil || !body.closed || !response.OK {
+			t.Fatalf("calls %d closed %v err %v", calls, body.closed, err)
+		}
+	})
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read failure secret") }
+
+func TestCommandCodeGetJSONDoesNotRetryHTTPOrMalformedOrCanceled(t *testing.T) {
+	for _, status := range []int{401, 403, 429} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			calls := 0
+			d := NewCommandCodeDriver(SlotConfig{}, time.Second)
+			d.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				h := make(http.Header)
+				h.Set("Retry-After", "17")
+				return &http.Response{StatusCode: status, Header: h, Body: io.NopCloser(strings.NewReader("secret")), Request: r}, nil
+			})
+			got, retry, err := d.getJSON(context.Background(), "/x", "secret", new(any))
+			if calls != 1 || got != status || err == nil || strings.Contains(err.Error(), "secret") {
+				t.Fatalf("calls %d status %d err %v", calls, got, err)
+			}
+			if status == 429 && retry != 17*time.Second {
+				t.Fatalf("retry after %s", retry)
+			}
+		})
+	}
+	t.Run("malformed JSON", func(t *testing.T) {
+		calls := 0
+		d := NewCommandCodeDriver(SlotConfig{}, time.Second)
+		d.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{")), Request: r}, nil
+		})
+		_, _, err := d.getJSON(context.Background(), "/x", "", new(any))
+		if calls != 1 || err == nil {
+			t.Fatalf("calls %d err %v", calls, err)
+		}
+	})
+	t.Run("canceled before attempt", func(t *testing.T) {
+		calls := 0
+		d := NewCommandCodeDriver(SlotConfig{}, time.Second)
+		d.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) { calls++; return nil, errors.New("unexpected") })
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, _, err := d.getJSON(ctx, "/x", "secret", new(any))
+		if calls != 0 || err == nil || strings.Contains(err.Error(), "secret") {
+			t.Fatalf("calls %d err %v", calls, err)
+		}
+	})
+	t.Run("canceled during attempt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		d := NewCommandCodeDriver(SlotConfig{}, time.Second)
+		calls := 0
+		d.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			cancel()
+			return nil, errors.New("private transport detail")
+		})
+		_, _, err := d.getJSON(ctx, "/x", "secret", new(any))
+		if calls != 1 || !errors.Is(err, errCommandCodeCanceled) {
+			t.Fatalf("calls %d err %v", calls, err)
+		}
+	})
 }

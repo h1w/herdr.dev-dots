@@ -424,13 +424,45 @@ func (d *OpencodeDriver) SubmitAuth(ctx context.Context, value string) (UsageSna
 
 func (d *OpencodeDriver) CancelAuth() {}
 
+// parseOpencodeInputModalities extracts the optional OpenCode modalities.input
+// list without letting malformed metadata fail the rest of the catalog.
+func parseOpencodeInputModalities(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var modalities struct {
+		Input []string `json:"input"`
+	}
+	if err := json.Unmarshal(raw, &modalities); err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var result []string
+	for _, value := range modalities.Input {
+		value = strings.ToLower(strings.TrimSpace(value))
+		switch {
+		case value == "text":
+		case value == "image" || (strings.HasPrefix(value, "image/") && len(value) > len("image/")):
+			value = "image"
+		default:
+			continue
+		}
+		if !seen[value] {
+			seen[value] = true
+			result = append(result, value)
+		}
+	}
+	return result
+}
+
 func parseOpencodeModelsPayload(body []byte, defaultGroup string, splitFreeGroup bool) ([]ModelInfo, error) {
 	var parsed struct {
 		Data []struct {
-			ID          string `json:"id"`
-			Name        string `json:"name"`
-			Type        string `json:"type"`
-			Description string `json:"description"`
+			ID          string          `json:"id"`
+			Name        string          `json:"name"`
+			Type        string          `json:"type"`
+			Description string          `json:"description"`
+			Modalities  json.RawMessage `json:"modalities"`
 			Limit       *struct {
 				Context int64 `json:"context"`
 				Output  int64 `json:"output"`
@@ -484,6 +516,7 @@ func parseOpencodeModelsPayload(body []byte, defaultGroup string, splitFreeGroup
 			Group:       defaultGroup,
 			Description: strings.TrimSpace(it.Description),
 		}
+		mi.InputModalities = parseOpencodeInputModalities(it.Modalities)
 		if it.Limit != nil {
 			mi.ContextWindow = it.Limit.Context
 			mi.MaxOutputTokens = it.Limit.Output

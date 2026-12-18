@@ -66,8 +66,14 @@ func TestOpenRouterAccountPolicyAndRanking(t *testing.T) {
 	catalog := buildOrchestratorCatalog(reg, st, snaps, resolved, "", "", nil, nil)
 	orModels := catalog.ModelsByHarness["opencode"]
 	model := slices.IndexFunc(orModels, func(m OrchestratorModel) bool { return m.ID == freeID })
-	if len(orModels) != 2 || model < 0 || orModels[model].Note != "Space note" {
-		t.Fatalf("expected both models once with the Space note: %+v", catalog)
+	if len(orModels) != 2 || model < 0 || orModels[model].Note != "" {
+		t.Fatalf("expected both models once without notes in JEV: %+v", catalog)
+	}
+	manual := resolved
+	manual.JevAutoSelect = false
+	manualModels := buildOrchestratorCatalog(reg, st, snaps, manual, "", "", nil, nil).ModelsByHarness["opencode"]
+	if !slices.ContainsFunc(manualModels, func(m OrchestratorModel) bool { return m.ID == freeID && m.Note == "Space note" }) {
+		t.Fatal("manual mode lost its saved Space note")
 	}
 	policy.UseDefaultAccounts = false
 	policy.AllowedAccounts = []string{"or-1", "or-3"}
@@ -91,7 +97,7 @@ func TestFetchOpenRouterModelCatalog(t *testing.T) {
 			t.Error("public catalog request sent a credential")
 		}
 		_, _ = w.Write([]byte(`{"data":[
-		  {"id":"vendor/model:free","name":"Free","context_length":64000,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["reasoning_effort"]},
+		  {"id":"vendor/model:free","name":"Free","context_length":64000,"pricing":{"prompt":"0","completion":"0"},"supported_parameters":["reasoning_effort"],"architecture":{"input_modalities":["text","image","audio","text"],"top_provider":{"max_completion_tokens":999999},"unknown":true}},
 		  {"id":"vendor/paid","pricing":{"prompt":"0.000002","completion":"0.000003"}},
 		  {"id":"vendor/video","architecture":{"output_modalities":["video"]}}
 		]}`))
@@ -102,7 +108,8 @@ func TestFetchOpenRouterModelCatalog(t *testing.T) {
 		t.Fatalf("models = %+v, %v", models, err)
 	}
 	if models[0].ID != "openrouter/vendor/model:free" || !*models[0].IsFree || len(models[0].ReasoningLevels) == 0 ||
-		*models[1].IsFree || *models[1].InputPricePer1M != 2 || *models[1].OutputPricePer1M != 3 {
+		*models[1].IsFree || *models[1].InputPricePer1M != 2 || *models[1].OutputPricePer1M != 3 ||
+		!slices.Equal(models[0].InputModalities, []string{"text", "image"}) || models[0].MaxOutputTokens != 0 {
 		t.Fatalf("unexpected model metadata: %+v", models)
 	}
 }

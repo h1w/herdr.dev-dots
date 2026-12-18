@@ -65,6 +65,8 @@ func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *t
 			"steer the same worker toward work it can still do within its subtask",
 			"Do not respawn workers to repeat the same blocked attempt",
 			"On a confirmed quota failure",
+			"sandbox:/mnt/data/folder/name.ext",
+			"each short link its own line",
 			orchestratorWorktreeInstructions,
 		} {
 			if !strings.Contains(policy, want) {

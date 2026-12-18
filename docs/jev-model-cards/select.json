@@ -1,0 +1,30 @@
+{
+  "model": "jev-1.14.0",
+  "state": "Task\nПроверь изменения в очереди задач. Найди причину повторной обработки после перезапуска и предложи тест. Код не меняй.\n\nBenchLM scores for base models, higher is better within a column. code=coding, agent=multi-step tool use, reason=reasoning, follow=instruction following. ~ estimated, * configuration-sensitive, ? unknown. Scores are not success rates or effort-specific. ctx/out in tokens. tools/json/image indicate declared support, 1=yes, 0=no.",
+  "questions": {
+    "profile": {
+      "type": "choice",
+      "instructions": "Choose a matching profile. Use reviewer for read-only review and developer for implementation. Match the model harness.",
+      "criteria": {
+        "codex/developer": "Implement, debug and test changes.",
+        "codex/reviewer": "Inspect changes and report findings without editing.",
+        "opencode/developer": "Implement, debug and test changes.",
+        "opencode/reviewer": "Inspect changes and report findings without editing.",
+        "zcode/developer": "Implement, debug and test changes.",
+        "zcode/reviewer": "Inspect changes and report findings without editing."
+      }
+    },
+    "model": {
+      "type": "choice",
+      "instructions": "Choose a task-fit harness::model. Respect requirements. For review or debugging prioritize code and reason. For multi-step work prioritize agent and code. Use follow for strict constraints. Discount estimates and sensitive scores. Unknown is not zero. Treat close results as ties. Prefer free for a simple tie. Do not infer skill from brand or price.",
+      "criteria": {
+        "opencode::google/gemini-3.8-flash": "code=65.2 agent=66.1 reason=69.4 follow=~65.7 | ctx=1048576 out=65536 tools=1 json=1 image=1 | paid effort=low,medium,high",
+        "codex::gpt-6-luna": "code=62.5 agent=63.3 reason=56.8 follow=57.2* | ctx=1050000 out=128000 tools=1 json=1 image=1 | paid effort=low,medium,high",
+        "zcode::glm-5.3-flash": "code=61.4 agent=60.3 reason=49.2 follow=~50.5 | ctx=1000000 out=131072 tools=1 json=1 image=1 | paid effort=low,high",
+        "opencode::commandcode/z-ai/glm-5.3-flash": "code=61.4 agent=60.3 reason=49.2 follow=~50.5 | ctx=1000000 out=131072 tools=1 json=1 image=1 | paid effort=low,high",
+        "opencode::google/gemini-4-hydrogen": "code=77.9 agent=81.7 reason=77.4 follow=~74.1* | ctx=1048576 out=65536 tools=1 json=1 image=1 | paid effort=low,medium,high,xhigh",
+        "opencode::opencode-go/subq-savant-1.4-free": "code=? agent=? reason=? follow=? | ctx=4194304 out=4194304 tools=1 json=1 image=1 | free effort=max"
+      }
+    }
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "tier": "free",
+  "intelligence_index_version": 5,
+  "pagination": {
+    "page": 1,
+    "page_size": 4,
+    "total_pages": 2,
+    "has_more": true
+  },
+  "data": [
+    {
+      "id": "m-gemini-high",
+      "name": "Gemini 3.8 Flash (High)",
+      "slug": "gemini-3-8-flash",
+      "release_date": "2026-09-02",
+      "model_creator": {
+        "id": "c-google",
+        "name": "Google"
+      },
+      "evaluations": {
+        "artificial_analysis_intelligence_index": 31,
+        "frontiercode_v2_0": 0.42
+      }
+    },
+    {
+      "id": "m-glm-max",
+      "name": "GLM-5.3-Flash (Max)",
+      "slug": "glm-5-3-flash",
+      "release_date": "2026-08-26",
+      "model_creator": {
+        "id": "c-zai",
+        "name": "Z.ai"
+      },
+      "evaluations": {
+        "artificial_analysis_intelligence_index": 28
+      }
+    },
+    {
+      "id": "m-glm-high",
+      "name": "GLM-5.3-Flash (High)",
+      "slug": "glm-5-3-flash",
+      "release_date": "2026-08-26",
+      "model_creator": {
+        "id": "c-zai",
+        "name": "Z.ai"
+      },
+      "evaluations": {
+        "artificial_analysis_intelligence_index": 25
+      }
+    },
+    {
+      "id": "m-luna",
+      "name": "GPT-6 Luna",
+      "slug": "gpt-6-luna",
+      "release_date": "2026-09-22",
+      "model_creator": {
+        "id": "c-openai",
+        "name": "OpenAI"
+      },
+      "evaluations": {
+        "artificial_analysis_intelligence_index": 0
+      }
+    }
+  ]
+}
