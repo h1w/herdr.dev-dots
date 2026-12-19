@@ -1,22 +1,35 @@
-import { exec, home, notify, terminals } from "herdr";
+import { exec, home, notify, spaces, terminals } from "herdr";
 
-function failed(body) {
-  notify({ title: "Sandbox file", body, level: "error" });
+function failed(body, title = "Sandbox file") {
+  notify({ title, body, level: "error" });
   return "handled";
 }
 
 export async function handleLink({ link, source }) {
-  // A printed sandbox: URI arrives as an unresolved /mnt/data/... file.
   // Never look up a remote terminal ID in the local Pool.
   if (source.machine || !source.terminal || source.terminal.includes("/")) return "pass";
-  const terminal = terminals().find(t => t.address === source.terminal);
+  const terminal = terminals().find(item => item.address === source.terminal);
   if (!terminal?.created_ms) return "pass";
-  const query = {
-    id: source.terminal,
-    created_ms: terminal.created_ms,
-    space_id: source.space ?? "",
-    raw: link.raw,
-  };
+  const owner = { id: source.terminal, created_ms: terminal.created_ms, space_id: source.space ?? "" };
+  if (link.kind === "url" && /^https?:\/\//i.test(link.raw ?? "")) {
+    const active = spaces().find(space => space.active);
+    if (!active || active.machine || active.id !== owner.space_id || terminal.state !== "live") return "pass";
+    try {
+      const result = await exec(`${home()}/.local/bin/herdr-pool`, ["browser", "--from-herdr", JSON.stringify({
+        ...owner, url: link.raw,
+      })], { timeout: 28000 });
+      if (result.code !== 0) return "pass";
+      const reply = JSON.parse(result.stdout);
+      if (reply.state === "pass") return "pass";
+      if (reply.state === "opened") return "handled";
+      if (reply.state === "error") return failed("Could not open the Pool browser.", "Pool browser");
+      return "pass";
+    } catch {
+      return "pass";
+    }
+  }
+  // A printed sandbox: URI arrives as an unresolved /mnt/data/... file.
+  const query = { ...owner, raw: link.raw };
   try {
     const result = await exec(`${home()}/.local/bin/herdr-pool`,
       ["sessions", "--artifact", JSON.stringify(query)], { timeout: 15000 });

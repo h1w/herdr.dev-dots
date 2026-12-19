@@ -25,6 +25,7 @@ type sidebarSession struct {
 	ModelLabel string           `json:"model_label,omitempty"`
 	Effort     string           `json:"effort,omitempty"`
 	Activity   *sidebarActivity `json:"activity,omitempty"`
+	Browser    bool             `json:"browser,omitempty"`
 }
 
 type sidebarActivity struct {
@@ -119,6 +120,8 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 		row := sidebarSession{
 			Harness: meta.Harness, Profile: profile, Account: firstSidebarValue(labels[meta.AccountID], meta.AccountID),
 			Model: model, Effort: effort,
+			Browser: meta.TerminalID == id && browserSessionEligible(meta, terminal.SpaceID) &&
+				browserInstalled() && browserLeaseActive(p, meta),
 		}
 		providerID := sidebarPoolProvider(meta, reg)
 		if gatewayID := firstSidebarValue(meta.APIActivityProvider, providerID); gatewayID != "" &&

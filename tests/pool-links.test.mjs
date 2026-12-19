@@ -6,17 +6,18 @@ import vm from "node:vm";
 const root = new URL("../herdr/mods/pool-side/", import.meta.url);
 const read = file => readFile(new URL(file, root), "utf8");
 const source = await read("link.js");
-const terminal = { address: "t5", created_ms: 12345 };
+const terminal = { address: "t5", state: "live", created_ms: 12345 };
 const click = {
   source: { terminal: terminal.address, space: "space-a", machine: null },
   link: { kind: "file", raw: "/mnt/data/report%20v1.json", path: null },
 };
 
-async function fixture(reply, openCode = 0) {
+async function fixture(reply, openCode = 0, activeSpace = { id: "space-a", active: true, machine: null }) {
   const calls = [], notices = [];
   const api = {
     home: () => "/home/test",
     terminals: () => [terminal],
+    spaces: () => [activeSpace],
     notify: notice => notices.push(notice),
     exec: async (cmd, args) => {
       calls.push([cmd, ...args]);
@@ -40,12 +41,42 @@ test("main layout handles sandbox downloads and leaves ordinary paths and web li
   const { link_handlers } = JSON.parse(await read("mod.json"));
   const layout = JSON.parse(await read("../../layouts/main-usage.json"));
   assert.ok(layout.link_handlers.includes("pool-side"));
-  const matches = (kind, raw) => link_handlers.some(rule => rule.kind === kind && new RegExp(rule.pattern).test(raw));
+  const matches = (kind, raw) => link_handlers.some(rule => rule.kind === kind
+    && new RegExp(rule.pattern.replace(/^\(\?i\)/, ""), rule.pattern.startsWith("(?i)") ? "i" : "").test(raw));
   assert.ok(matches("file", click.link.raw));
   assert.ok(matches("url", "sandbox:/mnt/data/catalog.json"));
+  assert.ok(matches("url", "https://example.org"));
+  assert.ok(matches("url", "http://example.org"));
   assert.ok(!matches("file", "/home/user/mnt/data/catalog.json"));
   assert.ok(!matches("file", "/mnt/data-other/file"));
-  assert.ok(!matches("url", "https://example.org/mnt/data/catalog.json"));
+});
+
+test("active local orchestrator reuses Pool browser for raw HTTP URL", async () => {
+  const { handle, calls, notices } = await fixture({ state: "opened" });
+  assert.equal(await handle({ source: click.source, link: { kind: "url", raw: "https://example.org/a?b=1" } }), "handled");
+  assert.deepEqual(calls, [["/home/test/.local/bin/herdr-pool", "browser", "--from-herdr", JSON.stringify({
+    id: "t5", created_ms: 12345, space_id: "space-a", url: "https://example.org/a?b=1",
+  })]]);
+  assert.equal(notices.length, 0);
+});
+
+test("browser route passes for ineligible sources, pass replies, old Pool and errors", async () => {
+  const url = { kind: "url", raw: "http://example.org" };
+  for (const [source, activeSpace] of [
+    [{ ...click.source, machine: "remote" }, { id: "space-a", active: true }],
+    [{ ...click.source, space: "space-b" }, { id: "space-a", active: true }],
+    [click.source, { id: "space-a", active: true, machine: "remote" }],
+    [{ ...click.source, terminal: "worker" }, { id: "space-a", active: true }],
+  ]) {
+    const f = await fixture({ state: "opened" }, 0, activeSpace);
+    assert.equal(await f.handle({ source, link: url }), "pass");
+    assert.equal(f.calls.length, 0);
+  }
+  for (const reply of [{ state: "pass" }, { state: "error" }, undefined]) {
+    const f = await fixture(reply);
+    assert.equal(await f.handle({ source: click.source, link: url }), reply?.state === "error" ? "handled" : "pass");
+    assert.equal(f.notices.some(n => JSON.stringify(n).includes(url.raw)), false);
+  }
 });
 
 test("resolves the clicked terminal and passes exactly one preview path to the opener", async () => {

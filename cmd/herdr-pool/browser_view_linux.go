@@ -1,0 +1,303 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+type browserDesktop struct {
+	Spaces []struct {
+		ID      string
+		Machine *string
+		Tabs    []struct {
+			Terminals []struct{ Pane, Terminal string }
+		}
+	}
+}
+
+// Use the orchestrator's actual desktop tab. Never guess based on keyboard
+// focus: the user may have switched tabs while a request was in flight.
+func (d browserDesktop) placement(m SessionMeta, view string) (pane string, beside bool) {
+	for _, space := range d.Spaces {
+		if space.ID != m.SpaceID || (space.Machine != nil && *space.Machine != "") {
+			continue
+		}
+		for _, tab := range space.Tabs {
+			var owner string
+			found := false
+			for _, t := range tab.Terminals {
+				if t.Terminal == m.TerminalID {
+					owner = t.Pane
+				}
+				if view != "" && t.Terminal == view {
+					found = true
+				}
+			}
+			if owner != "" {
+				if pane != "" {
+					return "", false
+				}
+				pane, beside = owner, found
+			}
+		}
+	}
+	return pane, beside
+}
+
+func browserDesktopCommand(ctx context.Context, result any, args ...string) error {
+	cmd := exec.CommandContext(ctx, "herdr-app", args...)
+	var out boundedBuffer
+	cmd.Stdout = &out
+	if cmd.Run() != nil || out.overflow || (result != nil && json.Unmarshal(out.Bytes(), result) != nil) {
+		return errors.New("could not contact the local Herdr desktop")
+	}
+	return nil
+}
+
+func handleBrowserRequest(p Paths, q browserRequest, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	m, err := q.session(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	args, err := browserAction(q.Args)
+	if err != nil {
+		return nil, err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || !browserInstalled() {
+		return nil, errors.New("Pool browser is not installed on this computer")
+	}
+	b, err := prepareBrowserPlugin(home, m.SpaceID)
+	if err != nil {
+		return nil, err
+	}
+	view, err := b.ensurePane(ctx, home, m, args[0])
+	if err != nil {
+		return nil, err
+	}
+	if args[0] == "status" {
+		if view == "" {
+			return []byte("Ready. No browser pane open."), nil
+		}
+		return []byte("Browser pane open."), nil
+	}
+	if !browserLeaseActive(p, m) {
+		return nil, errNoBrowserAccess
+	}
+	switch args[0] {
+	case "show":
+		return []byte("Browser pane open."), nil
+	case "screenshot":
+		return b.capture(ctx, p, m, args)
+	default:
+		return b.run(ctx, m.TerminalID, args...)
+	}
+}
+
+func (b browserPlugin) capture(ctx context.Context, p Paths, m SessionMeta, args []string) ([]byte, error) {
+	root := artifactDir(p, m)
+	if info, err := os.Lstat(root); m.ExternalDataMount || err != nil || !info.IsDir() {
+		return nil, errors.New("this session has no Pool artifact directory")
+	}
+	dir, err := os.MkdirTemp(root, "browser-")
+	if err != nil {
+		return nil, errors.New("could not create screenshot directory")
+	}
+	dest := filepath.Join(dir, "page.png")
+	_, err = b.run(ctx, m.TerminalID, append(args, dest)...)
+	if info, statErr := os.Lstat(dest); err != nil || statErr != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		_ = os.Remove(dest)
+		_ = os.Remove(dir)
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("the browser did not produce a screenshot")
+	}
+	return []byte(filepath.Join(artifactMount, filepath.Base(dir), "page.png")), nil
+}
+
+// The view process holds an exclusive lock for its whole lifetime. A stale
+// file from a crashed desktop cannot authorize a hidden browser command.
+func (b browserPlugin) viewPath(run string) string {
+	return filepath.Join(b.dir, "pool-view-"+run)
+}
+
+func (b browserPlugin) activeView(run string) string {
+	f, err := os.Open(b.viewPath(run))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if !errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK) {
+		return ""
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 32))
+	if err != nil || !activityTerminalID.Match(data) {
+		return ""
+	}
+	return string(data)
+}
+
+func (b browserPlugin) ready(owner string) bool {
+	sock, err := os.Lstat(filepath.Join(b.dir, "cdp.sock"))
+	if err != nil || sock.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(b.dir, "state.json"))
+	var state struct{ Tabs map[string]string }
+	return err == nil && json.Unmarshal(raw, &state) == nil && state.Tabs[owner] != ""
+}
+
+// Serialize only opening and discovery. Never hold this lock while waiting
+// for input from the user or a page to load.
+func (b browserPlugin) ensurePane(ctx context.Context, home string, m SessionMeta, action string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	lock, err := os.OpenFile(filepath.Join(b.dir, "pool.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return "", errors.New("cannot open the Pool browser lock")
+	}
+	defer lock.Close()
+	tick := time.NewTicker(80 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return "", errors.New("cannot lock the Pool browser")
+		}
+		select {
+		case <-ctx.Done():
+			return "", errors.New("the Pool browser is busy")
+		case <-tick.C:
+		}
+	}
+	var desktop browserDesktop
+	if err := browserDesktopCommand(ctx, &desktop, "ls"); err != nil {
+		return "", err
+	}
+	view := b.activeView(m.RunID)
+	pane, beside := desktop.placement(m, view)
+	if pane == "" {
+		return "", errNoBrowserAccess
+	}
+	if view != "" && !beside {
+		return "", errors.New("the browser pane is no longer beside this orchestrator")
+	}
+	if action == "status" {
+		return view, nil
+	}
+	if view == "" {
+		if action != "show" && action != "open" {
+			return "", errors.New("use herdr-pool browser open <url> or show first")
+		}
+		argv, _ := json.Marshal([]string{filepath.Join(home, ".local", "bin", "herdr-pool"), "browser", "--view", m.RunID})
+		var split struct{ Terminal string }
+		err := browserDesktopCommand(ctx, &split, "do", "pane.split", "--direction", "right", "--pane", pane, "--argv", string(argv))
+		if err != nil || !activityTerminalID.MatchString(split.Terminal) {
+			return "", errors.New("could not open a browser pane next to this chat")
+		}
+		view = split.Terminal
+	}
+	for b.activeView(m.RunID) != view || !b.ready(m.TerminalID) {
+		select {
+		case <-ctx.Done():
+			return "", errors.New("the browser pane did not start in time")
+		case <-tick.C:
+		}
+	}
+	if action == "show" {
+		if err := browserDesktopCommand(ctx, nil, "do", "pane.focus", "--terminal", view); err != nil {
+			return "", err
+		}
+	}
+	return view, nil
+}
+
+// The long-lived desktop pane owns startup. A short hc exec call would
+// otherwise tear down the Chrome process group on returning to the sandbox.
+func runBrowserView(p Paths, runID string) error {
+	id := os.Getenv("HC_TERMINAL_ID")
+	m, err := loadSessionMeta(p.SessionDir(runID))
+	if err != nil || m.RunID != runID || id == m.TerminalID || !activityTerminalID.MatchString(id) {
+		return errNoBrowserAccess
+	}
+	q := browserRequest{ID: m.TerminalID, RunID: runID, SpaceID: m.SpaceID}
+	check, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if _, err := q.session(check, p); err != nil {
+		return err
+	}
+	var desktop browserDesktop
+	if err := browserDesktopCommand(check, &desktop, "ls"); err != nil {
+		return err
+	}
+	if _, beside := desktop.placement(m, id); !beside {
+		return errNoBrowserAccess
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || !browserInstalled() {
+		return errors.New("Pool browser is unavailable")
+	}
+	b, err := prepareBrowserPlugin(home, m.SpaceID)
+	if err != nil {
+		return err
+	}
+	view, err := os.OpenFile(b.viewPath(runID), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return errors.New("cannot register this browser pane")
+	}
+	defer view.Close()
+	if syscall.Flock(int(view.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		return errors.New("this chat already has a browser pane")
+	}
+	defer os.Remove(view.Name())
+	if err := view.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := view.WriteString(id); err != nil {
+		return err
+	}
+	lease, err := os.Open(p.LeasePath(runID))
+	if err != nil {
+		return errNoBrowserAccess
+	}
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGHUP, syscall.SIGTERM)
+	defer cancel()
+	go func() {
+		defer lease.Close()
+		for errors.Is(syscall.Flock(int(lease.Fd()), syscall.LOCK_SH), syscall.EINTR) {
+		}
+		cancel()
+	}()
+	// Desktop attaches after laying out a split (up to 100 ms before it
+	// even requests the replay). The replay has text but no Kitty images.
+	// Give the new viewer a chance to attach before the first full frame.
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-time.After(300 * time.Millisecond):
+	}
+	cmd := exec.CommandContext(ctx, b.exe, "--owner", m.TerminalID, "view", "--close-on-exit")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Dir = b.dir
+	cmd.Env = b.environment(m.TerminalID, id)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGHUP) }
+	cmd.WaitDelay = 4 * time.Second
+	if err := cmd.Run(); err != nil && ctx.Err() == nil {
+		return errors.New("the Pool browser pane stopped unexpectedly")
+	}
+	return nil
+}

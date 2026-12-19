@@ -1,6 +1,6 @@
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { agents, terminals, panes, focused, hc, run, shared, spaces, setAgentOrder, window, layoutOptions, openOverlay } from "herdr";
+import { agents, terminals, panes, focused, hc, run, shared, spaces, setAgentOrder, window, layoutOptions, openOverlay, exec, home, notify } from "herdr";
 import { machineTerminals, selectedMachine } from "./machine-scope.js";
 import { readPoolSessions } from "./activity.js";
 
@@ -43,6 +43,26 @@ function openActivityMonitor(address, activity, agentName, machine) {
     props: { activityMonitor: true,
       session: { ...activity, id: bareId, created_ms: terminal.created_ms, machine },
       agentName, model: activity.model || "Model unavailable" } });
+}
+
+function browserAction(agent) {
+  const space = spaces().find(item => item.active);
+  if (!space || space.machine || space.id !== agent.space) return null;
+  const terminal = terminals().find(item => item.address === agent.address);
+  if (terminal?.state !== "live" || !terminal.created_ms) return null;
+  const request = JSON.stringify({ id: agent.address, created_ms: terminal.created_ms, space_id: space.id });
+  return (_event, cx) => {
+    cx.stop_propagation();
+    cx.spawn(async () => {
+      try {
+        const reply = await exec(`${home()}/.local/bin/herdr-pool`, ["browser", "--from-herdr", request], { timeout: 28000 });
+        if (reply.code === 0 && JSON.parse(reply.stdout).state === "opened") return;
+      } catch {
+        // Keep host diagnostics and page data out of desktop notifications.
+      }
+      notify({ title: "Pool browser", body: "Could not open the browser for this chat.", level: "error" });
+    });
+  };
 }
 
 function poolEntry(t, address, action, compact = false) {
@@ -164,14 +184,15 @@ export class AgentList {
       try {
         const reply = await readPoolSessions(machine, args, 5000);
         if (reply.code !== 0 || reply.stdout === this.poolDetails.get(machine)?.raw) return;
-        const labels = new Map(), activity = new Map();
+        const labels = new Map(), browser = new Set(), activity = new Map();
         for (const [id, session] of Object.entries(JSON.parse(reply.stdout))) {
           labels.set(id, sessionLabel(session));
+          if (session.browser === true) browser.add(id);
           if (session.activity?.run_id && session.activity.started_at) {
             activity.set(id, { ...session.activity, model: session.model_label || session.model });
           }
         }
-        this.poolDetails.set(machine, { raw: reply.stdout, labels, activity });
+        this.poolDetails.set(machine, { raw: reply.stdout, labels, browser, activity });
         if (selectedMachine(spaces()) === machine) cx.notify();
       } catch {
         // A missing/unreachable Pool should not affect the native agent list.
@@ -287,6 +308,7 @@ export class AgentList {
     const title = full || generatedOrchestratorTab ? a.space_name || label : detail ?? (/^\d+$/.test(label) ? a.program?.name || label : label);
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     const monitor = activity && (() => openActivityMonitor(a.address, activity, title, machine));
+    const browser = !machine && this.poolDetails.get(machine)?.browser?.has(a.address) && browserAction(a);
     return h_flex().id(`agent-${a.address}`).h(metadata ? 42 : 30).px(8).gap(7).rounded(7).flex_none().items_center()
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
@@ -316,6 +338,9 @@ export class AgentList {
         .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11))
         .when(folded, btn => btn.child(String(members.length)))))
       .when(Boolean(monitor), el => el.child(poolEntry(t, a.address, monitor)))
+      .when(Boolean(browser), el => el.child(h_flex().id(`browser-${a.address}`).size(22).flex_none().items_center().justify_center()
+        .rounded(5).cursor_pointer().text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Show Pool browser").on_click(browser).child(svg("mods/pool-side/assets/globe.svg").size(14))))
       .when(this.hovered === a.address, el => el.child(
         div().id(`pin-${a.address}`).p(2).rounded(4).flex_none().text_color(t.dim).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))

@@ -1,0 +1,86 @@
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 68ff93d..98bb4c1 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -1411,2 +1411,10 @@ impl TerminalView {
+-
++
++    #[cfg(target_os = "linux")]
++    fn click_web_link(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
++        let Some((target, _)) = self.link_at(pos, cx) else { return false };
++        let Some(url) = external_web_target(&target) else { return false };
++        links::open(url);
++        true
++    }
++
+     fn click_link(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+@@ -1862,2 +1870,17 @@ fn link_mods(m: &Modifiers) -> bool {
+-
++
++fn external_web_mods(m: &Modifiers) -> bool {
++    cfg!(target_os = "linux") && m.control && !m.platform && m.shift && !m.alt
++}
++
++fn external_web_target(target: &LinkTarget) -> Option<&links::Target> {
++    let LinkTarget::External(click) = target else { return None };
++    click.native.as_ref().filter(|target| match target {
++        links::Target::Url(url) => {
++            url.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
++                || url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
++        }
++        links::Target::File(_) => false,
++    })
++}
++
+ fn local(g: &Grid, p: Point<Pixels>) -> (f32, f32) {
+@@ -3289,6 +3312,6 @@ impl Render for TerminalView {
+         let hover = self.grid.borrow().hover;
+-        let found = match hover.filter(|_| link_mods(&window.modifiers())) {
++        let found = match hover.filter(|_| link_mods(&window.modifiers()) || external_web_mods(&window.modifiers())) {
+             Some(pos) => self.link_at(pos, cx),
+             None => { self.clear_link_query(); None }
+-        };
++        }.filter(|(target, _)| !external_web_mods(&window.modifiers()) || external_web_target(target).is_some());
+         let (link, spans) = found.unzip();
+@@ -3363,2 +3386,4 @@ impl Render for TerminalView {
+                 cx.notify();
++                #[cfg(target_os = "linux")]
++                if external_web_mods(&ev.modifiers) && this.click_web_link(ev.position, cx) { return; }
+                 if link_mods(&ev.modifiers) && this.click_link(ev.position, cx) { return; }
+@@ -3415,3 +3440,3 @@ impl Render for TerminalView {
+                 this.grid.borrow_mut().hover = Some(ev.position);
+-                if link_mods(&ev.modifiers) || this.link.is_some() {
++                if link_mods(&ev.modifiers) || external_web_mods(&ev.modifiers) || this.link.is_some() {
+                     cx.notify();
+@@ -3710,5 +3735,29 @@ impl Focusable for TerminalView {
+ mod tests {
+-    use super::{ScrollTarget, pages_to_lines, scroll_target, scroll_state_changed};
++    use super::{ScrollTarget, external_web_mods, external_web_target, pages_to_lines, scroll_target, scroll_state_changed};
++    use crate::links::Target;
+     use serde_json::{Value, json};
+-
++
++    #[test]
++    fn external_web_modifiers_require_linux_ctrl_shift_without_alt_or_platform() {
++        let chord = Modifiers { control: true, shift: true, alt: false, platform: false, function: false };
++        assert_eq!(external_web_mods(&chord), cfg!(target_os = "linux"));
++        for modifiers in [
++            Modifiers { control: true, shift: true, alt: true, platform: false, function: false },
++            Modifiers { control: true, shift: true, alt: false, platform: true, function: false },
++            Modifiers { control: true, shift: false, alt: false, platform: false, function: false },
++        ] { assert!(!external_web_mods(&modifiers)); }
++    }
++
++    #[test]
++    fn external_web_filter_accepts_only_http_urls_case_insensitively() {
++        for url in ["http://example.test", "HTTPS://example.test", "HtTpS://example.test"] {
++            let target = super::LinkTarget::External(crate::links::Click { handlers: Vec::new(), native: Some(Target::Url(url.into())) });
++            assert!(external_web_target(&target).is_some(), "{url}");
++        }
++        for target in [Target::Url("file:///tmp/x".into()), Target::Url("mailto:a@b".into()), Target::File("/tmp/x".into())] {
++            let target = super::LinkTarget::External(crate::links::Click { handlers: Vec::new(), native: Some(target) });
++            assert!(external_web_target(&target).is_none(), "{target:?}");
++        }
++    }
++
+     #[test]

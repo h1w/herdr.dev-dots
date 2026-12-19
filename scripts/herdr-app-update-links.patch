@@ -1,0 +1,114 @@
+diff --git a/src/update.rs b/src/update.rs
+index 1d9fcfc..1632494 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -338,2 +338,4 @@ impl Updater {
+             }
++            #[cfg(target_os = "linux")]
++            let pool_links_sha256 = prepare_pool_links_candidate(root, &unpacked, version)?;
+             let mut state = self.state.lock().unwrap();
+@@ -349,3 +351,6 @@ impl Updater {
+             // Outside the bundle: writing a receipt must not change its signature.
+-            std::fs::write(receipt, serde_json::json!({ "version": version }).to_string()).map_err(|e| e.to_string())?;
++            let mut receipt_data = serde_json::json!({ "version": version });
++            #[cfg(target_os = "linux")]
++            { receipt_data["pool_links_sha256"] = pool_links_sha256.into(); }
++            std::fs::write(receipt, receipt_data.to_string()).map_err(|e| e.to_string())?;
+             state.ready = Some(version.clone());
+@@ -629,1 +634,53 @@ pub(crate) fn newer(a: &str, b: &str) -> bool {
++#[cfg(target_os = "linux")]
++fn prepare_pool_links_candidate(root: &Path, unpacked: &Path, version: &str) -> Result<String, String> {
++    let exe = exe_in(unpacked);
++    #[cfg(not(test))]
++    let mut command = {
++        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is unavailable".to_owned())?;
++        let home = home.canonicalize().map_err(|_| "HOME is unavailable".to_owned())?;
++        let share = home.join(".local/share").canonicalize().map_err(|_| "Herdr install folder is unavailable".to_owned())?;
++        let install = share.join("herdr-app");
++        let expected = share.join("herdr-app.download/herdr-app");
++        if root != install || unpacked.canonicalize().ok().as_deref() != Some(expected.as_path())
++            || unpacked.symlink_metadata().map_or(true, |meta| !meta.file_type().is_dir())
++            || unpacked.parent().and_then(|path| path.symlink_metadata().ok())
++                .map_or(true, |meta| !meta.file_type().is_dir())
++        {
++            return Err("update links helper refused an unexpected install path".into());
++        }
++        let helper = home.join(".local/share/herdr-pool-browser/desktop/updates/install-herdr-app-links.sh");
++        Command::new(helper)
++    };
++    #[cfg(test)]
++    let mut command = Command::new("sh");
++
++    let original = std::fs::read(&exe).map_err(|_| "cannot read downloaded Herdr executable".to_owned())?;
++    let original_sha256 = sha256(&original);
++    drop(original);
++    #[cfg(test)]
++    command.args(["-c", r#"printf '\n# pool test\n' >> "$1""#]).arg(root).arg(&exe);
++    command.args(["--stage", version, &original_sha256])
++        .stdin(Stdio::null())
++        .current_dir(std::env::temp_dir());
++    let output = command.output()
++        .map_err(|_| "Herdr links update helper is missing or could not start".to_owned())?;
++    if !output.status.success() {
++        let reason = String::from_utf8_lossy(&output.stderr).lines()
++            .filter_map(|line| line.strip_prefix("Herdr App links: "))
++            .last()
++            .map(|line| line.chars().filter(|c| c.is_ascii_alphanumeric() || " .,:;_()-".contains(*c)).take(160).collect::<String>())
++            .filter(|line| !line.is_empty());
++        return Err(reason.map_or_else(
++            || format!("Herdr links update helper failed (status {})", output.status),
++            |reason| format!("Herdr links update failed: {reason}"),
++        ));
++    }
++    let patched = std::fs::read(&exe).map_err(|_| "Herdr links helper removed the downloaded executable".to_owned())?;
++    let digest = sha256(&patched);
++    if digest == original_sha256 || version_of(unpacked).as_deref() != Some(version) {
++        return Err("Herdr links helper left an unchanged or wrong-version executable".into());
++    }
++    Ok(digest)
++}
++
+ /// A receipt is published only after the archive and its executable were verified.
+@@ -633,6 +690,13 @@ fn staged_version(root: &Path) -> Option<String> {
+     let receipt = beside(root, ".new.json");
+-    let version = std::fs::read(&receipt).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+-        .and_then(|value| value["version"].as_str().map(str::to_owned));
+-    let version = version?;
+-    if version_of(&staged).as_deref() != Some(&version) {
++    let receipt_value = std::fs::read(&receipt).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
++    let version = receipt_value.as_ref().and_then(|value| value["version"].as_str().map(str::to_owned))?;
++    #[cfg(target_os = "linux")]
++    let links_match = receipt_value.as_ref().and_then(|value| value["pool_links_sha256"].as_str())
++        .and_then(|expected| std::fs::read(exe_in(&staged)).ok().map(|bytes| sha256(&bytes) == expected))
++        .unwrap_or(false);
++    #[cfg(target_os = "linux")]
++    let valid = links_match && version_of(&staged).as_deref() == Some(&version);
++    #[cfg(not(target_os = "linux"))]
++    let valid = version_of(&staged).as_deref() == Some(&version);
++    if !valid {
+         tracing::warn!("update: staged executable does not match its verified manifest; discarding it");
+@@ -1000,3 +1064,6 @@ mod tests {
+                 write_version_script(&exe, version);
+-                std::fs::write(beside(&root, ".new.json"), serde_json::json!({ "version": version }).to_string()).unwrap();
++                let receipt = if cfg!(target_os = "linux") {
++                    serde_json::json!({ "version": version, "pool_links_sha256": sha256(&std::fs::read(&exe).unwrap()) })
++                } else { serde_json::json!({ "version": version }) };
++                std::fs::write(beside(&root, ".new.json"), receipt.to_string()).unwrap();
+                 let mut state = State { mode, ready: Some(version.into()), ..State::default() };
+@@ -1224,4 +1291,15 @@ mod tests {
+         assert!(staged.is_dir()); // Legacy stages are left for the checker.
+-        std::fs::write(&receipt, r#"{"version":"0.1.8"}"#).unwrap();
++        let receipt_data = if cfg!(target_os = "linux") {
++            serde_json::json!({ "version": "0.1.8", "pool_links_sha256": sha256(&std::fs::read(&exe).unwrap()) }).to_string()
++        } else { r#"{"version":"0.1.8"}"#.to_owned() };
++        std::fs::write(&receipt, receipt_data).unwrap();
+         assert_eq!(staged_version(&root).as_deref(), Some("0.1.8"));
++        #[cfg(target_os = "linux")]
++        {
++            std::fs::write(&receipt, r#"{"version":"0.1.8","pool_links_sha256":"wrong"}"#).unwrap();
++            assert_eq!(staged_version(&root), None);
++            assert!(!staged.exists());
++            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
++            write_version_script(&exe, "0.1.8");
++        }
+         std::fs::write(&receipt, r#"{"version":"0.1.9"}"#).unwrap();

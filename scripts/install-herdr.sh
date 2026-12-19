@@ -7,12 +7,14 @@ BIN_DIR="${HOME}/.local/bin"
 
 check_and_reload_mods() {
   local mod
-  for mod in usage-bar pool-side; do
+  local mods=(usage-bar pool-side)
+  if [[ -d "$HERDR_HOME/mods/pool-browser" ]]; then mods+=(pool-browser); fi
+  for mod in "${mods[@]}"; do
     herdr-app check "$HERDR_HOME/mods/$mod"
   done
   # A save in the checkout may be outside the window's watched directory.
   # Notify the running window at the installed paths, leaving targets intact.
-  for mod in usage-bar pool-side; do
+  for mod in "${mods[@]}"; do
     if [[ -L "$HERDR_HOME/mods/$mod" ]]; then
       touch -h -- "$HERDR_HOME/mods/$mod"
     fi
@@ -22,6 +24,14 @@ check_and_reload_mods() {
 if [[ ${1:-} == --reload-mods ]]; then
   check_and_reload_mods
   exit 0
+fi
+
+if [[ ${HERDR_INSTALL_BROWSER:-1} != 0 ]]; then
+  "$REPO_DIR/scripts/install-browser.sh"
+  "$REPO_DIR/scripts/remove-browser-key.sh"
+  if [[ ${HERDR_INSTALL_APP_LINKS:-0} == 1 ]]; then
+    "$REPO_DIR/scripts/install-herdr-app-links.sh"
+  fi
 fi
 
 mkdir -p "$BIN_DIR" "$HERDR_HOME/mods" "$HERDR_HOME/layouts"
@@ -37,6 +47,7 @@ fi
 
 ln -sfn "$REPO_DIR/herdr/mods/usage-bar" "$HERDR_HOME/mods/usage-bar"
 ln -sfn "$REPO_DIR/herdr/mods/pool-side" "$HERDR_HOME/mods/pool-side"
+ln -sfn "$REPO_DIR/herdr/mods/pool-browser" "$HERDR_HOME/mods/pool-browser"
 ln -sfn "$REPO_DIR/herdr/layouts/main-usage.json" "$HERDR_HOME/layouts/main-usage.json"
 chmod +x "$REPO_DIR/scripts/herdr-hindsight.sh"
 ln -sfn "$REPO_DIR/scripts/herdr-hindsight.sh" "$BIN_DIR/herdr-hindsight"
@@ -72,6 +83,7 @@ done
 echo "Installed symlinks into $HERDR_HOME:"
 echo "  mods/usage-bar -> $REPO_DIR/herdr/mods/usage-bar"
 echo "  mods/pool-side -> $REPO_DIR/herdr/mods/pool-side"
+echo "  mods/pool-browser -> $REPO_DIR/herdr/mods/pool-browser"
 echo "  layouts/main-usage.json -> $REPO_DIR/herdr/layouts/main-usage.json"
 echo "  orchestrator skill -> $ORCH_SKILL_DIR (sandboxed orchestrators only; host harnesses kept clean)"
 

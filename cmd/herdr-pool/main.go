@@ -1584,6 +1584,7 @@ Usage:
   herdr-pool sync-api-keys <list|export|import> ...
   herdr-pool profile <list|add|set|remove|path> ...
   herdr-pool orchestrator <list|set|inspect|mcp|skill|path|reset-prompt> ...
+  herdr-pool browser <open URL|show|snapshot|click|type|screenshot|close|help> ...  (local orchestrators)
   herdr-pool config <get|set> ...
   herdr-pool space <list|get|set|reset> ...
   herdr-pool space set <fallback-folder> [--space-id=<id>] [--api-key-mode=<key-id>=pool|separate|off|inherit]
@@ -1656,6 +1657,8 @@ func main() {
 		cmdProfile(p, os.Args[2:])
 	case "orchestrator", "orchestrators":
 		cmdOrchestrator(p, os.Args[2:])
+	case "browser":
+		cmdBrowser(p, os.Args[2:])
 	case "config":
 		cmdConfig(p, os.Args[2:])
 	case "space", "spaces":

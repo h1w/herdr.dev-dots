@@ -2,6 +2,7 @@
   "place": "none",
   "link_handlers": [
     { "kind": "file", "pattern": "^/mnt/data/" },
-    { "kind": "url", "pattern": "^sandbox:/mnt/data/" }
+    { "kind": "url", "pattern": "^sandbox:/mnt/data/" },
+    { "kind": "url", "pattern": "(?i)^https?://" }
   ]
 }

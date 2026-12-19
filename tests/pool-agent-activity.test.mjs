@@ -29,6 +29,7 @@ const element = id => {
 const api = {
   agents: () => [], terminals: () => currentTerminals, panes: () => [], focused: () => null,
   exec: async (cmd, args, options) => { poolReads.push({ cmd, args, options }); return { code: 0, stdout: poolReply }; }, home: () => "/home/test", hc: async () => ({ code: 0 }),
+  notify: () => {},
   run: (command, args) => commands.push({ command, args }), shared: () => null, spaces: () => currentSpaces,
   setAgentOrder() {}, window: () => ({ visible: true }), layoutOptions: () => ({}),
   openOverlay: spec => opened.push(spec),
@@ -92,15 +93,49 @@ test("eligible agent and helper right-click opens its own monitor without replac
   assert.equal(find(ineligible, `pool-activity-${agent.address}`), undefined);
 });
 
+test("browser control appears only for browser-enabled live local orchestrator in active local Space", async () => {
+  currentSpaces = [{ id: "local-space", active: true, machine: null }];
+  currentTerminals = [{ ...terminal, address: "work519", state: "live" }];
+  poolReply = JSON.stringify({ work519: { harness: "opencode", profile: "whatever", browser: true }, worker: { browser: false } });
+  const jobs = [];
+  const cx = { timer: { every() {} }, notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+  const list = new AgentList(cx, true);
+  await Promise.all(jobs);
+  const localAgent = { ...agent, address: "work519", space: "local-space" };
+  list.changed[localAgent.address] = { at: 1 };
+  const row = list.row(theme, localAgent, { label: "Orchestrator", detail: null }, null, [], 1000, true, false, false, null);
+  const button = find(row, `browser-${localAgent.address}`);
+  assert.ok(button);
+  let stopped = false;
+  const pending = [];
+  poolReads.length = 0;
+  poolReply = '{"state":"opened"}';
+  button.events.on_click(null, { stop_propagation() { stopped = true; }, spawn(fn) { pending.push(fn()); } });
+  await Promise.all(pending);
+  assert.equal(stopped, true);
+  assert.deepEqual(JSON.parse(poolReads.at(-1).args[2]), { id: "work519", created_ms: 1234, space_id: "local-space" });
+  assert.equal(poolReads.at(-1).options.timeout, 28000);
+
+  const worker = { ...localAgent, address: "worker" };
+  currentTerminals = [...currentTerminals, { ...terminal, address: "worker", state: "live" }];
+  list.changed[worker.address] = { at: 1 };
+  const workerRow = list.row(theme, worker, { label: "Worker", detail: null }, null, [], 1000, true, false, false, null);
+  assert.equal(find(workerRow, "browser-worker"), undefined);
+  currentSpaces = [];
+  currentTerminals = [terminal];
+  poolReads.length = 0;
+  poolReply = "{}";
+});
+
 test("the remote sidebar refresh recognizes the real pooled and pinned activity JSON", async () => {
   opened.length = 0;
   currentSpaces = [{ active: true, machine: "vps" }];
   currentTerminals = [terminal, pinnedTerminal];
   const pooledActivity = { run_id: "run-pooled", started_at: "2026-12-17T10:00:00Z", provider: "Google AI Studio", pinned: false };
   const pinnedActivity = { run_id: "run-pinned", started_at: "2026-12-17T10:01:00Z", provider: "Google AI Studio", pinned: true };
-  poolReply = `{"work519":{"harness":"opencode","profile":"developer","account":"gai-pool","model":"google/gemini-3.6-flash","activity":{"run_id":"run-pooled","started_at":"2026-12-17T10:00:00Z","provider":"Google AI Studio","pinned":false}},"work520":{"harness":"opencode","profile":"developer","account":"GAI 1","model":"google/gemini-3.6-flash","activity":{"run_id":"run-pinned","started_at":"2026-12-17T10:01:00Z","provider":"Google AI Studio","pinned":true}}}`;
+  poolReply = `{"work519":{"harness":"opencode","profile":"developer","account":"gai-pool","model":"google/gemini-3.6-flash","browser":true,"activity":{"run_id":"run-pooled","started_at":"2026-12-17T10:00:00Z","provider":"Google AI Studio","pinned":false}},"work520":{"harness":"opencode","profile":"developer","account":"GAI 1","model":"google/gemini-3.6-flash","activity":{"run_id":"run-pinned","started_at":"2026-12-17T10:01:00Z","provider":"Google AI Studio","pinned":true}}}`;
   const sidebarJSON = JSON.parse(poolReply);
-  assert.deepEqual(Object.keys(sidebarJSON.work519), ["harness", "profile", "account", "model", "activity"]);
+  assert.deepEqual(Object.keys(sidebarJSON.work519), ["harness", "profile", "account", "model", "browser", "activity"]);
   assert.deepEqual(Object.keys(sidebarJSON.work519.activity), ["run_id", "started_at", "provider", "pinned"]);
   assert.equal(sidebarJSON.work519.activity.pinned, false);
   assert.equal(sidebarJSON.work520.activity.pinned, true);
@@ -110,6 +145,7 @@ test("the remote sidebar refresh recognizes the real pooled and pinned activity 
   const list = new AgentList(cx, true);
   await jobs[0];
   const loaded = list.poolDetails.get("vps");
+  assert.deepEqual([...loaded.browser], ["work519"]);
   assert.deepEqual([...loaded.activity.keys()].sort(), ["work519", "work520"]);
   assert.deepEqual(JSON.parse(JSON.stringify(loaded.activity.get("work519"))), { ...pooledActivity, model: "google/gemini-3.6-flash" });
   assert.deepEqual(JSON.parse(JSON.stringify(loaded.activity.get("work520"))), { ...pinnedActivity, model: "google/gemini-3.6-flash" });

@@ -65,7 +65,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
 ```
 
 After editing the linked mods, run `./scripts/install-herdr.sh --reload-mods`
-to check both mods and notify the running window. This leaves your layout,
+to check the mods and notify the running window. This leaves your layout,
 running terminals and installed Pool binary in place.
 
 Or rebuild the container image manually:
@@ -74,6 +74,36 @@ Or rebuild the container image manually:
 podman build -t localhost/usage-streamer:latest .
 herdr-pool reconcile
 ```
+
+### Browser beside the orchestrator
+
+On Linux x86-64 the installer builds the separate [herdr-web-browser v1.10.1](https://github.com/MattJColes/herdr-web-browser/releases/tag/v1.10.1) with Git and Cargo and downloads Chrome for Testing once. The private build in `~/.local/share/herdr-pool-browser` includes [Pool's toolbar and session changes](scripts/herdr-web-browser.patch). It leaves global agent hooks and personal Chrome logins alone. Set `HERDR_INSTALL_BROWSER=0` to skip this step. Run `./scripts/install-browser.sh` on the desktop to install or repair the plugin, or add `--update-chrome` to refresh Chrome.
+
+Click the globe in **Agents** for a live local orchestrator, Ctrl+click a web link in its terminal, or ask it to open a page. The pane opens on the right. You and the orchestrator can interact with the same page. Sign in directly in that pane. The gear chooses a page size. Other terminals and remote links keep their normal handlers.
+
+Use **Ctrl+Shift+left click** on a terminal HTTP(S) link to open it directly in your **default browser**. **Ctrl+left click** still opens the Pool pane for a local orchestrator. Shift alone keeps its selection behavior.
+
+The extra gesture needs the [terminal patch](scripts/herdr-app-ctrl-shift.patch) because upstream Herdr App v0.1.21 reserves Shift before dispatching links to mods. To enable it on the standalone Linux x86-64 release v0.1.21 or upgrade an earlier Pool build, run `./scripts/install-herdr-app-links.sh` and reopen Herdr once. You can also opt in with `HERDR_INSTALL_APP_LINKS=1 ./scripts/install-herdr.sh`. Keep Git, Cargo, Zig 0.16.0, Clang, libclang, pkg-config and development libraries for XCB, xkbcommon, xkbcommon-x11, Wayland, Vulkan, fontconfig and FreeType available for future builds.
+
+The [updater patch](scripts/herdr-app-update-links.patch) keeps the gesture through automatic downloads and manual updates from **Settings → Updates**. Herdr verifies the official archive first. It then builds the matching [stable release tag](https://github.com/herdrdev/herdr-app/tags) with both patches and tests the shortcut before offering a restart. This takes several minutes and needs network access and a few GiB of temporary disk space. The helper and patches live in `~/.local/share/herdr-pool-browser/desktop/updates` so updates work without this checkout.
+
+If a build or check fails, the current version stays installed. Check **Settings → Updates** for the error and `~/.local/share/herdr-pool-browser/desktop/build.*.log` for build details. A release that changes the affected code may need revised patches. Rerun the installer after updating the patches. To restore the original build of the installed version, run `~/.local/share/herdr-pool-browser/desktop/updates/install-herdr-app-links.sh --restore` and reopen Herdr. Replacing the desktop app with a separate installer bypasses this update path.
+
+With the pane focused, press **Ctrl+K** and click an element to insert its details into the chat draft. The **camera** or **Ctrl+X** copies a PNG to the desktop clipboard and attaches it via the owning terminal's Ctrl+V. This replaces the clipboard contents. It requires `wl-clipboard` on Wayland or `xclip` on X11. Both actions leave the draft editable in Codex, Antigravity, ZCode and OpenCode. Press **Enter** in the chat to submit. **Ctrl+L** focuses the address bar and **Ctrl+Q** closes the pane.
+
+```sh
+herdr-pool browser status
+herdr-pool browser open 'https://example.org/'
+herdr-pool browser snapshot
+herdr-pool browser screenshot
+herdr-pool browser help
+```
+
+Each Space ID has its own persistent Chrome profile under `~/.local/state/herdr-pool-browser`, even when multiple Spaces use the same folder. Orchestrators in one Space have separate tabs and share that Space's site data. Closing the separate Chrome window returns the last web page to the embedded pane. Chrome may reload it, so save unsent edits before switching modes. Closing the pane or ending its owning run releases the tab. Chrome restores session cookies on restart. Sites can still expire a login or require you to sign in again.
+
+After installation, run `python3 tests/browser-window.e2e.py` to check recovery with one and two panes. The test uses a local page and a temporary Chrome profile.
+
+The local desktop controls Chrome through a private Unix socket and debugging pipe. Pool checks the live run, terminal and Space on every request. Workers have no access to this integration. Project-specific web testing tools continue to work independently.
 
 Starter profiles are defined in [`harnesses-default-dots/`](harnesses-default-dots/).
 Edit the files there and rebuild `herdr-pool` to change the defaults. The binary

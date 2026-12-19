@@ -289,6 +289,49 @@ func isSafeExtraRWPath(realHome, p string) bool {
 	return true
 }
 
+// Neither the plugin nor its control socket belongs in an agent filesystem.
+// Check optional bindings before bubblewrap can put them back over the
+// private HOME. Workers must also stay outside the desktop's control paths.
+func checkBrowserMounts(home string, p Paths, ws WorkspaceResolution, orchestrator bool, extraRO, extraRW []string) error {
+	b := browserPaths(home)
+	private := []string{filepath.Dir(b.plugin), b.state}
+	if !orchestrator {
+		app := os.Getenv("HERDR_APP_HOME")
+		if app == "" {
+			app = filepath.Join(home, ".config", "herdr-app")
+		}
+		private = append(private, filepath.Join(app, "herdr-app.sock"), p.LeasesDir,
+			p.SessionsDir, filepath.Join(p.DataDir, "orchestrator-state"), os.Getenv("HC_SOCKET"), os.Getenv("HC_TERMINAL_SOCKET"))
+		if runtime := os.Getenv("XDG_RUNTIME_DIR"); runtime != "" {
+			private = append(private, filepath.Join(runtime, "herdr-core"))
+		}
+	}
+	bindings := append(cleanPathList(extraRO), cleanPathList(extraRW)...)
+	repo := ws.MainRepo
+	if repo == "" {
+		repo = ws.SpaceKey
+	}
+	for _, path := range []string{repo, ws.WorktreesDir, ws.Cwd} {
+		if path != "" && path != home && path != "/" {
+			bindings = append(bindings, path)
+		}
+	}
+	for _, path := range bindings {
+		resolved, _ := filepath.EvalSymlinks(path)
+		for _, protected := range private {
+			if !filepath.IsAbs(protected) {
+				continue
+			}
+			for _, candidate := range []string{path, resolved} {
+				if candidate == protected || isChildPath(protected, candidate) || isChildPath(candidate, protected) {
+					return fmt.Errorf("mount %q overlaps private Pool browser or desktop state", path)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func isAutoCreatableCacheDir(realHome, p string) bool {
 	p = filepath.Clean(p)
 	realHome = filepath.Clean(realHome)
@@ -2008,6 +2051,9 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	newCommand := func(ctx context.Context, argv []string) (*exec.Cmd, func(), error) {
+		if err := checkBrowserMounts(realHome, p, ws, layout.IsOrchestrator, extraRO, extraRW); err != nil {
+			return nil, nil, err
+		}
 		var pastaPath string
 		if netMode == NetModeIsolated {
 			var err error

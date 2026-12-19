@@ -1851,7 +1851,7 @@ test("the sidebar shows Pool launch details for orchestrators and nested workers
     agents: () => [parent],
     terminals: () => [parent, worker, plain, { ...parent, address: "t1" }],
     panes: () => [], focused: () => null, shared() {}, hc() {}, run() {}, setAgentOrder() {},
-    openOverlay() {}, closeOverlay() {}, theme: () => ({}),
+    openOverlay() {}, closeOverlay() {}, theme: () => ({}), notify() {},
     spaces: () => [{ active: true, machine }], window: () => ({ visible: true }),
     layoutOptions: () => ({}), home: () => LOCAL_HOME,
     exec: async (cmd, args, { on }) => {

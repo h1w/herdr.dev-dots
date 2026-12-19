@@ -1,0 +1,730 @@
+diff --git a/src/agent.rs b/src/agent.rs
+index 51bcae9..507b9ab 100644
+--- a/src/agent.rs
++++ b/src/agent.rs
+@@ -187,4 +187,8 @@ pub fn send_from_browser(kind: SendKind, tab: Option<usize>, agent: Option<&str>
+         SendKind::Element => {
+-            let v = p.pick_shown("Click the element to send to your agent", Duration::from_secs(120))?;
+-            let shot = p.region_shot(&v["rect"]).ok().and_then(|png| save_shot_in(&shots_dir(), &png).ok());
++            let v = p.pick_shown("Select an element for the draft", Duration::from_secs(120))?;
++            let shot = if std::env::var_os("POOL_BROWSER_VIEW").is_some() {
++                None
++            } else {
++                p.region_shot(&v["rect"]).ok().and_then(|png| save_shot_in(&shots_dir(), &png).ok())
++            };
+             let body = element_body(&v, shot.as_deref());
+diff --git a/src/chrome.rs b/src/chrome.rs
+index 6a64af5..660c8f1 100644
+--- a/src/chrome.rs
++++ b/src/chrome.rs
+@@ -6,2 +6,3 @@ use crate::{R, page};
+ use serde_json::json;
++use std::collections::BTreeSet;
+ use std::fs;
+@@ -210,2 +211,14 @@ pub fn detach(cmd: &mut Command) {
+ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
++    let _launch_lock = acquire_launch_lock()?;
++    if restarting() {
++        return Err("the browser is restarting".into());
++    }
++    if let Some(url) = endpoint() {
++        return Ok(url);
++    }
++    launch_inner(mode, cfg, false)
++}
++
++fn launch_inner(mode: Mode, cfg: &Config, capture_startup_targets: bool) -> R<String> {
++    state::update(|s| s.startup_targets.clear())?;
+     let mode = if mode == Mode::Headed && !has_display() { Mode::Headless } else { mode };
+@@ -213,2 +226,3 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+     let profile = state::profile_dir();
++    let startup_url = startup_url(state::load()?.tabs.is_empty(), has_saved_session(&profile));
+     fs::create_dir_all(&profile)?;
+@@ -232,3 +246,3 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+         .arg("--enable-unsafe-extension-debugging")
+-        .args(["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble"])
++        .args(["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble", "--restore-last-session"])
+         // With some profiles Chrome counts its headless windows as occluded after ~1s and
+@@ -250,3 +264,7 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+     }
+-    cmd.arg("about:blank").stdin(Stdio::null()).stdout(if pipe { Stdio::piped() } else { Stdio::null() }).stderr(log);
++    set_continue_where_you_left_off(&profile)?;
++    if let Some(url) = startup_url {
++        cmd.arg(url);
++    }
++    cmd.stdin(Stdio::null()).stdout(if pipe { Stdio::piped() } else { Stdio::null() }).stderr(log);
+     detach(&mut cmd);
+@@ -283,2 +301,6 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+     })?;
++    if capture_startup_targets {
++        let targets = remember_startup_targets(&url);
++        state::update(|s| s.startup_targets = targets)?;
++    }
+     if mode == Mode::Headed {
+@@ -289 +311,107 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
++fn remember_startup_targets(endpoint: &str) -> BTreeSet<String> {
++    let deadline = Instant::now() + Duration::from_secs(3);
++    let mut previous = BTreeSet::new();
++    let mut stable = 0;
++    while Instant::now() < deadline && stable < 4 {
++        let current: BTreeSet<_> =
++            Cdp::connect(endpoint).and_then(|mut c| page::page_targets(&mut c)).unwrap_or_default().into_iter().map(|tab| tab.id).collect();
++        if !current.is_empty() && current == previous {
++            stable += 1;
++        } else {
++            stable = 0;
++        }
++        previous = current;
++        sleep(Duration::from_millis(100));
++    }
++    previous
++}
++
++fn startup_url(has_no_remembered_owner_tabs: bool, has_saved_session: bool) -> Option<&'static str> {
++    (has_no_remembered_owner_tabs && !has_saved_session).then_some("about:blank")
++}
++
++fn has_saved_session(profile: &std::path::Path) -> bool {
++    let default = profile.join("Default");
++    default.join("Last Session").exists()
++        || default.join("Last Tabs").exists()
++        || fs::read_dir(default.join("Sessions"))
++            .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("Session_")))
++}
++
++fn set_continue_where_you_left_off(profile: &std::path::Path) -> R<()> {
++    use std::fs::{File, OpenOptions};
++    use std::io::Write;
++
++    match fs::symlink_metadata(profile) {
++        Ok(meta) if !meta.file_type().is_dir() => return Err("refusing symlink or non-directory Chromium profile".into()),
++        Ok(_) => {}
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("Chromium profile directory is missing".into()),
++        Err(e) => return Err(e.into()),
++    }
++    let locked = profile.join("SingletonLock");
++    match fs::symlink_metadata(&locked) {
++        Ok(_) => return Ok(()),
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++        Err(e) => return Err(e.into()),
++    }
++
++    let default = profile.join("Default");
++    match fs::symlink_metadata(&default) {
++        Ok(meta) if !meta.file_type().is_dir() => return Err("refusing symlink or non-directory Chromium Default profile".into()),
++        Ok(_) => {}
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(&default)?,
++        Err(e) => return Err(e.into()),
++    }
++    let path = default.join("Preferences");
++    let mut prefs = match fs::symlink_metadata(&path) {
++        Ok(meta) if !meta.file_type().is_file() => return Err("refusing symlink or non-file Chromium Preferences".into()),
++        Ok(_) => {
++            let bytes = fs::read(&path)?;
++            serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| "refusing to overwrite invalid Chromium Preferences")?
++        }
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
++        Err(e) => return Err(e.into()),
++    };
++    let root = prefs.as_object_mut().ok_or("refusing to overwrite non-object Chromium Preferences")?;
++    let session = root.entry("session").or_insert_with(|| serde_json::json!({}));
++    let session = session.as_object_mut().ok_or("refusing to overwrite invalid Chromium session Preferences")?;
++    if session.get("restore_on_startup").and_then(serde_json::Value::as_i64) == Some(1) {
++        return Ok(());
++    }
++    session.insert("restore_on_startup".into(), serde_json::json!(1));
++    let bytes = serde_json::to_vec_pretty(&prefs)?;
++    static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let temp = default.join(format!(".Preferences.{}.{}.tmp", std::process::id(), NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
++    let mut opts = OpenOptions::new();
++    opts.write(true).create_new(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        let mode = fs::metadata(&path)
++            .map(|meta| {
++                use std::os::unix::fs::PermissionsExt;
++                meta.permissions().mode() & 0o777
++            })
++            .unwrap_or(0o600);
++        opts.mode(mode);
++    }
++    let result = (|| -> R<()> {
++        let mut file = opts.open(&temp)?;
++        file.write_all(&bytes)?;
++        file.sync_all()?;
++        match fs::symlink_metadata(&locked) {
++            Ok(_) => return Err("refusing to update Chromium Preferences while the profile is locked".into()),
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
++            Err(e) => return Err(e.into()),
++        }
++        fs::rename(&temp, &path)?;
++        File::open(&default)?.sync_all()?;
++        Ok(())
++    })();
++    if result.is_err() {
++        let _ = fs::remove_file(temp);
++    }
++    result
++}
++
+ /// Show a windowed browser properly: maximized and in front. Chrome started from a
+@@ -330,6 +458,15 @@ fn bring_to_front(_pid: u32) {}
+ pub fn ensure(cfg: &Config) -> R<String> {
++    if restarting() {
++        return Err("the browser is restarting".into());
++    }
++    let _launch_lock = acquire_launch_lock()?;
++    if restarting() {
++        return Err("the browser is restarting".into());
++    }
+     let url = match endpoint() {
+         Some(u) => u,
+-        None if restarting() => return Err("the browser is restarting".into()),
+-        None => launch(Mode::Headless, cfg)?,
++        None => {
++            let capture = should_capture_startup_targets(Mode::Headless, true, state::load()?.tabs.len());
++            launch_inner(Mode::Headless, cfg, capture)?
++        }
+     };
+@@ -339 +476,5 @@ pub fn ensure(cfg: &Config) -> R<String> {
++fn should_capture_startup_targets(mode: Mode, automatic: bool, owner_count: usize) -> bool {
++    automatic && mode == Mode::Headless && owner_count > 1
++}
++
+ /// Held while `restart` has the browser stopped, so live views (which reconnect every
+@@ -346 +487,12 @@ fn restart_lock() -> PathBuf {
++fn launch_lock() -> PathBuf {
++    state::state_dir().join("launching")
++}
++
++fn acquire_launch_lock() -> R<fs::File> {
++    fs::create_dir_all(state::state_dir())?;
++    let file = fs::OpenOptions::new().create(true).write(true).open(launch_lock())?;
++    file.lock()?;
++    Ok(file)
++}
++
+ fn restarting() -> bool {
+@@ -384,2 +536,3 @@ pub fn restart(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) -> R<(
+     fs::create_dir_all(state::state_dir())?;
++    let _lock = acquire_launch_lock()?;
+     fs::write(restart_lock(), "")?;
+@@ -399,3 +552,3 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
+     let changed = between();
+-    let url = launch(mode, cfg)?;
++    let url = launch_inner(mode, cfg, false)?;
+     let mut c = Cdp::connect(&url)?;
+@@ -406,3 +559,3 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
+         let t = page::page_targets(&mut c)?;
+-        if !t.is_empty() || Instant::now() > deadline {
++        if restored_pages_complete(&t, &tabs) || Instant::now() > deadline {
+             break t;
+@@ -424,2 +577,8 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
+     state::update(|s| s.tabs = map)?;
++    if mode == Mode::Headed
++        && let Some(owner) = page::caller_pane()
++        && let Some(target) = state::load()?.tabs.get(&owner)
++    {
++        c.call("Target.activateTarget", json!({ "targetId": target }), None)?;
++    }
+     changed
+@@ -427 +586,13 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
++fn restored_pages_complete(restored: &[page::Tab], expected: &[(Option<String>, String)]) -> bool {
++    let mut have = std::collections::BTreeMap::<&str, usize>::new();
++    for tab in restored {
++        *have.entry(&tab.url).or_default() += 1;
++    }
++    let mut need = std::collections::BTreeMap::<&str, usize>::new();
++    for (_, url) in expected {
++        *need.entry(url).or_default() += 1;
++    }
++    need.iter().all(|(url, count)| have.get(url).copied().unwrap_or_default() >= *count)
++}
++
+ #[cfg(test)]
+@@ -438 +609,104 @@ mod tests {
++    #[test]
++    fn startup_blank_is_only_requested_without_remembered_owner_tabs() {
++        assert_eq!(startup_url(true, false), Some("about:blank"));
++        assert_eq!(startup_url(false, false), None);
++        assert_eq!(startup_url(true, true), None);
++    }
++
++    #[test]
++    fn startup_target_settling_is_only_for_automatic_multi_owner_headless_launches() {
++        assert!(should_capture_startup_targets(Mode::Headless, true, 2));
++        assert!(!should_capture_startup_targets(Mode::Headless, true, 1));
++        assert!(!should_capture_startup_targets(Mode::Headless, false, 2));
++        assert!(!should_capture_startup_targets(Mode::Headed, true, 2));
++    }
++
++    #[test]
++    fn saved_session_files_suppress_the_startup_blank() {
++        let profile = temp_profile();
++        assert_eq!(startup_url(true, has_saved_session(&profile)), Some("about:blank"));
++        fs::create_dir_all(profile.join("Default/Sessions")).unwrap();
++        fs::write(profile.join("Default/Sessions/Session_123"), b"session").unwrap();
++        assert!(has_saved_session(&profile));
++        assert_eq!(startup_url(true, has_saved_session(&profile)), None);
++        fs::remove_dir_all(profile).unwrap();
++    }
++
++    fn temp_profile() -> std::path::PathBuf {
++        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        let path = std::env::temp_dir().join(format!(
++            "herdr-browser-test-{}-{}",
++            std::process::id(),
++            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++        ));
++        fs::create_dir_all(path.join("Default")).unwrap();
++        path
++    }
++
++    #[test]
++    fn session_restore_preference_preserves_other_keys_and_skips_unchanged_files() {
++        let profile = temp_profile();
++        let prefs = profile.join("Default/Preferences");
++        fs::write(&prefs, br#"{"profile":{"name":"Pool"},"session":{"restore_on_startup":4,"other":true}}"#).unwrap();
++        set_continue_where_you_left_off(&profile).unwrap();
++        let value: serde_json::Value = serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
++        assert_eq!(value["session"]["restore_on_startup"], 1);
++        assert_eq!(value["session"]["other"], true);
++        assert_eq!(value["profile"]["name"], "Pool");
++        let before = fs::metadata(&prefs).unwrap();
++        set_continue_where_you_left_off(&profile).unwrap();
++        let after = fs::metadata(&prefs).unwrap();
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::MetadataExt;
++            assert_eq!(before.ino(), after.ino());
++        }
++        fs::remove_dir_all(profile).unwrap();
++    }
++
++    #[test]
++    fn session_restore_refuses_invalid_preferences_symlinks_and_locked_profiles() {
++        let invalid = temp_profile();
++        fs::write(invalid.join("Default/Preferences"), b"not json").unwrap();
++        assert!(set_continue_where_you_left_off(&invalid).is_err());
++        fs::remove_dir_all(invalid).unwrap();
++
++        let linked = temp_profile();
++        let outside = linked.join("outside");
++        fs::write(&outside, b"{}").unwrap();
++        #[cfg(unix)]
++        std::os::unix::fs::symlink(&outside, linked.join("Default/Preferences")).unwrap();
++        #[cfg(unix)]
++        assert!(set_continue_where_you_left_off(&linked).is_err());
++        fs::remove_dir_all(linked).unwrap();
++
++        let locked = temp_profile();
++        let prefs = locked.join("Default/Preferences");
++        let before = br#"{"session":{"restore_on_startup":4},"keep":true}"#;
++        fs::write(&prefs, before).unwrap();
++        #[cfg(unix)]
++        std::os::unix::fs::symlink("hostname-deadpid", locked.join("SingletonLock")).unwrap();
++        #[cfg(unix)]
++        {
++            set_continue_where_you_left_off(&locked).unwrap();
++            assert_eq!(fs::read(&prefs).unwrap(), before);
++        }
++        fs::remove_dir_all(locked).unwrap();
++    }
++
++    #[test]
++    fn session_restore_refuses_a_symlinked_profile_root() {
++        let parent = temp_profile();
++        let target = parent.join("real-profile");
++        fs::create_dir(&target).unwrap();
++        #[cfg(unix)]
++        {
++            let link = parent.join("profile-link");
++            std::os::unix::fs::symlink(&target, &link).unwrap();
++            assert!(set_continue_where_you_left_off(&link).is_err());
++            assert!(!target.join("Default/Preferences").exists());
++        }
++        fs::remove_dir_all(parent).unwrap();
++    }
++
+     #[test]
+@@ -448,2 +722,13 @@ mod tests {
+     }
++
++    #[test]
++    fn restored_page_wait_requires_the_full_saved_url_multiset() {
++        let expected = vec![(Some("t1".into()), "https://a.test/".into()), (Some("t2".into()), "https://b.test/".into())];
++        let tab = |url: &str| page::Tab { id: url.into(), url: url.into(), title: String::new() };
++        assert!(!restored_pages_complete(&[tab("https://a.test/")], &expected));
++        assert!(restored_pages_complete(&[tab("https://a.test/"), tab("https://b.test/")], &expected));
++        let duplicate = vec![(None, "https://a.test/".into()), (None, "https://a.test/".into())];
++        assert!(!restored_pages_complete(&[tab("https://a.test/")], &duplicate));
++        assert!(restored_pages_complete(&[tab("https://a.test/"), tab("https://a.test/")], &duplicate));
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index 3d0bfd7..79cd0a6 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -592,3 +592,3 @@ fn run(cli: Cli) -> R<()> {
+         Cmd::Open { url, new_tab, show } => {
+-            let mut p = page(true)?;
++            let mut p = page::resolve_for_open(&cfg, cli.tab)?;
+             if new_tab {
+@@ -598,3 +598,3 @@ fn run(cli: Cli) -> R<()> {
+                 }
+-                p = page::resolve(&cfg, None, true)?;
++                p = page::resolve_for_open(&cfg, None)?;
+             }
+diff --git a/src/page.rs b/src/page.rs
+index d327c49..bb55e44 100644
+--- a/src/page.rs
++++ b/src/page.rs
+@@ -90,3 +90,9 @@ pub struct Page {
+ pub fn resolve(cfg: &Config, tab: Option<usize>, create: bool) -> R<Page> {
+-    let (c, chosen) = choose(cfg, tab, create)?;
++    let (c, chosen) = choose_with_missing_url(cfg, tab, create, None, false)?;
++    attach(c, chosen, cfg, true)
++}
++
++/// Explicit `open` is allowed to create or navigate a tab while a live view is recovering.
++pub fn resolve_for_open(cfg: &Config, tab: Option<usize>) -> R<Page> {
++    let (c, chosen) = choose_with_missing_url(cfg, tab, true, None, true)?;
+     attach(c, chosen, cfg, true)
+@@ -95,4 +101,4 @@ pub fn resolve(cfg: &Config, tab: Option<usize>, create: bool) -> R<Page> {
+ /// `resolve` for the live view, which shows and answers dialogs itself.
+-pub fn resolve_for_view(cfg: &Config, tab: Option<usize>, create: bool) -> R<Page> {
+-    let (c, chosen) = choose(cfg, tab, create)?;
++pub fn resolve_for_view(cfg: &Config, tab: Option<usize>, create: bool, missing_url: Option<&str>) -> R<Page> {
++    let (c, chosen) = choose_with_missing_url(cfg, tab, create, missing_url, true)?;
+     attach(c, chosen, cfg, false)
+@@ -102,2 +108,6 @@ pub fn resolve_for_view(cfg: &Config, tab: Option<usize>, create: bool) -> R<Pag
+ pub fn choose(cfg: &Config, tab: Option<usize>, create: bool) -> R<(Cdp, Tab)> {
++    choose_with_missing_url(cfg, tab, create, None, false)
++}
++
++fn choose_with_missing_url(cfg: &Config, tab: Option<usize>, create: bool, missing_url: Option<&str>, allow_view_recovery: bool) -> R<(Cdp, Tab)> {
+     let url = chrome::ensure(cfg)?;
+@@ -109,9 +119,39 @@ pub fn choose(cfg: &Config, tab: Option<usize>, create: bool) -> R<(Cdp, Tab)> {
+         let owned = state::load()?.tabs.get(&pane).cloned();
+-        match owned.and_then(|id| tabs.iter().find(|t| t.id == id).cloned()) {
++        match owned.as_ref().and_then(|id| tabs.iter().find(|t| &t.id == id).cloned()) {
+             Some(t) => t,
+             None if create => {
++                if !allow_view_recovery && recovery_is_active(owned.is_some(), false, crate::view::views_open(&pane) > 0) {
++                    return Err("retryable: browser view is recovering its tab; retry shortly".into());
++                }
+                 gc(&mut c)?;
+-                let id = create_tab(&mut c, "about:blank")?;
+-                state::update(|s| s.tabs.insert(pane.clone(), id.clone()))?;
+-                Tab { id, url: "about:blank".into(), title: String::new() }
++                let owners = state::load()?.tabs;
++                let claimed: std::collections::BTreeSet<_> = owners.iter().filter(|(owner, _)| *owner != &pane).map(|(_, id)| id.as_str()).collect();
++                let url = missing_url.filter(|url| safe_reattach_url(url));
++                let restored = url.and_then(|url| restored_target(&tabs, &claimed, url));
++                if isolate_headless_owner(state::load()?.mode, owners.len())
++                    && let Some(url) = url
++                {
++                    let new_id = create_tab(&mut c, url)?;
++                    state::update(|s| s.tabs.insert(pane.clone(), new_id.clone()))?;
++                    let current = page_targets(&mut c)?;
++                    let retire = state::update(|s| {
++                        let targets = startup_targets_to_retire(s, &current, url, &new_id);
++                        for id in &targets {
++                            s.startup_targets.remove(id);
++                        }
++                        targets
++                    })?;
++                    for id in retire {
++                        let _ = c.call("Target.closeTarget", json!({ "targetId": id }), None);
++                    }
++                    Tab { id: new_id, url: url.into(), title: String::new() }
++                } else if let Some(tab) = restored {
++                    state::update(|s| s.tabs.insert(pane.clone(), tab.id.clone()))?;
++                    tab
++                } else {
++                    let url = url.unwrap_or("about:blank");
++                    let id = create_tab(&mut c, url)?;
++                    state::update(|s| s.tabs.insert(pane.clone(), id.clone()))?;
++                    Tab { id, url: url.into(), title: String::new() }
++                }
+             }
+@@ -125 +165,40 @@ pub fn choose(cfg: &Config, tab: Option<usize>, create: bool) -> R<(Cdp, Tab)> {
++fn recovery_is_active(has_owner_mapping: bool, mapped_target_is_live: bool, live_view: bool) -> bool {
++    has_owner_mapping && !mapped_target_is_live && live_view
++}
++
++fn safe_reattach_url(value: &str) -> bool {
++    let Some(authority) = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://")) else { return false };
++    let host = authority.split(['/', '?', '#']).next().unwrap_or_default();
++    !host.is_empty() && !host.contains('@') && !host.chars().any(char::is_whitespace)
++}
++
++fn restored_target(tabs: &[Tab], claimed: &std::collections::BTreeSet<&str>, url: &str) -> Option<Tab> {
++    let mut matches = tabs.iter().filter(|tab| tab.url == url && !claimed.contains(tab.id.as_str()));
++    let first = matches.next()?;
++    matches.next().is_none().then(|| first.clone())
++}
++
++fn startup_targets_to_retire(state: &state::State, tabs: &[Tab], url: &str, new_id: &str) -> Vec<String> {
++    let claimed: std::collections::BTreeSet<_> = state.tabs.values().collect();
++    let startup: Vec<_> = tabs
++        .iter()
++        .filter(|tab| tab.url == url && state.startup_targets.contains(&tab.id) && !claimed.contains(&tab.id))
++        .map(|tab| tab.id.clone())
++        .collect();
++    let owned: std::collections::BTreeSet<_> =
++        state
++            .tabs
++            .values()
++            .filter(|id| !state.startup_targets.contains(*id))
++            .filter_map(|id| {
++                if id == new_id { Some(id.clone()) } else { tabs.iter().find(|tab| &tab.id == id && tab.url == url).map(|tab| tab.id.clone()) }
++            })
++            .collect();
++    if !startup.is_empty() && startup.len() == owned.len() { startup } else { Vec::new() }
++}
++
++fn isolate_headless_owner(mode: Option<crate::state::Mode>, owner_count: usize) -> bool {
++    mode == Some(crate::state::Mode::Headless) && owner_count > 1
++}
++
+ /// Tab `id` on a connection of its own, for work that mustn't hold up the caller's (the live
+@@ -576,2 +655,69 @@ mod tests {
+     }
++
++    #[test]
++    fn reattach_fallback_accepts_only_absolute_http_urls() {
++        for value in ["https://example.test/a?q=1", "http://localhost:3000/"] {
++            assert!(safe_reattach_url(value), "{value}");
++        }
++        for value in ["about:blank", "file:///tmp/x", "data:text/html,hi", "javascript:alert(1)", "//example.test", "not a URL"] {
++            assert!(!safe_reattach_url(value), "{value}");
++        }
++    }
++
++    #[test]
++    fn restored_page_is_reused_only_for_one_unclaimed_exact_url_match() {
++        let page = |id: &str, url: &str| Tab { id: id.into(), url: url.into(), title: String::new() };
++        let one = vec![page("a", "https://same.test/"), page("b", "https://else.test/")];
++        assert_eq!(restored_target(&one, &std::collections::BTreeSet::new(), "https://same.test/").unwrap().id, "a");
++        assert!(restored_target(&one, &std::collections::BTreeSet::from(["a"]), "https://same.test/").is_none());
++        let duplicate = vec![page("a", "https://same.test/"), page("b", "https://same.test/")];
++        assert!(restored_target(&duplicate, &std::collections::BTreeSet::new(), "https://same.test/").is_none());
++    }
++
++    #[test]
++    fn duplicate_startup_tabs_retire_only_when_all_owned_replacements_exist() {
++        let url = "https://same.test/";
++        let mut state = state::State::default();
++        state.startup_targets.extend(["old1".into(), "old2".into()]);
++        state.tabs.extend([("t1".into(), "new1".into()), ("t3".into(), "new2".into())]);
++        let tabs = vec![
++            Tab { id: "old1".into(), url: url.into(), title: String::new() },
++            Tab { id: "old2".into(), url: url.into(), title: String::new() },
++            Tab { id: "new1".into(), url: "about:blank".into(), title: String::new() },
++            Tab { id: "new2".into(), url: url.into(), title: String::new() },
++        ];
++        assert_eq!(startup_targets_to_retire(&state, &tabs, url, "new1"), ["old1", "old2"]);
++
++        state.tabs.remove("t3");
++        assert!(startup_targets_to_retire(&state, &tabs, url, "new1").is_empty());
++    }
++
++    #[test]
++    fn startup_retirement_keeps_unrelated_matching_tabs_when_counts_are_ambiguous() {
++        let url = "https://same.test/";
++        let mut state = state::State::default();
++        state.startup_targets.extend(["restored".into(), "user-tab".into()]);
++        state.tabs.insert("t1".into(), "new".into());
++        let tabs = vec![
++            Tab { id: "restored".into(), url: url.into(), title: String::new() },
++            Tab { id: "user-tab".into(), url: url.into(), title: String::new() },
++            Tab { id: "new".into(), url: url.into(), title: String::new() },
++        ];
++        assert!(startup_targets_to_retire(&state, &tabs, url, "new").is_empty());
++    }
++
++    #[test]
++    fn fresh_window_recreation_is_limited_to_headless_multi_owner_recovery() {
++        assert!(isolate_headless_owner(Some(crate::state::Mode::Headless), 2));
++        assert!(!isolate_headless_owner(Some(crate::state::Mode::Headless), 1));
++        assert!(!isolate_headless_owner(Some(crate::state::Mode::Headed), 2));
++    }
++
++    #[test]
++    fn only_a_live_view_with_a_stale_owner_mapping_blocks_cli_recovery_create() {
++        assert!(recovery_is_active(true, false, true));
++        assert!(!recovery_is_active(true, true, true));
++        assert!(!recovery_is_active(false, false, true));
++        assert!(!recovery_is_active(true, false, false));
++    }
+ }
+diff --git a/src/state.rs b/src/state.rs
+index c566417..4430f74 100644
+--- a/src/state.rs
++++ b/src/state.rs
+@@ -4,3 +4,3 @@ use crate::R;
+ use serde::{Deserialize, Serialize};
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, BTreeSet};
+ use std::fs::{self, File};
+@@ -153,2 +153,5 @@ pub struct State {
+     pub tabs: BTreeMap<String, String>,
++    /// CDP targets from the most recent multi-owner headless auto-recovery launch.
++    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
++    pub startup_targets: BTreeSet<String>,
+     pub picker: Option<Picker>,
+@@ -221,2 +224,3 @@ mod tests {
+             s.tabs.insert("w1:p1".into(), "TARGET1".into());
++            s.startup_targets.insert("RESTORED1".into());
+             s.picker = Some(Picker::Chosen);
+@@ -228,2 +232,3 @@ mod tests {
+         assert_eq!(s.tabs.get("w1:p1").map(String::as_str), Some("TARGET1"));
++        assert!(s.startup_targets.contains("RESTORED1"));
+         assert_eq!(s.picker, Some(Picker::Chosen));
+@@ -231,2 +236,10 @@ mod tests {
+     }
++
++    #[test]
++    fn startup_targets_are_backward_compatible_and_omitted_when_empty() {
++        let old: State = serde_json::from_str("{}").unwrap();
++        assert!(old.startup_targets.is_empty());
++        let json = serde_json::to_value(State::default()).unwrap();
++        assert!(json.get("startup_targets").is_none());
++    }
+ }
+diff --git a/src/view.rs b/src/view.rs
+index edc019c..30df43f 100644
+--- a/src/view.rs
++++ b/src/view.rs
+@@ -24,2 +24,3 @@ enum Msg {
+     Frame {
++        target: String,
+         data: String,
+@@ -38 +39,9 @@ enum Msg {
++fn is_reconnect_warning(message: &str, warning: &Option<String>) -> bool {
++    warning.as_deref() == Some(message)
++}
++
++fn frame_matches_page(frame_target: &str, page_target: &str) -> bool {
++    frame_target == page_target
++}
++
+ /// An open JavaScript dialog. The page is frozen until it's answered: Chrome holds every
+@@ -228,2 +237,3 @@ fn stream(url: String, target: String, size: StreamSize, headless: bool, tx: Sen
+                     let msg = Msg::Frame {
++                        target: target.clone(),
+                         data: p["data"].as_str().unwrap_or_default().to_string(),
+@@ -770,2 +780,3 @@ struct View {
+     message_at: Instant,
++    reconnect_warning: Option<String>,
+     url_input: Option<UrlEdit>,
+@@ -810,3 +821,4 @@ impl View {
+         };
+-        let p = page::resolve_for_view(&self.cfg, tab_n, self.owner.is_some())?;
++        let fallback = self.owner.as_ref().map(|_| self.url.as_str());
++        let p = page::resolve_for_view(&self.cfg, tab_n, self.owner.is_some(), fallback)?;
+         self.tab = Some(p.tab.id.clone());
+@@ -1040,9 +1052,9 @@ impl View {
+             Act::TabNext => "Next tab",
+-            Act::SendPage => "Send page to agent",
+-            Act::SendSelection => "Send selection to agent",
+-            Act::SendElement => "Pick an element to send to agent",
+-            Act::Screenshot => "Send screenshot to agent",
++            Act::SendPage => "Insert page into draft",
++            Act::SendSelection => "Insert selection into draft",
++            Act::SendElement => "Insert element into draft (Ctrl+K)",
++            Act::Screenshot => "Attach screenshot to draft (Ctrl+X)",
+             Act::Mode if self.mode == Mode::Headed => "Run headless",
+             Act::Mode => "Open in a window",
+-            Act::Settings => "Settings: set up agents, import Chrome sign-ins",
++            Act::Settings => "Page size",
+             Act::Quit => "Close view",
+@@ -1343,8 +1355,15 @@ impl View {
+         };
+-        self.say(format!("sending {label}…"));
++        self.say(format!("adding {label} to draft…"));
+         let _ = self.draw_chrome();
+-        // A view opened beside an agent sends to that agent (never to a plain shell).
+-        let host = crate::host::host();
+-        let agent =
+-            self.owner.clone().filter(|o| crate::host::agents(host).is_ok_and(|(list, _)| list.iter().any(|a| &a.id == o || &a.pane_id == o)));
++        // Some harnesses have no Core status. Pool validates the live owner and lease on delivery.
++        let agent = if let Ok(owner) = std::env::var("POOL_BROWSER_OWNER") {
++            if self.owner.as_ref() != Some(&owner) || owner.is_empty() {
++                self.say("no draft owner");
++                return;
++            }
++            Some(owner)
++        } else {
++            let host = crate::host::host();
++            self.owner.clone().filter(|o| crate::host::agents(host).is_ok_and(|(list, _)| list.iter().any(|a| &a.id == o || &a.pane_id == o)))
++        };
+         // Without an owner the view may show any tab; send that one.
+@@ -1358,3 +1377,3 @@ impl View {
+         let result = move |r: R<String>| match r {
+-            Ok(t) => format!("✓ sent {label} to {t}"),
++            Ok(_) => format!("✓ added {label} to draft"),
+             Err(e) => format!("error: {e}"),
+@@ -1363,3 +1382,3 @@ impl View {
+             // The pick waits for a click this loop must forward to the page.
+-            self.say("click the element to send (Esc cancels)");
++            self.say("pick an element for the draft (Esc cancels)");
+             let tx = self.tx.clone();
+@@ -1726,2 +1745,3 @@ pub fn run(cfg: Config, close_on_exit: bool) -> R<()> {
+         message_at: Instant::now(),
++        reconnect_warning: None,
+         url_input: None,
+@@ -1866,3 +1886,5 @@ fn event_loop(v: &mut View, rx: &Receiver<Msg>) -> R<()> {
+                     v.reset();
+-                    v.say(format!("view lost: {e}; reconnecting"));
++                    let warning = format!("view lost: {e}; reconnecting");
++                    v.say(warning.clone());
++                    v.reconnect_warning = Some(warning);
+                 }
+@@ -1883,3 +1905,3 @@ fn event_loop(v: &mut View, rx: &Receiver<Msg>) -> R<()> {
+             match m {
+-                Msg::Frame { data, w, h } => latest = Some((data, w, h)),
++                Msg::Frame { target, data, w, h } => latest = Some((target, data, w, h)),
+                 Msg::Gone(e) => {
+@@ -1891,3 +1913,5 @@ fn event_loop(v: &mut View, rx: &Receiver<Msg>) -> R<()> {
+                     v.reset();
+-                    v.say(format!("view lost: {e}; reattaching"));
++                    let warning = format!("view lost: {e}; reattaching");
++                    v.say(warning.clone());
++                    v.reconnect_warning = Some(warning);
+                 }
+@@ -1902,6 +1926,12 @@ fn event_loop(v: &mut View, rx: &Receiver<Msg>) -> R<()> {
+         }
+-        if let Some((data, w, h)) = latest
+-            && let Err(e) = v.draw_frame(&data, w, h)
++        if let Some((target, data, w, h)) = latest
++            && v.page.as_ref().is_some_and(|page| frame_matches_page(&target, &page.tab.id))
+         {
+-            v.say(format!("error: {e}"));
++            if is_reconnect_warning(&v.message, &v.reconnect_warning) {
++                v.reconnect_warning = None;
++                v.say("");
++            }
++            if let Err(e) = v.draw_frame(&data, w, h) {
++                v.say(format!("error: {e}"));
++            }
+         }
+@@ -1959 +1989,16 @@ mod tests {
++    #[test]
++    fn recovery_clears_only_the_warning_it_set() {
++        let warning = Some("view lost: tab closed; reattaching".to_string());
++        assert!(is_reconnect_warning("view lost: tab closed; reattaching", &warning));
++        assert!(!is_reconnect_warning("error: navigation failed", &warning));
++        assert!(!is_reconnect_warning("view lost: browser restarting", &warning));
++        assert!(!is_reconnect_warning("view lost: tab closed; reattaching", &None));
++    }
++
++    #[test]
++    fn stale_stream_frames_do_not_draw_for_a_different_page() {
++        assert!(frame_matches_page("target-a", "target-a"));
++        assert!(!frame_matches_page("target-a", "target-b"));
++    }
++
+     #[test]
