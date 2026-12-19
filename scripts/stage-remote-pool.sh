@@ -14,7 +14,7 @@ if [[ ! -x "$hc_bin" ]]; then hc_bin=hc; fi
     internal/apipool internal/hindroute internal/geminiquota internal/modelcards \
     daemon harnesses-default-dots skills/herdr-pool-orchestrator/SKILL.md scripts/herdr-hindsight.sh \
     compose/hindsight/Containerfile.router compose/hindsight/podman-compose.yml compose/hindsight/.env.example
-  printf '%s\0' scripts/install-pool-headless.sh
+  printf '%s\0' scripts/install-pool-headless.sh scripts/install-orchestrator-skill.sh
 } | tar -C "$repo_dir" --no-recursion --null -T - -czf - |
   "$hc_bin" exec --on "$machine" --stdin --timeout 120 -- bash -c '
     set -euo pipefail

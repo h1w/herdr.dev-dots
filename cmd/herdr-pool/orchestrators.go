@@ -95,40 +95,28 @@ func parseOrchestratorHarness(raw string) (HarnessSpec, error) {
 	return spec, nil
 }
 
-// resolveOrchestratorSkillSource locates the canonical herdr-pool-orchestrator skill directory.
-// Prefers ~/.config/herdr-pool/orchestrator-skill, falling back to the directory of ~/.config/herdr-pool/SKILL.md.
+// Only the installed copy can become a profile link or sandbox mount.
+// Older installers linked both paths to a development checkout.
 func resolveOrchestratorSkillSource(p Paths) string {
-	if p.OrchestratorSkillDir != "" {
-		if st, err := os.Stat(filepath.Join(p.OrchestratorSkillDir, "SKILL.md")); err == nil && !st.IsDir() {
-			return p.OrchestratorSkillDir
-		}
+	dir := p.OrchestratorSkillDir
+	if p.ConfigDir == "" || dir != filepath.Join(p.ConfigDir, "orchestrator-skill") {
+		return ""
 	}
-	skillMD := filepath.Join(p.ConfigDir, "SKILL.md")
-	if resolved, err := filepath.EvalSymlinks(skillMD); err == nil && resolved != "" {
-		dir := filepath.Dir(resolved)
-		if st, serr := os.Stat(filepath.Join(dir, "SKILL.md")); serr == nil && !st.IsDir() {
-			return dir
-		}
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return ""
 	}
-	return ""
+	if file, err := os.Lstat(filepath.Join(dir, "SKILL.md")); err != nil || !file.Mode().IsRegular() {
+		return ""
+	}
+	return dir
 }
 
-// ensureOrchestratorSkillLinked ensures the canonical herdr-pool-orchestrator skill is symlinked
-// inside the orchestrator profile's skills directory (never into host harness directories).
+// ensureOrchestratorSkillLinked points the profile at the shared local skill.
+// It preserves explicit local entries and skips linking until the skill exists.
 func ensureOrchestratorSkillLinked(p Paths, harness, dir string) {
-	src := resolveOrchestratorSkillSource(p)
-	if src == "" {
+	target := resolveOrchestratorSkillSource(p)
+	if target == "" {
 		return
-	}
-	// Keep ~/.config/herdr-pool/orchestrator-skill pointing to the resolved source if missing
-	linkTarget := src
-	if p.OrchestratorSkillDir != "" && src != p.OrchestratorSkillDir {
-		if _, err := os.Lstat(p.OrchestratorSkillDir); errors.Is(err, os.ErrNotExist) {
-			_ = os.Symlink(src, p.OrchestratorSkillDir)
-		}
-		if st, err := os.Stat(filepath.Join(p.OrchestratorSkillDir, "SKILL.md")); err == nil && !st.IsDir() {
-			linkTarget = p.OrchestratorSkillDir
-		}
 	}
 	skillsDir := profileSkillsDir(harness, dir)
 	if err := os.MkdirAll(skillsDir, 0o700); err != nil {
@@ -138,7 +126,7 @@ func ensureOrchestratorSkillLinked(p Paths, harness, dir string) {
 	if linfo, err := os.Lstat(dst); err == nil {
 		if linfo.Mode()&os.ModeSymlink != 0 {
 			curTarget, _ := os.Readlink(dst)
-			if curTarget == linkTarget {
+			if curTarget == target {
 				return
 			}
 			_ = os.Remove(dst)
@@ -147,7 +135,7 @@ func ensureOrchestratorSkillLinked(p Paths, harness, dir string) {
 			return
 		}
 	}
-	_ = os.Symlink(linkTarget, dst)
+	_ = os.Symlink(target, dst)
 }
 
 // ensureOrchestratorDir lazily initializes the built-in system orchestrator directory for a harness

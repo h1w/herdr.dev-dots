@@ -4,7 +4,6 @@ set -euo pipefail
 
 repo_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 bin_dir="$HOME/.local/bin"
-config_dir="${HERDR_POOL_CONFIG_DIR:-$HOME/.config/herdr-pool}"
 
 if [[ $(uname -s) != Linux || $(uname -m) != x86_64 ]]; then
   echo "This Pool installer needs x86_64 Linux (the usage-streamer image ships amd64 binaries)." >&2
@@ -41,7 +40,7 @@ if (("${#packages[@]}")); then
   "${privilege[@]}" apt-get install -y --no-install-recommends "${packages[@]}"
 fi
 
-mkdir -p -- "$bin_dir" "$config_dir"
+mkdir -p -- "$bin_dir"
 exec 9>"$bin_dir/.herdr-pool-install.lock"
 if ! flock -n 9; then echo "Another Pool install is already running." >&2; exit 1; fi
 build_dir=$(mktemp -d "$bin_dir/.pool-build.XXXXXXXX")
@@ -55,25 +54,7 @@ if [[ $(podman image inspect --format '{{ index .Labels "dev.herdr.usage-streame
   podman build -t localhost/usage-streamer:latest "$repo_dir"
 fi
 
-skill_dir="$repo_dir/skills/herdr-pool-orchestrator"
-link_bundled_skill() {
-  local source=$1 destination=$2 old_target
-  if [[ -L "$destination" ]]; then
-    old_target=$(readlink -- "$destination")
-    # Replace links made by earlier remote bundles. Preserve custom links
-    # and local checkouts installed outside the staging directory.
-    case "$old_target" in
-      "$HOME"/.local/share/herdr-pool-install/source.*/skills/herdr-pool-orchestrator|\
-      "$HOME"/.local/share/herdr-pool-install/source.*/skills/herdr-pool-orchestrator/SKILL.md) ;;
-      *) return 0 ;;
-    esac
-  elif [[ -e "$destination" ]]; then
-    return 0
-  fi
-  ln -sfn -- "$source" "$destination"
-}
-link_bundled_skill "$skill_dir/SKILL.md" "$config_dir/SKILL.md"
-link_bundled_skill "$skill_dir" "$config_dir/orchestrator-skill"
+"$repo_dir/scripts/install-orchestrator-skill.sh"
 if [[ ! -e "$bin_dir/herdr-hindsight" && ! -L "$bin_dir/herdr-hindsight" ]]; then
   chmod +x "$repo_dir/scripts/herdr-hindsight.sh"
   ln -s "$repo_dir/scripts/herdr-hindsight.sh" "$bin_dir/herdr-hindsight"

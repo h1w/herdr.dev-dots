@@ -502,15 +502,10 @@ func collectOrchestratorSandboxSpec(realHome string, p Paths, getenv func(string
 	addMount(p.ConfigDir, false, false)
 	addMount(p.DataDir, false, false)
 
-	// Resolved canonical orchestrator skill dir so symlinks inside skills/ resolve in any Space.
-	// Never mount onto a symlink destination (bwrap rejects mounting over symlinks, and p.ConfigDir is already bound).
-	if skillSrc := resolveOrchestratorSkillSource(p); skillSrc != "" {
-		if resolved, err := filepath.EvalSymlinks(skillSrc); err == nil && resolved != "" {
-			resolved = filepath.Clean(resolved)
-			if resolved != p.ConfigDir && !strings.HasPrefix(resolved, p.ConfigDir+string(os.PathSeparator)) {
-				addMount(resolved, true, true)
-			}
-		}
+	// Protect the installed directory inside the writable config mount.
+	// A directory bind lets running orchestrators see atomic SKILL.md updates.
+	if skillDir := resolveOrchestratorSkillSource(p); skillDir != "" {
+		addMount(skillDir, true, true)
 	}
 
 	// Herdr Core & Herdr App configs/sockets
@@ -2021,7 +2016,7 @@ func cmdRun(p Paths, args []string) {
 	envVars = append(envVars, dispSpec.Env...)
 
 	// For built-in system orchestrators, additionally expose hc/herdr-app sockets, herdr-pool state,
-	// worktrees root, and the canonical orchestrator skill while keeping real host $HOME isolated.
+	// worktrees root, and the shared local orchestrator skill while keeping real host $HOME isolated.
 	var privateValues []string
 	if commandCodeToken != "" {
 		privateValues = append(privateValues, commandCodeTokenEnv+"="+commandCodeToken)

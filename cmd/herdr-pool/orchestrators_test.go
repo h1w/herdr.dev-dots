@@ -12,13 +12,6 @@ func testOrchestratorPaths(t *testing.T) (Paths, string) {
 	root := t.TempDir()
 	cfgDir := filepath.Join(root, "cfg")
 	dataDir := filepath.Join(root, "data")
-	repoSkillDir := filepath.Join(root, "repo-skill")
-	if err := os.MkdirAll(repoSkillDir, 0o755); err != nil {
-		t.Fatalf("mkdir repo-skill: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(repoSkillDir, "SKILL.md"), []byte("---\nname: herdr-pool-orchestrator\n---\n# Test\n"), 0o644); err != nil {
-		t.Fatalf("write SKILL.md: %v", err)
-	}
 	p := Paths{
 		ConfigDir:            cfgDir,
 		RegistryFile:         filepath.Join(cfgDir, "accounts.json"),
@@ -33,15 +26,18 @@ func testOrchestratorPaths(t *testing.T) (Paths, string) {
 		LeasesDir:            filepath.Join(dataDir, "leases"),
 		SessionsDir:          filepath.Join(dataDir, "sessions"),
 	}
-	for _, d := range []string{p.ConfigDir, p.HarnessesDir, p.OrchestratorsDir, p.SharedSkillsDir, p.VaultsDir, p.MCPDir, p.LeasesDir, p.SessionsDir} {
+	for _, d := range []string{p.ConfigDir, p.HarnessesDir, p.OrchestratorsDir, p.OrchestratorSkillDir, p.SharedSkillsDir, p.VaultsDir, p.MCPDir, p.LeasesDir, p.SessionsDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
-	if err := os.Symlink(repoSkillDir, p.OrchestratorSkillDir); err != nil {
-		t.Fatalf("symlink orchestrator-skill: %v", err)
+	if err := os.WriteFile(filepath.Join(p.OrchestratorSkillDir, "SKILL.md"), []byte("---\nname: herdr-pool-orchestrator\n---\n# Test\n"), 0o644); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
 	}
-	return p, repoSkillDir
+	if err := os.Symlink(filepath.Join("orchestrator-skill", "SKILL.md"), filepath.Join(p.ConfigDir, "SKILL.md")); err != nil {
+		t.Fatalf("symlink compatibility SKILL.md: %v", err)
+	}
+	return p, p.OrchestratorSkillDir
 }
 
 func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *testing.T) {
@@ -147,6 +143,9 @@ func TestOrchestratorsIsolatedFromWorkerProfilesAndPolicy(t *testing.T) {
 			t.Errorf("orchestrator %s default prompt is missing worktree cleanup", o.ID)
 		}
 		skillLink := filepath.Join(profileSkillsDir(o.Harness, o.Path), orchestratorSkillName)
+		if target, err := os.Readlink(skillLink); err != nil || target != p.OrchestratorSkillDir {
+			t.Fatalf("orchestrator %s skill target = %q, %v; want %q", o.ID, target, err, p.OrchestratorSkillDir)
+		}
 		if _, err := os.Stat(filepath.Join(skillLink, "SKILL.md")); err != nil {
 			t.Fatalf("orchestrator %s missing linked SKILL.md at %s: %v", o.ID, skillLink, err)
 		}
@@ -167,7 +166,7 @@ func TestOrchestratorsIsolatedFromWorkerProfilesAndPolicy(t *testing.T) {
 }
 
 func TestOrchestratorBwrapArgsExposePoolAndHCWhileIsolatingHome(t *testing.T) {
-	p, repoSkillDir := testOrchestratorPaths(t)
+	p, skillDir := testOrchestratorPaths(t)
 	home := filepath.Join(t.TempDir(), "home")
 	runtimeDir := filepath.Join(t.TempDir(), "run-1000")
 	hcDir := filepath.Join(runtimeDir, "herdr-core")
@@ -224,11 +223,17 @@ func TestOrchestratorBwrapArgsExposePoolAndHCWhileIsolatingHome(t *testing.T) {
 	if !strings.Contains(joinedOrch, "--bind "+p.DataDir+" "+p.DataDir) {
 		t.Fatalf("orchestrator sandbox missing herdr-pool DataDir bind")
 	}
-	if !strings.Contains(joinedOrch, "--ro-bind-try "+repoSkillDir+" "+repoSkillDir) {
-		t.Fatalf("orchestrator sandbox missing resolved orchestrator skill bind")
+	if !strings.Contains(joinedOrch, "--ro-bind-try "+skillDir+" "+skillDir) {
+		t.Fatalf("orchestrator sandbox missing read-only shared skill directory bind")
 	}
-	if strings.Contains(joinedOrch, p.OrchestratorSkillDir) {
-		t.Fatalf("orchestrator sandbox must NOT mount directly onto symlink destination %s", p.OrchestratorSkillDir)
+	if strings.Contains(joinedOrch, "--ro-bind-try "+filepath.Join(skillDir, "SKILL.md")+" ") {
+		t.Fatalf("orchestrator sandbox must bind the skill directory, not the SKILL.md file")
+	}
+	if strings.Contains(joinedOrch, "--ro-bind "+p.ConfigDir+" "+p.ConfigDir) || strings.Contains(joinedOrch, "--ro-bind-try "+p.ConfigDir+" "+p.ConfigDir) {
+		t.Fatalf("orchestrator sandbox must not bind the config root read-only")
+	}
+	if cfgIdx, skillIdx := strings.Index(joinedOrch, "--bind "+p.ConfigDir+" "+p.ConfigDir), strings.Index(joinedOrch, "--ro-bind-try "+skillDir+" "+skillDir); cfgIdx < 0 || skillIdx < cfgIdx {
+		t.Fatalf("shared skill read-only bind must follow the config bind (cfgIdx=%d skillIdx=%d)", cfgIdx, skillIdx)
 	}
 	tmpfsIdx := strings.Index(joinedOrch, "--perms 0700 --tmpfs "+runtimeDir)
 	hcIdx := strings.Index(joinedOrch, "--bind "+hcDir+" "+hcDir)
@@ -238,6 +243,100 @@ func TestOrchestratorBwrapArgsExposePoolAndHCWhileIsolatingHome(t *testing.T) {
 	for _, wantEnv := range []string{"--setenv HERDR_POOL_ORCHESTRATOR 1", "--setenv HC_TERMINAL_SOCKET " + hcSock, "--setenv HC_TERMINAL_ID t9", "--setenv HC_SCOPE scope-123"} {
 		if !strings.Contains(joinedOrch, wantEnv) {
 			t.Fatalf("orchestrator sandbox missing env %q", wantEnv)
+		}
+	}
+}
+
+func TestOrchestratorIgnoresUninstalledSkill(t *testing.T) {
+	for _, layout := range []string{"directory link", "file link", "legacy SKILL.md only", "missing"} {
+		t.Run(layout, func(t *testing.T) {
+			p, dir := testOrchestratorPaths(t)
+			// Move the fixture out of the config directory to model an old checkout.
+			checkout := filepath.Join(t.TempDir(), "checkout")
+			if err := os.Rename(dir, checkout); err != nil {
+				t.Fatal(err)
+			}
+			compat := filepath.Join(p.ConfigDir, "SKILL.md")
+			if err := os.Remove(compat); err != nil {
+				t.Fatal(err)
+			}
+			if layout != "missing" {
+				if err := os.Symlink(filepath.Join(checkout, "SKILL.md"), compat); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch layout {
+			case "directory link":
+				if err := os.Symlink(checkout, dir); err != nil {
+					t.Fatal(err)
+				}
+			case "file link":
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(compat, filepath.Join(dir, "SKILL.md")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			profile := p.OrchestratorDir("codex")
+			ensureOrchestratorSkillLinked(p, "codex", profile)
+			link := filepath.Join(profileSkillsDir("codex", profile), orchestratorSkillName)
+			if _, err := os.Lstat(link); !os.IsNotExist(err) {
+				t.Fatalf("unexpected profile entry at %s (%v)", link, err)
+			}
+			spec := collectOrchestratorSandboxSpec(t.TempDir(), p, func(string) string { return "" })
+			for _, m := range spec.Mounts {
+				for _, path := range []string{m.Src, m.Dst} {
+					if strings.HasPrefix(path, checkout) || strings.HasPrefix(path, dir) || path == compat {
+						t.Fatalf("unexpected skill mount %+v", m)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestOrchestratorSkillUpdatesExistingProfiles(t *testing.T) {
+	p, dir := testOrchestratorPaths(t)
+	profile := p.OrchestratorDir("codex")
+	link := filepath.Join(profileSkillsDir("codex", profile), orchestratorSkillName)
+	if err := os.MkdirAll(filepath.Dir(link), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "old-checkout"), link); err != nil {
+		t.Fatal(err)
+	}
+	profiles := listOrchestrators(p)
+	if len(profiles) != len(harnessSpecs) {
+		t.Fatalf("expected all profiles, got %d", len(profiles))
+	}
+	// The installer replaces the file without reinitializing any profiles.
+	if err := writeTextFileAtomic(filepath.Join(dir, "SKILL.md"), "updated", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range profiles {
+		path := filepath.Join(profileSkillsDir(o.Harness, o.Path), orchestratorSkillName, "SKILL.md")
+		if got, err := os.ReadFile(path); err != nil || string(got) != "updated" {
+			t.Fatalf("%s missed the shared update: %q, %v", o.ID, got, err)
+		}
+	}
+}
+
+func TestOrchestratorPreservesLocalSkillEntries(t *testing.T) {
+	p, _ := testOrchestratorPaths(t)
+	for _, entry := range []string{"file", "directory"} {
+		profile := t.TempDir()
+		path := filepath.Join(profileSkillsDir("codex", profile), orchestratorSkillName)
+		marker := path
+		if entry == "directory" {
+			marker = filepath.Join(path, "SKILL.md")
+		}
+		if err := writeTextFileAtomic(marker, "local", 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ensureOrchestratorSkillLinked(p, "codex", profile)
+		if got, err := os.ReadFile(marker); err != nil || string(got) != "local" {
+			t.Fatalf("local %s changed: %q, %v", entry, got, err)
 		}
 	}
 }

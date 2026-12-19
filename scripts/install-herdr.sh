@@ -52,12 +52,7 @@ ln -sfn "$REPO_DIR/herdr/layouts/main-usage.json" "$HERDR_HOME/layouts/main-usag
 chmod +x "$REPO_DIR/scripts/herdr-hindsight.sh"
 ln -sfn "$REPO_DIR/scripts/herdr-hindsight.sh" "$BIN_DIR/herdr-hindsight"
 
-SKILL_SRC_DIR="$REPO_DIR/skills/herdr-pool-orchestrator"
-SKILL_DST="${HOME}/.config/herdr-pool/SKILL.md"
-ORCH_SKILL_DIR="${HOME}/.config/herdr-pool/orchestrator-skill"
-mkdir -p "$(dirname "$SKILL_DST")"
-ln -sfn "$SKILL_SRC_DIR/SKILL.md" "$SKILL_DST"
-ln -sfn "$SKILL_SRC_DIR" "$ORCH_SKILL_DIR"
+"$REPO_DIR/scripts/install-orchestrator-skill.sh"
 
 # Keep host harnesses clean: remove any legacy herdr-pool-orchestrator symlinks from host skill folders.
 # The skill is installed exclusively inside isolated system orchestrator sandboxes (~/.config/herdr-pool/orchestrators/).
@@ -85,7 +80,6 @@ echo "  mods/usage-bar -> $REPO_DIR/herdr/mods/usage-bar"
 echo "  mods/pool-side -> $REPO_DIR/herdr/mods/pool-side"
 echo "  mods/pool-browser -> $REPO_DIR/herdr/mods/pool-browser"
 echo "  layouts/main-usage.json -> $REPO_DIR/herdr/layouts/main-usage.json"
-echo "  orchestrator skill -> $ORCH_SKILL_DIR (sandboxed orchestrators only; host harnesses kept clean)"
 
 if command -v herdr-app >/dev/null 2>&1; then
   echo ""

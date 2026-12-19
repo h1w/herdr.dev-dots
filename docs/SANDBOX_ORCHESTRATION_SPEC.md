@@ -602,18 +602,22 @@ Upgrade `renderSettingsDialog()` to a **3-tab modal** with a segmented tab switc
 
 ## 9. Orchestrator Skill & `hc` Integration
 
-Ship a dedicated skill file in this repository (e.g., `skills/herdr-pool-orchestrator/SKILL.md`, installed by `scripts/install-herdr.sh` or referenced from `~/.config/herdr-pool/`):
-1. Use `hc` for the worker lifecycle. For parallel work, issue one `hc wait --children any` per tool call. Use `hc read` to inspect every newly ready turn, blocker, error or exit and act on it before waiting again. Keep other workers running. Only defer steps that require outstanding results. Never launch raw harnesses.
-2. Before spawning workers: run `herdr-pool available --cwd <space-or-wt>` to discover allowed profiles (and their descriptions) + ranked accounts.
-3. Spawn workers via:
-   ```sh
-   hc run --bg --name <worker-name> --cwd <worktree-path> -- \
-     herdr-pool run --profile <harness/name> --account auto --task "<scoped task>"
-   ```
-4. Failover procedure encoded directly into the skill:
-   - Detect quota exhaustion from `hc read` + `herdr-pool available`.
-   - Follow Tier 1 (`--session-id <id> --resume --exclude-account <old>`) -> Tier 2 (`herdr-pool handoff <id>` + fresh run on next account) -> Tier 3 (`herdr-pool handoff <id>` + alternate allowed harness) -> else report `blocked` with earliest `reset_time`.
-5. Optional: `herdr-pool sync-templates` generates/updates `~/.config/herdr-core/templates/pool-<harness>-<profile>.md` so users and orchestrators can also inspect/launch profiles via `hc templates`.
+The desktop and headless installers use `scripts/install-orchestrator-skill.sh`
+to publish `skills/herdr-pool-orchestrator/SKILL.md` to
+`$HERDR_POOL_CONFIG_DIR/orchestrator-skill/SKILL.md` (by default
+`~/.config/herdr-pool/orchestrator-skill/SKILL.md`). Each system profile
+links to that same directory. The compatibility link at the configuration
+root stays inside Pool. Worker profiles do not receive the built-in skill.
+
+Pool mounts the installed directory read-only in each orchestrator. Publishing
+a version atomically replaces the file inside that directory, so running
+sandboxes see the new version on their next read. The source checkout needs
+no extra mount in other Spaces.
+
+The [orchestrator skill](../skills/herdr-pool-orchestrator/SKILL.md) contains
+the current Space routing, `hc` worker lifecycle and quota failover procedures.
+See [Updating the orchestrator skill](../README.md#updating-the-orchestrator-skill)
+to publish a change across profiles.
 
 ---
 
