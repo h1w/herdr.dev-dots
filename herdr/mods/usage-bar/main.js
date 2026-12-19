@@ -31,19 +31,17 @@ function activeSpace() {
   return spaces().find((s) => s.active);
 }
 
-function activeSpaceFolder(active) {
-  try {
-    active ??= activeSpace();
-    if (!active) return home();
-    const tabs = active.tabs ?? [];
-    const selected = tabs.find((tab) => tab.active);
-    const candidates = (panes() ?? []).filter((p) => p.cwd &&
-      (selected ? p.tab === selected.id : tabs.some((tab) => tab.id === p.tab)));
-    const live = candidates.find((p) => p.focused) ?? candidates[0];
-    return live?.cwd || active.folder || (active.machine ? "" : home());
-  } catch (_e) {
-    return active?.folder || (active?.machine ? "" : home());
-  }
+// Match place() in pool-side. Read panes once so the Space folder and the
+// focused worktree come from the same snapshot, even during a tab switch.
+function terminalFolders(space) {
+  const tabs = space?.tabs ?? [];
+  const ids = new Set(tabs.map((tab) => tab.id));
+  const own = ids.size ? (panes() ?? []).filter((p) => p.cwd && ids.has(p.tab)) : [];
+  const folder = own[0]?.cwd || space?.folder || (space?.machine ? "" : home());
+  const selected = tabs.find((tab) => tab.active);
+  const candidates = selected ? own.filter((p) => p.tab === selected.id) : own;
+  const current = candidates.find((p) => p.focused) ?? candidates[0];
+  return { folder, cwd: current?.cwd || folder };
 }
 
 function hasLaunchModel(key, enabled, disabled) {
@@ -1385,7 +1383,7 @@ export default class UsageBar extends View {
 
     if (this.view === "space-policy") {
       this.handle = cx.focus_handle();
-      this.spaceInfo = p.space ?? { id: "", name: "Space", folder: activeSpaceFolder() };
+      this.spaceInfo = p.space ?? { id: "", name: "Space", folder: terminalFolders(activeSpace()).folder };
       this.workspace = null;
       this.policy = null;
       this.defaults = { account_strategy: "smallest_first", network_mode: "host", sandbox_proxy: "same_as_account" };
@@ -2281,20 +2279,18 @@ export default class UsageBar extends View {
   }
 
   workerHistoryContext() {
-    const machine = selectedMachine(spaces());
     const space = activeSpace();
-    const folder = this.spaceFolder(space);
+    const machine = space?.machine ?? null;
+    const { folder } = this.spaceFolders(space);
     return { machine, space, folder, key: JSON.stringify([machine, space?.id ?? "", folder]) };
   }
 
-  spaceFolderOverride(space) {
-    if (!space?.id || !this.spaceIdPolicies || (space.machine ?? null) !== this.target.machine) return "";
-    const folder = this.spaceStatus?.[`id:${space.id}`]?.folder;
-    return typeof folder === "string" && folder ? folder : "";
-  }
-
-  spaceFolder(space) {
-    return this.spaceFolderOverride(space) || space?.folder || activeSpaceFolder(space);
+  spaceFolders(space) {
+    if (space?.id && this.spaceIdPolicies && (space.machine ?? null) === this.target.machine) {
+      const saved = this.spaceStatus?.[`id:${space.id}`]?.folder;
+      if (typeof saved === "string" && saved) return { folder: saved, cwd: saved };
+    }
+    return terminalFolders(space);
   }
 
   resetWorkerHistoryResults({ resetScope = false, resetFilter = false } = {}) {
@@ -2318,8 +2314,7 @@ export default class UsageBar extends View {
     }
   }
 
-  syncWorkerHistoryContext() {
-    const context = this.workerHistoryContext();
+  syncWorkerHistoryContext(context = this.workerHistoryContext()) {
     if (this.workerHistoryContextKey === null) {
       this.workerHistoryContextKey = context.key;
       return;
@@ -2668,14 +2663,11 @@ export default class UsageBar extends View {
 
   orchestratorAccounts(harness) {
     const space = activeSpace();
-    const folder = space?.folder || activeSpaceFolder(space);
     const policyKey = this.spaceIdPolicies && space?.id
       ? `id:${space.id}`
-      : folder.replace(/\/+$/, "") || "/";
+      : this.spaceFolders(space).folder.replace(/\/+$/, "") || "/";
     const policy = this.spaceStatus?.[policyKey];
-    const modes = this.spaceIdPolicies && space?.id
-      ? this.launchModes[`id:${space.id}`]
-      : this.launchModes[policyKey];
+    const modes = this.launchModes[policyKey];
     const result = [];
     for (const account of this.accounts) {
       if (account.harness !== harness) continue;
@@ -3264,7 +3256,7 @@ export default class UsageBar extends View {
         modelName: String(model?.name || ""),
         account: { id: account.id, label: account.label || account.id },
         scope: space ? "space" : "global",
-        space: space ? { id: space.id || "", folder: this.spaceFolder(space) } : null,
+        space: space ? { id: space.id || "", folder: this.spaceFolders(space).folder } : null,
       },
     });
   }
@@ -4036,9 +4028,7 @@ export default class UsageBar extends View {
     const accId = explicitAccId || "auto";
     const space = activeSpace();
     if ((space?.machine ?? null) !== this.target.machine) return;
-    const folderOverride = this.spaceFolderOverride(space);
-    const folder = folderOverride || activeSpaceFolder(space);
-    const spaceFolder = folderOverride || space?.folder || folder;
+    const { folder: spaceFolder, cwd } = this.spaceFolders(space);
     let accLabel = explicitAccLabel;
     if (!accLabel && accId !== "auto") {
       const found = (this.accounts ?? []).find((a) => a.id === accId);
@@ -4052,7 +4042,7 @@ export default class UsageBar extends View {
       "--account",
       accId,
       "--cwd",
-      folder,
+      cwd,
     ];
     if (spaceFolder) args.push("--space", spaceFolder);
     if (space?.id) args.push("--space-id", space.id);
@@ -4060,7 +4050,7 @@ export default class UsageBar extends View {
       name: accLabel
         ? `${harnessBadgeLabel(harness)} · Orchestrator (${accLabel})`
         : `${harnessBadgeLabel(harness)} · Orchestrator`,
-      folder,
+      folder: cwd,
       ...(space?.id ? { space: space.id } : {}),
       argv: this.target.programArgs("herdr-pool", args),
       focus: true,
@@ -4077,7 +4067,7 @@ export default class UsageBar extends View {
     const accId = explicitAccId || "auto";
     const space = activeSpace();
     if ((space?.machine ?? null) !== this.target.machine) return;
-    const folder = activeSpaceFolder(space);
+    const folder = terminalFolders(space).cwd;
     const args = [
       "run",
       "--edit-profile",
@@ -5419,7 +5409,7 @@ export default class UsageBar extends View {
     if (this.spBusy || !this.workspace?.space_key || this.workspace?.space_id !== this.spaceInfo?.id) return;
     const folder = (this.spFolderInput?.value() ?? this.spFolderValue ?? "").trim();
     if (!clear && !adopt && !folder) {
-      this.spError = "Enter an absolute folder path, or choose Use Space folder.";
+      this.spError = "Enter an absolute folder path.";
       cx.notify();
       return;
     }
@@ -10817,7 +10807,14 @@ export default class UsageBar extends View {
                     .border_color(t.border)
                     .child(
                       h_flex().w_full().items_center().justify_between().gap(8)
-                        .child(div().text_size(11.5).font_semibold().child("Space folder"))
+                        .child(h_flex().items_center().gap(8)
+                          .child(div().text_size(11.5).font_semibold().child("Space folder"))
+                          .child(div().text_size(10.5).text_color(t.muted)
+                            .child(this.policy?.folder ? "Saved" : "Automatic")
+                            .tooltip(this.policy?.folder
+                              ? "New orchestrators start in the saved folder."
+                              : "Follows the first terminal in this Space when available."))
+                        )
                         .when(!this.spFolderEditing, (el) => el.child(
                           h_flex().id("sp-folder-edit").h(23).px(8).items_center().rounded(5)
                             .border_1().border_color(t.border).bg(t.raised).text_size(10.5)
@@ -10852,13 +10849,13 @@ export default class UsageBar extends View {
                               .text_size(10.5).cursor_pointer().on_click((_e, cx) => this.cancelEditSpaceFolder(cx))
                               .child("Cancel")
                           )
-                          .child(
+                          .when(Boolean(this.policy?.folder), (row) => row.child(
                             h_flex().id("sp-folder-clear").h(24).px(9).items_center().rounded(5)
                               .border_1().border_color(t.border).bg(t.raised).text_color(t.muted)
                               .text_size(10.5).cursor_pointer().on_click((_e, cx) => this.saveSpaceFolder(cx, { clear: true }))
-                              .tooltip(`Use Space folder: ${this.spaceInfo?.folder || (this.target.machine ? "." : home())}`)
-                              .child("Use Space folder")
-                          )
+                              .tooltip(`Clear the saved folder and use ${this.spaceInfo?.folder || (this.target.machine ? "." : home())}`)
+                              .child("Use automatic folder")
+                          ))
                           .when(this.legacyPolicyAvailable, (row) => row.child(
                             h_flex().id("sp-folder-adopt").h(24).px(9).items_center().rounded(5)
                               .border_1().border_color(t.border).bg(t.raised).text_color(t.accent)
@@ -15391,11 +15388,11 @@ export default class UsageBar extends View {
 
   renderOrchestratorLauncher(cx) {
     const t = theme();
-    this.syncWorkerHistoryContext();
+    const historyContext = this.workerHistoryContext();
+    this.syncWorkerHistoryContext(historyContext);
     const historyContextKey = this.workerHistoryContextKey;
     const historyListRequest = this.workerHistoryRequest;
-    const historyContext = this.workerHistoryContext();
-    const folder = this.workerHistoryOpen ? historyContext.folder : activeSpaceFolder();
+    const folder = historyContext.folder;
     const orchs =
       Array.isArray(this.orchestrators) && this.orchestrators.length > 0
         ? this.orchestrators
@@ -15904,9 +15901,9 @@ export default class UsageBar extends View {
   }
 
   render(cx) {
-    if (this.view === "orchestrator-launcher") this.syncWorkerHistoryContext();
     if (this.view !== "space-policy" && this.view !== "model-info" &&
         this.target.machine !== selectedMachine(spaces())) {
+      if (this.view === "orchestrator-launcher") this.syncWorkerHistoryContext();
       const t = theme();
       return div().size_full().p(8).text_size(11).text_color(t.dim)
         .child(this.view === "bar" ? "Loading Pool…" : "Machine changed. Reopen this Pool view.");

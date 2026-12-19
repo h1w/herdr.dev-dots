@@ -1094,7 +1094,7 @@ test("the switch changes the source for accounts, profiles, models, and Space ba
   assert.equal(f.commands.at(-1).args.argv[0], "sh");
   const { argv } = f.commands.at(-1).args;
   assert.equal(argv[argv.indexOf("--cwd") + 1], "/tmp/linked-worktree");
-  assert.equal(argv[argv.indexOf("--space") + 1], "/projects/repo");
+  assert.equal(argv[argv.indexOf("--space") + 1], "/tmp/linked-worktree");
 
   f.select(null);
   f.view.followSelectedMachine(f.cx);
@@ -1110,17 +1110,17 @@ test("launchers follow the selected pane and keep orchestrator Space routing sep
     const tabs = [{ id: "previous" }, { id: "current", active: true }];
     const panes = [
       { tab: "other-space", cwd: "/different-space", focused: true },
-      { tab: "previous", cwd: "/stale-tab" },
+      { tab: "previous", cwd: "/first-terminal" },
       { tab: "current", cwd: "/first-split" },
       { tab: "current", focused: true, cwd: "/selected-project" },
     ];
-    for (const [count, want] of [[4, "/selected-project"], [3, "/first-split"], [2, "/projects/repo"]]) {
+    for (const [count, want] of [[4, "/selected-project"], [3, "/first-split"], [2, "/first-terminal"]]) {
       f.setPanes(tabs, panes.slice(0, count));
       f.view.openOrchestratorInTab("codex");
       const { argv, folder } = f.commands.at(-1).args;
       assert.equal(folder, want);
       assert.equal(argv[argv.indexOf("--cwd") + 1], want);
-      assert.equal(argv[argv.indexOf("--space") + 1], "/projects/repo");
+      assert.equal(argv[argv.indexOf("--space") + 1], "/first-terminal");
       assert.equal(argv[argv.indexOf("--space-id") + 1], machine ? "vps/space" : "local-space");
       f.view.openProfileInTab({ id: "codex/example", harness: "codex", name: "example" });
       const editor = f.commands.at(-1).args;
@@ -1129,6 +1129,56 @@ test("launchers follow the selected pane and keep orchestrator Space routing sep
       assert.equal(editor.argv[editor.argv.indexOf("--cwd") + 1], want);
     }
   }
+});
+
+test("an ID-scoped Space resolves its live project over an inherited creation folder", async () => {
+  const f = await fixture();
+  f.view.spaceIdPolicies = true;
+  f.setSpace("live-space", "/inherited/other-project");
+  f.setPanes([{ id: "first" }, { id: "second", active: true }], [
+    { tab: "other-space", cwd: "/other/space", focused: true },
+    { tab: "first", cwd: "/live/project" },
+    { tab: "second", cwd: "/live/split" },
+    { tab: "second", focused: true, cwd: "/live/focused" },
+  ]);
+  const launch = () => {
+    f.view.openOrchestratorInTab("codex");
+    const { argv, folder } = f.commands.at(-1).args;
+    return { argv, folder, cwd: argv[argv.indexOf("--cwd") + 1], space: argv[argv.indexOf("--space") + 1] };
+  };
+
+  let got = launch();
+  assert.equal(got.cwd, "/live/focused");
+  assert.equal(got.space, "/live/project");
+  assert.equal(got.folder, "/live/focused");
+  assert.equal(got.argv[got.argv.indexOf("--space-id") + 1], "live-space");
+
+  // A cd in the first terminal is picked up even while the other tab has focus.
+  f.setPanes([{ id: "first" }, { id: "second", active: true }], [
+    { tab: "first", cwd: null },
+    { tab: "first", cwd: "/live/moved" },
+    { tab: "second", focused: true, cwd: "/live/focused" },
+  ]);
+  assert.equal(launch().space, "/live/moved");
+  assert.equal(f.view.workerHistoryContext().folder, "/live/moved");
+
+  // A saved folder override controls both launch paths.
+  f.view.updateLaunchModes({ "id:live-space": { folder: "/saved/project" } });
+  got = launch();
+  assert.equal(got.cwd, "/saved/project");
+  assert.equal(got.space, "/saved/project");
+
+  // Clearing it returns to the first terminal's current directory.
+  f.view.updateLaunchModes({ "id:live-space": {} });
+  got = launch();
+  assert.equal(got.space, "/live/moved");
+  assert.equal(got.cwd, "/live/focused");
+
+  // With no live terminal the native folder remains the fallback.
+  f.setPanes([], []);
+  got = launch();
+  assert.equal(got.space, "/inherited/other-project");
+  assert.equal(got.cwd, "/inherited/other-project");
 });
 
 test("saved Space folder overrides fresh orchestrator args and worker history scans", async () => {
@@ -1206,6 +1256,21 @@ test("remote Space folder status refresh is machine-local and legacy backends ke
   assert.equal(old.view.spaceIdPolicies, false);
   assert.deepEqual([...old.view.orchestratorAccounts("opencode")], [],
     "an old remote status keeps its exact path restriction for an ID-bearing Space");
+
+  old.setPanes([{ id: "first" }, { id: "worktree", active: true }], [
+    { tab: "first", cwd: "/remote/project" },
+    { tab: "worktree", cwd: "/remote/worktree", focused: true },
+  ]);
+  old.view.updateLaunchModes({
+    "/projects/repo": { effective_api_key_modes: { "legacy-key": "pool" } },
+    "/remote/project": { effective_api_key_modes: { "legacy-key": "off" } },
+    "/remote/worktree": { effective_api_key_modes: { "legacy-key": "pool" } },
+  });
+  old.view.openOrchestratorInTab("opencode");
+  const argv = old.commands.at(-1).args.argv;
+  assert.equal(argv[argv.indexOf("--space") + 1], "/remote/project");
+  assert.deepEqual([...old.view.orchestratorAccounts("opencode")], [],
+    "legacy account filtering uses the same path as --space");
 });
 
 test("folder Browse uses the native picker locally and stays manual on remote machines", async () => {
@@ -1221,7 +1286,26 @@ test("folder Browse uses the native picker locally and stays manual on remote ma
   assert.ok(findNode(tree, "sp-folder-save"));
   assert.ok(findNode(tree, "sp-folder-cancel"));
   assert.ok(findNode(tree, "sp-folder-browse"));
-  assert.ok(findTooltip(tree, "Use Space folder: /projects/repo"));
+  assert.ok(hasText(tree, "Automatic"));
+  assert.equal(findNode(tree, "sp-folder-clear"), undefined, "no saved override, no clear action");
+
+  const cleared = [];
+  local.view.target.pool = async (args) => {
+    cleared.push(Array.from(args));
+    return { workspace: { space_key: "/projects/repo", space_id: "local-space" }, policy: {} };
+  };
+  local.view.policy = { folder: "/saved/project" };
+  tree = local.view.render(local.cx);
+  assert.ok(hasText(tree, "Saved"));
+  assert.ok(findTooltip(tree, "Clear the saved folder and use /projects/repo"));
+  eventFor(tree, "sp-folder-clear", "on_click")(null, local.cx);
+  await local.tasks.at(-1);
+  assert.deepEqual(cleared, [["space", "set", "/projects/repo", "--space-id=local-space", "--folder="]]);
+
+  local.view.spFolderEditing = true;
+  tree = local.view.render(local.cx);
+  assert.ok(hasText(tree, "Automatic"));
+  assert.equal(findNode(tree, "sp-folder-clear"), undefined);
   eventFor(tree, "sp-folder-browse", "on_click")(null, local.cx);
   await local.tasks.at(-1);
   assert.equal(pickerPrompt, "Select folder");
@@ -1274,7 +1358,7 @@ test("worker history loads only on demand and resumes a local session in its Spa
   let historyCalls = 0;
   f.view.target.pool = async (args) => {
     historyCalls++;
-    assert.equal(JSON.stringify(args), JSON.stringify(["history", "--space", "/projects/repo", "--space-id", "local-space",
+    assert.equal(JSON.stringify(args), JSON.stringify(["history", "--space", "/projects/other-pane", "--space-id", "local-space",
       "--limit", "30", "--offset", "0"]));
     return { sessions: [{ run_id: "run-1", harness: "codex", profile: "codex/developer", model: "gpt-test",
       title: "Inspect the launch flow", started_at: "2026-12-17T10:00:00Z", active: false,
@@ -1297,8 +1381,8 @@ test("worker history loads only on demand and resumes a local session in its Spa
   assert.ok(findNode(tree, "worker-history-panel").styles.has("flex_1"));
   assert.ok(hasText(tree, "Worker history"));
   assert.ok(!containsText(tree, "Launch Team Lead Orchestrator"));
-  assert.ok(containsText(tree, "Space folder: /projects/repo"));
-  assert.ok(!containsText(tree, "/projects/other-pane"), "history labels the Space folder used by its request");
+  assert.ok(containsText(tree, "Space folder: /projects/other-pane"));
+  assert.ok(!containsText(tree, "/projects/repo"), "history labels the live Space folder, not the inherited creation folder");
   assert.ok(!containsText(tree, "SANDBOXED"));
   assert.ok(!containsText(tree, "Click Launch Auto"));
   assert.ok(!containsText(tree, "Orchestrator status is unavailable"));
@@ -1309,12 +1393,12 @@ test("worker history loads only on demand and resumes a local session in its Spa
   eventFor(tree, "worker-history-resume-run-1", "on_click")(null, f.cx);
   const command = f.commands.at(-1);
   assert.equal(command.command, "tab.new");
-  assert.equal(command.args.folder, "/projects/repo");
+  assert.equal(command.args.folder, "/projects/other-pane");
   assert.equal(command.args.space, "local-space");
   const argv = command.args.argv;
   assert.equal(argv[0], `${LOCAL_HOME}/.local/bin/herdr-pool`);
   assert.equal(JSON.stringify(Array.from(argv.slice(1))), JSON.stringify(["run", "--resume", "--session-id", "run-1", "--no-prompt", "--account", "auto",
-    "--autonomous", "--space", "/projects/repo", "--space-id", "local-space"]));
+    "--autonomous", "--space", "/projects/other-pane", "--space-id", "local-space"]));
   assert.equal(argv.includes("--cwd"), false);
   assert.equal(argv.includes("--prompt"), false);
   assert.equal(command.args.name, "codex/developer · run-1");
@@ -1656,17 +1740,18 @@ test("active worker rows stay readable without a duplicate running reason or Res
   assert.equal(f.commands.length, 0);
 });
 
-test("the sidebar gear opens policy with the stable Space folder and ID-scoped badge", async () => {
+test("the sidebar gear opens policy with the Space's live folder at click and ID-scoped badge", async () => {
   const source = await readFile(new URL("../herdr/mods/pool-side/spaces.js", import.meta.url), "utf8");
   const context = vm.createContext({});
   const shim = (exports) => new vm.SyntheticModule(Object.keys(exports), function () {
     for (const [k, v] of Object.entries(exports)) this.setExport(k, v);
   }, { context });
   let overlay;
+  let panes = [{ tab: "old", cwd: "/old" }, { tab: "tab", cwd: "/other" }, { tab: "tab", cwd: "/live", focused: true }];
   const api = {
     home: () => LOCAL_HOME,
     spaces: () => [], machines() {}, run() {}, exec() {}, hc() {}, watchFolder() {}, window() {}, setShared() {},
-    panes: () => [{ tab: "old", cwd: "/old" }, { tab: "tab", cwd: "/other" }, { tab: "tab", cwd: "/live", focused: true }],
+    panes: () => panes,
     openOverlay: (value) => { overlay = value; }, checking: () => true, layoutOptions: () => ({}),
     shared: (key) => key === 'herdrPool.spaceOverrides:"vps"' ? { "id:s": true, "/repo": true, "/old": true } : {},
   };
@@ -1678,18 +1763,35 @@ test("the sidebar gear opens policy with the stable Space folder and ID-scoped b
   await mod.link(name => deps[name]);
   await mod.evaluate();
   const list = new mod.namespace.SpaceList({}, false);
-  for (const [folder, tree, expected, custom] of [
-    ["/repo", false, "/repo", true], ["/linked", true, "/linked", true], ["", false, ".", true],
-  ]) {
+  for (const [folder, tree] of [["/repo", false], ["/linked", true], ["", false]]) {
     const w = { id: "s", name: "Example", folder, machine: "vps", tabs: [{ id: "old" }, { id: "tab", active: true }] };
     const row = list.row({ w, i: 0, tree }, {}, "", -1, [w]);
     const id = "space-policy-btn-s";
-    assert.equal(findNode(row, id).tooltipText.includes("custom override"), custom);
+    assert.equal(findNode(row, id).tooltipText.includes("custom override"), true);
+    // A cd after the row was drawn is still what the gear opens with.
+    panes = [{ tab: "old", cwd: "/old-after-cd" }, { tab: "tab", cwd: "/other" }];
     eventFor(row, id, "on_click")(null, { stop_propagation() {} });
     assert.equal(overlay.props.view, "space-policy");
     assert.equal(overlay.props.machine, "vps");
-    assert.equal(overlay.props.space.folder, expected);
+    assert.equal(overlay.props.space.folder, "/old-after-cd");
   }
+  panes = [];
+  const noLive = { id: "s", name: "Example", folder: "/repo", machine: "vps", tabs: [] };
+  const noLiveRow = list.row({ w: noLive, i: 0, tree: false }, {}, "", -1, [noLive]);
+  eventFor(noLiveRow, "space-policy-btn-s", "on_click")(null, { stop_propagation() {} });
+  assert.equal(overlay.props.space.folder, "/repo", "no live terminal falls back to the native folder");
+  const noFolder = { id: "e", name: "Empty", folder: "", machine: "vps", tabs: [] };
+  const noFolderRow = list.row({ w: noFolder, i: 0, tree: false }, {}, "", -1, [noFolder]);
+  eventFor(noFolderRow, "space-policy-btn-e", "on_click")(null, { stop_propagation() {} });
+  assert.equal(overlay.props.space.folder, ".", "no live terminal or native folder uses the machine fallback");
+
+  panes = [{ tab: "first", cwd: "/old" }];
+  const legacy = { id: "", name: "Legacy", machine: "vps", folder: "/inherited", tabs: [{ id: "first" }] };
+  list.shown.add(legacy.id);
+  const legacyRow = list.row(list.ordered([legacy], [])[0], {}, "", -1, [legacy]);
+  assert.ok(findNode(legacyRow, "space-policy-btn-").tooltipText.includes("custom override"));
+  eventFor(legacyRow, "space-policy-btn-", "on_click")(null, { stop_propagation() {} });
+  assert.equal(overlay.props.space.folder, "/old");
 });
 
 test("the gear for an empty Space never edits another Space's active pane", async () => {
@@ -1736,7 +1838,7 @@ test("both launch pickers respect Space key modes without changing the Accounts 
   eventFor(tree, "orch-launch-acc-or-1", "on_click")(null, f.cx);
   const args = f.commands.at(-1).args.argv;
   assert.equal(args[args.indexOf("--account") + 1], "or-1");
-  assert.equal(args[args.indexOf("--space") + 1], "/projects/repo");
+  assert.equal(args[args.indexOf("--space") + 1], "/live");
 
   bar.view.openSettingsDialog("profiles");
   const settings = await fixture(bar.overlays.at(-1).props);

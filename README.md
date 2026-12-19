@@ -134,18 +134,24 @@ configured.
 
 ### Space folders and policies
 
-By default, **Space folder** shows the directory Herdr recorded for the
-Space. Running `cd` in a pane changes the working directory for a new
-orchestrator launched from that pane. It leaves the Space folder unchanged.
+By default, **Space folder** follows the current directory of the first
+terminal in that Space. After a `cd` there, the next policy dialog and
+orchestrator launch use the new path. Switching tabs leaves the Space
+folder alone. If no terminal reports a directory, Pool falls back to the
+folder Herdr recorded when creating the Space.
+
+The launcher passes the Space folder as `--space`. The focused pane can
+supply a different working directory (`--cwd`), such as a Git worktree.
+For Git projects, Pool mounts the main repository and its worktrees.
 Outside Git, Pool can mount both directories read-write when they differ.
-Inside Git, Pool uses the main repository for the workspace mount.
 
 Open **⚙ → Space folder → Edit** beside the Space name. Enter an absolute
 directory on the selected machine, or use **Browse** for local folders.
 Choose **Save** and reopen the orchestrating harness. Its next launch uses
 the saved directory as both `--space` and `--cwd`. Existing terminals keep
 their working directories. Workers keep their assigned worktrees.
-**Use Space folder** clears the override and restores the folder from Herdr.
+**Use automatic folder** clears the saved path and follows the first
+terminal again. Hover over the button to see the destination.
 **Reset to defaults** clears policy overrides and leaves the folder alone.
 
 Each machine stores settings under the Herdr Space ID. Spaces with the same
@@ -163,9 +169,9 @@ for that provider and model before each request or retry. Removing a key
 lets its current request finish. A gateway that loses its saved account
 settings refuses new attempts until it can read the settings again.
 
-On upgrade, choose **Adopt folder rules** to copy existing rules for the
-exact original folder into a Space with no policy overrides. This is a
-one-time copy. Other Spaces using the same folder keep their own settings.
+On upgrade, **Adopt folder rules** copies the rules matching the Space's
+automatic folder into its ID, provided the Space has no policy overrides.
+This is a one-time copy. Other Spaces using that folder keep their own settings.
 To do this from the CLI, supply the existing policy path and the target ID.
 
 ```bash

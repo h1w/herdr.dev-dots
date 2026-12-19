@@ -15,10 +15,8 @@ export function place(s, ps) {
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
 
-// Policy belongs to the Space ID. The folder is only a fallback for Pool and
-// must never be inferred from a live pane (which can change after `cd`).
-function policyFolder(space) {
-  return space.folder || (space.machine ? "." : home());
+function policyFolder(space, ps = panes()) {
+  return place(space, ps) || (space.machine ? "." : home());
 }
 
 function spaceLocations(sp, ps) {
@@ -367,13 +365,14 @@ export class SpaceList {
 
   // Spaces in order, each worktree space moved under its main checkout's.
   ordered(sp, ms) {
-    const { locations } = spaceLocations(sp, panes());
+    const ps = panes();
+    const { locations } = spaceLocations(sp, ps);
     const now = Date.now();
     const list = sp.map((w, i) => {
       const key = locations[i].key;
       if (!this.shown.has(w.id) && (key in this.git || now - (this.born[w.id] ??= now) > 1500))
         this.shown.add(w.id);
-      return { w, i, g: this.git[key] ?? null };
+      return { w, i, g: this.git[key] ?? null, legacyFolder: w.id ? null : policyFolder(w, ps) };
     });
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
@@ -533,14 +532,13 @@ export class SpaceList {
       .when(g.behind > 0, (el) => el.child(div().flex_none().child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t, fill, fromIndex, sp) {
+  row({ w, i, g, tree, legacyFolder }, t, fill, fromIndex, sp) {
     const on = w.active;
     const emoji = EMOJI.exec(w.name)?.[0];
     const letters = lettersOn();
     const overrides = shared(`herdrPool.spaceOverrides:${JSON.stringify(w.machine ?? null)}`) ?? {};
-    const folder = policyFolder(w);
-    const hasOverride = Boolean(overrides[`id:${w.id}`] ||
-      (!w.id && folder && overrides[folder.replace(/\/+$/, "") || "/"]));
+    const policyKey = w.id ? `id:${w.id}` : (legacyFolder ?? policyFolder(w)).replace(/\/+$/, "") || "/";
+    const hasOverride = Boolean(overrides[policyKey]);
 
     const openSpacePolicy = (_e, cx) => {
       cx.stop_propagation();
@@ -558,7 +556,8 @@ export class SpaceList {
           space: {
             id: w.id,
             name: w.name,
-            folder,
+            // The first terminal may have changed directories since the row rendered.
+            folder: policyFolder(w),
           },
         },
       });

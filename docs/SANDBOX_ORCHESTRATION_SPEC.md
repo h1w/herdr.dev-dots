@@ -588,6 +588,8 @@ Upgrade `renderSettingsDialog()` to a **3-tab modal** with a segmented tab switc
   - Render a subtle `⚙` icon button on the right side of the row **ONLY when `!tree`** (main Spaces only, NEVER nested worktrees).
   - Show a tiny accent dot on the `⚙` icon when the Space has custom overrides (different from global defaults).
   - Clicking `⚙` calls `cx.stop_propagation()` and opens an overlay dialog (`mod: "usage-bar", props: { view: "space-policy", space: { id: w.id, name: w.name, folder: resolvedFolder } }`).
+  - Resolve the automatic folder from the first terminal reporting a working directory in the selected Space's own tabs. This matches the sidebar's project location. Use the creation folder only if there is no live directory. Opening the dialog takes a snapshot of that path for the edit.
+  - Use the same automatic folder for launch and worker history. A saved per-ID folder takes precedence. Selecting another tab can change the launch `--cwd` while the first terminal continues to determine `--space`. Never save a detected path as an override.
 - **Space Policy Dialog (`view: "space-policy"` in `usage-bar`):**
   - Reads the active machine’s `herdr-pool space get <folder> --space-id=<id>` and confirms the returned ID before allowing edits.
   - Shows the effective folder, accepts absolute paths on the selected machine and provides a native local folder picker. Saving applies the new folder on the next launch of the orchestrating harness.
