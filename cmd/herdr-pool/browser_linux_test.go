@@ -121,7 +121,7 @@ func TestBrowserRequiresLiveLocalOrchestrator(t *testing.T) {
 		if _, err := q.session(ctx, p); !errors.Is(err, errNoBrowserAccess) || enabled() {
 			t.Fatalf("accepted ineligible session %+v", bad)
 		}
-		if !q.matches(bad) || !browserLeaseActive(p, bad) {
+		if !q.matches(bad) || !sessionLeaseActive(p, bad) {
 			if !errors.Is(relayBrowserRequest(p, q.Args), errNoBrowserAccess) {
 				t.Fatal("environment flag alone granted access")
 			}

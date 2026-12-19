@@ -3,6 +3,7 @@ package modelcards
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -74,8 +75,15 @@ func TestManualRefreshRetiresOnlyConfirmedFields(t *testing.T) {
 	}
 	now = now.Add(61 * time.Minute)
 	d = refresh()
-	if got := d.Describe(r, "medium", "test", now); !strings.Contains(got, "aa5=18 fc2=23%") || !strings.Contains(got, "manual(fc2,follow)") {
+	got, scores := d.DescribeWithScores(r, "medium", "test", now)
+	if !strings.Contains(got, "aa5=18 fc2=23%") || !strings.Contains(got, "manual(fc2,follow)") {
 		t.Fatal(got)
+	}
+	if !maps.Equal(scores, map[string]float64{"aa5": 18, "fc2": 23, "follow": 71.1}) {
+		t.Fatal("routing comparison differs from the published and manual card", scores)
+	}
+	if _, low := d.DescribeWithScores(r, "low", "test", now); !maps.Equal(low, map[string]float64{"aa5": 22, "follow": 71.1}) {
+		t.Fatal("measurements crossed efforts", low)
 	}
 	if got := d.Mode(r, "low", now); got.AA == nil || *got.AA != 22 {
 		t.Fatal("wrong effort overwritten", got)

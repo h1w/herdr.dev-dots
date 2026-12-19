@@ -94,6 +94,11 @@ type SpacePolicy struct {
 	ModelNotes              map[string]string             `json:"model_notes,omitempty"`                // per-Space model routing notes (<harness>:<model-id> -> note or "__clear__")
 	ExtraROPaths            []string                      `json:"extra_ro_paths,omitempty"`
 	ExtraRWPaths            []string                      `json:"extra_rw_paths,omitempty"`
+
+	// AllowedAccounts is omitted when empty. Remember an explicitly empty
+	// list as well as local provider pauses while global access is selected.
+	HasSavedAccountList        bool            `json:"has_saved_account_list,omitempty"`
+	DormantAPIPoolHerdrEnabled map[string]bool `json:"dormant_api_pool_herdr_enabled,omitempty"`
 }
 
 type WorkspaceResolution struct {
@@ -649,19 +654,40 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 	if len(sp.APIKeyModes) > 0 {
 		return true
 	}
-	if len(sp.APIPoolHerdrEnabled) > 0 || len(sp.APISeparateHerdrEnabled) > 0 {
+	if len(sp.APIPoolHerdrEnabled) > 0 || len(sp.DormantAPIPoolHerdrEnabled) > 0 || len(sp.APISeparateHerdrEnabled) > 0 {
 		return true
 	}
 	if len(cleanModelNotesMap(sp.ModelNotes, true)) > 0 {
 		return true
 	}
-	if !sp.UseDefaultProfiles || !sp.UseDefaultAccounts {
+	if !sp.UseDefaultProfiles || !sp.UseDefaultAccounts || sp.HasSavedAccountList {
 		return true
 	}
 	if len(sp.ExtraROPaths) > 0 || len(sp.ExtraRWPaths) > 0 {
 		return true
 	}
 	return false
+}
+
+// transitionSpaceAccountList moves provider Pool pauses out of the way when a
+// Space switches to the global account list and restores them for a custom
+// list. Explicit pauses chosen while the global list is active stay active.
+func transitionSpaceAccountList(sp *SpacePolicy, useDefault bool) {
+	if sp.UseDefaultAccounts == useDefault {
+		return
+	}
+	sp.UseDefaultAccounts = useDefault
+	sp.HasSavedAccountList = useDefault
+	if useDefault {
+		sp.DormantAPIPoolHerdrEnabled = sp.APIPoolHerdrEnabled
+		sp.APIPoolHerdrEnabled = nil
+		return
+	}
+	if saved := sp.DormantAPIPoolHerdrEnabled; len(saved) != 0 {
+		maps.Copy(saved, sp.APIPoolHerdrEnabled)
+		sp.APIPoolHerdrEnabled = saved
+	}
+	sp.DormantAPIPoolHerdrEnabled = nil
 }
 
 func herdrWorktreesBaseDir() string {
@@ -1773,6 +1799,7 @@ func cmdSpaceSet(p Paths, args []string) {
 			sp.Folder = folder
 			sp.APIKeyModes = maps.Clone(sp.APIKeyModes)
 			sp.APIPoolHerdrEnabled = maps.Clone(sp.APIPoolHerdrEnabled)
+			sp.DormantAPIPoolHerdrEnabled = maps.Clone(sp.DormantAPIPoolHerdrEnabled)
 			sp.APISeparateHerdrEnabled = maps.Clone(sp.APISeparateHerdrEnabled)
 		}
 		if spaceID != "" {
@@ -2054,7 +2081,7 @@ func cmdSpaceSet(p Paths, args []string) {
 			if err != nil {
 				return fmt.Errorf("invalid --use-default-accounts: %w", err)
 			}
-			sp.UseDefaultAccounts = v
+			transitionSpaceAccountList(&sp, v)
 		}
 		if allowedAccSet {
 			raw := strings.TrimSpace(*allowedAccStr)

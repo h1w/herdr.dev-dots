@@ -639,3 +639,125 @@ func equalStringMap(a, b map[string]string) bool {
 	}
 	return true
 }
+
+func TestSpaceAccountListRestoresProviderPauses(t *testing.T) {
+	paused := func(providerFlags map[string]bool) bool {
+		enabled, ok := providerFlags["openrouter"]
+		return ok && !enabled
+	}
+	t.Setenv("HERDR_POOL_CONFIG_DIR", t.TempDir())
+	t.Setenv("HERDR_POOL_DATA_DIR", t.TempDir())
+	t.Setenv("HERDR_POOL_TEST_API_KEYS_HELPER", "1")
+	paths, err := resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAPIKeyConfig(paths, openRouterKeys, APIKeyConfig{Keys: []APIKeyEntry{
+		{ID: "or-1", APIKey: "fixture-or-1", Enabled: true, AllowHerdr: true},
+		{ID: "or-2", APIKey: "fixture-or-2", Enabled: true, AllowHerdr: true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	space := t.TempDir()
+	run := func(args ...string) ([]byte, error) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], append([]string{"-test.run=^TestAPIKeysCommandHelper$", "--"}, args...)...)
+		return cmd.CombinedOutput()
+	}
+	set := func(args ...string) {
+		t.Helper()
+		out, err := run(append([]string{"space", "set", space, "--space-id=space-transition"}, args...)...)
+		if err != nil {
+			t.Fatalf("space set %v: %v: %s", args, err, out)
+		}
+	}
+	get := func() ResolvedSpacePolicy {
+		t.Helper()
+		out, err := run("space", "get", space, "--space-id=space-transition")
+		if err != nil {
+			t.Fatalf("space get: %v: %s", err, out)
+		}
+		var result struct{ Policy ResolvedSpacePolicy }
+		if err := json.Unmarshal(out, &result); err != nil {
+			t.Fatalf("decode policy: %v: %s", err, out)
+		}
+		return result.Policy
+	}
+
+	set("--use-default-accounts=false", "--allowed-accounts=or-1,or-2", "--api-pool-herdr=openrouter=false")
+	policy := get()
+	if policy.RawPolicy.UseDefaultAccounts || !paused(policy.RawPolicy.APIPoolHerdrEnabled) ||
+		len(policy.RawPolicy.DormantAPIPoolHerdrEnabled) != 0 || policy.EffectiveAPIKeyModes["or-1"] != "off" {
+		t.Fatalf("custom list should own its Pool pause: raw=%+v effective=%v", policy.RawPolicy, policy.EffectiveAPIKeyModes)
+	}
+
+	set("--use-default-accounts=true")
+	policy = get()
+	if !policy.RawPolicy.UseDefaultAccounts || len(policy.RawPolicy.APIPoolHerdrEnabled) != 0 ||
+		!paused(policy.RawPolicy.DormantAPIPoolHerdrEnabled) || policy.EffectiveAPIKeyModes["or-1"] != "pool" {
+		t.Fatalf("global list should suspend the saved pause: raw=%+v effective=%v", policy.RawPolicy, policy.EffectiveAPIKeyModes)
+	}
+
+	// An explicit pause chosen while global must stay active and effective.
+	set("--api-pool-herdr=openrouter=false")
+	policy = get()
+	if !paused(policy.RawPolicy.APIPoolHerdrEnabled) ||
+		!paused(policy.RawPolicy.DormantAPIPoolHerdrEnabled) || policy.EffectiveAPIKeyModes["or-1"] != "off" {
+		t.Fatalf("explicit global-list pause was not effective: raw=%+v effective=%v", policy.RawPolicy, policy.EffectiveAPIKeyModes)
+	}
+
+	// Clearing the active switch leaves the dormant local preference alone.
+	set("--api-pool-herdr=openrouter=inherit")
+	policy = get()
+	if _, exists := policy.RawPolicy.APIPoolHerdrEnabled["openrouter"]; exists ||
+		!paused(policy.RawPolicy.DormantAPIPoolHerdrEnabled) || policy.EffectiveAPIKeyModes["or-1"] != "pool" {
+		t.Fatalf("inheriting global access should keep the dormant pause: raw=%+v effective=%v", policy.RawPolicy, policy.EffectiveAPIKeyModes)
+	}
+
+	set("--use-default-accounts=false")
+	policy = get()
+	if policy.RawPolicy.UseDefaultAccounts || !paused(policy.RawPolicy.APIPoolHerdrEnabled) ||
+		len(policy.RawPolicy.DormantAPIPoolHerdrEnabled) != 0 || policy.EffectiveAPIKeyModes["or-1"] != "off" {
+		t.Fatalf("custom list should restore the saved pause: raw=%+v effective=%v", policy.RawPolicy, policy.EffectiveAPIKeyModes)
+	}
+
+	// The empty list has no JSON array or other overrides to keep its
+	// Space policy alive. It still needs to survive a round trip.
+	set("--api-pool-herdr=openrouter=true", "--allowed-accounts=none")
+	set("--use-default-accounts=true")
+	policy = get()
+	if !policy.RawPolicy.HasSavedAccountList || len(policy.RawPolicy.AllowedAccounts) != 0 ||
+		len(policy.RawPolicy.DormantAPIPoolHerdrEnabled) != 0 || policy.EffectiveAPIKeyModes["or-1"] != "pool" {
+		t.Fatalf("empty membership was not preserved: %+v", policy.RawPolicy)
+	}
+	set("--use-default-accounts=false")
+	policy = get()
+	if policy.RawPolicy.HasSavedAccountList || len(policy.AllowedAccounts) != 0 || policy.EffectiveAPIKeyModes["or-1"] != "off" {
+		t.Fatalf("empty custom list restored as %+v", policy)
+	}
+}
+
+func TestDormantPoolPauseKeepsPathPolicyOverride(t *testing.T) {
+	root := canonicalPath(t.TempDir())
+	child := filepath.Join(root, "child")
+	if err := os.MkdirAll(child, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reg := defaultRegistry()
+	reg.Spaces[root] = SpacePolicy{
+		Label: "parent", UseDefaultProfiles: true, UseDefaultAccounts: false,
+		AllowedAccounts: []string{"parent-account"},
+	}
+	reg.Spaces[child] = SpacePolicy{
+		UseDefaultProfiles: true, UseDefaultAccounts: true,
+		DormantAPIPoolHerdrEnabled: map[string]bool{"fixture-provider": false},
+	}
+	if !spacePolicyHasOverrides(reg.Spaces[child]) {
+		t.Fatal("a dormant Pool pause must keep the path policy from being dropped")
+	}
+	policy := resolveSpacePolicy(reg, nil, child)
+	enabled, ok := policy.RawPolicy.DormantAPIPoolHerdrEnabled["fixture-provider"]
+	if policy.InheritedFrom != "" || !policy.RawPolicy.UseDefaultAccounts || !ok || enabled {
+		t.Fatalf("path policy fell back to its ancestor instead of keeping the dormant pause: %+v", policy)
+	}
+}

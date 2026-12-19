@@ -121,7 +121,7 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 			Harness: meta.Harness, Profile: profile, Account: firstSidebarValue(labels[meta.AccountID], meta.AccountID),
 			Model: model, Effort: effort,
 			Browser: meta.TerminalID == id && browserSessionEligible(meta, terminal.SpaceID) &&
-				browserInstalled() && browserLeaseActive(p, meta),
+				browserInstalled() && sessionLeaseActive(p, meta),
 		}
 		providerID := sidebarPoolProvider(meta, reg)
 		if gatewayID := firstSidebarValue(meta.APIActivityProvider, providerID); gatewayID != "" &&

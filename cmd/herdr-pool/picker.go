@@ -1461,10 +1461,15 @@ func buildOrchestratorProfile(pr ProfileInfo) OrchestratorProfile {
 	}
 }
 
+// Below this point prefer a capable free alternative. This is a soft routing
+// preference, independent of the configured hard exclusion threshold.
+const jevLowReservePercent = 10
+
 // buildOrchestratorCatalog builds the strictly sanitized catalog exposed to orchestrators and JEV:
 // ONLY model ID + free/paid flag per active harness, and separately the allowed profiles per active harness
 // with system_prompt, skill names, and MCP server names (zero configs, zero proxy credentials/IPs/ports,
-// zero emails/quotas/vault paths). Exhausted/all-disabled harnesses and models disabled on all surviving
+// zero emails/quota values/vault paths). JEV gets only a per-option low reserve
+// flag. Exhausted/all-disabled harnesses and models disabled on all surviving
 // accounts are strictly excluded.
 func buildOrchestratorCatalog(
 	reg Registry,
@@ -1545,20 +1550,22 @@ func buildOrchestratorCatalog(
 				if ra.FreeModelsOnly && !free {
 					continue
 				}
+				lowReserve := false
 				if !free && !snap.APIKeyAccount && !snap.creditOnly() {
 					qg, _ := quotaGroupForModel(h, snap, &m)
 					if qg == nil {
 						continue
 					}
-					_, _, _, _, _, _, exh := evalQuotaGroup(qg, policy.MinQuotaPct)
+					_, _, _, remaining, _, _, exh := evalQuotaGroup(qg, policy.MinQuotaPct)
 					if exh {
 						continue
 					}
+					lowReserve = remaining < jevLowReservePercent
 				}
 				key := strings.ToLower(fid)
 				if idx, exists := seen[key]; exists {
 					if policy.JevAutoSelect {
-						hModels[idx].addFacts(m, allowedLvls)
+						hModels[idx].addRouteFacts(m, allowedLvls, lowReserve)
 					}
 					if free && !hModels[idx].Free {
 						hModels[idx].Free = true
@@ -1575,7 +1582,7 @@ func buildOrchestratorCatalog(
 					ReasoningLevels: allowedLvls,
 				}
 				if policy.JevAutoSelect {
-					entry.addFacts(m, allowedLvls)
+					entry.addRouteFacts(m, allowedLvls, lowReserve)
 				} else {
 					entry.Note = resolveModelNote(policy.EffectiveModelNotes, h, fid, m.ID)
 				}

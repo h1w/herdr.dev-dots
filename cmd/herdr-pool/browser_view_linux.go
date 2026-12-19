@@ -91,7 +91,7 @@ func handleBrowserRequest(p Paths, q browserRequest, timeout time.Duration) ([]b
 		}
 		return []byte("Browser pane open."), nil
 	}
-	if !browserLeaseActive(p, m) {
+	if !sessionLeaseActive(p, m) {
 		return nil, errNoBrowserAccess
 	}
 	switch args[0] {

@@ -11,8 +11,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 // ZCode owns the terminal. Its CLI has no interactive initial-prompt flag and
@@ -51,11 +49,9 @@ func newZcodeTerminal(state, task, session, model, effort string, status io.Writ
 			return nil, fmt.Errorf("cannot verify the saved ZCode session, use handoff: %w", err)
 		}
 	}
-	task = strings.ReplaceAll(strings.ReplaceAll(task, "\r\n", "\n"), "\r", "\n")
-	if len(task) > 64<<10 || !utf8.ValidString(task) || strings.IndexFunc(task, func(r rune) bool {
-		return unicode.IsControl(r) && r != '\n' && r != '\t'
-	}) >= 0 {
-		return nil, errors.New("invalid or oversized ZCode terminal task")
+	task, err := normalizeTerminalTask(task)
+	if err != nil {
+		return nil, err
 	}
 	z := &zcodeTerminal{
 		state: state, task: task, session: session, model: model, effort: effort,
@@ -76,7 +72,11 @@ func (z *zcodeTerminal) observeOutput(p []byte) {
 	// OpenTUI enables bracketed paste on its loading screen. Wait for the
 	// model footer as well so input cannot be lost in the startup screen.
 	z.paste = z.paste || bytes.Contains(z.frame, []byte("\x1b[?2004h"))
-	if z.paste && bytes.Contains(z.frame, []byte(z.model)) {
+	marker := z.model
+	if marker == "" {
+		marker = "Type a prompt"
+	}
+	if z.paste && bytes.Contains(z.frame, []byte(marker)) {
 		z.rendered = true
 		z.frame = nil
 		close(z.ready)
@@ -89,21 +89,6 @@ func (z *zcodeTerminal) observeOutput(p []byte) {
 
 func (z *zcodeTerminal) report(status string) {
 	fmt.Fprintf(z.status, "\x1b]7501;state=%s:app=zcode\x07", status)
-}
-
-// OpenTUI commits the paste asynchronously. Sending Enter in the same
-// batch can leave the draft in the next prompt, including a /resume command.
-func submitZcodePrompt(input io.Writer, text string, stop <-chan struct{}) error {
-	if _, err := io.WriteString(input, "\x1b[200~"+text+"\x1b[201~"); err != nil {
-		return err
-	}
-	select {
-	case <-stop:
-		return nil
-	case <-time.After(150 * time.Millisecond):
-		_, err := io.WriteString(input, "\r")
-		return err
-	}
 }
 
 func (z *zcodeTerminal) monitor(input io.Writer, stop <-chan struct{}) error {
@@ -127,7 +112,7 @@ func (z *zcodeTerminal) runMonitor(input io.Writer, stop <-chan struct{}, timeou
 	if z.session != "" {
 		// CLI --resume selects a runtime, but only the TUI /resume command
 		// rebuilds the visible transcript. Start in the ordinary composer.
-		if err := submitZcodePrompt(input, "/resume "+z.session, stop); err != nil {
+		if err := submitTerminalPrompt(input, "/resume "+z.session, stop); err != nil {
 			return fmt.Errorf("request ZCode resume: %w", err)
 		}
 	}
@@ -201,7 +186,7 @@ func (z *zcodeTerminal) runMonitor(input io.Writer, stop <-chan struct{}, timeou
 			submitted = true
 			if z.task == "" {
 				z.report("idle")
-			} else if err := submitZcodePrompt(input, z.task, stop); err != nil {
+			} else if err := submitTerminalPrompt(input, z.task, stop); err != nil {
 				return fmt.Errorf("submit task to ZCode: %w", err)
 			} else {
 				waitingForTurn = time.Now()
@@ -317,4 +302,72 @@ func (c *zcodeLogCursor) read(path string, size int64, handle func(zcodeTurnEven
 		c.discard = false
 	}
 	return nil
+}
+
+// Unlike a routed worker, an orchestrator can change models and switch
+// sessions from the native UI. Observe its live turns without pinning a
+// worker session or replaying a previous launch's log.
+type zcodeOrchestrator struct {
+	*zcodeTerminal
+}
+
+func newZcodeOrchestrator(root, task string, status io.Writer) (*zcodeOrchestrator, error) {
+	task, err := normalizeTerminalTask(task)
+	if err != nil {
+		return nil, err
+	}
+	z := &zcodeTerminal{state: root, task: task, status: status, logs: make(map[string]*zcodeLogCursor),
+		ready: make(chan struct{})}
+	if err := z.readEvents(nil); err != nil {
+		return nil, err
+	}
+	return &zcodeOrchestrator{z}, nil
+}
+
+func (z *zcodeOrchestrator) monitor(input io.Writer, stop <-chan struct{}) error {
+	ticker := time.NewTicker(180 * time.Millisecond)
+	defer ticker.Stop()
+	ready := z.ready
+	started := time.Now()
+	var session, turn string
+	for {
+		select {
+		case <-stop:
+			return nil
+		case <-ready:
+			ready = nil
+			if z.task != "" {
+				if err := submitTerminalPrompt(input, z.task, stop); err != nil {
+					return err
+				}
+			} else if turn == "" {
+				z.report("idle")
+			}
+		case <-ticker.C:
+		}
+		if ready != nil && z.task != "" && time.Since(started) > 60*time.Second {
+			return errors.New("ZCode did not display the composer. No task was submitted")
+		}
+		// The orchestrator owns its session. Failure to observe an optional
+		// log (e.g. during rotation) must not terminate the user's CLI.
+		_ = z.readEvents(func(e zcodeTurnEvent) {
+			if e.SessionID == "" || e.TurnID == "" {
+				return
+			}
+			switch e.Event {
+			case "turn.started":
+				session, turn = e.SessionID, e.TurnID
+				z.report("working")
+			case "turn.completed", "turn.failed":
+				if session == e.SessionID && turn == e.TurnID {
+					session, turn = "", ""
+					state := "idle"
+					if e.Event == "turn.failed" {
+						state = "error"
+					}
+					z.report(state)
+				}
+			}
+		})
+	}
 }

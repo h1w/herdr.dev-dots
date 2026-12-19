@@ -339,7 +339,30 @@ func TestOpencodeLaunchArgsUsesStandaloneAndAuto(t *testing.T) {
 		t.Fatalf("expected opencode YOLO flag in edit-profile: %s", a)
 	}
 	if a := strings.Join(buildKimiLaunchArgs(LaunchOpts{BinPath: "kimi", EditProfile: true, Autonomous: true}), " "); !strings.Contains(a, "--auto") {
-		t.Fatalf("expected kimi YOLO flag in edit-profile: %s", a)
+		t.Fatalf("expected kimi auto flag in edit-profile: %s", a)
+	}
+}
+
+func TestKimiLaunchArgsInteractiveYOLOAndResume(t *testing.T) {
+	args := buildKimiLaunchArgs(LaunchOpts{BinPath: "kimi", Model: "m", Effort: "max", Task: "task", Autonomous: true, InteractiveTTY: true, Resume: true})
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--yolo") || !strings.Contains(joined, "--continue") || strings.Contains(joined, "--prompt") {
+		t.Fatalf("interactive resume launch wrong: %q", args)
+	}
+	args = buildKimiLaunchArgs(LaunchOpts{BinPath: "kimi", Model: "m", Effort: "max", Task: "task", Autonomous: true, InteractiveTTY: true})
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "--yolo") || strings.Contains(joined, "--prompt") {
+		t.Fatalf("interactive new-task launch wrong: %q", args)
+	}
+	args = buildKimiLaunchArgs(LaunchOpts{BinPath: "kimi", EditProfile: true, Autonomous: true})
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "--auto") {
+		t.Fatalf("edit-profile launch wrong: %q", args)
+	}
+	args = buildKimiLaunchArgs(LaunchOpts{BinPath: "kimi", Model: "m", Task: "task", Autonomous: true, InteractiveTTY: false})
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "--prompt task") {
+		t.Fatalf("non-tty print launch wrong: %q", args)
 	}
 }
 

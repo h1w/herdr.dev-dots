@@ -60,25 +60,32 @@ func readOpenCodeRetry(q activityQuery, nowMS int64) *activityRetry {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
 	defer cancel()
-	var term struct {
-		Address   string
-		CreatedMS int64 `json:"created_ms"`
-		State     string
-		Status    struct{ App, State string }
-	}
+	var term coreTerminal
 	if !readCoreJSON(ctx, &term, "get", "--json", q.ID) ||
 		term.Address != q.ID || term.CreatedMS != q.CreatedMS || term.State != "live" ||
 		term.Status.App != "opencode" || term.Status.State != "working" {
 		return nil
 	}
+	screen, ok := readCoreScreen(ctx, q.ID)
+	if !ok {
+		return nil
+	}
+	return parseOpenCodeRetry(screen, nowMS)
+}
+
+type coreTerminal struct {
+	Address, Parent, State string
+	CreatedMS              int64 `json:"created_ms"`
+	Status                 struct{ App, State string }
+}
+
+func readCoreScreen(ctx context.Context, id string) (string, bool) {
 	var current struct {
 		Complete bool
 		Text     string
 	}
-	if !readCoreJSON(ctx, &current, "read", "--json", "--lines", "0", q.ID) || !current.Complete {
-		return nil
-	}
-	return parseOpenCodeRetry(current.Text, nowMS)
+	ok := readCoreJSON(ctx, &current, "read", "--json", "--lines", "0", id)
+	return current.Text, ok && current.Complete
 }
 
 // Read the current screen only, in the same machine's CLI. Never send text,

@@ -1945,8 +1945,16 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 func buildKimiLaunchArgs(opts LaunchOpts) []string {
 	args := []string{opts.BinPath}
 	task := strings.TrimSpace(opts.Task)
-	if opts.Autonomous && task == "" {
-		args = append(args, "--auto")
+	// Kimi Code's interactive TUI asks for questions and plans in --yolo mode
+	// while still auto-approving routine tool calls. --auto is "Never Ask" and
+	// --prompt is one-shot print mode, so neither fits an interactive worker.
+	interactive := opts.InteractiveTTY && !opts.EditProfile
+	if opts.Autonomous {
+		if interactive {
+			args = append(args, "--yolo")
+		} else if task == "" {
+			args = append(args, "--auto")
+		}
 	}
 	if m := strings.TrimSpace(opts.Model); m != "" {
 		args = append(args, "--model", m)
@@ -1955,7 +1963,7 @@ func buildKimiLaunchArgs(opts LaunchOpts) []string {
 		args = append(args, "--continue")
 	}
 	args = append(args, opts.ExtraArgs...)
-	if task != "" {
+	if task != "" && !interactive {
 		// Native print mode uses auto approvals itself and rejects --auto.
 		args = append(args, "--prompt", opts.Task)
 	}

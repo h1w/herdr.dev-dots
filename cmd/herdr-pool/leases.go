@@ -186,3 +186,46 @@ func unlockLeaseDirectory(lock *os.File) {
 	_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	_ = lock.Close()
 }
+
+func sessionLeaseActive(p Paths, m SessionMeta) bool {
+	if !validRunID(m.RunID) {
+		return false
+	}
+	f, err := os.Open(p.LeasePath(m.RunID))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var lease leaseFileEntry
+	return json.NewDecoder(io.LimitReader(f, 32768)).Decode(&lease) == nil && lease.LeaseLock &&
+		lease.RunID == m.RunID && lease.Profile == m.Profile && lease.SpaceKey == m.SpaceKey &&
+		lease.Harness == m.Harness && lease.AccountID == m.AccountID &&
+		errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
+}
+
+func findLeasedSession(p Paths, runID string, matches func(SessionMeta) bool) (SessionMeta, bool) {
+	ids := []string{runID}
+	if runID == "" {
+		// A terminal ID alone is insufficient. Search only locked Pool runs.
+		ids = nil
+		leases, err := os.ReadDir(p.LeasesDir)
+		if err != nil {
+			return SessionMeta{}, false
+		}
+		for _, entry := range leases {
+			if id, ok := strings.CutSuffix(entry.Name(), ".json"); ok {
+				ids = append(ids, id)
+			}
+		}
+	}
+	for _, id := range ids {
+		if !validRunID(id) {
+			continue
+		}
+		m, err := loadSessionMeta(p.SessionDir(id))
+		if err == nil && m.RunID == id && matches(m) && sessionLeaseActive(p, m) {
+			return m, true
+		}
+	}
+	return SessionMeta{}, false
+}

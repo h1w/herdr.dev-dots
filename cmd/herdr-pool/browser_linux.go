@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 )
@@ -121,7 +120,7 @@ func relayBrowserRequest(p Paths, args []string) error {
 		return errNoBrowserAccess
 	}
 	m, err := loadSessionMeta(p.SessionDir(q.RunID))
-	if err != nil || !q.matches(m) || !browserLeaseActive(p, m) {
+	if err != nil || !q.matches(m) || !sessionLeaseActive(p, m) {
 		return errNoBrowserAccess
 	}
 	if _, err := browserAction(args); err != nil {
@@ -164,22 +163,6 @@ func (q browserRequest) matches(m SessionMeta) bool {
 		(q.RunID == "" || m.RunID == q.RunID) && sidebarLaunchDelay(m, sidebarTerminal{CreatedMS: q.CreatedMS}) >= 0
 }
 
-func browserLeaseActive(p Paths, m SessionMeta) bool {
-	if !validRunID(m.RunID) {
-		return false
-	}
-	f, err := os.Open(p.LeasePath(m.RunID))
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	var lease leaseFileEntry
-	return json.NewDecoder(io.LimitReader(f, 32768)).Decode(&lease) == nil && lease.LeaseLock &&
-		lease.RunID == m.RunID && lease.Profile == m.Profile && lease.SpaceKey == m.SpaceKey &&
-		lease.Harness == m.Harness && lease.AccountID == m.AccountID &&
-		errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
-}
-
 func (q browserRequest) session(ctx context.Context, p Paths) (SessionMeta, error) {
 	if !activityTerminalID.MatchString(q.ID) || q.SpaceID == "" {
 		return SessionMeta{}, errNoBrowserAccess
@@ -193,29 +176,8 @@ func (q browserRequest) session(ctx context.Context, p Paths) (SessionMeta, erro
 		return SessionMeta{}, errNoBrowserAccess
 	}
 	q.CreatedMS = term.CreatedMS
-	ids := []string{q.RunID}
-	if q.RunID == "" {
-		// Desktop clicks only carry terminal identity. Search active leases
-		// rather than walking every user's past session on every web click.
-		ids = nil
-		leases, err := os.ReadDir(p.LeasesDir)
-		if err != nil {
-			return SessionMeta{}, errNoBrowserAccess
-		}
-		for _, entry := range leases {
-			if id, ok := strings.CutSuffix(entry.Name(), ".json"); ok {
-				ids = append(ids, id)
-			}
-		}
-	}
-	for _, id := range ids {
-		if !validRunID(id) {
-			continue
-		}
-		m, err := loadSessionMeta(p.SessionDir(id))
-		if err == nil && m.RunID == id && q.matches(m) && browserLeaseActive(p, m) {
-			return m, nil
-		}
+	if m, ok := findLeasedSession(p, q.RunID, q.matches); ok {
+		return m, nil
 	}
 	return SessionMeta{}, errNoBrowserAccess
 }

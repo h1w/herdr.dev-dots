@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,9 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -86,137 +90,108 @@ func makeRawTerminal(fd uintptr) (func(), error) {
 	}, nil
 }
 
-// osc7501StartupFilter wraps a PTY output stream for TUI agents launched with an initial `--task`.
-// Many TUI agents (such as OpenCode) emit an initial OSC 7501 `state=idle` while booting BEFORE
-// submitting `--prompt` and transitioning to `state=working`. If `hc wait` runs right after
-// `hc run --bg`, that spurious startup `idle` makes `hc wait` return immediately at `turn 0`.
-//
-// This filter drops any OSC 7501 `state=idle` sequences until the child emits its first
-// `state=working` / `state=done` / `state=blocked` / `state=error` report, after which it
-// switches to zero-overhead raw passthrough for the rest of the session.
+// Drop the startup idle emitted before an initial task. For interactive Pool
+// sessions also observe subsequent root reports (including split BEL/ST frames).
+// A frame callback can defer a report while a question is on screen.
 type osc7501StartupFilter struct {
-	dst         io.Writer
-	passthrough bool
-	inEsc       bool
-	escBuf      []byte
+	dst     io.Writer
+	startup bool
+	onState func(state string, frame []byte) bool
+	pending []byte
 }
 
 func newOSC7501StartupFilter(dst io.Writer) *osc7501StartupFilter {
-	return &osc7501StartupFilter{dst: dst}
+	return &osc7501StartupFilter{dst: dst, startup: true}
 }
 
 const (
 	osc7501Prefix     = "\x1b]7501;"
-	osc7501MaxBufSize = 1024
+	osc7501MaxBufSize = 4096
 )
 
 func (f *osc7501StartupFilter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+	n := len(p)
+	if len(f.pending) != 0 {
+		p = append(f.pending, p...)
+		f.pending = nil
 	}
-	if f.passthrough {
-		return f.dst.Write(p)
+	prefix := []byte(osc7501Prefix)
+	for len(p) > 0 {
+		if !f.startup && f.onState == nil {
+			_, err := f.dst.Write(p)
+			return n, err
+		}
+		i := bytes.Index(p, prefix)
+		if i < 0 {
+			// A partial prefix can straddle two PTY reads. Pass through
+			// unrelated CSI/OSC and regular text in a single write.
+			i = len(p)
+			if j := bytes.LastIndexByte(p, '\x1b'); j >= 0 && bytes.HasPrefix(prefix, p[j:]) {
+				i = j
+			}
+		}
+		if i > 0 {
+			if _, err := f.dst.Write(p[:i]); err != nil {
+				return n, err
+			}
+			p = p[i:]
+		}
+		if len(p) < len(prefix) {
+			break
+		}
+		end := bytes.IndexAny(p[len(prefix):], "\x07\x1b")
+		if end < 0 || (end+len(prefix)+1 == len(p) && p[len(p)-1] == '\x1b') {
+			if len(p) < osc7501MaxBufSize {
+				break
+			}
+			// Never retain unbounded output from an unterminated frame.
+			_, err := f.dst.Write(p)
+			return n, err
+		}
+		end += len(prefix)
+		size := end + 1
+		valid := p[end] == '\x07'
+		if !valid {
+			if p[end+1] == '\\' {
+				size++
+				valid = true
+			} else {
+				// A new escape aborts this malformed report.
+				size = end
+			}
+		}
+		pass := true
+		if valid && size <= osc7501MaxBufSize {
+			state := parseOSC7501State(string(p[len(prefix):end]))
+			switch state {
+			case "idle", "working", "done", "blocked", "error":
+				if f.startup && state == "idle" {
+					pass = false
+				} else {
+					f.startup = false
+					if f.onState != nil {
+						pass = f.onState(state, p[:size])
+					}
+				}
+			}
+		}
+		if pass {
+			if _, err := f.dst.Write(p[:size]); err != nil {
+				return n, err
+			}
+		}
+		p = p[size:]
 	}
-
-	written := len(p)
-	i := 0
-	for i < len(p) {
-		if f.passthrough {
-			if _, err := f.dst.Write(p[i:]); err != nil {
-				return written, err
-			}
-			return written, nil
-		}
-
-		if !f.inEsc {
-			idx := bytes.IndexByte(p[i:], 0x1b)
-			if idx < 0 {
-				if _, err := f.dst.Write(p[i:]); err != nil {
-					return written, err
-				}
-				return written, nil
-			}
-			if idx > 0 {
-				if _, err := f.dst.Write(p[i : i+idx]); err != nil {
-					return written, err
-				}
-			}
-			f.inEsc = true
-			f.escBuf = append(f.escBuf[:0], 0x1b)
-			i += idx + 1
-			continue
-		}
-
-		b := p[i]
-		i++
-		f.escBuf = append(f.escBuf, b)
-
-		// Verify prefix matches "\x1b]7501;" as early as possible so CSI/other OSC never stall
-		if len(f.escBuf) <= len(osc7501Prefix) {
-			if !strings.HasPrefix(osc7501Prefix, string(f.escBuf)) {
-				if err := f.flushEsc(); err != nil {
-					return written, err
-				}
-			}
-			continue
-		}
-
-		// We are inside "\x1b]7501;..." — check for BEL (0x07) or ST ("\x1b\\")
-		var payload []byte
-		terminated := false
-		if b == 0x07 {
-			payload = f.escBuf[len(osc7501Prefix) : len(f.escBuf)-1]
-			terminated = true
-		} else if len(f.escBuf) >= len(osc7501Prefix)+2 && f.escBuf[len(f.escBuf)-2] == 0x1b && b == '\\' {
-			payload = f.escBuf[len(osc7501Prefix) : len(f.escBuf)-2]
-			terminated = true
-		} else if len(f.escBuf) >= osc7501MaxBufSize {
-			// Safety cap: flush abnormally long sequence untouched
-			if err := f.flushEsc(); err != nil {
-				return written, err
-			}
-			continue
-		}
-
-		if !terminated {
-			continue
-		}
-
-		stateVal := parseOSC7501State(string(payload))
-		switch stateVal {
-		case "idle":
-			// Suppress spurious startup idle before the child starts working on the initial task
-			f.inEsc = false
-			f.escBuf = f.escBuf[:0]
-		case "working", "done", "blocked", "error":
-			// Child has taken over OSC 7501 lifecycle; forward and permanently latch passthrough
-			f.passthrough = true
-			if err := f.flushEsc(); err != nil {
-				return written, err
-			}
-		default:
-			if err := f.flushEsc(); err != nil {
-				return written, err
-			}
-		}
-	}
-	return written, nil
+	f.pending = bytes.Clone(p)
+	return n, nil
 }
 
 func (f *osc7501StartupFilter) Flush() error {
-	if f.inEsc && len(f.escBuf) > 0 {
-		return f.flushEsc()
-	}
-	return nil
-}
-
-func (f *osc7501StartupFilter) flushEsc() error {
-	f.inEsc = false
-	if len(f.escBuf) == 0 {
+	if len(f.pending) == 0 {
 		return nil
 	}
-	_, err := f.dst.Write(f.escBuf)
-	f.escBuf = f.escBuf[:0]
+	_, err := f.dst.Write(f.pending)
+	f.pending = nil
 	return err
 }
 
@@ -239,7 +214,34 @@ func parseOSC7501State(payload string) string {
 	return ""
 }
 
-// A native TUI without OSC 7501 support can provide a lifecycle observer.
+// Only paste text into the composer. Reject terminal controls, including
+// anything that could terminate a bracketed paste or submit a separate line.
+func normalizeTerminalTask(task string) (string, error) {
+	task = strings.ReplaceAll(strings.ReplaceAll(task, "\r\n", "\n"), "\r", "\n")
+	if len(task) > 64<<10 || !utf8.ValidString(task) || strings.IndexFunc(task, func(r rune) bool {
+		return unicode.IsControl(r) && r != '\n' && r != '\t'
+	}) >= 0 {
+		return "", errors.New("invalid or oversized terminal task")
+	}
+	return task, nil
+}
+
+// OpenTUI commits the paste asynchronously. Sending Enter in the same
+// batch can leave the draft in the next prompt, including a /resume command.
+func submitTerminalPrompt(input io.Writer, text string, stop <-chan struct{}) error {
+	if _, err := io.WriteString(input, "\x1b[200~"+text+"\x1b[201~"); err != nil {
+		return err
+	}
+	select {
+	case <-stop:
+		return nil
+	case <-time.After(150 * time.Millisecond):
+		_, err := io.WriteString(input, "\r")
+		return err
+	}
+}
+
+// An interactive TUI can provide a startup or lifecycle observer.
 // Output remains byte-for-byte the child's own terminal. The PTY reader calls
 // observeOutput and a separate goroutine runs monitor until the child exits.
 type ptyObserver interface {
@@ -247,10 +249,10 @@ type ptyObserver interface {
 	monitor(input io.Writer, stop <-chan struct{}) error
 }
 
-// runCommandWithOSC7501StartupFilter runs cmd inside a transparent PTY that suppresses
-// startup OSC 7501 `state=idle` reports until the child emits `state=working` (or done/blocked/error),
-// while emitting an immediate initial `state=working` so `hc wait` never wakes up early on boot.
-func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer ptyObserver) (int, error) {
+// Use a transparent PTY for interactive Pool sessions. Only a launch with
+// an initial task starts out working and suppresses premature idle reports.
+func runInteractiveTerminal(cmd *exec.Cmd, output *terminalQuestions, observer ptyObserver) (int, error) {
+	defer output.Close()
 	ptmx, pts, err := openPTY()
 	if err != nil {
 		return 1, err
@@ -264,8 +266,8 @@ func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer 
 	}
 
 	// Emit initial working status before starting bwrap so `hc wait` blocks immediately on launch
-	if appName != "" {
-		_, _ = fmt.Fprintf(os.Stdout, "\x1b]7501;state=working:app=%s\x07", appName)
+	if output.filter.startup {
+		_, _ = fmt.Fprintf(os.Stdout, "\x1b]7501;state=working:app=%s\x07", terminalApp(output.meta.Harness))
 	}
 
 	cmd.Stdin = pts
@@ -336,6 +338,7 @@ func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer 
 				if _, werr := ptmx.Write(buf[:n]); werr != nil {
 					return
 				}
+				output.afterInput()
 			}
 			if rerr != nil {
 				return
@@ -343,8 +346,7 @@ func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer 
 		}
 	}()
 
-	// Forward ptmx -> OSC 7501 startup-idle filter -> stdout
-	filter := newOSC7501StartupFilter(os.Stdout)
+	// Forward output without waiting on screen inspection or parent delivery.
 	outDone := make(chan struct{})
 	go func() {
 		defer close(outDone)
@@ -352,15 +354,12 @@ func runCommandWithOSC7501StartupFilter(cmd *exec.Cmd, appName string, observer 
 		for {
 			n, rerr := ptmx.Read(buf)
 			if n > 0 {
+				_, _ = output.Write(buf[:n])
 				if observer != nil {
-					_, _ = os.Stdout.Write(buf[:n])
 					observer.observeOutput(buf[:n])
-				} else {
-					_, _ = filter.Write(buf[:n])
 				}
 			}
 			if rerr != nil {
-				_ = filter.Flush()
 				return
 			}
 		}

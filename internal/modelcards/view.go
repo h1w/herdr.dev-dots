@@ -22,6 +22,9 @@ type Details struct {
 	Sources     []SourceInfo      `json:"sources,omitempty"`
 	FillVersion string            `json:"fill_version,omitempty"`
 	Manual      []string          `json:"manual,omitempty"`
+	// Keep the numbers alongside the annotated strings for routing. Never
+	// recover metrics by parsing rendered cards, provider IDs or user text.
+	baseValues map[string]float64
 }
 type Measurement struct {
 	AA     *float64 `json:"aa5,omitempty"`
@@ -73,7 +76,7 @@ func (e ratingEntry) publishedFor(source, release string, levels []string) []Pub
 }
 
 func (db *Database) rawDetails(r Route, now time.Time) Details {
-	d := Details{Base: map[string]string{}, Ref: Facts{"?", "?"}}
+	d := Details{Base: map[string]string{}, Ref: Facts{"?", "?"}, baseValues: map[string]float64{}}
 	for _, k := range metrics {
 		d.Base[k] = "?"
 	}
@@ -103,6 +106,7 @@ func (db *Database) rawDetails(r Route, now time.Time) Details {
 				v += "*"
 			}
 			d.Base[k] = v
+			d.baseValues[k] = score.Value
 		}
 	}
 	return d
@@ -125,6 +129,7 @@ func (db *Database) details(r Route, now time.Time) Details {
 			d.Ref.JSON = numeric(v)
 		default:
 			d.Base[k] = numeric(v)
+			d.baseValues[k] = v
 		}
 		d.Manual = append(d.Manual, k)
 	}
@@ -192,6 +197,13 @@ func (db *Database) Mode(r Route, level string, now time.Time) Measurement {
 }
 
 func (db *Database) Describe(route Route, level, pool string, now time.Time) string {
+	text, _ := db.DescribeWithScores(route, level, pool, now)
+	return text
+}
+
+// DescribeWithScores returns only measurements actually shown on this card,
+// including manual values and the selected effort's verified measurements.
+func (db *Database) DescribeWithScores(route Route, level, pool string, now time.Time) (string, map[string]float64) {
 	d := db.details(route, now)
 	m := db.Mode(route, level, now)
 	ref, base, mode := "?", "?", "?"
@@ -213,9 +225,11 @@ func (db *Database) Describe(route Route, level, pool string, now time.Time) str
 		aa, fc := "?", "?"
 		if m.AA != nil {
 			aa = numeric(*m.AA)
+			d.baseValues["aa5"] = *m.AA
 		}
 		if m.FC2 != nil {
 			fc = numeric(*m.FC2) + "%"
+			d.baseValues["fc2"] = *m.FC2
 		}
 		mode = "aa5=" + aa + " fc2=" + fc
 	}
@@ -225,7 +239,7 @@ func (db *Database) Describe(route Route, level, pool string, now time.Time) str
 		slices.Sort(fields)
 		out += " | manual(" + strings.Join(fields, ",") + ")"
 	}
-	return out
+	return out, d.baseValues
 }
 
 func (s Store) Inspect(db *Database, route Route, now time.Time) Details {

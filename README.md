@@ -58,6 +58,32 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Built-in orchestrators reuse host Git credential-store/cache settings, the SSH agent, and GitHub CLI auth. Run `gh auth login` on the host for GitHub HTTPS or load your key into the host SSH agent for SSH. Worker sandboxes do not inherit this access.
   - Architecture & extensibility docs: [docs/SANDBOX_ORCHESTRATION_SPEC.md](docs/SANDBOX_ORCHESTRATION_SPEC.md) and [docs/ADDING_NEW_HARNESS.md](docs/ADDING_NEW_HARNESS.md).
 
+### Questions in interactive terminals
+
+When an orchestrator needs input, Herdr uses its usual **Needs you**
+indicator, notifications and sound settings. In Codex, press **Shift+←**
+to open a queued question. An optional question can stay open while the
+agent continues working. Opening the form or moving between options
+keeps the same alert active.
+
+For a worker, Pool sends a short notice to its running parent orchestrator
+in the same Space. This also works with `hc run --no-notify`. The notice
+contains the terminal ID and handling instructions. The orchestrator
+reads the live dialog, chooses an authorized answer and verifies that work
+resumed. This includes setup choices such as OpenCode Web Search and
+additional confirmation screens in Kimi and ZCode. A decision outside
+the task's authorization still goes to the user.
+
+Pool uses the native status reports from all five harnesses. For panels
+that can appear while a turn is still running, it also recognizes specific
+controls on the current Core screen. Reopen existing terminals to load
+the new Pool process and orchestrator instructions.
+
+Run `python3 tests/codex-questions-native.e2e.py` on Linux with Go, Node,
+bubblewrap, Core, Codex and Python's `zstandard` installed. It starts a
+disposable Core session with a local Responses API and checks the queued
+question, the single parent notice, the submitted answer and recovery.
+
 ## Quick Setup
 
 ```bash
@@ -471,8 +497,45 @@ that model on its harness, and `highest=0` marks a lower effort. Pool leaves
 unranked levels, unknown pricing and default-only options unmarked. The
 router still sees and can choose every enabled option.
 
+The built-in instructions ask JEV to check the required provider, input,
+output and capabilities first. Once the task fits, extra context has no
+weight. JEV compares coding scores for implementation, coding and reasoning
+for review, agentic scores for tool use and instruction following for
+strict output requirements. A manual score counts when the corresponding
+published field is missing. Compare a metric across candidates at the
+applicable effort. Adding unrelated scores would obscure these differences.
+
+For skills measured in both tiers, Pool supplies the best paid and free
+scores side by side, skipping routes with low reserves. Repeated efforts
+give a model no extra weight. A difference of up to three points counts
+as a near tie. The comparison flags a higher score with unknown pricing
+separately. JEV still checks each candidate against the actual task.
+
+JEV prefers a paid model when the relevant skills are comparable. A
+clearly stronger free model can win, as can a suitable free model if
+requested or if every suitable paid option is unavailable or low on quota.
+Pool marks an effort `reserve=low` only when **every** eligible account
+for it has less than 10% remaining in an applicable quota window. Unknown
+balances and credit-only routes do not establish a low reserve. Only the
+flag is sent to JEV. The configured minimum quota still excludes exhausted
+accounts before routing.
+
+The model prompt can refine the task criteria and preferred effort for
+free models. For example, the following prompt
+keeps the effort choice separate from the model comparison.
+
+```text
+Check hard requirements first. A screenshot requires image input. Use context size only to decide whether the actual input fits. Never reward a larger window for unused capacity.
+Next check quota. When all suitable paid routes have reserve=low or none are available, use a fitting free model. When the task asks for free, choose the strongest suitable free model.
+With normal quota, make the strongest suitable paid model your default. Use task scores to compare skill. Give the best free model the job if it wins clearly on the relevant skills. A 1-3 point lead is a near tie, so favor paid.
+For code work, compare the code score of EVERY eligible model including models with no @effort. A score marked ~ still counts. Use manual scores too. Where quality data is missing, use the closest release of the same model only as a rough guide, then your own knowledge. Keep actual limits and settings.
+Apply this last rule only within the chosen free model. Always choose its highest available reasoning effort on this harness even for trivial tasks. If no effort is listed, use the default. If ranked, select highest=1. Never select highest=0. Never switch to a weaker model to get an effort label.
+```
+
+To set just the free effort preference from a shell, run
+
 ```bash
-herdr-pool config set --jev-profile-prompt= --jev-model-prompt="For free models, choose the highest listed effort."
+herdr-pool config set --jev-model-prompt="For free models, choose the highest listed effort."
 ```
 
 ### JEV model cards
@@ -818,8 +881,12 @@ the account list, checkbox preferences and model choices. As in global
 Accounts, a first move directly from a paused pool to **Separate** starts
 unchecked. Returning to **Separate** restores the last personal choice.
 
-Leave **Use global account list** checked to include new keys automatically,
-even when you restrict individual keys. In a custom list, click **Listed**
+Checking **Use global account list** includes new keys automatically and
+sets aside the custom list's provider Pool pauses. The provider checkboxes
+then follow Global Accounts. You can still add a Space pause while using
+the global list. Returning to the custom list restores the saved pauses
+and keeps any new ones. Per-key restrictions apply in both modes.
+In a custom list, click **Listed**
 or **Excluded** to change membership. Choosing **Pool** or **Separate** also
 includes the key in that list. **Off** and **Inherit** leave membership intact.
 

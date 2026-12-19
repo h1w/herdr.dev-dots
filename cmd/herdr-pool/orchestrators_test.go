@@ -50,6 +50,10 @@ func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *t
 			"env -u HC_TERMINAL_ID hc send <worker>",
 			"Keep HC_TERMINAL_ID for all other commands",
 			"hc wait --children any",
+			"Handle worker questions yourself",
+			"hc read --lines 0 <worker>",
+			"hc keys <worker> shift+left",
+			"until work resumes",
 			"one wait per tool call",
 			"hc read to inspect every newly completed turn",
 			"before waiting again",
@@ -90,6 +94,9 @@ func TestOrchestratorSkillParallelWaitPolicy(t *testing.T) {
 		"every newly completed turn",
 		"before waiting again",
 		"terminal and turn",
+		"hc keys <worker> shift+left",
+		"OpenCode Web Search",
+		"hc read --lines 0 <worker>",
 	} {
 		if !strings.Contains(skill, want) {
 			t.Errorf("orchestrator skill is missing %q", want)

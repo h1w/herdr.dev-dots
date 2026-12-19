@@ -622,6 +622,8 @@ func buildBwrapArgs(
 		"/etc/ssl",
 		"/etc/ca-certificates",
 		"/etc/pki",
+		// Fedora OpenSSL includes this policy when Node starts (e.g. Kimi).
+		"/etc/crypto-policies/back-ends/opensslcnf.config",
 		"/etc/resolv.conf",
 		"/etc/hosts",
 		"/etc/nsswitch.conf",
@@ -2120,6 +2122,25 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	var observer ptyObserver
+	var terminal *terminalQuestions
+	if interactiveTTY && !*editProfileFlag && (workerTask != "" || activityTerminalID.MatchString(meta.TerminalID) || harness == "zcode" && !isOrchestrator && *autonomousFlag) {
+		terminal = newTerminalQuestions(p, meta, os.Stdout, workerTask != "")
+	}
+	if harness == "kimi" && terminal != nil && workerTask != "" {
+		observer, err = newKimiTerminal(workerTask)
+		if err != nil {
+			removeLease(p, runID)
+			fatal("prepare Kimi terminal: %v", err)
+		}
+	}
+	if harness == "zcode" && terminal != nil && isOrchestrator {
+		observer, err = newZcodeOrchestrator(orchestratorRoot, workerTask, terminal)
+		if err != nil {
+			removeLease(p, runID)
+			fatal("prepare ZCode terminal: %v", err)
+		}
+		launchOpts.Task = ""
+	}
 	if harness == "zcode" && interactiveTTY && !isOrchestrator && !*editProfileFlag && *autonomousFlag {
 		// --prompt is one-shot. Leave ZCode in its own TUI and submit the
 		// initial task through that terminal once its composer is ready.
@@ -2133,7 +2154,7 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 		observer, err = newZcodeTerminal(filepath.Join(sessionDir, "state"), workerTask, nativeSessionID,
-			effectiveModel, effortQuery, os.Stdout, func(id string) error {
+			effectiveModel, effortQuery, terminal, func(id string) error {
 				meta.NativeSessionID = id
 				meta.NativeSessionVerified = true
 				return saveSessionMeta(sessionDir, meta)
@@ -2165,21 +2186,7 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	exitCode := 0
-	oscApp := ""
-	if observer != nil {
-		oscApp = "zcode"
-	} else if interactiveTTY && !*editProfileFlag && workerTask != "" {
-		switch harness {
-		case "opencode":
-			oscApp = "opencode"
-		case "agy":
-			oscApp = "antigravity"
-		case "codex":
-			oscApp = "codex"
-		}
-	}
-
-	if oscApp != "" {
+	if terminal != nil {
 		stopSync := make(chan struct{})
 		syncDone := make(chan struct{})
 		go func() {
@@ -2195,7 +2202,7 @@ func cmdRun(p Paths, args []string) {
 				}
 			}
 		}()
-		code, runErr := runCommandWithOSC7501StartupFilter(cmd, oscApp, observer)
+		code, runErr := runInteractiveTerminal(cmd, terminal, observer)
 		close(stopSync)
 		<-syncDone
 		if runErr != nil {

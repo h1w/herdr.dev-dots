@@ -229,7 +229,8 @@ def verify(pool, binary, root, server, selected, effort):
     allowed = MODELS[-2:] if multi else [selected]
     enabled_models = [m["id"] for m in allowed]
     disabled = {m["id"]: ["max"] if multi else [e for e in m["reasoning_levels"] if e != effort] for m in allowed}
-    server.choices = {"model": "opencode::" + fid, "effort": effort}
+    # JEV selects the model and its exact allowed effort as a single option.
+    server.choices = {"model": "opencode::" + fid + (f"@{effort}" if effort else "")}
     server.criteria = {}
     account = {"id": ACCOUNT, "harness": "opencode", "auth_provider": "commandcode", "number": 1,
                "allow_herdr": True, "show_usage": True, "enabled_models": enabled_models,
@@ -271,9 +272,11 @@ def verify(pool, binary, root, server, selected, effort):
         levels = [v for v in item["reasoning_levels"] if v not in disabled[item["id"]]]
         assert [v["id"] for v in native["variants"]] == levels
     if multi:
-        assert set(server.criteria["model"]) == {"opencode::" + m for m in enabled_models}
-        assert set(server.criteria["effort"]) == set(selected["reasoning_levels"]) - {"max"}
-        assert "max" not in server.criteria["model"]["opencode::" + fid]
+        assert set(server.criteria) == {"model"}
+        assert set(server.criteria["model"]) == {
+            f"opencode::{item['id']}@{level}" for item in allowed
+            for level in item["reasoning_levels"] if level not in disabled[item["id"]]
+        }
     else:
         assert not server.criteria
     assert json.loads((profile / "opencode.json").read_text()) == source

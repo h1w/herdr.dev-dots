@@ -461,12 +461,15 @@ func profileDefinitions(catalog OrchestratorCatalog) []jevProfileDefinition {
 func formatSanitizedCatalogForJev(task string, definitions []jevProfileDefinition, criteria map[string]string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Task request\n%s\n\n", strings.TrimSpace(task))
-	b.WriteString("Options use harness::model@effort. No suffix means no override. @off explicitly disables reasoning.\n" +
-		"pool = local access, ctx=context or in=input, out=max output, image=input support. ref = Models.dev tools/structured output. 1=yes, 0=no for features.\n" +
-		"base = BenchLM coding, agentic, reasoning and instruction following. ~ estimated, * configuration sensitive. mode = AA Intelligence Index v5 and FrontierCode 2.0 on Codex for this effort. ? unknown.\n")
+	b.WriteString("Options use harness::model@effort. No suffix means no override. @off explicitly disables reasoning.\n")
+	fmt.Fprintf(&b, "pool = limits from eligible accounts at this effort. Tier can be free|paid|?. ctx or in = context/input tokens, out = max output tokens, image = image input (1=yes, 0=no, ?=unknown). reserve=low = every eligible metered route for this effort is known to have under %d%% quota left. A missing marker gives no guarantee about quota.\n", jevLowReservePercent)
+	b.WriteString("ref = Models.dev reference declarations for tools and json structured output (1=yes, 0=no, ?=unknown). They do not guarantee this endpoint.\n")
+	b.WriteString("base = BenchLM scores 0-100, shared by all efforts of the verified model release. code=coding, agent=agentic, reason=reasoning, follow=instruction following. Higher is better.\n")
+	b.WriteString("mode = effort-specific scores 0-100. aa5=Artificial Analysis Intelligence Index v5. fc2=FrontierCode 2.0 as a percent on Codex. Higher is better.\n")
+	b.WriteString("? = unknown or not measured, never zero or unlimited. A shown 0 is a real score. ~ = estimated from weaker evidence. * = sensitive to configuration.\n")
 	for _, card := range criteria {
 		if strings.Contains(card, " | manual(") {
-			b.WriteString("manual(...) marks local fallback values for the named fields. Treat them as unverified.\n")
+			b.WriteString("manual(...) = the named fields are user-entered and unverified because no published value was available. Treat them as real evidence, less certain than published scores.\n")
 			break
 		}
 	}
@@ -641,9 +644,68 @@ func buildJevModelOptions(catalog OrchestratorCatalog) (map[string]string, map[s
 	return criteria, opts
 }
 
-const jevModelInstructionStem = "Choose a model and effort on the profile harness. Respect task requirements and local limits. Prioritize relevant measurements for the exact effort. Treat base scores as background and discount estimates. Never add scores across tests or transfer between efforts."
+const jevModelInstructionStem = `Choose one model and effort on the profile harness.
+1. Apply explicit user requirements first. Check provider, capabilities and input/output limits. Reject image=0 for screenshots. A truly massive input must fit. Once the input fits, ignore unused capacity. Extra context has no quality value.
+2. Compare relevant scores for suitable candidates. Higher wins within the same metric. For coding compare code first, then agent and fc2. For debugging and review use code and reason. For complex tool use compare agent. For analysis compare reason and aa5. For precise instructions compare follow. Compare base scores across releases. Use aa5 and fc2 only for the measured effort. Count manual scores. Prefer published evidence on the same field. Never sum different metrics or borrow scores. Unknown quality cannot beat strong evidence by context size.
+3. Start with the best paid route that has quota. Choose paid if better or closely matched. Choose the strongest fitting free model when clearly better, when requested, or when all fitting paid routes are absent or reserve=low. Preserve hard requirements before saving quota.
+4. Choose effort within that model. Effort labels never measure skill across models.`
 const jevLeastSufficientFallback = "Prefer the least sufficient effort."
-const jevHighestEffortNote = "For each free model on this harness, highest=1 marks its highest available effort and highest=0 marks a lower effort."
+const jevHighestEffortNote = "For ranked free efforts, highest=1 means the best effort within that model. Never compare models using highest. Free defaults and unranked efforts may omit the marker."
+
+// Give System One a comparison for each measured skill. In particular,
+// multiple efforts of one model must not give it extra weight. Only JEV
+// decides which skills and hard requirements matter for the task.
+func jevModelComparison(opts map[string]jevChoiceOption) string {
+	best := make(map[string]map[string]float64)
+	low := false
+	for _, opt := range opts {
+		facts := opt.model.localFacts[opt.effort]
+		if facts.lowReserve {
+			low = true
+			continue
+		}
+		tier := opt.model.effortTier(opt.effort)
+		if best[tier] == nil {
+			best[tier] = make(map[string]float64)
+		}
+		for metric, score := range facts.scores {
+			best[tier][metric] = max(best[tier][metric], score)
+		}
+	}
+	if best["free"] == nil {
+		return ""
+	}
+	if low && len(best) == 1 {
+		return "QUOTA ALERT. Enforce hard requirements FIRST. Screenshots require image=1. All paid options are running out of quota. Pick a compatible free model even if its scores are lower. If no free option qualifies, use paid.\n"
+	}
+	var b strings.Builder
+	const nearTie = 3
+	for _, metric := range []string{"code", "agent", "reason", "follow", "aa5", "fc2"} {
+		paid, hasPaid := best["paid"][metric]
+		free, hasFree := best["free"][metric]
+		if !hasPaid || !hasFree {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("Best scores per skill among eligible options without a low reserve marker, if compatible with the task.\n")
+		}
+		fmt.Fprintf(&b, "%s paid=%g free=%g ", metric, paid, free)
+		switch unknown := best["?"][metric]; {
+		case unknown > max(paid, free):
+			fmt.Fprintf(&b, "(highest score %g has unknown pricing). ", unknown)
+		case free > paid+nearTie:
+			b.WriteString("(free leads). ")
+		case paid > free+nearTie:
+			b.WriteString("(paid leads). ")
+		default:
+			b.WriteString("(near tie, prefer paid). ")
+		}
+	}
+	if b.Len() != 0 {
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
 
 func buildJevSelectionRequest(task string, catalog OrchestratorCatalog) (JevSystemOneRequest, map[string]string, map[string]jevChoiceOption, error) {
 	definitions := profileDefinitions(catalog)
@@ -662,9 +724,10 @@ func buildJevSelectionRequest(task string, catalog OrchestratorCatalog) (JevSyst
 		questions["profile"] = JevSystemOneQuestion{Type: "choice", Instructions: instructions, Criteria: profiles}
 	}
 	if len(opts) > 1 {
-		instructions := jevModelInstructionStem + " " + jevLeastSufficientFallback
+		stem := jevModelComparison(opts) + jevModelInstructionStem
+		instructions := stem + " " + jevLeastSufficientFallback
 		if prompt := strings.TrimSpace(catalog.jevModelPrompt); prompt != "" {
-			instructions = jevModelInstructionStem + " Use the least sufficient effort only as a fallback where no user preference applies."
+			instructions = stem + " Use the least sufficient effort only as a fallback where no user preference applies."
 			for _, card := range criteria {
 				if strings.HasSuffix(card, " | highest=1") {
 					instructions += "\n\n" + jevHighestEffortNote

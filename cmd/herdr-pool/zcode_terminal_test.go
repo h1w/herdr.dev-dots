@@ -264,6 +264,67 @@ func (m *zcodeMonitorTest) stopMonitor() {
 	m.stopOnce.Do(func() { close(m.stop) })
 }
 
+func TestZcodeOrchestratorFollowsLiveSessionChanges(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "zcode", "cli", "log", "zcode-test.jsonl")
+	writeZcodeTestEvent(t, path, "turn.started", "previous", "old")
+	ev := newZcodeTestEvents()
+	z, err := newZcodeOrchestrator(root, "", ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- z.monitor(io.Discard, stop) }()
+	defer func() {
+		close(stop)
+		if err := awaitZcode(t, done, "monitor shutdown"); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	z.observeOutput([]byte("\x1b[?2004hType a pro"))
+	z.observeOutput([]byte("mpt"))
+	awaitZcode(t, ev.idle, "composer ready")
+	writeZcodeTestEvent(t, path, "turn.started", "first", "a")
+	awaitZcode(t, ev.worked, "first turn")
+	writeZcodeTestEvent(t, path, "turn.started", "second", "b")
+	writeZcodeTestEvent(t, path, "turn.completed", "first", "a")
+	writeZcodeTestEvent(t, path, "turn.failed", "second", "b")
+	awaitZcode(t, ev.failed, "second turn")
+	writeZcodeTestEvent(t, path, "turn.started", "second", "c")
+	writeZcodeTestEvent(t, path, "turn.completed", "second", "c")
+	awaitZcode(t, ev.idle, "retry completed")
+	want := []string{"status:idle", "status:working", "status:working", "status:error", "status:working", "status:idle"}
+	if got := ev.snapshot(); !slices.Equal(got, want) {
+		t.Fatalf("orchestrator reported %v, want %v", got, want)
+	}
+}
+
+func TestZcodeOrchestratorFirstPrompt(t *testing.T) {
+	root := t.TempDir()
+	if _, err := newZcodeOrchestrator(root, "a\x1b[201~\rb", io.Discard); err == nil {
+		t.Fatal("accepted a task containing terminal controls")
+	}
+	z, err := newZcodeOrchestrator(root, "one\r\ntwo", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inp := &zcodeTestInput{}
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() { done <- z.monitor(inp, stop) }()
+	defer func() {
+		close(stop)
+		if err := awaitZcode(t, done, "monitor shutdown"); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	z.observeOutput([]byte("\x1b[?2004hType a prompt"))
+	z.observeOutput([]byte("Type a prompt"))
+	awaitZcodeInput(t, inp, 2*time.Second, "\r")
+	if got := inp.text(); got != "\x1b[200~one\ntwo\x1b[201~\r" {
+		t.Fatalf("initial prompt = %q", got)
+	}
+}
+
 func TestZcodeTerminalConstructorRejectsUnsafeTasks(t *testing.T) {
 	valid := func(model, effort, task string) error {
 		_, err := newZcodeTerminal(filepath.Join(t.TempDir(), "state"), task, "", model, effort, io.Discard, func(string) error { return nil })
@@ -529,10 +590,10 @@ func TestSubmitZcodePromptWrapsPasteAndDelaysEnter(t *testing.T) {
 	inp := &zcodeTestInput{}
 	stop := make(chan struct{})
 	done := make(chan error, 1)
-	go func() { done <- submitZcodePrompt(inp, "hello\nworld", stop) }()
+	go func() { done <- submitTerminalPrompt(inp, "hello\nworld", stop) }()
 	writes := awaitZcodeInput(t, inp, 2*time.Second, "\r")
 	if err := awaitZcode(t, done, "completion"); err != nil {
-		t.Fatalf("submitZcodePrompt: %v", err)
+		t.Fatalf("submitTerminalPrompt: %v", err)
 	}
 	if len(writes) != 2 {
 		t.Fatalf("expected paste payload then Enter, got %d writes: %q", len(writes), writes[0].data)
@@ -552,9 +613,9 @@ func TestSubmitZcodePromptWrapsPasteAndDelaysEnter(t *testing.T) {
 	stop2 := make(chan struct{})
 	close(stop2)
 	done2 := make(chan error, 1)
-	go func() { done2 <- submitZcodePrompt(inp2, "abandoned", stop2) }()
+	go func() { done2 <- submitTerminalPrompt(inp2, "abandoned", stop2) }()
 	if err := awaitZcode(t, done2, "completion"); err != nil {
-		t.Fatalf("stopped submitZcodePrompt: %v", err)
+		t.Fatalf("stopped submitTerminalPrompt: %v", err)
 	}
 	if text := inp2.text(); strings.Contains(text, "\r") {
 		t.Errorf("stopped submit still pressed Enter: %q", text)

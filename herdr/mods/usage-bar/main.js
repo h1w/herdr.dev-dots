@@ -10494,8 +10494,9 @@ export default class UsageBar extends View {
       this.accounts.filter((account) => !account.pending &&
         (account.allow_herdr === true || account.herdr_paused === true)).map((account) => account.id)
     )];
+    const usesGlobalAccountList = raw.use_default_accounts !== false;
     let cachedAllowedAccSet;
-    const allowedAccSet = () => cachedAllowedAccSet ??= new Set(raw.use_default_accounts === false
+    const allowedAccSet = () => cachedAllowedAccSet ??= new Set(!usesGlobalAccountList
       ? raw.allowed_accounts ?? []
       : hasSpaceAPIKeyModes
         ? globalBaseAccountIDs()
@@ -11115,18 +11116,23 @@ export default class UsageBar extends View {
                       this.renderCheckbox(
                         t,
                         "sp-def-accs",
-                        Boolean(raw.use_default_accounts),
+                        usesGlobalAccountList,
                         "Use global account list",
-                        "Include new global accounts automatically. With a custom list, add new keys here. Per-key modes still apply.",
+                        "Include new global accounts and inherit Pool access. Custom Pool pauses return with the custom list. Per-key modes still apply.",
                         this.spBusy,
                         (_e, cx) => {
-                          const next = !raw.use_default_accounts;
-                          if (next) {
+                          if (!usesGlobalAccountList) {
                             this.saveSpacePolicy(cx, ["--use-default-accounts=true"]);
                           } else {
+                            // Keep a saved custom list, including one whose keys
+                            // have all been deleted. Seed new lists from global access.
+                            const known = new Set(this.accounts.map((account) => account.id));
+                            const saved = raw.allowed_accounts ?? [];
+                            const hasSaved = raw.has_saved_account_list || saved.length > 0;
+                            const restored = hasSaved ? saved.filter((id) => known.has(id)) : globalBaseAccountIDs();
                             this.saveSpacePolicy(cx, [
                               "--use-default-accounts=false",
-                              `--allowed-accounts=${globalBaseAccountIDs().length ? globalBaseAccountIDs().join(",") : "none"}`,
+                              `--allowed-accounts=${restored.length ? restored.join(",") : "none"}`,
                             ]);
                           }
                         }
@@ -11149,7 +11155,12 @@ export default class UsageBar extends View {
                               { key: "all", label: "All" },
                               ...API_KEY_POOL_MODES.map(({ mode, label: modeLabel, color }) => ({ key: mode, label: modeLabel, color: color(t) })),
                             ] : [];
-                            const poolHerdrEnabled = rawPoolHerdr[provider] !== false;
+                            const pausedHere = rawPoolHerdr[provider] === false;
+                            const inheritedPoolPaused = usesGlobalAccountList && !pausedHere && globalPoolPaused;
+                            const poolHerdrEnabled = !pausedHere && !inheritedPoolPaused;
+                            const poolHerdrTooltip = inheritedPoolPaused
+                              ? "Resume Pool access in Global Accounts to enable it here."
+                              : "Allow Herdr to use Pool keys in this Space. Global Accounts pauses still apply.";
                             const providerHeader = h_flex().w_full().gap(6).items_center().flex_wrap()
                               .child(this.renderAPIKeyDisclosureHeader(t, `sp-api-provider-toggle-${provider}`,
                                 `${label} (${counts.all})`, expanded, (_e, cx) => {
@@ -11171,8 +11182,8 @@ export default class UsageBar extends View {
                                 .child(`Global Separate paused (${globalSeparatePausedCount})`)))
                               .when(hasConfiguredAPIKeyModes && counts.pool > 0, (row) => row.child(this.renderCheckbox(
                                 t, `sp-api-pool-herdr-${provider}`, poolHerdrEnabled, `Herdr for Pool (${counts.pool})`,
-                                "Space preference for Herdr to use Pool keys. Global Accounts pauses still restrict access; this setting does not grant access.",
-                                this.spBusy,
+                                poolHerdrTooltip,
+                                this.spBusy || inheritedPoolPaused,
                                 (_e, cx) => this.setSpaceAPIKeyHerdrEnabled(cx, "api-pool-herdr", provider, !poolHerdrEnabled)
                               )));
                             return v_flex().id(`sp-api-provider-${provider}`).w_full().gap(4).pt(4)

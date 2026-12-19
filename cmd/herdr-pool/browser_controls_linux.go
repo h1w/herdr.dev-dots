@@ -114,7 +114,7 @@ func (r browserPanelRequest) perform(p Paths, recipient, body string) error {
 	if err != nil {
 		return err
 	}
-	if !browserLeaseActive(p, m) {
+	if !sessionLeaseActive(p, m) {
 		return errNoBrowserAccess
 	}
 	if image != nil {
@@ -166,7 +166,7 @@ func (b browserPlugin) pasteImage(ctx context.Context, p Paths, m SessionMeta, i
 	if readPNG.Run() != nil || !bytes.Equal(digest.Sum(nil), expected[:]) {
 		return errors.New("the clipboard changed before the screenshot could be pasted")
 	}
-	if !browserLeaseActive(p, m) {
+	if !sessionLeaseActive(p, m) {
 		return errNoBrowserAccess
 	}
 	if err := browserDesktopCommand(ctx, nil, "do", "terminal.send_key", "--terminal", m.TerminalID, "--keys", "ctrl-v"); err != nil {

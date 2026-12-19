@@ -3267,14 +3267,15 @@ test("Space API key Herdr preferences keep configured modes visible through glob
   assert.equal(findNode(tree, "sp-api-separate-herdr-off-key"), undefined, "Off keys never get a local Herdr control");
   assert.ok(hasText(findNode(tree, "sp-api-separate-herdr-separate-key"), "Herdr"),
     "the Separate key gets the concise per-key Herdr label");
+  assert.equal(hasText(findNode(tree, `sp-api-pool-herdr-${provider}`), "✓"), false,
+    "the inherited Pool control shows the paused global state");
   eventFor(tree, "sp-api-key-mode-pool-key-separate", "on_click")(null, f.cx);
   eventFor(tree, `sp-api-pool-herdr-${provider}`, "on_click")(null, f.cx);
   eventFor(tree, "sp-api-separate-herdr-separate-key", "on_click")(null, f.cx);
   assert.deepEqual(writes, [
     ["--api-key-mode=pool-key=separate"],
-    ["--api-pool-herdr=google-ai-studio=false"],
     ["--api-separate-herdr=separate-key=true"],
-  ]);
+  ], "an inherited globally paused Pool control issues no write");
   assert.deepEqual([...f.view.orchestratorAccounts("opencode")], [], "local preference changes do not override global pauses");
 
   const refreshedAccounts = f.view.accounts.map((account) => ({ ...account, herdr_paused: false }));
@@ -3285,7 +3286,12 @@ test("Space API key Herdr preferences keep configured modes visible through glob
   assert.equal(f.view.spAPIKeyProviderExpanded[provider], true, "refreshes and saves preserve disclosure state");
   tree = f.view.render(f.cx);
   assert.ok(hasText(findNode(tree, `sp-api-provider-${provider}`), "Space Pool paused"),
-    "refreshed local pause state remains visible while expanded");
+    "an explicit Space pause stays visible with the global list");
+  assert.equal(hasText(findNode(tree, `sp-api-pool-herdr-${provider}`), "✓"), false,
+    "an explicit Space pause takes precedence over the global indicator");
+  eventFor(tree, `sp-api-pool-herdr-${provider}`, "on_click")(null, f.cx);
+  assert.deepEqual(writes.at(-1), ["--api-pool-herdr=google-ai-studio=true"],
+    "the control can clear an explicit pause with the global list");
 
   const secondSpace = await fixture({ view: "space-policy", space: { id: "other-space", name: "Other Space" } });
   secondSpace.view.spLoading = false;
@@ -3572,6 +3578,92 @@ test("switching defaults to a custom account list preserves locally Off keys for
   assert.ok(findNode(tree, "sp-api-key-list-gai-1"), "explicit-list membership stays independent of the Off restriction");
   eventFor(tree, "sp-api-key-inherit-gai-1", "on_click")(null, f.cx);
   assert.deepEqual(writes[1], ["--api-key-mode=gai-1=inherit"]);
+});
+
+test("the global account list keeps saved Space Pool pauses dormant until a custom list returns", async () => {
+  const f = await fixture({ view: "space-policy" });
+  const providerA = "custom-dl-new";
+  const providerB = "custom-runcomputer";
+  const key = (provider, id, extra = {}) => ({
+    id, label: id, provider, provider_label: provider, harness: "opencode",
+    allow_herdr: true, manual_only: false, ...extra,
+  });
+  f.view.spLoading = false;
+  f.view.accounts = [
+    key(providerA, "a-pool"), key(providerA, "a-sep", { manual_only: true }),
+    key(providerA, "a-off-local"), key(providerB, "b-new-pool"),
+  ];
+  f.view.policy = {
+    configured_api_key_modes: { "a-pool": "pool", "a-sep": "separate", "a-off-local": "off", "b-new-pool": "pool" },
+    effective_api_key_modes: { "a-pool": "off", "a-sep": "separate", "a-off-local": "off", "b-new-pool": "off" },
+    allowed_accounts: ["a-sep"],
+    raw_policy: {
+      use_default_accounts: false,
+      allowed_accounts: ["a-pool", "a-sep", "a-off-local", "gone-old"],
+      api_key_modes: { "a-off-local": "off" },
+      api_pool_herdr_enabled: { [providerA]: false },
+    },
+  };
+  f.view.defaults = {};
+  f.view.profiles = [];
+  f.view.proxies = [];
+  f.view.containers = [];
+  const writes = [];
+  f.view.saveSpacePolicy = (_cx, args) => writes.push(Array.from(args));
+
+  expandSpaceAPIProvider(f.view, f.cx, providerA);
+  let tree = expandSpaceAPIProvider(f.view, f.cx, providerB);
+  assert.ok(hasText(findNode(tree, `sp-api-provider-${providerA}`), "Space Pool paused"));
+  assert.equal(hasText(findNode(tree, `sp-api-pool-herdr-${providerA}`), "✓"), false,
+    "a custom list shows its saved local Pool pause");
+
+  eventFor(tree, "sp-def-accs", "on_click")(null, f.cx);
+  assert.deepEqual(writes[0], ["--use-default-accounts=true"]);
+  // The backend moves the custom-list pause into its dormant map.
+  f.view.policy.raw_policy.use_default_accounts = true;
+  f.view.policy.raw_policy.has_saved_account_list = true;
+  f.view.policy.raw_policy.api_pool_herdr_enabled = {};
+  f.view.policy.raw_policy.dormant_api_pool_herdr_enabled = { [providerA]: false };
+  tree = f.view.render(f.cx);
+  assert.equal(hasText(findNode(tree, `sp-api-provider-${providerA}`), "Space Pool paused"), false,
+    "the global list makes the saved local pause dormant");
+  assert.ok(hasText(findNode(tree, `sp-api-pool-herdr-${providerA}`), "✓"),
+    "the provider switch follows inherited global access");
+  assert.ok(findNode(tree, "sp-api-key-mode-a-off-local-off"),
+    "independent local Off restrictions still apply with the global list");
+  assert.ok(findNode(tree, "sp-api-provider-custom-runcomputer"),
+    "providers added after the Space was saved join the global list");
+  eventFor(tree, `sp-api-pool-herdr-${providerA}`, "on_click")(null, f.cx);
+  assert.deepEqual(writes[1], ["--api-pool-herdr=custom-dl-new=false"],
+    "an explicit pause is still available with the global list");
+
+  eventFor(tree, "sp-def-accs", "on_click")(null, f.cx);
+  assert.deepEqual(writes[2], ["--use-default-accounts=false", "--allowed-accounts=a-pool,a-sep,a-off-local"],
+    "switching back restores the Space's saved list, not a new global snapshot");
+  f.view.policy.raw_policy.use_default_accounts = false;
+  f.view.policy.raw_policy.api_pool_herdr_enabled = { [providerA]: false };
+  delete f.view.policy.raw_policy.dormant_api_pool_herdr_enabled;
+  tree = f.view.render(f.cx);
+  assert.ok(hasText(findNode(tree, `sp-api-provider-${providerA}`), "Space Pool paused"),
+    "the saved local pause returns with the custom list");
+  eventFor(tree, `sp-api-pool-herdr-${providerA}`, "on_click")(null, f.cx);
+  assert.deepEqual(writes[3], ["--api-pool-herdr=custom-dl-new=true"],
+    "the custom list makes the provider Pool control editable again");
+
+  // A saved list whose IDs are all gone restores as empty instead of reviving
+  // every unrelated global account.
+  f.view.policy.raw_policy.use_default_accounts = true;
+  f.view.policy.raw_policy.allowed_accounts = ["gone-1", "gone-2"];
+  tree = f.view.render(f.cx);
+  eventFor(tree, "sp-def-accs", "on_click")(null, f.cx);
+  assert.deepEqual(writes[4], ["--use-default-accounts=false", "--allowed-accounts=none"]);
+  // Empty custom membership is saved even if no provider was paused.
+  delete f.view.policy.raw_policy.api_pool_herdr_enabled;
+  delete f.view.policy.raw_policy.allowed_accounts;
+  tree = f.view.render(f.cx);
+  eventFor(tree, "sp-def-accs", "on_click")(null, f.cx);
+  assert.deepEqual(writes[5], ["--use-default-accounts=false", "--allowed-accounts=none"],
+    "an explicitly empty custom list stays empty");
 });
 
 test("Space custom provider model refresh uses Space status and skips Hindsight refresh", async () => {
