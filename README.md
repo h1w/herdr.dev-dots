@@ -36,6 +36,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Adaptive footer pills ordered `AGY 1, AGY 2, ..., CODEX 1, CODEX 2, ...` showing live 5h & weekly limits.
 - **Sandboxed Orchestration (`bwrap` + Split-Proxy + Handoff)**:
   - Launches isolated per-agent Bubblewrap (`bwrap`) sandboxes with read-only host tools, auto-mounted Space + Herdr worktrees (`~/.herdr/worktrees/<repo>`), copy-in/sync-back OAuth (no `EBUSY`), file locks to track active accounts across PID namespaces, and a pure-Go HTTP CONNECT + SOCKS5h split-proxy router.
+  - **A proxy setting does not hide the host's public IP from every program.** In both Host and Isolated, software can open direct connections. For clients that use Pool's proxy, the target domain selects the route. A child calling a listed provider domain also uses the account route. See [network modes and the local routing test](docs/SANDBOX_ORCHESTRATION_SPEC.md#5-networking--built-in-split-proxy-router).
   - In a local Pool terminal using the `main-usage` layout, **Ctrl+click the filename** in a link like `sandbox:/mnt/data/report/catalog.json`. Herdr opens a read-only preview in the default desktop app via `xdg-open`. Use **Save As** to keep an editable copy. The terminal detects the path after `sandbox:`. Encode spaces as `%20` and use a fresh folder for each set of files.
   - Pool mounts a private `/mnt/data` when a session starts. Orchestrator files follow the Space and harness under `~/.local/share/herdr-pool/orchestrator-state/<space-hash>/<harness>/artifacts/`. Worker files stay under `sessions/<run-id>/artifacts/`. A worker link needs its file copied into the orchestrator's own folder before being shared from that chat. Previews in `$XDG_CACHE_HOME/herdr-pool/previews` (normally `~/.cache/herdr-pool/previews`) can be cleared. Only regular, single-link files are previewed. Existing workspace and configured mounts take precedence over the private folder.
   - `Host` network mode passes through `/dev/net/tun` when the host device exists. `Isolated (pasta)` and `Offline` do not. This preserves existing device permissions and does not grant `CAP_NET_ADMIN`. Restart the sandbox to pick up the mount.
@@ -102,6 +103,12 @@ herdr-pool reconcile
 ```
 
 ### Updating the orchestrator skill
+
+The [orchestrator guide](docs/ORCHESTRATOR_GUIDE.md) explains how the launch
+instructions, saved profile and skill work together. Relaunch the orchestrator
+after updating the Pool binary to pick up a new system prompt. Pool recognizes
+unchanged older defaults when reading a profile. It leaves edited prompts in
+place and does not rewrite profile files to migrate the text.
 
 After editing [SKILL.md](skills/herdr-pool-orchestrator/SKILL.md), run
 `./scripts/install-orchestrator-skill.sh` from the checkout on the host.

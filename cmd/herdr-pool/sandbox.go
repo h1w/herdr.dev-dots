@@ -887,10 +887,10 @@ func cmdRun(p Paths, args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	orchestratorFlag := fs.String("orchestrator", "", "launch the built-in system orchestrator sandbox for a harness ("+supportedHarnessIDs()+")")
 	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>, or 'auto' for JEV auto-selection)")
-	roleFlag := fs.String("role", "", "role profile name (e.g. developer, reviewer); combinable with --auto to constrain JEV, or used with --manual/--model")
-	harnessFlag := fs.String("harness", "", "optional harness filter when using --auto ("+supportedHarnessIDs()+")")
+	roleFlag := fs.String("role", "", "role profile name in manual mode (e.g. developer, reviewer)")
+	harnessFlag := fs.String("harness", "", "legacy filter, unavailable for JEV worker launches")
 	autoFlag := fs.Bool("auto", false, "let JEV automatically select profile and model from Space catalog (requires JEV auto-select enabled)")
-	manualFlag := fs.Bool("manual", false, "allow explicit --profile/--role for delegated --task runs even when Space JEV auto-selection is enabled")
+	manualFlag := fs.Bool("manual", false, "legacy flag, rejected for new workers when Space JEV auto-selection is enabled")
 	accountFlag := fs.String("account", "auto", "account ID or 'auto'")
 	excludeFlag := fs.String("exclude-account", "", "comma-separated account IDs to exclude")
 	cwdFlag := fs.String("cwd", "", "working directory or worktree path")
@@ -1003,10 +1003,10 @@ func cmdRun(p Paths, args []string) {
 		}
 	} else {
 		if !useAutoJev && profileStr == "" && roleStr == "" {
-			fatal("usage: herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <%s>/<name> | --role <name>) [--model <id>] [--account auto|<id>] [--cwd <path>] [--edit-profile] [--resume] [--manual] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe(), supportedHarnessPipe())
+			fatal("usage: herdr-pool run (--orchestrator <%s> | --auto | --profile <%s>/<name> | --role <name>) [--account auto] [--cwd <path>] [--space <path>] [--space-id <id>] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe())
 		}
 		if useAutoJev && profileStr != "" {
-			fatal("cannot combine --auto with explicit --profile (use --auto [--role <name>] [--harness <id>] instead)")
+			fatal("cannot combine --auto with explicit --profile. For JEV use `" + jevWorkerLaunchExample + "`")
 		}
 		if !useAutoJev && harnessFilter != "" {
 			fatal("--harness filter is only supported with --auto")

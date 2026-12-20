@@ -368,29 +368,36 @@ Inside `bwrap`, sanitize host env (`--clearenv`) and explicitly pass:
 
 ## 5. Networking & Built-in Split-Proxy Router
 
-### 5.1 Three Network Modes
-| Mode | Implementation | Behavior |
+### 5.1 Network modes
+
+| Mode | Network setup | What a process can reach |
 |---|---|---|
-| `host` *(default)* | `bwrap --share-net` | Dev-server ports immediately accessible on host `localhost`. Local DBs & local SOCKS5 proxies work directly. Fastest. |
-| `isolated` | `/usr/sbin/pasta --config-net --map-host-loopback 169.254.1.2 -- bwrap --unshare-net ...` | Own `127.0.0.1` (no port collisions, host `127.0.0.1:18701+` unreachable). Outbound internet works via `pasta`; host loopback proxies & split-proxy router reachable via `169.254.1.2:<port>`. |
-| `offline` | `bwrap --unshare-net` (no `pasta`) | Zero network access. *(Note: AI harnesses require API connectivity, so `offline` is primarily for strictly local commands/tests or future local-LLM harnesses; `herdr-pool run` warns if used with cloud harnesses unless routed via unix-socket proxy.)* |
+| Host | `bwrap --share-net` | Host loopback and the host's outbound routes |
+| Isolated | `pasta --config-net --no-map-gw --map-host-loopback 169.254.1.2` creates the namespace before Bubblewrap starts | Private loopback, host loopback services via `169.254.1.2` and outbound connections via pasta |
+| Offline | `bwrap --unshare-net` without pasta | No external IP route and no Pool proxy variables |
 
-**Policy Non-Weakening Rule:** CLI `--net` can only **tighten** (`host` -> `isolated` -> `offline`), never weaken a stricter resolved Space policy.
+Orchestrators use Host for local coordination. For routed workers, `--net` can only tighten the resolved Space policy from Host to Isolated to Offline. See [sandbox launch](../cmd/herdr-pool/sandbox.go).
 
-### 5.2 Sandbox Proxy Modes & In-Process Split-Proxy Router
-Every account has its own optional `proxy_url` (from `Accounts`). Every Space (or global default) has `sandbox_proxy`:
-- **`same_as_account` *(default)*:**
-  - If account has `proxy_url`, set `ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy` to that SOCKS5 URL (rewriting `127.0.0.1`/`localhost` -> `169.254.1.2` in `isolated` mode), plus `NO_PROXY=127.0.0.1,localhost,169.254.1.2`.
-  - If account is `direct`, no proxy env vars are set.
-- **`direct` OR `<sandbox-proxy-id>` (different from account's proxy):**
-  - `herdr-pool run` starts a lightweight **in-process pure-Go Split-Proxy Router** bound to `127.0.0.1:0` (ephemeral port, shut down automatically when `bwrap` exits):
-    - Supports **both** HTTP `CONNECT` / HTTP proxy (`HTTPS_PROXY=http://<router>`, `HTTP_PROXY=http://<router>`) **and** SOCKS5h (`ALL_PROXY=socks5h://<router>`) on separate ephemeral ports (or protocol-sniffing on one port: first byte `0x05` -> SOCKS5, ASCII letter -> HTTP).
-    - **Domain-based routing table:**
-      - If target hostname matches the active harness's API domain suffixes -> dial via **Account's SOCKS5 proxy** (or direct if account has no proxy):
-        - `agy`: `googleapis.com`, `google.com`, `gstatic.com`, `googleusercontent.com`, `gvt1.com`, `gvt2.com`
-        - `codex`: `openai.com`, `chatgpt.com`, `oaistatic.com`, `oaiusercontent.com`, `auth0.com`
-      - Otherwise -> dial via **Sandbox Proxy** (`direct` or the chosen `<sandbox-proxy-id>` SOCKS5).
-    - In `isolated` mode (`pasta --map-host-loopback 169.254.1.2`), sandbox env points to `169.254.1.2:<ephemeral-port>`.
+**Host and Isolated allow direct outbound connections.** A process can ignore the proxy variables, for example by opening a TCP socket or using curl with `--noproxy '*'`. A destination then sees the public exit of the host's network, which may itself use NAT or a VPN. An IP lookup can return that address to a tool and its output can reach the model. Isolated gives the worker its own network namespace. It does not force outbound connections through SOCKS.
+
+### 5.2 How a request chooses its route
+
+The account supplies the provider proxy. For general traffic Pool uses the CLI override, then the Space's per-profile override, then the profile setting, falling back to `same_as_account`. A profile can instead select `direct` or a proxy ID. The choice takes effect on launch.
+
+When the routes differ, one local listener handles HTTP, HTTPS CONNECT and SOCKS5h. Pool sets both cases of `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. The bypass list includes `127.0.0.1`, `localhost` and `169.254.1.2`. ZCode also gets its own proxy variables. When both routes use the same SOCKS proxy, Codex, OpenCode, ZCode and Kimi still use an HTTP bridge. AGY can receive the SOCKS URL directly.
+
+| Request | Route |
+|---|---|
+| Hostname matches an API suffix of the active harness | Account proxy or direct if the account has none |
+| Other destination sent through the listener | Sandbox proxy or direct as configured |
+| OpenCode calling Pool's local API gateway | Gateway chooses the upstream proxy of the active API key. A fallback key can change that route. |
+| Program opens a direct socket | Host network exit in online modes |
+
+The [router](../cmd/herdr-pool/splitproxy.go) compares the hostname it receives with the [active harness's domain list](../cmd/herdr-pool/harnesses.go). It matches an exact domain or subdomain, case-insensitively. A child asking for `api.openai.com` through the Codex proxy takes the account route too. A hostname outside the list uses the general route even if the harness made the request. An IP address alone cannot establish a domain match.
+
+### 5.3 Reproduce the split locally
+
+Run `python3 -B tests/split-proxy.e2e.py` from the repository root on a Linux host with Go, curl and Bubblewrap. Optionally pass the path to a built Pool binary. Install pasta to include Isolated. The [test](../tests/split-proxy.e2e.py) launches a synthetic AGY program with temporary settings and two authenticated loopback SOCKS servers. It checks which server actually received each destination and path, including a Space override, shared routes, direct traffic and Offline. The test requires no provider credentials and makes no country or anonymity assertion.
 
 ---
 
@@ -455,29 +462,11 @@ so Pool can reopen the original working directory.
 
 ### Quota recovery
 
-When a running agent hits a quota/rate limit mid-task, **never kill mid-file-write** — trigger failover only when the agent stops on a quota error / idle turn or exits with limit error.
+Confirm the provider error before switching accounts. An initial response timeout or a billing error alone does not establish quota exhaustion. Wait for in-flight writes to settle, preserve the checkout and confirm the worker exited. Use the [skill's recovery commands](../skills/herdr-pool-orchestrator/SKILL.md#recover-without-losing-work) and check capacity in the same Space.
 
-### Tier 1 — Same Harness, Next Account + `--resume`
-1. Reuse the same `--session-id <run-id>` and pass `--resume --exclude-account <exhausted-id>`.
-2. `herdr-pool run` picks the next eligible account according to the Space's strategy (`smallest_first` / `largest_first`), swaps in its OAuth token + proxy (keeping the existing `<session>/state/` intact!), and launches:
-   - `codex`: `codex --no-daemon -c cli_auth_credentials_store="file" resume --last "<prompt>"`
-   - `agy`: `agy --continue -i "<prompt>"` (or `--resume <id>`)
-
-### Tier 2 — Same Harness, Next Account + `handoff`
-If the provider rejects cross-account resume (e.g., server-side conversation ID or encrypted reasoning token tied to old account):
-1. Orchestrator runs `herdr-pool handoff <run-id> [--json]`.
-2. `herdr-pool handoff` inspects `<session>/meta.json`, the harness transcript/artifacts in `<session>/state/`, and `git status` / `git diff --stat` in `cwd`, returning a compact Markdown/JSON handoff packet:
-   - Original task prompt
-   - Summary of recent steps & artifact files created
-   - Modified/untracked files & `git diff --stat`
-   - Stop reason & exhausted account ID
-3. Orchestrator launches a fresh `herdr-pool run --exclude-account <exhausted-id>` in the same worktree with the handoff packet as its initial task.
-
-### Tier 3 — Cross-Harness (`AGY <-> Codex`) + `handoff`
-If `herdr-pool available --cwd <path>` shows **0 eligible accounts** left for the original harness:
-1. Check if another harness (with at least one allowed profile AND one eligible account) is permitted by this Space's policy.
-2. If YES: run `herdr-pool handoff <run-id>` and spawn the alternate harness profile in the same worktree with the handoff packet.
-3. If NO (all allowed accounts across all allowed harnesses are exhausted): orchestrator marks the task `blocked` and reports the earliest `reset_time` (from `herdr-pool available`) to the user without violating Space policy.
+1. When native cross-account resume is supported, use the saved run ID with `--resume --account auto --exclude-account <failed-id>`. AGY, Codex and Kimi support this route. OpenCode and ZCode require their original account for native resume.
+2. When resume is incompatible, use `--handoff-from <run-id>`. Pool excludes the failed account, restores the working directory and supplies the original task, readable transcript excerpts and current Git status. JEV selects the replacement from the original task. In manual mode use the current Space catalog.
+3. When no eligible route remains, preserve the run and checkout. Report the capacity blocker and any `earliest_reset_time`. Continue unrelated work.
 
 ---
 
@@ -518,27 +507,11 @@ herdr-pool space reset <folder> [--space-id=<id>]
 ```
 
 ### 7.3 Orchestrator Discovery, Execution & Handoff
+
+Use [the launch examples](../skills/herdr-pool-orchestrator/SKILL.md#check-capacity-and-launch) for worker delegation. The public capacity response has `mode=jev` with `has_capacity` or `mode=manual` with a catalog. Check the actual worktree and preserve both Space flags when starting the terminal.
+
 ```sh
-# Returns resolved Space policy, allowed profiles (with descriptions),
-# eligible accounts ranked in selection order, active leases, and earliest reset_time.
-herdr-pool available [--cwd <path>] [--space <path>] [--space-id <id>] [--harness <agy|codex>]
-
-# Picks best account respecting Space policy, strategy, leases, and exclusions.
-herdr-pool pick <agy|codex> [--cwd <path>] [--space <path>] [--space-id <id>] [--exclude-account id1,id2]
-
-# Launches sandboxed harness interactively inside bwrap (designed to be wrapped by `hc run --bg`).
-herdr-pool run --profile <harness/name> \
-               [--account auto|<account-id>] \
-               [--exclude-account id1,id2] \
-               [--cwd <path>] \
-               [--space <path>] [--space-id <id>] \
-               [--session-id <run-id>] \
-               [--resume] \
-               [--edit-profile] \
-               [--net host|isolated|offline] \
-               [--sandbox-proxy same_as_account|direct|<proxy-id>] \
-               [--task "..."] \
-               [-- <extra-harness-args...>]
+herdr-pool available --space "$HERDR_POOL_SPACE" --cwd "$worker_path"
 
 # Lists active/recent sandbox sessions & leases.
 herdr-pool sessions [--active]

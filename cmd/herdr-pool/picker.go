@@ -137,6 +137,7 @@ type OrchestratorProfile struct {
 }
 
 type OrchestratorCatalog struct {
+	Mode string `json:"mode,omitempty"` // Set only for the public capacity response.
 	// Both selection paths need the router instructions. Keep them out of
 	// the catalog serialized for the orchestrator and out of shared task state.
 	jevProfilePrompt  string
@@ -1635,6 +1636,7 @@ const jevWorkerLaunchExample = `herdr-pool run --auto --account auto --autonomou
 
 func buildPublicAvailablePayload(catalog OrchestratorCatalog) any {
 	if !catalog.JevAutoSelect {
+		catalog.Mode = "manual"
 		return catalog
 	}
 	harnesses := make([]string, 0, len(catalog.ModelsByHarness))

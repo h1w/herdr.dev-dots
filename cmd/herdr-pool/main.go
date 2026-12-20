@@ -1589,8 +1589,8 @@ Usage:
   herdr-pool space <list|get|set|reset> ...
   herdr-pool space set <fallback-folder> [--space-id=<id>] [--api-key-mode=<key-id>=pool|separate|off|inherit]
       [--api-pool-herdr=<provider>=true|false|inherit] [--api-separate-herdr=<key-id>=true|false|inherit]
-  herdr-pool available [--cwd <path>] [--space <path>] [--harness <%s>] [--full]
-  herdr-pool select --task "..." [--cwd <path>] [--space <path>] [--role <name>] [--harness <%s>] [--exclude-account id1,id2]
+  herdr-pool available [--cwd <path>] [--space <path>] [--space-id <id>] [--harness <%s>] [--full]
+  herdr-pool select --task "..." [--cwd <path>] [--space <path>] [--space-id <id>] [--exclude-account id1,id2]
   herdr-pool jev <status|models>
   herdr-pool jev test [--cards]
   herdr-pool jev priority --scope=<router|cards> [--refresh]
@@ -1606,9 +1606,12 @@ Usage:
   herdr-pool hindsight <bank|ensure> [--cwd <path>] [--space <path>] [--url <base-url>]
   herdr-pool hindsight bind --bank-id <project-bank-id> [--cwd <path>]
   herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
-  herdr-pool run (--orchestrator <%s> | --auto [--role <name>] [--harness <%s>] | --profile <harness/name> | --role <name>) [--account auto|<id>] [--cwd <path>] [--space <path>] [--space-id <id>] [--edit-profile] [--resume] [--manual] [--task "..."]
+  herdr-pool run --orchestrator <%s> [--account auto|<id>] [--cwd <path>] [--space <path>] [--space-id <id>] [--resume] [--task "..."]
+  herdr-pool run --auto --account auto --autonomous --space <path> --space-id <id> --cwd <path> --task "..."  (JEV)
+  herdr-pool run (--profile <%s>/<name> | --role <name>) [--model <id>] [--effort <level>] [--account auto|<id>] [--cwd <path>] [--space <path>] [--space-id <id>] [--task "..."]  (manual)
+  herdr-pool run --profile <harness/name> --edit-profile [--cwd <path>]
   herdr-pool run --resume --session-id <run-id> [--space <path>] [--space-id <id>] [--exclude-account <id>] [--no-prompt | --task "..."]
-  herdr-pool run (--auto | --profile <harness/name>) --handoff-from <run-id> [--task "..."]
+  herdr-pool run (--auto | --profile <harness/name> --model <id>) --handoff-from <run-id> [--space <path>] [--space-id <id>] [--task "..."]
   herdr-pool history --space <path> [--space-id <id>] [--unassigned] [--harness <name>] [--profile <harness/name>] [--limit N] [--offset N] [--session-id <run-id>]
   herdr-pool sessions [--active]
   herdr-pool sessions --sidebar <terminals-json> | --activity <launch-json> | --artifact <link-json>
@@ -1616,7 +1619,7 @@ Usage:
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
   herdr-pool migrate-volume <podman-volume> <%s> [--label NAME]
-`, accountKindPipe(), accountKindPipe(), hList, hList, hList, hList, hList, hList)
+`, accountKindPipe(), accountKindPipe(), hList, hList, hList, hList, hList)
 }
 
 func main() {

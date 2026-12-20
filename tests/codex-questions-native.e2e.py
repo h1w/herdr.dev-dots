@@ -49,6 +49,13 @@ def content_text(item):
     return "".join(part.get("text", "") for part in content if isinstance(part, dict))
 
 
+def developer_text(payload):
+    return "\n".join(
+        content_text(item) for item in payload.get("input", [])
+        if item.get("role") == "developer"
+    )
+
+
 def item_text(item):
     if item.get("role") == "user":
         return content_text(item)
@@ -112,6 +119,7 @@ class State:
         self.actions = []
         self.notice_counts = []
         self.notice_info = None
+        self.parent_instructions = None
 
 
 class DummyAPI(BaseHTTPRequestHandler):
@@ -247,6 +255,7 @@ class DummyAPI(BaseHTTPRequestHandler):
             state.notice_info = content_text(notice_items[0]), notice_items[0]["role"]
             state.notice.set()
         if worker and last.get("role") == "user" and text.startswith(prefix):
+            state.parent_instructions = developer_text(payload)
             command = inspect_command(worker)
         elif "Queued follow-up inputs" in text and (
             "shift+← to answer" in text or "shift+left to answer" in text
@@ -413,6 +422,8 @@ def verify(pool_binary, root, server):
             data / "vaults" / ACCOUNT / ".codex/auth.json",
             {"OPENAI_API_KEY": "fixture-for-offline"},
         )
+        skill = ROOT / "skills/herdr-pool-orchestrator/SKILL.md"
+        write(config / "orchestrator-skill/SKILL.md", skill.read_text())
         pool("profile", "add", "codex", "developer", "--enabled=true")
         pool("status")
         profile = config / "harnesses/codex/developer"
@@ -433,7 +444,7 @@ def verify(pool_binary, root, server):
                 "--", "herdr-pool", "run", *arguments,
             )
             address = json.loads(output)["address"]
-            assert re.fullmatch(r"t\d+", address), output
+            assert re.fullmatch(r"t[0-9a-z]+", address), output
             return address
 
         parent = launch(
@@ -500,6 +511,16 @@ def verify(pool_binary, root, server):
 
         wait_for("worker Core state after answer", worker_unblocked, 45, diagnostics)
         assert state.notice_counts and max(state.notice_counts) == 1, state.notice_counts
+        # Inspect actual model input for the parent turn that handled the
+        # notice. A successful answer alone only exercises the scripted API.
+        worker_instructions = developer_text(state.question_request)
+        for marker in (
+            "Herdr Pool orchestrator policy", "hc wait --children any",
+            "git worktree remove without --force", "Report evidence for each requested outcome",
+            "herdr-pool-orchestrator/SKILL.md",
+        ):
+            assert state.parent_instructions.count(marker) == 1, marker
+            assert marker not in worker_instructions, marker
         notice_text, role = state.notice_info
         assert role == "user" and notice_text.startswith(notice_prefix(worker))
         assert QUESTION not in notice_text, notice_text

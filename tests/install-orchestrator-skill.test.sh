@@ -17,6 +17,44 @@ assert_link() {
 assert_content() { [[ $(<"$1") == "$2" ]] || fail "$1 contains $(<"$1"), want $2"; }
 assert_absent() { [[ ! -e $1 && ! -L $1 ]] || fail "expected absent: $1"; }
 
+# Execute the published examples with a PATH containing only recorders.
+# Check argument boundaries, Space identity and plain-text follow-ups.
+(
+  export HERDR_POOL_SPACE="$tmp/Space A" HERDR_POOL_SPACE_ID=demo HC_TERMINAL_ID=t7
+  repo_root=$repo
+  export repo="project name" branch=api-review base=example worker=check run_id=sample
+  export worker_path="$HOME/.herdr/worktrees/$repo/$branch"
+  export profile=codex/developer model=fixture
+  export brief=$'Check "$(printf expanded)"\n$HOME *' follow_up='Read "file name"'
+  mkdir "$tmp/stubs"
+  cat >"$tmp/stubs/hc" <<'STUB'
+#!/bin/bash
+printf '%q ' "${HC_TERMINAL_ID-unset}" "${0##*/}" "$@"
+printf '\n'
+STUB
+  chmod +x "$tmp/stubs/hc"
+  ln -s hc "$tmp/stubs/herdr-pool"
+  ln -s hc "$tmp/stubs/git"
+  ln -s "$(command -v env)" "$tmp/stubs/env"
+  awk '/^```bash$/ { code=1; next } /^```$/ { code=0 } code' \
+    "$repo_root/skills/herdr-pool-orchestrator/SKILL.md" >"$tmp/examples.sh"
+  PATH="$tmp/stubs" /bin/bash -eu "$tmp/examples.sh" >"$tmp/actual"
+  launch=(t7 hc run --bg --no-notify --name "$worker" --cwd)
+  scope=(--account auto --autonomous --space "$HERDR_POOL_SPACE" --space-id demo)
+  task=(--cwd "$worker_path" --task "$brief")
+  expected_args() { printf '%q ' "$@"; printf '\n'; }
+  {
+    expected_args t7 git worktree add -b "$branch" "$worker_path" "$base"
+    expected_args t7 herdr-pool available --space "$HERDR_POOL_SPACE" --cwd "$worker_path"
+    expected_args "${launch[@]}" "$worker_path" -- herdr-pool run --auto "${scope[@]}" "${task[@]}"
+    expected_args "${launch[@]}" "$worker_path" -- herdr-pool run --profile "$profile" --model "$model" "${scope[@]}" "${task[@]}"
+    expected_args unset hc send "$worker" "$follow_up"
+    expected_args "${launch[@]}" "$HERDR_POOL_SPACE" -- herdr-pool run --resume --session-id "$run_id" "${scope[@]}" --no-prompt
+    expected_args "${launch[@]}" "$HERDR_POOL_SPACE" -- herdr-pool run --auto --account auto --autonomous --handoff-from "$run_id" --space "$HERDR_POOL_SPACE" --space-id demo
+  } >"$tmp/expected"
+  diff -u "$tmp/expected" "$tmp/actual"
+)
+
 make_checkout() {
   mkdir -p "$1/scripts" "$1/skills/herdr-pool-orchestrator"
   cp "$repo/scripts/install-orchestrator-skill.sh" "$1/scripts/"

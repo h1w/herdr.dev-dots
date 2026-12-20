@@ -287,7 +287,7 @@ func TestJevEnforcementAndAvailablePayload(t *testing.T) {
 	// When JEV is OFF, public available payload returns full OrchestratorCatalog
 	cat.JevAutoSelect = false
 	pubMan, ok := buildPublicAvailablePayload(cat).(OrchestratorCatalog)
-	if !ok || len(pubMan.ModelsByHarness) != 3 {
+	if !ok || pubMan.Mode != "manual" || len(pubMan.ModelsByHarness) != 3 {
 		t.Fatalf("expected full OrchestratorCatalog when JevAutoSelect=false, got %#v", pubMan)
 	}
 
