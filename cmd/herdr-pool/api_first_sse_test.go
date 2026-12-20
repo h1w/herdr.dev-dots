@@ -51,10 +51,15 @@ func TestAPISSEFirstErrorSwapsKeyBeforeOutput(t *testing.T) {
 					t.Fatalf("first event not handled before output: %d calls, HTTP %d %q", calls, w.Code, w.Body.String())
 				}
 				s := m.snapshot(nil, nil)
+				sameDeadline := s.Events[0].DeadlineMS == s.Events[2].DeadlineMS
+				if provider == googleStudioKeys.ID {
+					// Google reports the real per-attempt deadline on each attempt.
+					sameDeadline = s.Events[0].DeadlineMS > 0 && s.Events[2].DeadlineMS >= s.Events[0].DeadlineMS
+				}
 				if s.Requests != 1 || s.Attempts != 2 || s.Errors != 1 || s.Retries != 1 || len(s.Events) != 5 ||
 					s.Events[1].Status != code || s.Events[1].Source != "stream" || s.Events[1].Kind != "error" ||
 					s.Events[2].Account == s.Events[0].Account || s.Events[4].Kind != "success" ||
-					s.Events[0].DeadlineMS != s.Events[2].DeadlineMS {
+					!sameDeadline {
 					t.Fatalf("unexpected stream failover: %+v", s)
 				}
 				if provider == googleStudioKeys.ID && code == 429 {

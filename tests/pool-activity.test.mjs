@@ -239,6 +239,12 @@ test("the OpenCode retry notice and the gateway deadline are independent of Pool
   const fresh = text(monitor.render());
   assert.match(fresh, /Connect ≤ 15s · Initial timeout · 1m 00s total #55 · 19s left/);
   assert.doesNotMatch(fresh, /retry due|Older gateway/);
+  Object.assign(monitor.snapshot, { initial_timeout_ms: 240000, attempt_timeout_ms: 120000, jev_paused_until_ms: now + 74000 });
+  const separate = text(monitor.render());
+  assert.match(separate, /Connect ≤ 15s · 2m 00s per key · Initial timeout · 4m 00s total #55 · 19s left/);
+  assert.match(separate, /JEV skips this model for new workers · 1m 00s · until/);
+  monitor.snapshot.jev_paused_until_ms = now;
+  assert.doesNotMatch(text(monitor.render()), /JEV skips/);
   monitor.snapshot.active[0].kind = "streaming";
   assert.doesNotMatch(text(monitor.render()), /19s left|deadline reached/);
   monitor.state = "ended";

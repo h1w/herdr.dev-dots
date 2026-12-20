@@ -67,6 +67,7 @@ exit "${STUB_TUI_EXIT:-7}"
 // the probe hits its deadline; ready marks the pinned model as published.
 type catalogReply struct {
 	body  string
+	delay time.Duration
 	stall bool
 	ready bool
 }
@@ -98,6 +99,13 @@ func startCatalogServer(t *testing.T, dir string, repeatLast bool, replies ...ca
 			index = len(replies) - 1
 		}
 		reply := replies[index]
+		if reply.delay > 0 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(reply.delay):
+			}
+		}
 		if reply.stall {
 			<-r.Context().Done()
 			return
@@ -286,6 +294,30 @@ func TestOpenCodeWarmLaunchDoesNotStartTUIWithoutPinnedModel(t *testing.T) {
 	}
 	if events, err := os.ReadFile(filepath.Join(dir, "lifecycle")); err != nil || string(events) != "start\nstop\n" {
 		t.Fatalf("unexpected private server lifecycle %q, %v", events, err)
+	}
+}
+
+func TestGoogleOpenCodeCatalogSlowFirstRead(t *testing.T) {
+	if testing.Short() {
+		t.Skip("exercises a catalog read beyond the default 5s deadline")
+	}
+	t.Parallel()
+	dir := t.TempDir()
+	const body = `{"data":[{"id":"gemini-test","providerID":"google","enabled":true}]}`
+	server, calls := startCatalogServer(t, dir, false, catalogReply{body: body, delay: 5500 * time.Millisecond})
+	args := opencodePreflightArgs(writeFakeOpenCode(t, dir), "google/gemini-test", false, "GET", "/api/model")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := fakeCommand(ctx, dir, args, server.URL).Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			t.Fatalf("slow Google catalog: %s", exit.Stderr)
+		}
+		t.Fatal(err)
+	}
+	if err := validateOpencodeCatalogModel(out, opencodeModelRef{ProviderID: "google", ID: "gemini-test"}); err != nil || calls.Load() != 1 {
+		t.Fatalf("unexpected catalog after %d reads: %v", calls.Load(), err)
 	}
 }
 

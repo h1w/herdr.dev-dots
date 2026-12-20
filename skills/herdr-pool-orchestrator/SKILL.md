@@ -107,6 +107,10 @@ hc run --bg --no-notify --name "$worker" --cwd "$HERDR_POOL_SPACE" -- \
 
 Use `--no-prompt` to open only. To continue immediately replace it with `--task "$follow_up"`. Preserve the saved account and model when opening. OpenCode and ZCode need a verified native session ID. Both require the original account for native resume. If an open-only request fails, report it without starting new work.
 
+**Google AI Studio timeout or 503.** Check `hc get`, `hc read --lines 0`, Pool activity, tools and edited files. A title request can fail while the task continues. Let the gateway finish trying eligible keys before acting. “Initial response deadline reached” on an older gateway or “Google AI Studio did not start responding” alone says nothing about quota. Do not send the same task again while the issue persists.
+
+If the task itself failed and Pool reports “JEV will skip this model”, preserve progress, confirm the worker has exited, check capacity and make a single handoff below in the same Space and checkout. JEV can now choose another model. Keep explicit user constraints. If no eligible route remains, report the reason and next reset. For partial output, check what already ran and pass only the outstanding work and relevant evidence as observations.
+
 **Confirmed quota failure.** Distinguish a quota response from a timeout, network failure or billing error. For Z.AI 1113 check plan and key type. Identify the run and failed account in `herdr-pool sessions`. After the failed worker exits, use the resume command above with `--exclude-account "$account_id"` in place of `--no-prompt` if the harness supports switching. ZCode requires the same account, model and effort for resume. For an incompatible resume use handoff in the same Space and checkout.
 
 ```bash

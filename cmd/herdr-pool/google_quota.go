@@ -52,6 +52,13 @@ func cmdGoogleQuotas(p Paths, args []string) {
 	if pauses := state.ModelPauses(now); len(pauses) > 0 {
 		out["model_unavailable_until"] = pauses
 	}
+	if pauses := state.RoutingPauses(now); len(pauses) > 0 {
+		jev := make(map[string]string, len(pauses))
+		for model, until := range pauses {
+			jev[model] = geminiquota.ResetTime(until)
+		}
+		out["jev_paused_until"] = jev
+	}
 	printJSON(out)
 }
 

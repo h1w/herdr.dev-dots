@@ -14,14 +14,29 @@ index 51bcae9..507b9ab 100644
 +            };
              let body = element_body(&v, shot.as_deref());
 diff --git a/src/chrome.rs b/src/chrome.rs
-index 6a64af5..660c8f1 100644
+index 6a64af5..5eaf4d3 100644
 --- a/src/chrome.rs
 +++ b/src/chrome.rs
 @@ -6,2 +6,3 @@ use crate::{R, page};
  use serde_json::json;
 +use std::collections::BTreeSet;
  use std::fs;
-@@ -210,2 +211,14 @@ pub fn detach(cmd: &mut Command) {
+@@ -77 +78,14 @@ pub fn find_chrome(cfg: &Config) -> R<PathBuf> {
++/// The Headless state still means "embedded" in saved profiles. On Linux
++/// run desktop Chrome on Ozone's off-screen display. Give it real bounds
++/// (the default can be just 1x1) and use ANGLE's Vulkan backend for WebGL
++/// without an X11 or Wayland surface.
++fn pane_args(scale: Option<f64>) -> Vec<String> {
++    if cfg!(target_os = "linux") {
++        return ["--ozone-platform=headless", "--screen-info={1920x1080}", "--window-size=1440,1000", "--use-angle=vulkan"]
++            .map(String::from)
++            .into();
++    }
++    headless_args(scale)
++}
++
+ /// Headless Chrome screencasts at its window's device scale and ignores the devicePixelRatio
+@@ -210,2 +224,14 @@ pub fn detach(cmd: &mut Command) {
  pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
 +    let _launch_lock = acquire_launch_lock()?;
 +    if restarting() {
@@ -36,16 +51,21 @@ index 6a64af5..660c8f1 100644
 +fn launch_inner(mode: Mode, cfg: &Config, capture_startup_targets: bool) -> R<String> {
 +    state::update(|s| s.startup_targets.clear())?;
      let mode = if mode == Mode::Headed && !has_display() { Mode::Headless } else { mode };
-@@ -213,2 +226,3 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+@@ -213,2 +239,3 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
      let profile = state::profile_dir();
 +    let startup_url = startup_url(state::load()?.tabs.is_empty(), has_saved_session(&profile));
      fs::create_dir_all(&profile)?;
-@@ -232,3 +246,3 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+@@ -232,3 +259,3 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
          .arg("--enable-unsafe-extension-debugging")
 -        .args(["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble"])
 +        .args(["--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble", "--restore-last-session"])
          // With some profiles Chrome counts its headless windows as occluded after ~1s and
-@@ -250,3 +264,7 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+@@ -243,3 +270,3 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+     if mode == Mode::Headless {
+-        cmd.args(headless_args(cfg!(target_os = "macos").then(|| crate::render::display_scale(cfg)).flatten()));
++        cmd.args(pane_args(cfg!(target_os = "macos").then(|| crate::render::display_scale(cfg)).flatten()));
+     }
+@@ -250,3 +277,7 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
      }
 -    cmd.arg("about:blank").stdin(Stdio::null()).stdout(if pipe { Stdio::piped() } else { Stdio::null() }).stderr(log);
 +    set_continue_where_you_left_off(&profile)?;
@@ -54,14 +74,14 @@ index 6a64af5..660c8f1 100644
 +    }
 +    cmd.stdin(Stdio::null()).stdout(if pipe { Stdio::piped() } else { Stdio::null() }).stderr(log);
      detach(&mut cmd);
-@@ -283,2 +301,6 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+@@ -283,2 +314,6 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
      })?;
 +    if capture_startup_targets {
 +        let targets = remember_startup_targets(&url);
 +        state::update(|s| s.startup_targets = targets)?;
 +    }
      if mode == Mode::Headed {
-@@ -289 +311,107 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
+@@ -290 +325,107 @@ pub fn launch(mode: Mode, cfg: &Config) -> R<String> {
 +fn remember_startup_targets(endpoint: &str) -> BTreeSet<String> {
 +    let deadline = Instant::now() + Duration::from_secs(3);
 +    let mut previous = BTreeSet::new();
@@ -169,7 +189,7 @@ index 6a64af5..660c8f1 100644
 +}
 +
  /// Show a windowed browser properly: maximized and in front. Chrome started from a
-@@ -330,6 +458,15 @@ fn bring_to_front(_pid: u32) {}
+@@ -330,6 +471,15 @@ fn bring_to_front(_pid: u32) {}
  pub fn ensure(cfg: &Config) -> R<String> {
 +    if restarting() {
 +        return Err("the browser is restarting".into());
@@ -187,13 +207,13 @@ index 6a64af5..660c8f1 100644
 +            launch_inner(Mode::Headless, cfg, capture)?
 +        }
      };
-@@ -339 +476,5 @@ pub fn ensure(cfg: &Config) -> R<String> {
+@@ -340 +490,5 @@ pub fn ensure(cfg: &Config) -> R<String> {
 +fn should_capture_startup_targets(mode: Mode, automatic: bool, owner_count: usize) -> bool {
 +    automatic && mode == Mode::Headless && owner_count > 1
 +}
 +
  /// Held while `restart` has the browser stopped, so live views (which reconnect every
-@@ -346 +487,12 @@ fn restart_lock() -> PathBuf {
+@@ -347 +501,12 @@ fn restart_lock() -> PathBuf {
 +fn launch_lock() -> PathBuf {
 +    state::state_dir().join("launching")
 +}
@@ -206,21 +226,34 @@ index 6a64af5..660c8f1 100644
 +}
 +
  fn restarting() -> bool {
-@@ -384,2 +536,3 @@ pub fn restart(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) -> R<(
+@@ -364,2 +529,9 @@ fn wait_exit() -> R<()> {
+ pub fn stop() -> R<bool> {
++    // A reconnecting pane must not create a replacement process while
++    // wait_exit is still waiting for the old socket and profile to clear.
++    let _lock = acquire_launch_lock()?;
++    stop_locked()
++}
++
++fn stop_locked() -> R<bool> {
+     let Some(url) = endpoint() else { return Ok(false) };
+@@ -384,2 +556,3 @@ pub fn restart(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) -> R<(
      fs::create_dir_all(state::state_dir())?;
 +    let _lock = acquire_launch_lock()?;
      fs::write(restart_lock(), "")?;
-@@ -399,3 +552,3 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
+@@ -397,5 +570,5 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
+     drop(c);
+-    stop()?;
++    stop_locked()?;
      let changed = between();
 -    let url = launch(mode, cfg)?;
 +    let url = launch_inner(mode, cfg, false)?;
      let mut c = Cdp::connect(&url)?;
-@@ -406,3 +559,3 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
+@@ -406,3 +579,3 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
          let t = page::page_targets(&mut c)?;
 -        if !t.is_empty() || Instant::now() > deadline {
 +        if restored_pages_complete(&t, &tabs) || Instant::now() > deadline {
              break t;
-@@ -424,2 +577,8 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
+@@ -424,2 +597,8 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
      state::update(|s| s.tabs = map)?;
 +    if mode == Mode::Headed
 +        && let Some(owner) = page::caller_pane()
@@ -229,7 +262,7 @@ index 6a64af5..660c8f1 100644
 +        c.call("Target.activateTarget", json!({ "targetId": target }), None)?;
 +    }
      changed
-@@ -427 +586,13 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
+@@ -428 +607,13 @@ fn restart_locked(mode: Mode, cfg: &Config, between: impl FnOnce() -> R<()>) ->
 +fn restored_pages_complete(restored: &[page::Tab], expected: &[(Option<String>, String)]) -> bool {
 +    let mut have = std::collections::BTreeMap::<&str, usize>::new();
 +    for tab in restored {
@@ -243,7 +276,18 @@ index 6a64af5..660c8f1 100644
 +}
 +
  #[cfg(test)]
-@@ -438 +609,104 @@ mod tests {
+@@ -432 +623,10 @@ mod tests {
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn embedded_chrome_uses_a_virtual_desktop() {
++        let args = pane_args(None);
++        assert!(args.iter().any(|arg| arg == "--ozone-platform=headless"));
++        assert!(args.iter().any(|arg| arg.starts_with("--screen-info=")));
++        assert!(!args.iter().any(|arg| arg.starts_with("--headless")));
++    }
++
+     #[test]
+@@ -439 +639,104 @@ mod tests {
 +    #[test]
 +    fn startup_blank_is_only_requested_without_remembered_owner_tabs() {
 +        assert_eq!(startup_url(true, false), Some("about:blank"));
@@ -348,7 +392,7 @@ index 6a64af5..660c8f1 100644
 +    }
 +
      #[test]
-@@ -448,2 +722,13 @@ mod tests {
+@@ -448,2 +751,13 @@ mod tests {
      }
 +
 +    #[test]
@@ -449,7 +493,7 @@ index d327c49..bb55e44 100644
 +                    Tab { id, url: url.into(), title: String::new() }
 +                }
              }
-@@ -125 +165,40 @@ pub fn choose(cfg: &Config, tab: Option<usize>, create: bool) -> R<(Cdp, Tab)> {
+@@ -126 +166,40 @@ pub fn choose(cfg: &Config, tab: Option<usize>, create: bool) -> R<(Cdp, Tab)> {
 +fn recovery_is_active(has_owner_mapping: bool, mapped_target_is_live: bool, live_view: bool) -> bool {
 +    has_owner_mapping && !mapped_target_is_live && live_view
 +}
@@ -595,14 +639,14 @@ index c566417..4430f74 100644
 +    }
  }
 diff --git a/src/view.rs b/src/view.rs
-index edc019c..30df43f 100644
+index edc019c..c5ec8e5 100644
 --- a/src/view.rs
 +++ b/src/view.rs
 @@ -24,2 +24,3 @@ enum Msg {
      Frame {
 +        target: String,
          data: String,
-@@ -38 +39,9 @@ enum Msg {
+@@ -39 +40,9 @@ enum Msg {
 +fn is_reconnect_warning(message: &str, warning: &Option<String>) -> bool {
 +    warning.as_deref() == Some(message)
 +}
@@ -632,11 +676,12 @@ index edc019c..30df43f 100644
 -            Act::SendSelection => "Send selection to agent",
 -            Act::SendElement => "Pick an element to send to agent",
 -            Act::Screenshot => "Send screenshot to agent",
+-            Act::Mode if self.mode == Mode::Headed => "Run headless",
 +            Act::SendPage => "Insert page into draft",
 +            Act::SendSelection => "Insert selection into draft",
 +            Act::SendElement => "Insert element into draft (Ctrl+K)",
 +            Act::Screenshot => "Attach screenshot to draft (Ctrl+X)",
-             Act::Mode if self.mode == Mode::Headed => "Run headless",
++            Act::Mode if self.mode == Mode::Headed => "Return to pane",
              Act::Mode => "Open in a window",
 -            Act::Settings => "Settings: set up agents, import Chrome sign-ins",
 +            Act::Settings => "Page size",
@@ -672,6 +717,11 @@ index edc019c..30df43f 100644
 -            self.say("click the element to send (Esc cancels)");
 +            self.say("pick an element for the draft (Esc cancels)");
              let tx = self.tx.clone();
+@@ -1393,3 +1412,3 @@ impl View {
+         match chrome::switch_mode(next, &self.cfg) {
+-            Ok(()) => self.say(format!("✓ now {}", if next == Mode::Headless { "headless" } else { "in a window" })),
++            Ok(()) => self.say(format!("✓ now {}", if next == Mode::Headless { "in the pane" } else { "in a window" })),
+             Err(e) => self.say(format!("error: {e}")),
 @@ -1726,2 +1745,3 @@ pub fn run(cfg: Config, close_on_exit: bool) -> R<()> {
          message_at: Instant::now(),
 +        reconnect_warning: None,
@@ -711,7 +761,7 @@ index edc019c..30df43f 100644
 +                v.say(format!("error: {e}"));
 +            }
          }
-@@ -1959 +1989,16 @@ mod tests {
+@@ -1960 +1990,16 @@ mod tests {
 +    #[test]
 +    fn recovery_clears_only_the_warning_it_set() {
 +        let warning = Some("view lost: tab closed; reattaching".to_string());

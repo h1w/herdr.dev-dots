@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"herdr-pool/internal/apipool"
+	"herdr-pool/internal/geminiquota"
 )
 
 const apiStreamFrameLimit = 64 << 10
@@ -32,25 +33,36 @@ type apiEvent struct {
 }
 
 type apiActivity struct {
-	gateway        *apiGateway
-	request        uint64
-	started        time.Time
-	deadline       time.Time
-	attemptStarted time.Time
-	attempt        int
+	gateway         *apiGateway
+	request         uint64
+	started         time.Time
+	deadline        time.Time
+	attemptStarted  time.Time
+	attemptDeadline time.Time
+	attempt         int
+	localTimeout    bool
+	lastHTTPStatus  int
+	googleFailures  []geminiquota.Key
 }
 
 func (g *apiGateway) newActivityRequest() *apiActivity {
 	started := time.Now()
 	return &apiActivity{
 		gateway: g, request: g.requests.Add(1), started: started,
-		deadline: started.Add(g.initialResponseTimeout()),
+		deadline: started.Add(g.responseBudget()),
 	}
 }
 
 func (a *apiActivity) beginAttempt(account string) {
 	a.attempt++
+	a.localTimeout = false
 	a.attemptStarted = time.Now()
+	a.attemptDeadline = a.deadline
+	if a.gateway.route.provider.ID == googleStudioKeys.ID {
+		if next := a.attemptStarted.Add(a.gateway.initialResponseTimeout()); next.Before(a.attemptDeadline) {
+			a.attemptDeadline = next
+		}
+	}
 	a.emit("attempt", account, 0, "", time.Time{})
 }
 
@@ -73,8 +85,14 @@ func (a *apiActivity) emitFrom(source, kind, account string, status int, reason 
 	if !until.IsZero() {
 		e.UntilMS = until.UnixMilli()
 	}
-	if kind == "attempt" {
-		e.DeadlineMS = a.deadline.UnixMilli()
+	if kind == "attempt" || source == "deadline" {
+		deadline := a.deadline
+		if (kind == "attempt" || kind == "error") && !a.attemptDeadline.IsZero() {
+			deadline = a.attemptDeadline
+		}
+		if !deadline.IsZero() {
+			e.DeadlineMS = deadline.UnixMilli()
+		}
 	}
 	started := a.attemptStarted
 	if started.IsZero() {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -90,6 +91,69 @@ func TestInitialResponseTimeoutIsUniform(t *testing.T) {
 		if got := initialResponseGateway(route, 25*time.Millisecond).initialResponseTimeout(); got != 25*time.Millisecond {
 			t.Fatalf("%+v injected timeout = %s", route, got)
 		}
+	}
+}
+
+func TestGoogleAttemptTimeoutAndSharedBudget(t *testing.T) {
+	route := apiRoute{provider: googleStudioKeys}
+	defaults := initialResponseGateway(route, 0)
+	if defaults.initialResponseTimeout() != apiGoogleInitialResponseTimeout ||
+		defaults.responseBudget() != apiGoogleResponseBudget ||
+		defaults.initialResponseTimeout() != 120*time.Second ||
+		defaults.responseBudget() != 240*time.Second {
+		t.Fatalf("Google defaults = attempt %s budget %s", defaults.initialResponseTimeout(), defaults.responseBudget())
+	}
+	totalOnly := initialResponseGateway(route, 250*time.Millisecond)
+	if totalOnly.initialResponseTimeout() != apiGoogleInitialResponseTimeout || totalOnly.responseBudget() != 250*time.Millisecond {
+		t.Fatalf("total override = attempt %s budget %s", totalOnly.initialResponseTimeout(), totalOnly.responseBudget())
+	}
+	attempt := initialResponseGateway(route, 250*time.Millisecond)
+	attempt.attemptTimeoutOverride = 80 * time.Millisecond
+	if attempt.initialResponseTimeout() != 80*time.Millisecond || attempt.responseBudget() != 250*time.Millisecond {
+		t.Fatalf("attempt override = attempt %s budget %s", attempt.initialResponseTimeout(), attempt.responseBudget())
+	}
+	compatible := initialResponseGateway(apiRoute{allowed: []string{"a", "b"}}, 250*time.Millisecond)
+	if compatible.initialResponseTimeout() != 250*time.Millisecond || compatible.responseBudget() != 250*time.Millisecond {
+		t.Fatalf("compatible override changed: attempt %s budget %s", compatible.initialResponseTimeout(), compatible.responseBudget())
+	}
+	pinnedRoute := apiRoute{provider: googleStudioKeys, pinned: true}
+	pinned := initialResponseGateway(pinnedRoute, 0)
+	if pinned.initialResponseTimeout() != apiGoogleInitialResponseTimeout || pinned.responseBudget() != apiGoogleInitialResponseTimeout {
+		t.Fatalf("pinned Google limits = attempt %s budget %s", pinned.initialResponseTimeout(), pinned.responseBudget())
+	}
+	monitor := newActivityMonitor(pinnedRoute)
+	if monitor.summary.InitialTimeoutMS != apiGoogleInitialResponseTimeout.Milliseconds() ||
+		monitor.summary.AttemptTimeoutMS != apiGoogleInitialResponseTimeout.Milliseconds() {
+		t.Fatalf("pinned Google activity = %d/%d", monitor.summary.InitialTimeoutMS, monitor.summary.AttemptTimeoutMS)
+	}
+}
+
+func TestInitialResponseFailureHadOutput(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		payload string
+		sse     bool
+		status  int
+		want    bool
+	}{
+		{name: "empty", sse: true, want: false},
+		{name: "SSE comments only", payload: ": keepalive\n\n: again\n", sse: true, want: false},
+		{name: "SSE partial data", payload: `data: {"partial`, sse: true, want: true},
+		{name: "standalone retryable SSE", payload: `data: {"error":{"code":503}}` + "\n\n", sse: true, status: 503, want: false},
+		{name: "partial JSON", payload: `{"candidates":[`, sse: false, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader := bufio.NewReaderSize(strings.NewReader(test.payload), 1024)
+			if test.payload != "" {
+				if _, err := reader.Peek(len(test.payload)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := &apiInitialResponseBody{reader: reader}
+			if got := body.failureHadOutput(test.sse, test.status); got != test.want {
+				t.Fatalf("failureHadOutput = %v, want %v", got, test.want)
+			}
+		})
 	}
 }
 

@@ -152,7 +152,9 @@ herdr-pool browser help
 
 Each Space ID has its own persistent Chrome profile under `~/.local/state/herdr-pool-browser`, even when multiple Spaces use the same folder. Orchestrators in one Space have separate tabs and share that Space's site data. Closing the separate Chrome window returns the last web page to the embedded pane. Chrome may reload it, so save unsent edits before switching modes. Closing the pane or ending its owning run releases the tab. Chrome restores session cookies on restart. Sites can still expire a login or require you to sign in again.
 
-After installation, run `python3 tests/browser-window.e2e.py` to check recovery with one and two panes. The test uses a local page and a temporary Chrome profile.
+On Linux the pane runs desktop Chrome on a virtual display with the same profile as the separate window. Chrome can use WebGL on systems with a working Vulkan driver. Some sites may still require a human check or a separate window. After a plugin upgrade, save your work and close all browser panes and the Chrome window in that Space before opening the pane again.
+
+After installation, run `python3 tests/browser-window.e2e.py` to check recovery with one and two panes. The test uses a local page and a temporary Chrome profile. Add `--window` on a desktop to test switching both ways, `--require-webgl` to require WebGL 2, or `--no-vulkan` to simulate missing drivers. Use `--widgets` for an online check with the official [Turnstile](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) and [reCAPTCHA](https://developers.google.com/recaptcha/docs/faq) test keys.
 
 The local desktop controls Chrome through a private Unix socket and debugging pipe. Pool checks the live run, terminal and Space on every request. Workers have no access to this integration. Project-specific web testing tools continue to work independently.
 
@@ -361,6 +363,13 @@ A 503 from an OpenCode request pauses that key for the current model.
 The next eligible key can share its proxy. Pool also honors existing shared
 outage windows, including ones reported by the Hindsight router. A key
 subject to multiple limits must wait until the last of those limits clears.
+Pool stops trying more keys after three availability failures (503, 504
+or a full response timeout) across at least two independent projects.
+If the request fails before output with such failures on two or more
+projects, JEV skips that model for new workers for five minutes.
+Existing sessions and manual selection keep their usual key limits. A
+successful auxiliary request, such as a chat title, cannot cancel the pause.
+The quotas command reports active routing pauses in `jev_paused_until`.
 See [Automatic retries](#automatic-retries) for timeouts and terminal errors.
 
 - Run `herdr-pool api-keys google-ai-studio quotas` for JSON reports. The
@@ -802,16 +811,26 @@ proxy. Only a known shared limit, such as a configured Google project
 quota or an exhausted OpenRouter free tier, can exclude multiple keys.
 
 Connection setup, including proxy negotiation and TLS, has a **15 second**
-limit. One **60 second** window covers the start of the response across
-all attempts, including connection time. Google quota details on a 429
-have up to 500 ms within that window. Once output starts a stream can run
-longer. A canceled request stops immediately. The provider may still
-charge for work performed before the disconnect.
+limit and counts toward the initial response deadline. Google AI Studio
+gets up to **120 seconds per key** and **240 seconds per request** across
+all attempts. A pinned key gets one 120 second attempt. Fast failures can
+rotate sooner. Google quota details on a 429 have up to 500 ms within this
+window. Other providers share **60 seconds** across all attempts. A stream
+can continue beyond the deadline once its first event arrives. Canceling
+stops the request. The provider may still charge for earlier work.
 
 **Initial response deadline reached** stops the turn even if untried keys
-remain. A silent key that had at least 90% of the window gets a short
+remain. Google reports the number of attempts and the last HTTP failure
+when available. A silent key that had at least 90% of its window gets a short
 cooldown. A fallback that only had a fraction of the window remains
 eligible. Canceling a request leaves key health unchanged.
+
+On Linux with OpenCode, Go and Bubblewrap, run
+`python3 tests/google-deadline-native.e2e.py` to test a 65 second first
+response, a retry after a silent key, the total time limit and a handoff
+after repeated 503s. The test uses local fixtures for Google and JEV and
+takes a little over seven minutes. Use `--scenario slow`, `--scenario failover`,
+`--scenario budget` or `--scenario outage` to run a single case.
 
 When every eligible key is unavailable, the gateway returns **Pool exhausted**
 with the earliest known reset time. An explicit selection returns
@@ -854,7 +873,7 @@ a row for the full account name and details.
   identity and reads the current screen only. It returns just the attempt
   number and optional countdown. Missing or ambiguous notices are omitted.
   Older gateways that do not report deadlines have a relaunch hint.
-- A shared pause has its own countdown. Google usage is observed locally
+- A shared pause and a JEV routing pause have separate countdowns. Google usage is observed locally
   per project, so keys on the same project can show the same counts.
 - Gateway events arrive as they happen. Shared cooldowns refresh about
   every three seconds. The monitor sends no provider requests and stores

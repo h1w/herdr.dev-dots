@@ -71,6 +71,11 @@ func googleError(w http.ResponseWriter, code int, message string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"error": detail})
 }
 
+// A provider outage can otherwise replay a single prompt on every key in a
+// large pool. Allow a third attempt to recover, then stop before reserving
+// more keys if the failures span independent projects.
+const googleOutageAttempts = 3
+
 func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 	if g.token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("x-goog-api-key")), []byte(g.token)) != 1 {
 		googleError(w, 401, "Invalid Pool token")
@@ -135,10 +140,20 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 			keys = append(keys, key)
 		}
 		if len(keys) == 0 {
+			if activity.localTimeout {
+				activity.stopForDeadline(w)
+				return
+			}
 			activity.exhausted(w, terminal)
 			return
 		}
 		if activity.stopBeforeAttempt(w, r) {
+			return
+		}
+		if len(activity.googleFailures) >= googleOutageAttempts && geminiquota.MultipleProjects(activity.googleFailures) {
+			reason := activity.googleFailureReason("is temporarily unavailable") + activity.googleRoutingNotice()
+			activity.emit("blocked", "", 0, reason, time.Time{})
+			compatibleError(w, http.StatusBadRequest, reason)
 			return
 		}
 		ctx, cancel := context.WithDeadline(r.Context(), activity.deadline)
@@ -176,6 +191,9 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			latest := latestGoogleViolation(violations)
+			if apiResponseSource(resp) == "" {
+				activity.lastHTTPStatus = http.StatusTooManyRequests
+			}
 			activity.emitFrom(apiResponseSource(resp), "error", key.ID, 429, latest.Reason(), latest.Until)
 			if key.Project != "" {
 				triedProjects[key.Project] = true

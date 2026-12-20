@@ -60,9 +60,68 @@ func (a *apiActivity) stopBeforeAttempt(w http.ResponseWriter, r *http.Request) 
 
 const apiDeadlineReason = "Initial response deadline reached"
 
+func (a *apiActivity) deadlineError() string {
+	if a.gateway.route.provider.ID != googleStudioKeys.ID {
+		return apiDeadlineReason
+	}
+	if a.attempt == 0 {
+		return "Google AI Studio did not start responding before the response deadline"
+	}
+	return a.googleFailureReason("did not start responding")
+}
+
+func (a *apiActivity) googleFailureReason(detail string) string {
+	word := "attempts"
+	if a.attempt == 1 {
+		word = "attempt"
+	}
+	reason := "Google AI Studio " + detail + " after " + strconv.Itoa(a.attempt) + " " + word
+	if a.lastHTTPStatus != 0 {
+		reason += " (last HTTP " + strconv.Itoa(a.lastHTTPStatus) + ")"
+	}
+	return reason
+}
+
+// Defer the routing decision until failover has actually failed. A healthy
+// fallback is evidence the model is still usable in this Space.
+func (a *apiActivity) googleRoutingNotice() string {
+	if len(a.googleFailures) < 2 {
+		return ""
+	}
+	route := a.gateway.route
+	store := geminiquota.Store{DataDir: route.paths.DataDir}
+	until, err := store.ObserveRoutingFailure(route.model.ID, time.Now(), a.googleFailures)
+	if err != nil {
+		return ". Could not save Google AI Studio routing state"
+	}
+	if until.IsZero() {
+		return ""
+	}
+	return ". JEV will skip this model for new workers until " + geminiquota.ResetTime(until)
+}
+
 func (a *apiActivity) stopForDeadline(w http.ResponseWriter) {
-	a.emitFrom("deadline", "blocked", "", http.StatusGatewayTimeout, apiDeadlineReason, time.Time{})
-	compatibleError(w, http.StatusBadRequest, apiDeadlineReason)
+	reason := a.deadlineError() + a.googleRoutingNotice()
+	a.emitFrom("deadline", "blocked", "", http.StatusGatewayTimeout, reason, time.Time{})
+	compatibleError(w, http.StatusBadRequest, reason)
+}
+
+func (a *apiActivity) recordKeyFailure(w http.ResponseWriter, id string, status int, headers http.Header) (apipool.Block, bool) {
+	g := a.gateway
+	provider := g.route.provider
+	model := workerAPIModelID(provider, g.route.model.ID)
+	store := apipool.Store{DataDir: g.route.paths.DataDir}
+	block, err := store.ObserveKeyFailure(provider.ID, id, model, time.Now(), status, headers)
+	if err != nil {
+		a.emit("error", id, 503, "Could not record API cooldown", time.Time{})
+		if provider.ID == googleStudioKeys.ID {
+			googleError(w, 503, "API cooldown state unavailable")
+		} else {
+			compatibleError(w, 503, "API cooldown state unavailable")
+		}
+		return apipool.Block{}, false
+	}
+	return block, true
 }
 
 // tryKey handles pre-output failures shared by the Google and compatible
@@ -78,7 +137,7 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 	var status int
 	var headers http.Header
 	var source string
-	var spentBudget bool
+	var spentAttempt, hadOutput, shortTail bool
 	if err != nil {
 		if r.Context().Err() != nil {
 			a.emit("canceled", id, 0, "Request canceled", time.Time{})
@@ -86,39 +145,54 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 		}
 		source = "network"
 		status = apiTransportFailureStatus(err)
-		spentBudget = status == http.StatusGatewayTimeout && !time.Now().Before(a.deadline)
-		// Pause a silent key that had a full opportunity to respond. Allow
-		// up to 10% for setup and fast preceding failures, but don't punish a
-		// fallback which only inherited the tail of someone else's deadline.
-		if spentBudget && a.deadline.Sub(a.attemptStarted) < g.initialResponseTimeout()*9/10 {
-			a.emitFrom("deadline", "error", id, status, apiDeadlineReason, time.Time{})
-			a.stopForDeadline(w)
-			return nil, false
-		}
+		hadOutput = apiErrorHadOutput(err)
+		spentAttempt = status == http.StatusGatewayTimeout && !time.Now().Before(a.attemptDeadline)
+		fullLimit := min(g.initialResponseTimeout(), g.responseBudget())
+		window := a.attemptDeadline.Sub(a.attemptStarted)
+		shortTail = spentAttempt && fullLimit > 0 && window < fullLimit*9/10
 	} else {
 		status, headers = resp.StatusCode, resp.Header
 		source = apiResponseSource(resp)
 		_ = resp.Body.Close()
 	}
-	provider := g.route.provider
-	model := workerAPIModelID(provider, g.route.model.ID)
-	store := apipool.Store{DataDir: g.route.paths.DataDir}
-	block, err := store.ObserveKeyFailure(provider.ID, id, model, time.Now(), status, headers)
-	if err != nil {
-		a.emit("error", id, 503, "Could not record API cooldown", time.Time{})
-		if provider.ID == googleStudioKeys.ID {
-			googleError(w, 503, "API cooldown state unavailable")
-		} else {
-			compatibleError(w, 503, "API cooldown state unavailable")
+	var block apipool.Block
+	if !shortTail {
+		// Pause a silent key that had a full opportunity to respond. A
+		// fallback that only inherited the tail of the budget is not punished.
+		var ok bool
+		block, ok = a.recordKeyFailure(w, id, status, headers)
+		if !ok {
+			return nil, false
 		}
+	}
+	if g.route.provider.ID == googleStudioKeys.ID && !hadOutput && !shortTail &&
+		(spentAttempt || err == nil && (status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout)) {
+		a.googleFailures = append(a.googleFailures, geminiquota.Key{ID: id, Project: cred.project})
+	}
+	if err == nil && source == "" {
+		a.lastHTTPStatus = status
+	}
+	a.localTimeout = spentAttempt
+	if spentAttempt {
+		a.emitFrom("deadline", "error", id, status, apiDeadlineReason, block.Until)
+	} else {
+		a.emitFrom(source, "error", id, status, apiStatusReason(status), block.Until)
+	}
+	if hadOutput {
+		// A partial first event is not a silent attempt. Prevent client
+		// retries too, even if the underlying error would be retryable.
+		if spentAttempt {
+			source = "deadline"
+		}
+		reason := "Incomplete first response. Pool stopped without retrying to avoid duplicate work"
+		a.emitFrom(source, "blocked", "", status, reason, time.Time{})
+		compatibleError(w, http.StatusBadRequest, reason)
 		return nil, false
 	}
-	if spentBudget {
-		a.emitFrom("deadline", "error", id, status, apiDeadlineReason, block.Until)
+	if spentAttempt && (g.route.pinned || !time.Now().Before(a.deadline)) {
 		a.stopForDeadline(w)
 		return nil, false
 	}
-	a.emitFrom(source, "error", id, status, apiStatusReason(status), block.Until)
 	return nil, true
 }
 
@@ -141,7 +215,8 @@ func (a *apiActivity) streamFailure(account string, status int, headers http.Hea
 // The provider status belongs to the activity event. A terminal local
 // refusal must stop OpenCode from starting its own backoff and retry loop.
 func (a *apiActivity) exhausted(w http.ResponseWriter, c apiCooldown) {
-	a.emit("blocked", "", c.status, c.reason, c.until)
+	notice := a.googleRoutingNotice()
+	a.emit("blocked", "", c.status, c.reason+notice, c.until)
 	message := "Pool exhausted"
 	if a.gateway.route.pinned {
 		message = "Account unavailable"
@@ -158,6 +233,7 @@ func (a *apiActivity) exhausted(w http.ResponseWriter, c apiCooldown) {
 			message += code
 		}
 	}
+	message += notice
 	if !c.until.IsZero() {
 		reset := geminiquota.ResetTime(c.until)
 		detail["earliest_reset"] = reset

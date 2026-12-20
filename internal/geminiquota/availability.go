@@ -19,6 +19,84 @@ type outage struct {
 
 const outageLifetime = 3 * time.Minute
 
+// Keep this independent of successful requests. OpenCode can generate a
+// title successfully just after the main request failed on several projects.
+const routingPause = 5 * time.Minute
+
+// Older gateways and Hindsight rewrite this store, dropping unknown fields.
+// The existing bucket format survives their updates and expires automatically.
+// A routing scope never matches the project: or account: scopes used by
+// Blocked, Reserve and Reports.
+const routingPrefix = "jev/"
+
+func (s Snapshot) RoutingPauseUntil(model string) time.Time {
+	if b := s.Buckets[routingPrefix+strings.TrimPrefix(model, "google/")]; b != nil {
+		return b.Limits["unavailable"].Until
+	}
+	return time.Time{}
+}
+
+// RoutingPauses returns model IDs and deadlines for new JEV selections only.
+func (s Snapshot) RoutingPauses(now time.Time) map[string]time.Time {
+	var out map[string]time.Time
+	for id, b := range s.Buckets {
+		model, ok := strings.CutPrefix(id, routingPrefix)
+		if !ok || model == "" || b == nil {
+			continue
+		}
+		if until := b.Limits["unavailable"].Until; until.After(now) {
+			if out == nil {
+				out = make(map[string]time.Time)
+			}
+			out[model] = until
+		}
+	}
+	return out
+}
+
+// ObserveRoutingFailure is called once when a request failed before output.
+// Only independent projects corroborate an outage. Keep the specific keys
+// and project aliases out of the routing hint.
+func (s Store) ObserveRoutingFailure(model string, at time.Time, failed []Key) (time.Time, error) {
+	model = strings.TrimPrefix(model, "google/")
+	if model == "" {
+		return time.Time{}, errors.New("missing Gemini model")
+	}
+	if !MultipleProjects(failed) {
+		return time.Time{}, nil
+	}
+	until := at.UTC().Add(routingPause)
+	err := s.update(at, func(state *Snapshot) bool {
+		b := state.ensure(routingPrefix + model)
+		if prev := b.Limits["unavailable"].Until; !until.After(prev) {
+			until = prev
+			return false
+		}
+		b.Limits = map[string]observation{"unavailable": {Value: -1, Seen: at.UTC(), Until: until}}
+		return true
+	})
+	if err != nil {
+		return time.Time{}, err
+	}
+	return until, nil
+}
+
+// MultipleProjects checks distinct quota scopes, ignoring invalid keys.
+func MultipleProjects(keys []Key) bool {
+	var first string
+	for _, k := range keys {
+		if !k.valid() {
+			continue
+		}
+		if first == "" {
+			first = k.scope()
+		} else if first != k.scope() {
+			return true
+		}
+	}
+	return false
+}
+
 func (s Store) ObserveUnavailable(key Key, model string, at time.Time, header http.Header, body []byte) (Violation, error) {
 	model = strings.TrimPrefix(model, "google/")
 	if !key.valid() || model == "" {

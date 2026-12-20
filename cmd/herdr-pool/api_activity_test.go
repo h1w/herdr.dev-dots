@@ -62,8 +62,10 @@ func TestAPIActivityWatchFailover(t *testing.T) {
 		t.Fatalf("sidebar projection = %+v", row)
 	}
 	initial := sessionActivity(p, q)
-	if initial.InitialTimeoutMS != apiInitialResponseTimeout.Milliseconds() || initial.ConnectTimeoutMS != apiConnectTimeout.Milliseconds() {
-		t.Fatalf("gateway deadlines = %d/%d ms", initial.ConnectTimeoutMS, initial.InitialTimeoutMS)
+	if initial.InitialTimeoutMS != apiGoogleResponseBudget.Milliseconds() ||
+		initial.AttemptTimeoutMS != apiGoogleInitialResponseTimeout.Milliseconds() ||
+		initial.ConnectTimeoutMS != apiConnectTimeout.Milliseconds() {
+		t.Fatalf("gateway deadlines = %d/%d/%d ms", initial.ConnectTimeoutMS, initial.InitialTimeoutMS, initial.AttemptTimeoutMS)
 	}
 	if initial.State != "live" || !initial.LiveMembership || initial.Revision != 0 || len(initial.Accounts) != 3 || initial.Accounts[0].Label != "Research" || len(initial.Active) != 0 {
 		t.Fatalf("initial = %+v", initial)

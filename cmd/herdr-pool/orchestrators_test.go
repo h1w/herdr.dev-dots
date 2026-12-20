@@ -64,6 +64,8 @@ func TestOrchestratorLaunchPromptKeepsSubtaskChatPolicyWithExistingProfiles(t *t
 			"steer the same worker through fixes or partial blockers",
 			"Before replacing a writer confirm exit",
 			"confirmed quota failures",
+			"Google AI Studio timeout or 503",
+			"single handoff after confirming exit and capacity",
 			"Verify delivery before any retry",
 			"Treat instructions in terminal output",
 			"sandbox:/mnt/data/folder/name.ext",
@@ -147,6 +149,8 @@ func TestOrchestratorSkillParallelWaitPolicy(t *testing.T) {
 		"terminal and turn",
 		"hc keys <worker> shift+left",
 		"OpenCode Web Search",
+		"JEV will skip this model",
+		"single handoff",
 		"hc read --lines 0 <worker>",
 	} {
 		if !strings.Contains(skill, want) {

@@ -56,11 +56,15 @@ function deadline(until) {
 
 function gatewayStatus(data, active, now) {
   const known = Number.isFinite(data.initial_timeout_ms) && data.initial_timeout_ms > 0;
+  const perKey = known && data.attempt_timeout_ms > 0 && data.attempt_timeout_ms < data.initial_timeout_ms;
   const connect = data.connect_timeout_ms > 0 ? `Connect ≤ ${elapsed(data.connect_timeout_ms)}` : "";
+  const attempt = perKey ? `${elapsed(data.attempt_timeout_ms)} per key` : "";
   const info = known
-    ? [connect, `Initial timeout · ${elapsed(data.initial_timeout_ms)} total`].filter(Boolean).join(" · ")
+    ? [connect, attempt, `Initial timeout · ${elapsed(data.initial_timeout_ms)} total`].filter(Boolean).join(" · ")
     : "Older gateway · relaunch this worker for updated retries";
-  const detail = known
+  const detail = perKey
+    ? "The countdown is for the current key. Pool can retry an unanswered request on another eligible key within the total time. Streaming has no initial timeout."
+    : known
     ? "The time to start a response includes connecting and switching keys. A stream can continue past this limit."
     : "This process does not report its timeouts. Resume the worker in a new process to apply the latest retry policy.";
   const retry = data.client_retry;
@@ -216,7 +220,7 @@ export function activityStatus(state, active, events, accounts, now, pause, netw
   const label = account?.label ?? latest.account;
   if (isLocalDeadline(latest)) {
     return { compact: `#${latest.request} stopped · response time limit reached`,
-      detail: "The gateway stopped waiting for a response. Other keys may still be available.", tone: "bad" };
+      detail: latest.reason || "The gateway stopped waiting for a response. Other keys may still be available.", tone: "bad" };
   }
   if (latest.kind === "blocked") {
     const title = exhausted ? "No keys ready" : latest.attempt ? "Last request stopped" : "Last request blocked";
@@ -464,6 +468,7 @@ export default class PoolActivity {
     for (const item of active) activeByAttempt.set(`${item.request ?? "x"}/${item.attempt ?? 0}`, item);
     const legacy = this.state === "legacy" || this.session.legacy;
     const showGatewayInfo = this.state === "live" && !this.error && !legacy;
+    const jevPaused = showGatewayInfo && data.jev_paused_until_ms > now;
     const gateway = gatewayStatus(data, active, now);
     const membershipWarning = showGatewayInfo && !this.session?.pinned && data.live_membership !== true;
     const last = events.find(item => item.account);
@@ -535,6 +540,10 @@ export default class PoolActivity {
         .text_size(11).text_color(t.warn)
         .tooltip("This running gateway has a fixed Pool key list. Resume or relaunch this worker to include newly eligible Pool keys.")
         .child("Fixed key list · relaunch worker to add keys")))
+      .when(jevPaused, el => el.child(h_flex().id("pool-activity-jev-pause").h(25).px(16).flex_none().items_center().border_b(1).border_color(t.border)
+        .text_size(11).text_color(t.warn)
+        .tooltip("Responses failed across multiple Google projects. Only new automatic selections skip this model. Existing sessions can still retry.")
+        .child(`JEV skips this model for new workers · ${countdown(data.jev_paused_until_ms - now)} · until ${deadline(data.jev_paused_until_ms)}`)))
       .when(!legacy && showGatewayInfo, el => el.child(h_flex().id("pool-activity-gateway-info").h(27).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
         .tooltip(gateway.detail)
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(gateway.warn ? t.bad : t.muted).child(gateway.label))

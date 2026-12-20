@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"flag"
+	"maps"
 	"net/http"
 	"os"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"herdr-pool/internal/geminiquota"
 	"herdr-pool/shared/zcodecatalog"
 )
 
@@ -1466,6 +1468,35 @@ func buildOrchestratorProfile(pr ProfileInfo) OrchestratorProfile {
 // preference, independent of the configured hard exclusion threshold.
 const jevLowReservePercent = 10
 
+// Apply JEV-only pauses before ranking so per-key resets and model availability
+// agree. Keep the original snapshots intact for manual launches and resume.
+func withGoogleJEVPauses(snaps map[string]AccountQuotaSnap, pauses map[string]time.Time, now time.Time) map[string]AccountQuotaSnap {
+	if len(pauses) == 0 {
+		return snaps
+	}
+	out := maps.Clone(snaps)
+	for id, snap := range snaps {
+		if !snap.APIKeyAccount || snap.PlanType != googleStudioKeys.ID {
+			continue
+		}
+		cd := make(map[string]ModelCooldown, len(snap.ModelCooldowns)+len(pauses))
+		maps.Copy(cd, snap.ModelCooldowns)
+		for model, until := range pauses {
+			if !until.After(now) {
+				continue
+			}
+			key, reset := googleOpencodeProvider+"/"+model, geminiquota.ResetTime(until)
+			if old, ok := cd[key]; ok && (old.ResetTime == "" || latestResetISO(old.ResetTime, reset) == old.ResetTime) {
+				continue
+			}
+			cd[key] = ModelCooldown{ResetTime: reset, Reason: "JEV paused after repeated Google AI Studio failures"}
+		}
+		snap.ModelCooldowns = cd
+		out[id] = snap
+	}
+	return out
+}
+
 // buildOrchestratorCatalog builds the strictly sanitized catalog exposed to orchestrators and JEV:
 // ONLY model ID + free/paid flag per active harness, and separately the allowed profiles per active harness
 // with system_prompt, skill names, and MCP server names (zero configs, zero proxy credentials/IPs/ports,
@@ -1482,6 +1513,9 @@ func buildOrchestratorCatalog(
 	exclude map[string]bool,
 	leaseCounts map[string]int,
 ) OrchestratorCatalog {
+	if policy.JevAutoSelect {
+		snaps = withGoogleJEVPauses(snaps, st.googleJEVUntil, time.Now())
+	}
 	allowedProfSet := make(map[string]bool, len(policy.AllowedProfiles))
 	for _, pid := range policy.AllowedProfiles {
 		allowedProfSet[pid] = true

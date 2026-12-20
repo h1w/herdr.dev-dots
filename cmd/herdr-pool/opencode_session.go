@@ -23,11 +23,13 @@ const opencodeCatalogReadinessError = "OpenCode did not publish the pinned model
 
 // Keep the readiness check in the same network namespace as its server.
 // In particular, an isolated or offline worker cannot reach a host listener.
-// The custom provider path allows more time for the catalog to load.
+// Cold Google and custom catalogs can take more than five seconds on the
+// first read. Use the existing 12s readiness window without changing how
+// the Google TUI or a native resume starts.
 func opencodePreflightArgs(binary, model string, readiness bool, args ...string) []string {
 	if slices.Equal(args, []string{"GET", "/api/model"}) {
 		probe := []string{opencodePython, "-I", "-c", opencodeCatalogProbe, binary, model}
-		if readiness {
+		if readiness || strings.HasPrefix(model, googleOpencodeProvider+"/") {
 			probe = append(probe, "--readiness")
 		}
 		return probe

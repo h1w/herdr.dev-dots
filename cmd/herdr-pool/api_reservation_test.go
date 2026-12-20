@@ -93,7 +93,8 @@ func TestAPIReservationWait(t *testing.T) {
 					if s.Events[0].Kind != "canceled" || w.Body.Len() != 0 || s.Blocked != 0 {
 						t.Fatalf("cancellation reported as an error: %+v, %s", s, w.Body.String())
 					}
-				} else if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" || !strings.Contains(w.Body.String(), apiDeadlineReason) ||
+				} else if w.Code != 400 || w.Header().Get("X-Should-Retry") != "false" ||
+					!(strings.Contains(w.Body.String(), apiDeadlineReason) || strings.Contains(w.Body.String(), "Google AI Studio did not start responding")) ||
 					s.Events[0].Source != "deadline" || s.Blocked != 1 {
 					t.Fatalf("expected a local deadline stop: %+v, %d %s", s, w.Code, w.Body.String())
 				}

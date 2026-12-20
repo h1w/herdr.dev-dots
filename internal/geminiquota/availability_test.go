@@ -8,6 +8,49 @@ import (
 	"time"
 )
 
+func TestRoutingFailureIsTemporaryAndSeparateFromQuota(t *testing.T) {
+	store := Store{DataDir: t.TempDir()}
+	now := time.Now().UTC()
+	a, same, b := Key{"gai-1", "project1"}, Key{"gai-2", "project1"}, Key{ID: "gai-3"}
+	const model = "gemini-text"
+	if until, err := store.ObserveRoutingFailure(model, now, []Key{a, same, {}}); err != nil || !until.IsZero() {
+		t.Fatalf("one project paused a model: %v %v", until, err)
+	}
+	keys := []Key{a, same, b}
+	until, err := store.ObserveRoutingFailure("google/"+model, now, keys)
+	if err != nil || !until.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("expected a short JEV pause: %v %v", until, err)
+	}
+	if got, err := store.ObserveRoutingFailure(model, now.Add(-time.Minute), keys); err != nil || !until.Equal(got) {
+		t.Fatalf("delayed failure shortened a newer pause: %v %v", got, err)
+	}
+	if k, _, err := store.Reserve(keys, model, now); err != nil || k.ID == "" {
+		t.Fatal("JEV pause blocked a session's own key rotation")
+	}
+	// Auxiliary OpenCode requests such as title generation may succeed
+	// milliseconds after the main request fails.
+	store.markAvailable(model, now.Add(time.Second))
+	s, err := store.Load()
+	pauses := s.RoutingPauses(now)
+	if err != nil || len(pauses) != 1 || !pauses[model].Equal(until) || !s.RoutingPauseUntil("google/"+model).Equal(until) || len(s.ModelPauses(now)) != 0 {
+		t.Fatalf("unexpected shared or missing JEV pause: %v %v", s, err)
+	}
+	if len(s.RoutingPauses(until)) != 0 {
+		t.Fatal("expired hint still visible before next write")
+	}
+	for _, report := range s.Reports(keys, now) {
+		if report.Reset != "" || report.Reason != "" {
+			t.Fatalf("routing hints leaked into key reports: %+v", report)
+		}
+	}
+	if _, _, err := store.Reserve(keys, model, until); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := store.Load(); err != nil || s.Buckets[routingPrefix+model] != nil {
+		t.Fatalf("expired hint retained: %v %v", s.RoutingPauses(now), err)
+	}
+}
+
 func TestAvailabilityEscalationAndRecovery(t *testing.T) {
 	store := Store{DataDir: t.TempDir()}
 	now := time.Now().UTC().Add(-30 * time.Second)

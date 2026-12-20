@@ -176,6 +176,7 @@ type AccountStatus struct {
 }
 
 type PoolStatus struct {
+	googleJEVUntil     map[string]time.Time
 	SupportsModelCards bool                           `json:"supports_model_cards"`
 	Harnesses          []HarnessMeta                  `json:"harnesses"`
 	Defaults           GlobalDefaults                 `json:"defaults"`
@@ -666,6 +667,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 	activeLeases := pruneAndListLeases(p)
 
 	return PoolStatus{
+		googleJEVUntil:     quotas.RoutingPauses(now),
 		SupportsModelCards: true,
 		Harnesses:          harnessMetasForStatus(),
 		Defaults:           sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),

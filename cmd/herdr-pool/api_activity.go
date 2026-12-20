@@ -29,19 +29,20 @@ type activityMonitor struct {
 }
 
 type activitySnapshot struct {
-	State       string            `json:"state"`
-	Revision    uint64            `json:"revision"`
-	NowMS       int64             `json:"now_ms"`
-	Requests    uint64            `json:"requests"`
-	Attempts    uint64            `json:"attempts"`
-	Retries     uint64            `json:"retries"`
-	Errors      uint64            `json:"errors"`
-	Blocked     uint64            `json:"blocked"`
-	Active      []apiEvent        `json:"active"`
-	Events      []apiEvent        `json:"events"`
-	Accounts    []activityAccount `json:"accounts"`
-	SharedPause *activityPause    `json:"shared_pause,omitempty"`
-	ClientRetry *activityRetry    `json:"client_retry,omitempty"`
+	State            string            `json:"state"`
+	Revision         uint64            `json:"revision"`
+	NowMS            int64             `json:"now_ms"`
+	Requests         uint64            `json:"requests"`
+	Attempts         uint64            `json:"attempts"`
+	Retries          uint64            `json:"retries"`
+	Errors           uint64            `json:"errors"`
+	Blocked          uint64            `json:"blocked"`
+	Active           []apiEvent        `json:"active"`
+	Events           []apiEvent        `json:"events"`
+	Accounts         []activityAccount `json:"accounts"`
+	SharedPause      *activityPause    `json:"shared_pause,omitempty"`
+	JEVPausedUntilMS int64             `json:"jev_paused_until_ms,omitempty"`
+	ClientRetry      *activityRetry    `json:"client_retry,omitempty"`
 
 	// This gateway recomputes pool membership for each snapshot. Its absence
 	// identifies a live socket owned by a pre-membership gateway.
@@ -52,6 +53,7 @@ type activitySnapshot struct {
 	// older live socket must not substitute its own retry policy.
 	ConnectTimeoutMS int64 `json:"connect_timeout_ms,omitempty"`
 	InitialTimeoutMS int64 `json:"initial_timeout_ms,omitempty"`
+	AttemptTimeoutMS int64 `json:"attempt_timeout_ms,omitempty"`
 }
 
 type activityPause struct {
@@ -76,13 +78,19 @@ type activityUsage struct {
 }
 
 func newActivityMonitor(route apiRoute) *activityMonitor {
+	g := apiGateway{route: route}
+	var attempt int64
+	if route.provider.ID == googleStudioKeys.ID {
+		attempt = g.initialResponseTimeout().Milliseconds()
+	}
 	return &activityMonitor{
 		route: route, active: make(map[uint64]apiEvent),
 		summary: activitySnapshot{
 			State: "live", Events: make([]apiEvent, 0, activityHistory),
 			LiveMembership:   true,
 			ConnectTimeoutMS: apiConnectTimeout.Milliseconds(),
-			InitialTimeoutMS: apiInitialResponseTimeout.Milliseconds(),
+			InitialTimeoutMS: g.responseBudget().Milliseconds(),
+			AttemptTimeoutMS: attempt,
 		},
 	}
 }
@@ -161,6 +169,7 @@ func (a *activityMonitor) snapshot(after *uint64, done <-chan struct{}) activity
 func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 	s.NowMS = now.UnixMilli()
 	s.SharedPause = nil
+	s.JEVPausedUntilMS = 0
 	ids, creds, excluded, err := route.resolveCredentials()
 	s.SpaceExcluded = excluded
 	model := workerAPIModelID(route.provider, route.model.ID)
@@ -180,6 +189,9 @@ func (s *activitySnapshot) readAccounts(route apiRoute, now time.Time) {
 		// model-wide outage. Show the two deadlines independently.
 		if until := google.Availability[model].Until; readErr == nil && len(ids) != 0 && until.After(now) {
 			s.SharedPause = &activityPause{Status: http.StatusServiceUnavailable, UntilMS: until.UnixMilli()}
+		}
+		if until := google.RoutingPauseUntil(model); readErr == nil && len(ids) != 0 && until.After(now) {
+			s.JEVPausedUntilMS = until.UnixMilli()
 		}
 	} else {
 		if block := compatible.Blocked(route.provider.ID, "", model, now); readErr == nil && len(ids) != 0 && block.Shared {

@@ -186,9 +186,11 @@ type apiGateway struct {
 	token    string
 	client   *http.Client
 	requests atomic.Uint64
-	// Test-injectable ceiling for the initial upstream response. Zero keeps
-	// the production default from api_initial_response.go.
+	// Test-injectable total and per-attempt response ceilings. Zero keeps the
+	// production defaults from api_initial_response.go. The existing override
+	// remains the total budget for every provider.
 	initialResponseTimeoutOverride time.Duration
+	attemptTimeoutOverride         time.Duration
 }
 
 // No system-wide listener and no provider credentials inside the sandbox.
@@ -248,7 +250,10 @@ func (g *apiGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (a *apiActivity) requestUpstream(r *http.Request, target string, body []byte, cred apiCredential) (*http.Response, error) {
 	g := a.gateway
 	parent := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
-	expires := a.deadline
+	expires := a.attemptDeadline
+	if expires.IsZero() {
+		expires = a.deadline
+	}
 	timeout := time.Until(expires)
 	if timeout <= 0 {
 		return nil, context.DeadlineExceeded
@@ -327,13 +332,15 @@ func (a *apiActivity) requestUpstream(r *http.Request, target string, body []byt
 	}
 	timer.Stop()
 	if cause := context.Cause(ctx); cause != nil {
-		_ = initial.Close()
-		return nil, cause
+		err = cause
+	} else if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
 	}
 	if err != nil {
+		hadOutput := initial.failureHadOutput(isSSE, status)
 		_ = initial.Close()
-		if errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
+		if hadOutput {
+			return nil, &apiOutputError{err}
 		}
 		return nil, fmt.Errorf("upstream response ended before any content: %w", err)
 	}
