@@ -97,7 +97,7 @@ func (r browserPanelRequest) perform(p Paths, recipient, body string) error {
 	if err != nil {
 		return err
 	}
-	if view, err := b.ensurePane(ctx, home, m, action); err != nil || view != r.ID {
+	if view, _, err := b.ensurePane(ctx, home, m, action); err != nil || view != r.ID {
 		return errNoBrowserAccess
 	}
 	if recipient == "" {

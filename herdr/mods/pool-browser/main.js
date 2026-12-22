@@ -58,7 +58,7 @@ export default class PoolBrowser extends View {
     return v_flex().size_full().gap(14).p(18).text_color(t.foreground)
       .child(div().text_size(17).font_semibold().child("Browser"))
       .child(div().text_size(12).text_color(t.muted)
-        .child("Logins are shared within this Space. Only this orchestrator controls the tab."))
+        .child("You and this orchestrator share the active tab. Logins are shared within this Space."))
       .child(v_flex().gap(6).child(div().text_size(12).text_color(t.dim).child("Page size"))
         .child(h_flex().gap(5).children(VIEWPORTS.map(([label, value]) => {
           return div().id(`browser-size-${value}`).px(9).py(7).rounded(7).text_size(11)

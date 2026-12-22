@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 type browserDesktop struct {
@@ -73,6 +74,16 @@ func handleBrowserRequest(p Paths, q browserRequest, timeout time.Duration) ([]b
 	if err != nil {
 		return nil, err
 	}
+	if isBrowserTypeStdin(args) {
+		if q.Input == nil {
+			return nil, errors.New("browser type --stdin requires stdin input")
+		}
+		if len(*q.Input) > browserTypeStdinLimit || !utf8.ValidString(*q.Input) {
+			return nil, errors.New("browser input from stdin must be bounded valid UTF-8")
+		}
+	} else if q.Input != nil {
+		return nil, errNoBrowserAccess
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || !browserInstalled() {
 		return nil, errors.New("Pool browser is not installed on this computer")
@@ -81,7 +92,7 @@ func handleBrowserRequest(p Paths, q browserRequest, timeout time.Duration) ([]b
 	if err != nil {
 		return nil, err
 	}
-	view, err := b.ensurePane(ctx, home, m, args[0])
+	view, opened, err := b.ensurePane(ctx, home, m, args[0])
 	if err != nil {
 		return nil, err
 	}
@@ -94,12 +105,19 @@ func handleBrowserRequest(p Paths, q browserRequest, timeout time.Duration) ([]b
 	if !sessionLeaseActive(p, m) {
 		return nil, errNoBrowserAccess
 	}
+	// Use a freshly opened pane's initial blank tab for its first URL.
+	if opened && args[0] == "open" {
+		args = []string{"open", args[len(args)-1]}
+	}
 	switch args[0] {
 	case "show":
 		return []byte("Browser pane open."), nil
 	case "screenshot":
 		return b.capture(ctx, p, m, args)
 	default:
+		if q.Input != nil {
+			return b.runWithInput(ctx, m.TerminalID, []byte(*q.Input), args...)
+		}
 		return b.run(ctx, m.TerminalID, args...)
 	}
 }
@@ -160,12 +178,12 @@ func (b browserPlugin) ready(owner string) bool {
 
 // Serialize only opening and discovery. Never hold this lock while waiting
 // for input from the user or a page to load.
-func (b browserPlugin) ensurePane(ctx context.Context, home string, m SessionMeta, action string) (string, error) {
+func (b browserPlugin) ensurePane(ctx context.Context, home string, m SessionMeta, action string) (string, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	lock, err := os.OpenFile(filepath.Join(b.dir, "pool.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return "", errors.New("cannot open the Pool browser lock")
+		return "", false, errors.New("cannot open the Pool browser lock")
 	}
 	defer lock.Close()
 	tick := time.NewTicker(80 * time.Millisecond)
@@ -176,54 +194,55 @@ func (b browserPlugin) ensurePane(ctx context.Context, home string, m SessionMet
 			break
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
-			return "", errors.New("cannot lock the Pool browser")
+			return "", false, errors.New("cannot lock the Pool browser")
 		}
 		select {
 		case <-ctx.Done():
-			return "", errors.New("the Pool browser is busy")
+			return "", false, errors.New("the Pool browser is busy")
 		case <-tick.C:
 		}
 	}
 	var desktop browserDesktop
 	if err := browserDesktopCommand(ctx, &desktop, "ls"); err != nil {
-		return "", err
+		return "", false, err
 	}
 	view := b.activeView(m.RunID)
 	pane, beside := desktop.placement(m, view)
 	if pane == "" {
-		return "", errNoBrowserAccess
+		return "", false, errNoBrowserAccess
 	}
 	if view != "" && !beside {
-		return "", errors.New("the browser pane is no longer beside this orchestrator")
+		return "", false, errors.New("the browser pane is no longer beside this orchestrator")
 	}
 	if action == "status" {
-		return view, nil
+		return view, false, nil
 	}
-	if view == "" {
+	opened := view == ""
+	if opened {
 		if action != "show" && action != "open" {
-			return "", errors.New("use herdr-pool browser open <url> or show first")
+			return "", false, errors.New("use herdr-pool browser open <url> or show first")
 		}
 		argv, _ := json.Marshal([]string{filepath.Join(home, ".local", "bin", "herdr-pool"), "browser", "--view", m.RunID})
 		var split struct{ Terminal string }
 		err := browserDesktopCommand(ctx, &split, "do", "pane.split", "--direction", "right", "--pane", pane, "--argv", string(argv))
 		if err != nil || !activityTerminalID.MatchString(split.Terminal) {
-			return "", errors.New("could not open a browser pane next to this chat")
+			return "", false, errors.New("could not open a browser pane next to this chat")
 		}
 		view = split.Terminal
 	}
 	for b.activeView(m.RunID) != view || !b.ready(m.TerminalID) {
 		select {
 		case <-ctx.Done():
-			return "", errors.New("the browser pane did not start in time")
+			return "", false, errors.New("the browser pane did not start in time")
 		case <-tick.C:
 		}
 	}
 	if action == "show" {
 		if err := browserDesktopCommand(ctx, nil, "do", "pane.focus", "--terminal", view); err != nil {
-			return "", err
+			return "", false, err
 		}
 	}
-	return view, nil
+	return view, opened, nil
 }
 
 // The long-lived desktop pane owns startup. A short hc exec call would

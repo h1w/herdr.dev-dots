@@ -106,12 +106,19 @@ func prepareBrowserPlugin(home, spaceID string) (browserPlugin, error) {
 }
 
 func (b browserPlugin) run(ctx context.Context, owner string, args ...string) ([]byte, error) {
+	return b.runWithInput(ctx, owner, nil, args...)
+}
+
+func (b browserPlugin) runWithInput(ctx context.Context, owner string, stdin []byte, args ...string) ([]byte, error) {
 	if b.exe == "" || owner == "" {
 		return nil, errors.New("browser command is not configured")
 	}
 	cmd := exec.CommandContext(ctx, b.exe, append([]string{"--owner", owner}, args...)...)
 	cmd.Dir = b.dir
 	cmd.Env = b.environment(owner, "")
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	var output boundedBuffer
 	cmd.Stdout, cmd.Stderr = &output, io.Discard
 	if err := cmd.Run(); err != nil {

@@ -138,10 +138,13 @@ func TestBrowserRequiresLiveLocalOrchestrator(t *testing.T) {
 	}
 }
 
-func TestBrowserCommandsCannotSelectOtherTabsOrHostFiles(t *testing.T) {
+func TestBrowserCommandsCannotSelectOtherOwnersOrHostFiles(t *testing.T) {
 	for _, args := range [][]string{nil, {"open", "javascript:x"}, {"open", "//example.org"}, {"open", "file:///etc/hosts"},
 		{"open", "https://user:pass@example.org"}, {"open", "https://example.org\\@example.net"}, {"open", "http://test/\n"},
-		{"open", "https://example.org", "--new-tab"}, {"type", "1", "value", "--owner"}, {"snapshot", "--tab", "2"},
+		{"open", "https://example.org", "--other"}, {"type", "1", "value", "--owner"}, {"snapshot", "--tab", "2"},
+		{"open", "https://user:pass@example.org", "--new-tab"}, {"open", "--new-tab", "file:///etc/hosts"},
+		{"tabs", "--owner"}, {"tabs", "1"}, {"tab"}, {"tab", "0"}, {"tab", "-1"}, {"tab", "1.5"}, {"tab", "--owner"},
+		{"tab", "4294967296"}, {"tab", "1", "--owner", "t9"}, {"close-tab", "0"}, {"close-tab", "--all"}, {"close-tab", "1", "2"},
 		{"screenshot", "/tmp/demo"}, {"click", "--owner", "t1"}, {"eval", "document.title"}, {"import-logins", "--all"},
 		{"viewport", "custom"}, {"dialog", "accept", "x"}, {"--owner", "t1"}, {"wait", "\x00"}, {"close", "--all"}} {
 		if _, err := browserAction(args); err == nil {
@@ -152,6 +155,12 @@ func TestBrowserCommandsCannotSelectOtherTabsOrHostFiles(t *testing.T) {
 		{[]string{"type", "1", "--owner", "--submit"}, []string{"type", "--submit", "--", "1", "--owner"}},
 		{[]string{"find", "--tab"}, []string{"find", "--", "--tab"}},
 		{[]string{"open", "https://example.org/?q=a+b&mark=%20#here"}, []string{"open", "https://example.org/?q=a+b&mark=%20#here"}},
+		{[]string{"open", "https://example.org/", "--new-tab"}, []string{"open", "--pool-tabs", "--new-tab", "https://example.org/"}},
+		{[]string{"open", "--new-tab", "http://localhost:3000/"}, []string{"open", "--pool-tabs", "--new-tab", "http://localhost:3000/"}},
+		{[]string{"tabs"}, []string{"tabs", "--pool-tabs"}},
+		{[]string{"tab", "2"}, []string{"tab", "--pool-tabs", "2"}},
+		{[]string{"close-tab"}, []string{"close-tab", "--pool-tabs"}},
+		{[]string{"close-tab", "3"}, []string{"close-tab", "--pool-tabs", "3"}},
 	} {
 		got, err := browserAction(test.in)
 		if err != nil || !reflect.DeepEqual(got, test.out) {
@@ -217,6 +226,16 @@ func TestBrowserUsesVisiblePaneAndSandboxArtifacts(t *testing.T) {
 	}
 	if got, err := request("open", "https://example.org/"); err != nil || got != "--owner\nt5\nopen\nhttps://example.org/" {
 		t.Fatalf("open got %q %v", got, err)
+	}
+	for _, action := range [][]string{{"tabs"}, {"tab", "2"}, {"close-tab", "1"}, {"open", "https://example.org/next", "--new-tab"}} {
+		args, err := browserAction(action)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "--owner\nt5\n" + strings.Join(args, "\n")
+		if got, err := request(action...); err != nil || got != want {
+			t.Fatalf("scoped tab operation %v got %q %v", action, got, err)
+		}
 	}
 	if err := mountArtifacts(p, m, &SandboxLayout{}); err != nil {
 		t.Fatal(err)

@@ -22,6 +22,13 @@ chmod 700 "$ROOT" "$PLUGIN_VERSIONS" "$RUNTIME_VERSIONS"
 exec 9>"$ROOT/install.lock"
 flock 9
 
+# Remember a known GNOME desktop for the first launch after upgrading an
+# existing Space. Core may start before it inherits the session environment.
+desktop=${XDG_CURRENT_DESKTOP:-${XDG_SESSION_DESKTOP:-${DESKTOP_SESSION:-}}}
+case ":${desktop,,}:" in
+  *:gnome:*|*:gnome-*:*|*:gnome_*:*) mkdir -m 700 -p "$ROOT/gnome-session" ;;
+esac
+
 for path in "$PLUGIN" "$RUNTIME"; do
   if [[ -e $path && ! -L $path ]]; then echo "refusing to update non-symlink destination: $path" >&2; exit 1; fi
 done

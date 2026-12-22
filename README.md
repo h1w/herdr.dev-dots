@@ -130,9 +130,18 @@ will skip a symlink at either of these paths.
 
 On Linux x86-64 the installer builds the separate [herdr-web-browser v1.10.1](https://github.com/MattJColes/herdr-web-browser/releases/tag/v1.10.1) with Git and Cargo and downloads Chrome for Testing once. The private build in `~/.local/share/herdr-pool-browser` includes [Pool's toolbar and session changes](scripts/herdr-web-browser.patch). It leaves global agent hooks and personal Chrome logins alone. Set `HERDR_INSTALL_BROWSER=0` to skip this step. Run `./scripts/install-browser.sh` on the desktop to install or repair the plugin, or add `--update-chrome` to refresh Chrome.
 
-Click the globe in **Agents** for a live local orchestrator, Ctrl+click a web link in its terminal, or ask it to open a page. The pane opens on the right. You and the orchestrator can interact with the same page. Sign in directly in that pane. The gear chooses a page size. Other terminals and remote links keep their normal handlers.
+Click the globe in **Agents** for a live local orchestrator, Ctrl+click a web link in its terminal, or ask it to open a page. The pane opens on the right. Other terminals and remote links keep their normal handlers.
 
-Use **Ctrl+Shift+left click** on a terminal HTTP(S) link to open it directly in your **default browser**. **Ctrl+left click** still opens the Pool pane for a local orchestrator. Shift alone keeps its selection behavior.
+- Click a tab title, scroll over the tab strip or use **Ctrl+P** / **Ctrl+N** for the previous / next tab. Use **+** or **Ctrl+T** to add one. Close a tab with **×**, a middle click or **Ctrl+W**. Closing the last tab leaves a blank page.
+- Click the address or press **Ctrl+L** to select it. Drag to select part of it, double-click a segment, or use **Shift** with the arrow keys. **Ctrl+A**, **Ctrl+C**, **Ctrl+X** and **Ctrl+V** select all, copy, cut and paste. **Ctrl+W** deletes a word while editing a nonempty address. **Enter** navigates and **Esc** cancels the edit.
+- The **bookmark** button or **Ctrl+D** saves or removes the current page. Open a new tab to see this Space's bookmarks. Click a saved page or use the arrow keys and **Enter** to open it. Click **×** beside a bookmark to remove it.
+- The other buttons open a separate window, take a screenshot and choose a page size.
+
+The orchestrator uses the same active tab you see. Its next `snapshot` shows which tab you selected, the other tab titles and the active page's controls. A switch by the orchestrator updates the pane too. Refresh the snapshot after switching before using control IDs.
+
+You can sign in yourself or have the orchestrator use credentials and MFA codes authorized for that site. For test accounts, pipe each value directly from its source to `herdr-pool browser type <id> --stdin`. The command reads the exact UTF-8 bytes including any trailing newline. Add `--submit` to press Enter. Snapshots omit values of password fields and fields marked with `autocomplete="one-time-code"`. A site can still display values elsewhere, including in screenshots.
+
+Use **Ctrl+Shift+left click** on a terminal HTTP(S) link to open it directly in your **default browser**. **Ctrl+left click** opens the Pool pane for a local orchestrator, adding a new tab if the pane is already open. Shift alone keeps its selection behavior.
 
 The extra gesture needs the [terminal patch](scripts/herdr-app-ctrl-shift.patch) because upstream Herdr App v0.1.21 reserves Shift before dispatching links to mods. To enable it on the standalone Linux x86-64 release v0.1.21 or upgrade an earlier Pool build, run `./scripts/install-herdr-app-links.sh` and reopen Herdr once. You can also opt in with `HERDR_INSTALL_APP_LINKS=1 ./scripts/install-herdr.sh`. Keep Git, Cargo, Zig 0.16.0, Clang, libclang, pkg-config and development libraries for XCB, xkbcommon, xkbcommon-x11, Wayland, Vulkan, fontconfig and FreeType available for future builds.
 
@@ -140,21 +149,27 @@ The [updater patch](scripts/herdr-app-update-links.patch) keeps the gesture thro
 
 If a build or check fails, the current version stays installed. Check **Settings → Updates** for the error and `~/.local/share/herdr-pool-browser/desktop/build.*.log` for build details. A release that changes the affected code may need revised patches. Rerun the installer after updating the patches. To restore the original build of the installed version, run `~/.local/share/herdr-pool-browser/desktop/updates/install-herdr-app-links.sh --restore` and reopen Herdr. Replacing the desktop app with a separate installer bypasses this update path.
 
-With the pane focused, press **Ctrl+K** and click an element to insert its details into the chat draft. The **camera** or **Ctrl+X** copies a PNG to the desktop clipboard and attaches it via the owning terminal's Ctrl+V. This replaces the clipboard contents. It requires `wl-clipboard` on Wayland or `xclip` on X11. Both actions leave the draft editable in Codex, Antigravity, ZCode and OpenCode. Press **Enter** in the chat to submit. **Ctrl+L** focuses the address bar and **Ctrl+Q** closes the pane.
+With the pane focused, press **Ctrl+K** and click an element to insert its details into the chat draft. The **camera** or **Ctrl+X** outside the address field copies a PNG to the desktop clipboard and attaches it via the owning terminal's Ctrl+V. This replaces the clipboard contents. It requires `wl-clipboard` on Wayland or `xclip` on X11. Both actions leave the draft editable in Codex, Antigravity, ZCode and OpenCode. Press **Enter** in the chat to submit. **Ctrl+Q** closes the pane.
 
 ```sh
 herdr-pool browser status
 herdr-pool browser open 'https://example.org/'
+herdr-pool browser open 'https://example.org/docs' --new-tab
+herdr-pool browser tabs
+herdr-pool browser tab 1
 herdr-pool browser snapshot
+herdr-pool browser close-tab 2
 herdr-pool browser screenshot
 herdr-pool browser help
 ```
 
-Each Space ID has its own persistent Chrome profile under `~/.local/state/herdr-pool-browser`, even when multiple Spaces use the same folder. Orchestrators in one Space have separate tabs and share that Space's site data. Closing the separate Chrome window returns the last web page to the embedded pane. Chrome may reload it, so save unsent edits before switching modes. Closing the pane or ending its owning run releases the tab. Chrome restores session cookies on restart. Sites can still expire a login or require you to sign in again.
+Each Space ID has its own persistent Chrome profile under `~/.local/state/herdr-pool-browser`, even when multiple Spaces use the same folder. Each orchestrator has its own set of tabs and shares that Space's site data. Closing the separate Chrome window returns the last web page to the embedded pane. Chrome may reload it, so save unsent edits before switching modes. Closing the pane or ending its owning run releases all its tabs. Chrome restores session cookies on restart. Sites can still expire a login or require you to sign in again.
+
+On GNOME, Pool checks the login keyring with `gdbus` before starting Chrome. The installer remembers GNOME for the first launch after an upgrade in case Core starts before it receives the desktop settings. Each Space then remembers its keyring choice. The pane retries while the keyring is unavailable so Chrome can use the same cookie encryption key after a restart. If the waiting message persists, check that `gdbus` is installed and unlock the login keyring in your desktop session.
 
 On Linux the pane runs desktop Chrome on a virtual display with the same profile as the separate window. Chrome can use WebGL on systems with a working Vulkan driver. Some sites may still require a human check or a separate window. After a plugin upgrade, save your work and close all browser panes and the Chrome window in that Space before opening the pane again.
 
-After installation, run `python3 tests/browser-window.e2e.py` to check recovery with one and two panes. The test uses a local page and a temporary Chrome profile. Add `--window` on a desktop to test switching both ways, `--require-webgl` to require WebGL 2, or `--no-vulkan` to simulate missing drivers. Use `--widgets` for an online check with the official [Turnstile](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) and [reCAPTCHA](https://developers.google.com/recaptcha/docs/faq) test keys.
+After installation, run `python3 tests/browser-window.e2e.py` to check tab switching, test sign-in, and recovery with one and two panes. Run `python3 tests/browser-cold-start.e2e.py` to check persistent and session cookies across a clean shutdown, SIGTERM and an unavailable keyring. Both tests use a local page and temporary Chrome profiles. For the window test add `--window` on a desktop to test switching both ways, `--require-webgl` to require WebGL 2, or `--no-vulkan` to simulate missing drivers. Use `--widgets` for an online check with the official [Turnstile](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) and [reCAPTCHA](https://developers.google.com/recaptcha/docs/faq) test keys.
 
 The local desktop controls Chrome through a private Unix socket and debugging pipe. Pool checks the live run, terminal and Space on every request. Workers have no access to this integration. Project-specific web testing tools continue to work independently.
 
