@@ -53,7 +53,7 @@ Dynamic, ultra-lightweight Podman account pool (`herdr-pool`) + multi-harness qu
   - Open **⚡ → Worker history** in the current Space to filter by profile, read a saved task and transcript excerpts, or **Resume** a stopped worker without sending a prompt. Each run keeps its own writable history so parallel workers can use the same profile. Pool checks the original account, model and current policy before reopening. ZCode and OpenCode need a verified native session ID. If the session or account cannot be verified, use handoff. Choose **Older runs** for workers saved in this folder without a Space ID. Reopening one links it to this Space.
   - From a Pool orchestrator, use `herdr-pool history` to list workers and `herdr-pool history --session-id <run-id>` to inspect one. For older runs without an ID, add `--unassigned` to either history command. Outside the sandbox, pass `--space <folder> --space-id <id>`. Reopen with `herdr-pool run --resume --session-id <run-id> --no-prompt` and the same Space flags. To send a follow-up immediately, replace `--no-prompt` with `--task "..."`.
   - The same Space and harness also restore the model and reasoning preference saved by the native picker. The preferences follow the Space when an orchestrator changes accounts. ZCode restores a saved preference only when the current account and Space allow it. Profile settings and credentials are loaded afresh, and worker launches do not inherit an orchestrator's preferences.
-  - The profile's `system_prompt` is loaded at launch. System orchestrators get the mandatory Pool worker-routing and worktree lifecycle instructions before the editable profile prompt. Developer and reviewer profiles include role-specific handoff instructions, including with a custom prompt. Relaunch the agent to pick up changed launch instructions.
+  - The profile's `system_prompt` is loaded at launch. System orchestrators get the mandatory Pool worker-routing and worktree lifecycle instructions before the editable profile prompt. Developer and reviewer profiles include role-specific handoff instructions, including with a custom prompt. [Resumed Codex chats can retain earlier instructions.](#updating-the-orchestrator-skill)
   - From the CLI, `herdr-pool run --orchestrator <harness> --space-id <id> --resume` uses that Space's history. Without `--space-id`, CLI launches use the resolved Space path instead. Only one orchestrator of a given harness can use a Space's store at a time, so concurrent launches cannot overwrite each other's staged account credentials.
   - All system orchestrators on a machine share [one installed copy of the skill](#updating-the-orchestrator-skill) across Spaces and harnesses.
   - Built-in orchestrators reuse host Git credential-store/cache settings, the SSH agent, and GitHub CLI auth. Run `gh auth login` on the host for GitHub HTTPS or load your key into the host SSH agent for SSH. Worker sandboxes do not inherit this access.
@@ -109,6 +109,13 @@ instructions, saved profile and skill work together. Relaunch the orchestrator
 after updating the Pool binary to pick up a new system prompt. Pool recognizes
 unchanged older defaults when reading a profile. It leaves edited prompts in
 place and does not rewrite profile files to migrate the text.
+
+**If a resumed Codex chat still uses an old browser rule**, check when you
+launched the orchestrator. Once it is running the updated Pool version, use
+`/new` in the same terminal for a fresh chat. The previous chat stays in
+history. To continue that chat, try `/compact` and repeat the request after
+the summary finishes. Summarization can omit details. See the
+[tested Codex behavior](docs/ORCHESTRATOR_GUIDE.md#resuming-a-codex-chat).
 
 After editing [SKILL.md](skills/herdr-pool-orchestrator/SKILL.md), run
 `./scripts/install-orchestrator-skill.sh` from the checkout on the host.

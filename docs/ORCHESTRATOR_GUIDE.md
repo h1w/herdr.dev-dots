@@ -1,6 +1,20 @@
 # How Pool coordinates workers
 
-The [launch policy](../cmd/herdr-pool/orchestrators.go) supplies the rules every system orchestrator needs on every turn. The editable profile supplies the team's priorities. The [shared skill](../skills/herdr-pool-orchestrator/SKILL.md) contains procedures and runnable examples for each decision. Rereading the skill picks up an update. New launch instructions take effect when the harness starts.
+Pool passes its [launch policy](../cmd/herdr-pool/orchestrators.go) and the editable team profile to the harness at startup. The [shared skill](../skills/herdr-pool-orchestrator/SKILL.md) contains procedures and runnable examples. Rereading the skill updates those procedures. A saved chat can still contain the launch instructions from when it started.
+
+## Resuming a Codex chat
+
+Codex can restore earlier Pool instructions with `/resume` even after a successful upgrade and relaunch. For example, an old chat can still ask the user to enter credentials manually while the current Pool policy permits authorized test sign-ins. Keep the existing chat intact and explain the options before changing context.
+
+With Codex CLI 0.179.0 and a local test server, we opened a chat with the December 19 Pool build (`6f10db7`) and relaunched with `3bf6adf`. We checked the developer messages in the actual model requests.
+
+| Action in the updated orchestrator | Browser rule in the next request |
+|---|---|
+| `/resume` the saved chat | Previous rule |
+| `/compact` in that chat, wait for the summary, then continue | Updated rule, also after another relaunch and resume |
+| `/new` in the same terminal | Updated rule in a fresh chat |
+
+[`/compact` summarizes the conversation and `/new` starts a separate chat](https://developers.openai.com/codex/cli/slash-commands/). Summaries can lose details. The policy refresh on compaction is an observation from this version, so use a fresh chat if the earlier rule persists. Neither action requires closing the browser pane or editing saved transcripts.
 
 ## What shaped the policy
 

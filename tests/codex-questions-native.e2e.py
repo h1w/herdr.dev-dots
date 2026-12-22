@@ -517,10 +517,14 @@ def verify(pool_binary, root, server):
         for marker in (
             "Herdr Pool orchestrator policy", "hc wait --children any",
             "git worktree remove without --force", "Report evidence for each requested outcome",
+            "sign in with credentials and MFA codes authorized by the user for that site",
+            "herdr-pool browser type <id> --stdin",
             "herdr-pool-orchestrator/SKILL.md",
         ):
             assert state.parent_instructions.count(marker) == 1, marker
             assert marker not in worker_instructions, marker
+        # Both older Pool browser prompts contained this phrase with different casing.
+        assert "let the user enter credentials" not in state.parent_instructions.casefold()
         notice_text, role = state.notice_info
         assert role == "user" and notice_text.startswith(notice_prefix(worker))
         assert QUESTION not in notice_text, notice_text
