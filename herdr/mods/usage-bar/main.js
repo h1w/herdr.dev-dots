@@ -1309,6 +1309,7 @@ export default class UsageBar extends View {
       this.pePromptValue = this.peProfile?.system_prompt || "";
       this.peExtraROValue = Array.isArray(this.peProfile?.extra_ro_paths) ? this.peProfile.extra_ro_paths.join(", ") : "";
       this.peExtraRWValue = Array.isArray(this.peProfile?.extra_rw_paths) ? this.peProfile.extra_rw_paths.join(", ") : "";
+      this.peAllowBrowser = Boolean(this.peProfile?.allow_browser);
       this.peNameFocused = false;
       this.pePromptFocused = false;
       this.peExtraROFocused = false;
@@ -4160,6 +4161,7 @@ export default class UsageBar extends View {
           this.pePromptValue = insp.profile.system_prompt || "";
           this.peExtraROValue = Array.isArray(insp.profile.extra_ro_paths) ? insp.profile.extra_ro_paths.join(", ") : "";
           this.peExtraRWValue = Array.isArray(insp.profile.extra_rw_paths) ? insp.profile.extra_rw_paths.join(", ") : "";
+          this.peAllowBrowser = Boolean(insp.profile.allow_browser);
           this.peNameInput?.set_value(this.peNameValue);
           this.pePromptInput?.set_value(this.pePromptValue);
           this.peExtraROInput?.set_value(this.peExtraROValue);
@@ -4170,6 +4172,42 @@ export default class UsageBar extends View {
         this.peError = String(err?.message || err);
       } finally {
         this.peLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  toggleProfileEditBrowser(cx) {
+    if (this.peBusy || !this.peProfile?.id || this.peProfile.orchestrator) return;
+    const next = !this.peAllowBrowser;
+    const targetId = this.peProfile.id;
+    this.peBusy = true;
+    this.peBusyLabel = next ? "Enabling Pool browser…" : "Disabling Pool browser…";
+    this.peError = "";
+    this.peNotice = "";
+    cx.notify();
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.target.pool(["profile", "set", targetId, `--allow-browser=${String(next)}`]);
+        if (res?.profile) {
+          this.peProfile = res.profile;
+        } else {
+          this.peProfile = { ...this.peProfile, allow_browser: next };
+        }
+        if (this.peInspection?.profile) {
+          this.peInspection = { ...this.peInspection, profile: this.peProfile };
+        }
+        this.peAllowBrowser = Boolean(this.peProfile?.allow_browser);
+        this.peNotice = this.peAllowBrowser
+          ? `Browser enabled live for ${this.peProfile.id}`
+          : `Browser disabled live for ${this.peProfile.id}`;
+        run("usage-bar.sync");
+      } catch (err) {
+        this.peError = String(err?.message || err);
+      } finally {
+        this.peBusy = false;
+        this.peBusyLabel = "";
         cx.notify();
       }
     });
@@ -4216,6 +4254,7 @@ export default class UsageBar extends View {
               `--system-prompt=${systemPrompt}`,
               `--extra-ro=${extraRO || "none"}`,
               `--extra-rw=${extraRW || "none"}`,
+              `--allow-browser=${this.peAllowBrowser ? "true" : "false"}`,
             ];
         const res = await this.target.pool(args);
         if (isOrch && res?.orchestrator) {
@@ -4227,7 +4266,10 @@ export default class UsageBar extends View {
           isOrch ? ["orchestrator", "inspect", orchHarness] : ["profile", "inspect", this.peProfile.id]
         );
         this.peInspection = insp;
-        if (insp?.profile) this.peProfile = insp.profile;
+        if (insp?.profile) {
+          this.peProfile = insp.profile;
+          this.peAllowBrowser = Boolean(insp.profile.allow_browser);
+        }
         this.peNotice = `Saved ${this.peProfile.id}`;
         run("usage-bar.sync");
       } catch (err) {
@@ -7855,6 +7897,26 @@ export default class UsageBar extends View {
                       .child("SYSTEM")
                   )
                 )
+                .when(!isOrch && Boolean(pr.allow_browser), (el) =>
+                  el.child(
+                    div()
+                      .id(`prof-browser-badge-${pr.id}`)
+                      .px(5)
+                      .py(1)
+                      .rounded(4)
+                      .bg(t.background)
+                      .border_1()
+                      .border_color(t.border)
+                      .text_size(9.5)
+                      .text_color(t.muted)
+                      .flex_none()
+                      .cursor_pointer()
+                      .hover((s) => s.border_color(t.accent).text_color(t.foreground))
+                      .tooltip("Pool browser enabled for this profile (separate cookies)")
+                      .on_click(() => this.openProfileEditDialog(pr, "general"))
+                      .child("BROWSER")
+                  )
+                )
                 .when((pr.mcp_count || 0) > 0, (el) =>
                   el.child(
                     div()
@@ -8398,6 +8460,32 @@ export default class UsageBar extends View {
                   .text_color(t.foreground)
                   .text_size(11)
               )
+          )
+          .when(!isOrch, (el) =>
+            el.child(
+              v_flex()
+                .w_full()
+                .flex_shrink_0()
+                .gap(2)
+                .child(
+                  this.renderCheckbox(
+                    t,
+                    "pe-allow-browser",
+                    Boolean(this.peAllowBrowser),
+                    "Allow Pool browser",
+                    "Toggle Pool browser for agents on this profile",
+                    this.peBusy,
+                    (_e, cx) => this.toggleProfileEditBrowser(cx)
+                  )
+                )
+                .child(
+                  div()
+                    .pl(26)
+                    .text_size(10.5)
+                    .text_color(t.dim)
+                    .child("Disabled by default. Toggle live for agents on this profile (separate persistent cookies per profile).")
+                )
+            )
           )
           .child(
             h_flex()

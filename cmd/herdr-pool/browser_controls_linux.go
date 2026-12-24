@@ -93,7 +93,7 @@ func (r browserPanelRequest) perform(p Paths, recipient, body string) error {
 	if err != nil || !browserInstalled() {
 		return errNoBrowserAccess
 	}
-	b, err := prepareBrowserPlugin(home, m.SpaceID)
+	b, err := prepareBrowserPluginForSession(home, m)
 	if err != nil {
 		return err
 	}

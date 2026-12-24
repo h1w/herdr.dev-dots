@@ -96,6 +96,7 @@ func cmdBrowser(p Paths, args []string) {
 	case "--from-herdr":
 		var q browserRequest
 		if len(args) != 2 || json.Unmarshal([]byte(args[1]), &q) != nil || q.CreatedMS <= 0 ||
+			!activityTerminalID.MatchString(q.ID) ||
 			q.RunID != "" || q.Args != nil || q.Input != nil || !browserInstalled() {
 			printJSON(map[string]string{"state": "pass"})
 			return
@@ -121,6 +122,7 @@ func cmdBrowser(p Paths, args []string) {
 		var q browserRequest
 		raw, readErr := io.ReadAll(io.LimitReader(os.Stdin, 64<<10))
 		if len(args) != 1 || readErr != nil || len(raw) >= 64<<10 || json.Unmarshal(raw, &q) != nil ||
+			!activityTerminalID.MatchString(q.ID) ||
 			!validRunID(q.RunID) || len(q.Args) == 0 || q.URL != "" || q.CreatedMS != 0 {
 			fatal("%v", errNoBrowserAccess)
 		}
@@ -149,7 +151,7 @@ func relayBrowserRequest(p Paths, args []string) error {
 		return errNoBrowserAccess
 	}
 	m, err := loadSessionMeta(p.SessionDir(q.RunID))
-	if err != nil || !q.matches(m) || !sessionLeaseActive(p, m) {
+	if err != nil || !q.matches(p, m) || !sessionLeaseActive(p, m) {
 		return errNoBrowserAccess
 	}
 	action, err := browserAction(args)
@@ -186,22 +188,59 @@ func relayBrowserRequest(p Paths, args []string) error {
 	return nil
 }
 
+func browserOwnerID(m SessionMeta) string {
+	if m.TerminalID != "" {
+		return m.TerminalID
+	}
+	return m.RunID
+}
+
 // An actual launch record and locked lease are required on the host. A
 // matching name, environment flag or defunct run in session history is not
 // sufficient. Workers do not get the host's session store or Herdr sockets.
-func browserSessionEligible(m SessionMeta, spaceID string) bool {
-	return spaceID != "" && m.SpaceID == spaceID && validRunID(m.RunID) &&
-		m.Orchestrator && !m.EditProfile && m.EndedAt == "" && m.NetworkMode == NetModeHost &&
-		m.Harness != "" && m.Profile == "orchestrator/"+m.Harness && activityTerminalID.MatchString(m.TerminalID)
+func browserSessionEligible(p Paths, m SessionMeta, spaceID string) bool {
+	if spaceID == "" || m.SpaceID != spaceID || !validRunID(m.RunID) || m.EditProfile || m.EndedAt != "" || m.Harness == "" {
+		return false
+	}
+	if m.Orchestrator {
+		return m.NetworkMode == NetModeHost && m.Profile == "orchestrator/"+m.Harness && activityTerminalID.MatchString(m.TerminalID)
+	}
+	if (m.NetworkMode != NetModeHost && m.NetworkMode != NetModeIsolated) ||
+		m.Profile == "" || m.Profile == "orchestrator/"+m.Harness ||
+		(m.TerminalID != "" && !activityTerminalID.MatchString(m.TerminalID)) {
+		return false
+	}
+	harness, name, err := parseProfileID(m.Profile)
+	if err != nil || harness != m.Harness {
+		return false
+	}
+	prof, err := loadProfileInfo(p, harness, name)
+	return err == nil && prof.AllowBrowser
 }
 
-func (q browserRequest) matches(m SessionMeta) bool {
-	return browserSessionEligible(m, q.SpaceID) && q.ID == m.TerminalID &&
+func (q browserRequest) matches(p Paths, m SessionMeta) bool {
+	return browserSessionEligible(p, m, q.SpaceID) && q.ID == m.TerminalID &&
 		(q.RunID == "" || m.RunID == q.RunID) && sidebarLaunchDelay(m, sidebarTerminal{CreatedMS: q.CreatedMS}) >= 0
 }
 
 func (q browserRequest) session(ctx context.Context, p Paths) (SessionMeta, error) {
-	if !activityTerminalID.MatchString(q.ID) || q.SpaceID == "" {
+	if q.SpaceID == "" {
+		return SessionMeta{}, errNoBrowserAccess
+	}
+	// Background (--bg) workers have no desktop terminal ID; only host-side
+	// bridge requests carrying an exact RunID can resolve them.
+	if q.ID == "" {
+		if !validRunID(q.RunID) || q.CreatedMS != 0 || q.URL != "" {
+			return SessionMeta{}, errNoBrowserAccess
+		}
+		if m, ok := findLeasedSession(p, q.RunID, func(m SessionMeta) bool {
+			return !m.Orchestrator && m.TerminalID == "" && q.matches(p, m)
+		}); ok {
+			return m, nil
+		}
+		return SessionMeta{}, errNoBrowserAccess
+	}
+	if !activityTerminalID.MatchString(q.ID) {
 		return SessionMeta{}, errNoBrowserAccess
 	}
 	var term struct {
@@ -213,7 +252,7 @@ func (q browserRequest) session(ctx context.Context, p Paths) (SessionMeta, erro
 		return SessionMeta{}, errNoBrowserAccess
 	}
 	q.CreatedMS = term.CreatedMS
-	if m, ok := findLeasedSession(p, q.RunID, q.matches); ok {
+	if m, ok := findLeasedSession(p, q.RunID, func(m SessionMeta) bool { return q.matches(p, m) }); ok {
 		return m, nil
 	}
 	return SessionMeta{}, errNoBrowserAccess

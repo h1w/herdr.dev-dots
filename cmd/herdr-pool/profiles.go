@@ -21,6 +21,7 @@ type ProfileMeta struct {
 	Name         string   `json:"name"`
 	SystemPrompt string   `json:"system_prompt,omitempty"`
 	Enabled      bool     `json:"enabled"`
+	AllowBrowser bool     `json:"allow_browser,omitempty"`
 	SandboxProxy string   `json:"sandbox_proxy,omitempty"` // "same_as_account" (default) | "direct" | "<proxy-id>"
 	ExtraROPaths []string `json:"extra_ro_paths,omitempty"`
 	ExtraRWPaths []string `json:"extra_rw_paths,omitempty"`
@@ -35,6 +36,7 @@ type ProfileInfo struct {
 	DefaultModel    string   `json:"default_model,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 	Enabled         bool     `json:"enabled"`
+	AllowBrowser    bool     `json:"allow_browser"`
 	System          bool     `json:"system,omitempty"`
 	Orchestrator    bool     `json:"orchestrator,omitempty"`
 	SandboxProxy    string   `json:"sandbox_proxy"`
@@ -52,6 +54,8 @@ type ProfileUpdateOpts struct {
 	SystemPrompt    string
 	EnabledSet      bool
 	Enabled         bool
+	AllowBrowserSet bool
+	AllowBrowser    bool
 	SandboxProxy    string
 	ExtraROSet      bool
 	ExtraROPaths    []string
@@ -136,6 +140,7 @@ func loadProfileInfo(p Paths, harness, name string) (ProfileInfo, error) {
 		DefaultModel:    defModel,
 		ReasoningEffort: defEffort,
 		Enabled:         meta.Enabled,
+		AllowBrowser:    meta.AllowBrowser,
 		SandboxProxy:    strings.TrimSpace(meta.SandboxProxy),
 		ExtraROPaths:    cleanPathList(meta.ExtraROPaths),
 		ExtraRWPaths:    cleanPathList(meta.ExtraRWPaths),
@@ -291,6 +296,7 @@ func cmdProfileAdd(p Paths, args []string) {
 	fs := flag.NewFlagSet("profile add", flag.ExitOnError)
 	promptFlag := fs.String("system-prompt", "", "system prompt applied inside the harness")
 	enabledFlag := fs.Bool("enabled", true, "globally enabled for orchestration")
+	allowBrowserFlag := fs.Bool("allow-browser", false, "allow workers on this profile to use the isolated Pool browser")
 	proxyFlag := fs.String("sandbox-proxy", SandboxProxySameAsAccount, "sandbox internet proxy: same_as_account, direct, or <proxy-id>")
 	extraROFlag := fs.String("extra-ro", "", "comma-separated extra read-only host paths")
 	extraRWFlag := fs.String("extra-rw", "", "comma-separated extra read-write host paths")
@@ -298,7 +304,7 @@ func cmdProfileAdd(p Paths, args []string) {
 	pos = append(pos, fs.Args()...)
 
 	if len(pos) < 2 {
-		fatal("usage: herdr-pool profile add <%s> <name> [--system-prompt \"...\"] [--enabled=true] [--sandbox-proxy=same_as_account|direct|<proxy-id>]", supportedHarnessPipe())
+		fatal("usage: herdr-pool profile add <%s> <name> [--system-prompt \"...\"] [--enabled=true] [--allow-browser=false] [--sandbox-proxy=same_as_account|direct|<proxy-id>]", supportedHarnessPipe())
 	}
 	spec, _, ok := findHarnessSpec(pos[0])
 	if !ok {
@@ -333,6 +339,7 @@ func cmdProfileAdd(p Paths, args []string) {
 			Name:         name,
 			SystemPrompt: workerLaunchPrompt(name, *promptFlag),
 			Enabled:      *enabledFlag,
+			AllowBrowser: *allowBrowserFlag,
 			SandboxProxy: normProxy,
 			ExtraROPaths: cleanPathList(splitCSV(*extraROFlag)),
 			ExtraRWPaths: cleanPathList(splitCSV(*extraRWFlag)),
@@ -402,6 +409,7 @@ func updateProfile(p Paths, reg *Registry, harness, name string, opts ProfileUpd
 		Name:         targetName,
 		SystemPrompt: cur.SystemPrompt,
 		Enabled:      cur.Enabled,
+		AllowBrowser: cur.AllowBrowser,
 		SandboxProxy: cur.SandboxProxy,
 		ExtraROPaths: cur.ExtraROPaths,
 		ExtraRWPaths: cur.ExtraRWPaths,
@@ -412,6 +420,9 @@ func updateProfile(p Paths, reg *Registry, harness, name string, opts ProfileUpd
 	}
 	if opts.EnabledSet {
 		meta.Enabled = opts.Enabled
+	}
+	if opts.AllowBrowserSet {
+		meta.AllowBrowser = opts.AllowBrowser
 	}
 	if opts.SandboxProxy != "" {
 		v, err := normalizeSandboxProxy(opts.SandboxProxy, reg.Proxies, false)
@@ -483,7 +494,7 @@ func updateProfile(p Paths, reg *Registry, harness, name string, opts ProfileUpd
 
 func cmdProfileSet(p Paths, args []string) {
 	if len(args) < 1 {
-		fatal("usage: herdr-pool profile set <harness/name> [--name <new-name>] [--system-prompt \"...\"] [--enabled=true|false] [--sandbox-proxy=...] [--extra-ro=/a,/b]")
+		fatal("usage: herdr-pool profile set <harness/name> [--name <new-name>] [--system-prompt \"...\"] [--enabled=true|false] [--allow-browser=true|false] [--sandbox-proxy=...] [--extra-ro=/a,/b]")
 	}
 	profileID := strings.TrimSpace(args[0])
 	harness, name, err := parseProfileID(profileID)
@@ -495,6 +506,7 @@ func cmdProfileSet(p Paths, args []string) {
 	nameFlag := fs.String("name", "", "new profile name")
 	promptFlag := fs.String("system-prompt", "", "new system prompt applied inside the harness")
 	enabledStr := fs.String("enabled", "", "true or false")
+	allowBrowserStr := fs.String("allow-browser", "", "true or false")
 	proxyStr := fs.String("sandbox-proxy", "", "same_as_account, direct, or <proxy-id>")
 	extraROStr := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none' to clear)")
 	extraRWStr := fs.String("extra-rw", "", "comma-separated extra read-write host paths (or 'none' to clear)")
@@ -531,6 +543,14 @@ func cmdProfileSet(p Paths, args []string) {
 		}
 		opts.EnabledSet = true
 		opts.Enabled = v
+	}
+	if *allowBrowserStr != "" {
+		v, err := strconv.ParseBool(*allowBrowserStr)
+		if err != nil {
+			fatal("invalid --allow-browser: %v", err)
+		}
+		opts.AllowBrowserSet = true
+		opts.AllowBrowser = v
 	}
 	if extraROSet {
 		raw := strings.TrimSpace(*extraROStr)
@@ -571,6 +591,9 @@ func cmdProfileSet(p Paths, args []string) {
 	})
 	if err != nil {
 		fatal("%v", err)
+	}
+	if opts.AllowBrowserSet && !opts.AllowBrowser {
+		closeProfileWorkerBrowsers(p, updated.ID, harness+"/"+name)
 	}
 	printJSON(map[string]any{
 		"profile":    updated,

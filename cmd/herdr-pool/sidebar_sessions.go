@@ -120,7 +120,8 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 		row := sidebarSession{
 			Harness: meta.Harness, Profile: profile, Account: firstSidebarValue(labels[meta.AccountID], meta.AccountID),
 			Model: model, Effort: effort,
-			Browser: meta.TerminalID == id && browserSessionEligible(meta, terminal.SpaceID) &&
+			Browser: meta.TerminalID == id && activityTerminalID.MatchString(meta.TerminalID) &&
+				browserSessionEligible(p, meta, terminal.SpaceID) &&
 				browserInstalled() && sessionLeaseActive(p, meta),
 		}
 		providerID := sidebarPoolProvider(meta, reg)

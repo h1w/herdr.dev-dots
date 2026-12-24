@@ -61,8 +61,42 @@ func prepareBrowserPlugin(home, spaceID string) (browserPlugin, error) {
 	if !filepath.IsAbs(home) || strings.TrimSpace(spaceID) == "" {
 		return browserPlugin{}, errors.New("browser plugin setup requires an absolute home and a Space ID")
 	}
+	return prepareBrowserPluginByKey(home, spaceID)
+}
+
+func prepareBrowserPluginForSession(home string, m SessionMeta) (browserPlugin, error) {
+	if !filepath.IsAbs(home) || strings.TrimSpace(m.SpaceID) == "" {
+		return browserPlugin{}, errors.New("browser plugin setup requires an absolute home and a Space ID")
+	}
+	if m.Orchestrator {
+		return prepareBrowserPluginByKey(home, m.SpaceID)
+	}
+	if strings.TrimSpace(m.Profile) == "" {
+		return browserPlugin{}, errors.New("browser plugin setup for a worker requires a profile ID")
+	}
+	return prepareBrowserPluginByKey(home, "profile\x00"+m.SpaceID+"\x00"+m.Profile)
+}
+
+func browserStateDirForSession(home string, m SessionMeta) (string, bool) {
+	if !filepath.IsAbs(home) || strings.TrimSpace(m.SpaceID) == "" {
+		return "", false
+	}
+	var key string
+	if m.Orchestrator {
+		key = m.SpaceID
+	} else {
+		if strings.TrimSpace(m.Profile) == "" {
+			return "", false
+		}
+		key = "profile\x00" + m.SpaceID + "\x00" + m.Profile
+	}
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(browserPaths(home).state, hex.EncodeToString(sum[:8])), true
+}
+
+func prepareBrowserPluginByKey(home, key string) (browserPlugin, error) {
 	paths := browserPaths(home)
-	sum := sha256.Sum256([]byte(spaceID))
+	sum := sha256.Sum256([]byte(key))
 	dir := filepath.Join(paths.state, hex.EncodeToString(sum[:8]))
 	configDir := filepath.Join(dir, "config")
 	if len(filepath.Join(dir, "cdp.sock")) > 107 {

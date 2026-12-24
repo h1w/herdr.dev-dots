@@ -27,3 +27,16 @@ func workerLaunchPrompt(name, profilePrompt string) string {
 	}
 	return profilePrompt + "\n\n" + policy
 }
+
+const workerBrowserPromptHint = "Browser access: This profile has an isolated persistent Pool browser available via the `herdr-pool-browser` CLI (`herdr-pool-browser help`, `open`, `snapshot`, `click`, `type`, `screenshot`, `close`). Use it when browser interaction is needed."
+
+func appendWorkerBrowserPromptHint(prompt string) string {
+	prompt = strings.TrimSpace(prompt)
+	if strings.Contains(prompt, "herdr-pool-browser") {
+		return prompt
+	}
+	if prompt == "" {
+		return workerBrowserPromptHint
+	}
+	return prompt + "\n\n" + workerBrowserPromptHint
+}

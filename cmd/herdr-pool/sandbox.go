@@ -1744,6 +1744,9 @@ func cmdRun(p Paths, args []string) {
 		effectiveSystemPrompt = orchestratorLaunchPrompt(effectiveSystemPrompt)
 	} else {
 		effectiveSystemPrompt = workerLaunchPrompt(profInfo.Name, effectiveSystemPrompt)
+		if !*editProfileFlag && profInfo.AllowBrowser {
+			effectiveSystemPrompt = appendWorkerBrowserPromptHint(effectiveSystemPrompt)
+		}
 	}
 	if !*editProfileFlag && !hindsightDisabled {
 		hsBaseHTTP, err := profileHindsightBaseURL(harness, profInfo.Path)
@@ -2164,13 +2167,31 @@ func cmdRun(p Paths, args []string) {
 			fatal("prepare ZCode terminal: %v", err)
 		}
 	}
+	var browserBridge *workerBrowserBridge
+	if !isOrchestrator && !*editProfileFlag && validRunID(runID) {
+		var bridgeErr error
+		browserBridge, bridgeErr = startWorkerBrowserBridge(realHome, p, meta)
+		if bridgeErr != nil {
+			fmt.Fprintf(os.Stderr, "herdr-pool: worker browser bridge unavailable: %v\n", bridgeErr)
+		} else {
+			defer browserBridge.Close()
+			layout.Mounts = append(layout.Mounts, browserBridge.sandboxMounts()...)
+			envVars = append(envVars, browserBridge.sandboxEnv(pathEnv)...)
+		}
+	}
 	cmd, cleanupPrivateEnv, err := newCommand(context.Background(), spec.BuildLaunchArgs(launchOpts))
 	if err != nil {
+		if browserBridge != nil {
+			browserBridge.Close()
+		}
 		fatal("%v", err)
 	}
 	if resumeSessionValid || pinOpenCode {
 		if err := saveSessionMeta(sessionDir, meta); err != nil {
 			cleanupPrivateEnv()
+			if browserBridge != nil {
+				browserBridge.Close()
+			}
 			removeLease(p, runID)
 			fatal("save session meta: %v", err)
 		}
@@ -2220,6 +2241,9 @@ func cmdRun(p Paths, args []string) {
 				stopActivity()
 			}
 			cleanupPrivateEnv()
+			if browserBridge != nil {
+				browserBridge.Close()
+			}
 			fatal("start sandbox: %v", err)
 		}
 
@@ -2277,6 +2301,9 @@ func cmdRun(p Paths, args []string) {
 		router.Close()
 	}
 	shareCacheOnExit(p, meta, orchestratorRoot)
+	if browserBridge != nil {
+		browserBridge.Close()
+	}
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
