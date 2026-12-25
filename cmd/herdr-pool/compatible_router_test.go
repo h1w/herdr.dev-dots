@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"herdr-pool/internal/apipool"
+	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
 
@@ -485,5 +486,47 @@ func TestOpenRouterStagingPinsModelAndPreservesTuning(t *testing.T) {
 		if !strings.Contains(string(encoded), value) {
 			t.Errorf("missing %s", value)
 		}
+	}
+}
+
+func TestCompatible402QuotaResetHeaderPreventsFiveMinuteLoop(t *testing.T) {
+	route, reg, cfg := compatibleFixture(t, "fixture", "")
+	resetAt := time.Now().UTC().Add(72 * time.Hour).Truncate(time.Second)
+	var calls atomic.Int32
+	g := apiGateway{route: route, token: "fixture", client: &http.Client{Transport: googleTestTransport(func(req *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		resp := fixtureReply(402, `{"error":{"code":"free_plan_limit"}}`)
+		resp.Header.Set("x-dl-quota-resets-at", resetAt.Format(time.RFC3339Nano))
+		return resp, nil
+	})}}
+
+	first := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
+	if first.Code != 400 || calls.Load() != int32(len(route.allowed)) {
+		t.Fatalf("first call code=%d calls=%d want %d", first.Code, calls.Load(), len(route.allowed))
+	}
+	wantReset := geminiquota.ResetTime(resetAt)
+	if !strings.Contains(first.Body.String(), wantReset) {
+		t.Fatalf("exhausted error missed real quota reset %q: %s", wantReset, first.Body.String())
+	}
+
+	// Second request immediately blocks locally without contacting upstream again.
+	second := compatibleCall(&g, "/v1/chat/completions", sampleAPIRequest)
+	if second.Code != 400 || calls.Load() != int32(len(route.allowed)) || !strings.Contains(second.Body.String(), wantReset) {
+		t.Fatalf("second call code=%d calls=%d body=%s", second.Code, calls.Load(), second.Body.String())
+	}
+
+	// Cooldown remains active past the legacy 5-minute fallback until resetAt.
+	snap, err := (apipool.Store{DataDir: route.paths.DataDir}).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cds := compatibleModelCooldowns(snap, nil, route.provider, cfg.Keys[0].ID, []ModelInfoSnap{route.model}, time.Now().UTC().Add(10*time.Minute))
+	cd, ok := cds[route.model.ID]
+	if !ok || cd.ResetTime != wantReset {
+		t.Fatalf("cooldown after 10m = %+v (ok=%v), want ResetTime=%q", cd, ok, wantReset)
+	}
+	st := assemblePoolStatus(route.paths, reg, nil, nil, nil)
+	if len(st.Accounts) == 0 {
+		t.Fatal("missing accounts in assembled status")
 	}
 }

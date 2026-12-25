@@ -504,3 +504,63 @@ func TestReasonZeroBlock(t *testing.T) {
 		t.Fatalf("zero block reason = %q", got)
 	}
 }
+
+func TestQuotaResetHeadersOverrideFiveMinuteFallback(t *testing.T) {
+	s := testStore(t)
+	at := time.Date(2026, 12, 25, 0, 12, 57, 0, time.UTC)
+	monday := time.Date(2026, 12, 28, 0, 0, 0, 0, time.UTC)
+
+	dlBlock, err := s.ObserveKeyFailure("custom-dl-new", "dl-1", "deepseek/v4.1", at, http.StatusPaymentRequired, http.Header{
+		"x-dl-quota-resets-at": {"2026-12-28T00:00:00.000Z"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dlBlock.Until.Equal(monday) {
+		t.Fatalf("402 x-dl-quota-resets-at = %v, want %v (not 5m fallback)", dlBlock.Until, monday)
+	}
+	snap := mustLoad(t, s)
+	if got := snap.Blocked("custom-dl-new", "dl-1", "deepseek/v4.1", at.Add(6*time.Minute)); !got.Until.Equal(monday) {
+		t.Fatalf("402 cooldown expired prematurely after 6m: %+v", got)
+	}
+	if got := snap.Blocked("custom-dl-new", "dl-1", "deepseek/v4.1", monday); got != (Block{}) {
+		t.Fatalf("402 cooldown still active at reset timestamp: %+v", got)
+	}
+
+	// RFC3339 and RateLimit-Reset relative headers also work on 403/429.
+	rfcReset := at.Add(2 * time.Hour)
+	for name, hdr := range map[string]http.Header{
+		"x-quota-resets-at":     {"X-Quota-Resets-At": {rfcReset.Format(time.RFC3339Nano)}},
+		"x-quota-reset":         {"X-Quota-Reset": {rfcReset.Format(time.RFC3339)}},
+		"x-ratelimit-reset-iso": {"X-RateLimit-Reset": {rfcReset.Format(time.RFC3339)}},
+		"retry-after-rfc3339":   {"Retry-After": {rfcReset.Format(time.RFC3339)}},
+	} {
+		b, err := s.ObserveKeyFailure("compat", name, "m", at, http.StatusForbidden, hdr)
+		if err != nil || !b.Until.Equal(rfcReset) {
+			t.Fatalf("%s = %+v (err=%v), want %v", name, b, err, rfcReset)
+		}
+		b429 := mustObserve(t, s, "compat", name+"-429", "m", at, http.StatusTooManyRequests, hdr)
+		if !b429.Until.Equal(rfcReset) {
+			t.Fatalf("%s 429 = %+v, want %v", name, b429, rfcReset)
+		}
+	}
+
+	rlRelative := mustObserve(t, s, "compat", "rl-rel", "m", at, http.StatusTooManyRequests, http.Header{"RateLimit-Reset": {"120"}})
+	if !rlRelative.Until.Equal(at.Add(120 * time.Second)) {
+		t.Fatalf("RateLimit-Reset relative = %+v", rlRelative)
+	}
+
+	// Past or over-maxLifetime timestamps safely fall back to the 5m 402 delay.
+	past, err := s.ObserveKeyFailure("compat", "past", "m", at, http.StatusPaymentRequired, http.Header{
+		"x-dl-quota-resets-at": {at.Add(-time.Minute).Format(time.RFC3339)},
+	})
+	if err != nil || !past.Until.Equal(at.Add(5*time.Minute)) {
+		t.Fatalf("past reset header = %+v (err=%v), want +5m", past, err)
+	}
+	tooFar, err := s.ObserveKeyFailure("compat", "far", "m", at, http.StatusPaymentRequired, http.Header{
+		"x-dl-quota-resets-at": {at.Add(maxLifetime + time.Hour).Format(time.RFC3339)},
+	})
+	if err != nil || !tooFar.Until.Equal(at.Add(5*time.Minute)) {
+		t.Fatalf("beyond-maxLifetime reset header = %+v (err=%v), want +5m", tooFar, err)
+	}
+}

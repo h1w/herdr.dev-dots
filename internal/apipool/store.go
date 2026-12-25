@@ -213,7 +213,7 @@ func (s Store) ObserveKeyFailure(provider, account, model string, at time.Time, 
 		return Block{}, errors.New("invalid key failure status")
 	}
 	at = at.UTC()
-	until := retryAfter(at, headers)
+	until := headerCooldownReset(at, headers)
 	if !until.After(at) || until.After(at.Add(maxLifetime)) {
 		delay := default503
 		if status == http.StatusUnauthorized || status == http.StatusPaymentRequired || status == http.StatusForbidden {
@@ -255,17 +255,8 @@ func (s Store) Observe(provider, account, model string, at time.Time, status int
 	if status == http.StatusServiceUnavailable {
 		base = default503
 	}
-	deadline := time.Time{}
+	deadline := headerCooldownReset(at, headers)
 	shared := false
-	if h := retryAfter(at, headers); h.After(deadline) {
-		deadline = h
-	}
-	if h := resetEpoch(at, headerValue(headers, "X-RateLimit-Reset")); h.After(deadline) {
-		deadline = h
-	}
-	if h := exhaustedReset(at, headers); h.After(deadline) {
-		deadline = h
-	}
 	if status == http.StatusServiceUnavailable {
 		shared = true
 	} else if provider == "openrouter" && isFreeModel(model) && freeTierExhausted(at, headers) {
@@ -519,8 +510,48 @@ func retryAfter(at time.Time, h http.Header) time.Time {
 	if seconds, err := strconv.ParseFloat(v, 64); err == nil && seconds > 0 && seconds < float64(maxLifetime/time.Second) {
 		return at.Add(time.Duration(seconds * float64(time.Second)))
 	}
-	if t, err := http.ParseTime(v); err == nil && t.After(at) {
+	if t, err := http.ParseTime(v); err == nil && t.After(at) && t.Before(at.Add(maxLifetime)) {
+		return t.UTC()
+	}
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil && t.After(at) && t.Before(at.Add(maxLifetime)) {
+		return t.UTC()
+	}
+	return time.Time{}
+}
+
+func headerCooldownReset(at time.Time, h http.Header) time.Time {
+	var latest time.Time
+	consider := func(t time.Time) {
+		if t.After(at) && t.Before(at.Add(maxLifetime)) && t.After(latest) {
+			latest = t
+		}
+	}
+	consider(retryAfter(at, h))
+	for _, name := range []string{"x-dl-quota-resets-at", "X-Quota-Resets-At", "X-Quota-Reset", "X-RateLimit-Reset-At"} {
+		consider(parseResetHeaderTimestamp(at, headerValue(h, name), true))
+	}
+	consider(parseResetHeaderTimestamp(at, headerValue(h, "X-RateLimit-Reset"), false))
+	consider(parseResetHeaderTimestamp(at, headerValue(h, "RateLimit-Reset"), true))
+	consider(exhaustedReset(at, h))
+	return latest
+}
+
+func parseResetHeaderTimestamp(at time.Time, v string, allowRelative bool) time.Time {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, v); err == nil && t.After(at) && t.Before(at.Add(maxLifetime)) {
+		return t.UTC()
+	}
+	if t, err := http.ParseTime(v); err == nil && t.After(at) && t.Before(at.Add(maxLifetime)) {
+		return t.UTC()
+	}
+	if t := resetEpoch(at, v); !t.IsZero() {
 		return t
+	}
+	if allowRelative {
+		return resetDuration(at, v)
 	}
 	return time.Time{}
 }
