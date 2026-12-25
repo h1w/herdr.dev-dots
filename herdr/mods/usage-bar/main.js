@@ -2497,6 +2497,7 @@ export default class UsageBar extends View {
         cwd: context.folder,
         spaceId: context.space.id || "",
         poolArgs: args,
+        useExternal: false,
       });
     } catch (err) {
       this.workerHistoryLaunchingId = "";
@@ -4179,6 +4180,7 @@ export default class UsageBar extends View {
       cwd,
       spaceId: space?.id || "",
       poolArgs: args,
+      useExternal: false,
     });
   }
 
@@ -4191,6 +4193,7 @@ export default class UsageBar extends View {
     const accId = explicitAccId || "auto";
     const space = activeSpace();
     if ((space?.machine ?? null) !== this.target.machine) return;
+    const { folder: spaceFolder } = this.spaceFolders(space);
     const folder = terminalFolders(space).cwd;
     const args = [
       "run",
@@ -4203,11 +4206,14 @@ export default class UsageBar extends View {
       "--cwd",
       folder,
     ];
+    if (spaceFolder) args.push("--space", spaceFolder);
+    if (space?.id) args.push("--space-id", space.id);
     this.launchPoolTarget({
       name: `${harnessBadgeLabel(profile.harness)} · ${profile.name}`,
       cwd: folder,
       spaceId: space?.id || "",
       poolArgs: args,
+      useExternal: false,
     });
   }
 

@@ -1448,7 +1448,7 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := os.MkdirAll(dataStateDir, 0o700); err != nil {
 		return nil, err
 	}
-	if ctx.OrchestratorStateRoot != "" {
+	if ctx.OrchestratorStateRoot != "" || ctx.ProfileStateRoot != "" {
 		if err := clearOpencodeDBCredentials(filepath.Join(dataStateDir, "opencode.db")); err != nil {
 			return nil, fmt.Errorf("clear opencode cached db credentials: %w", err)
 		}

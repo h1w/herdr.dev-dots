@@ -574,3 +574,28 @@ func TestCollectDisplayClipboardSpecAndBwrapArgs(t *testing.T) {
 		t.Fatalf("expected path-traversal WAYLAND_DISPLAY rejected, got %+v", badSpec)
 	}
 }
+
+func TestAppendForwardedSandboxEnvPreservesTerminalIdentity(t *testing.T) {
+	envMap := map[string]string{
+		"COLORTERM":            "truecolor",
+		"TERM_PROGRAM":         "ghostty",
+		"TERM_PROGRAM_VERSION": "1.2.3",
+		"KITTY_WINDOW_ID":      "",
+		"LC_ALL":               "en_US.UTF-8",
+	}
+	got := appendForwardedSandboxEnv([]string{"HOME=/home/tester"}, func(k string) string { return envMap[k] })
+	joined := strings.Join(got, "\n")
+	for _, want := range []string{
+		"COLORTERM=truecolor",
+		"TERM_PROGRAM=ghostty",
+		"TERM_PROGRAM_VERSION=1.2.3",
+		"LC_ALL=en_US.UTF-8",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in %v", want, got)
+		}
+	}
+	if strings.Contains(joined, "KITTY_WINDOW_ID=") {
+		t.Fatalf("empty variable should not be forwarded: %v", got)
+	}
+}

@@ -60,6 +60,7 @@ type SandboxBuildCtx struct {
 	VaultPath             string
 	SessionDir            string
 	OrchestratorStateRoot string
+	ProfileStateRoot      string
 	EditProfile           bool
 	Autonomous            bool
 	Model                 string
@@ -72,13 +73,15 @@ type SandboxBuildCtx struct {
 	NetworkMode           string
 }
 
-// Workers retain their per-run state. Orchestrators reuse their runtime
-// directories, but never start with the previous launch's staged credentials
-// or profile files (including when the new account has no vault file yet).
+// Workers retain their per-run state. Orchestrators and interactive profile tabs
+// reuse their runtime directories, but never start with the previous launch's
+// staged credentials or profile files (including when the new account has no vault file yet).
 func (ctx SandboxBuildCtx) runtimeStateDir(name string, restage ...string) (string, error) {
 	dir := filepath.Join(ctx.SessionDir, "state", name)
 	if ctx.OrchestratorStateRoot != "" {
 		dir = filepath.Join(ctx.OrchestratorStateRoot, name)
+	} else if ctx.ProfileStateRoot != "" {
+		dir = filepath.Join(ctx.ProfileStateRoot, name)
 	}
 	for _, rel := range restage {
 		if err := os.Remove(filepath.Join(dir, rel)); err != nil && !os.IsNotExist(err) {

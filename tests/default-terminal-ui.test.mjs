@@ -181,7 +181,7 @@ test("untouched default_terminal shows OS default and launches via tab.new", asy
   }
 });
 
-test("saving custom terminal calls config set and routes local launches to open-terminal", async () => {
+test("saving custom terminal calls config set and routes only external terminal launches to open-terminal", async () => {
   const { view, cx, commands, execCalls, closedOverlays, poolCalls, poolHandler, flush } = await fixture({
     view: "settings",
     tab: "profiles",
@@ -216,12 +216,13 @@ test("saving custom terminal calls config set and routes local launches to open-
   view.workerHistorySessions = [{ run_id: "run-abcdef", harness: "codex", profile: "codex/dev", can_resume: true, active: false }];
   view.resumeWorkerHistorySession(view.workerHistorySessions[0], view.workerHistoryContextKey, 1);
 
-  assert.equal(commands.filter((c) => c.command === "tab.new").length, 0);
-  assert.equal(execCalls.length, 4);
-  for (const call of execCalls) {
-    assert.equal(call.bin, `${LOCAL_HOME}/.local/bin/herdr-pool`);
-    assert.equal(call.args[0], "open-terminal");
-  }
+  const tabCalls = commands.filter((c) => c.command === "tab.new");
+  assert.equal(tabCalls.length, 3);
+  assert.ok(tabCalls[1].args.argv.includes("--space"));
+  assert.ok(tabCalls[1].args.argv.includes("--space-id"));
+  assert.equal(execCalls.length, 1);
+  assert.equal(execCalls[0].bin, `${LOCAL_HOME}/.local/bin/herdr-pool`);
+  assert.equal(execCalls[0].args[0], "open-terminal");
   assert.equal(closedOverlays.length, 4);
 });
 

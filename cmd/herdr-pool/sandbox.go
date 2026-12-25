@@ -301,7 +301,7 @@ func checkBrowserMounts(home string, p Paths, ws WorkspaceResolution, orchestrat
 			app = filepath.Join(home, ".config", "herdr-app")
 		}
 		private = append(private, filepath.Join(app, "herdr-app.sock"), p.LeasesDir,
-			p.SessionsDir, filepath.Join(p.DataDir, "orchestrator-state"), os.Getenv("HC_SOCKET"), os.Getenv("HC_TERMINAL_SOCKET"))
+			p.SessionsDir, filepath.Join(p.DataDir, "orchestrator-state"), filepath.Join(p.DataDir, "profile-state"), os.Getenv("HC_SOCKET"), os.Getenv("HC_TERMINAL_SOCKET"))
 		if runtime := os.Getenv("XDG_RUNTIME_DIR"); runtime != "" {
 			private = append(private, filepath.Join(runtime, "herdr-core"))
 		}
@@ -1073,6 +1073,17 @@ func cmdRun(p Paths, args []string) {
 			fatal("open orchestrator state: %v", err)
 		}
 		defer lock.Close()
+	}
+
+	var profileRoot string
+	if *editProfileFlag && !isOrchestrator && sourceID == "" && os.Getenv("HERDR_POOL_ORCHESTRATOR") != "1" {
+		if candidate := profileEditStateRoot(p, spaceID, ws.SpaceKey, harness, profName); candidate != "" {
+			if lock, locked, lerr := lockProfileEditState(candidate); lerr == nil && locked {
+				defer lock.Close()
+				profileRoot = candidate
+				seedProfileEditStateIfEmpty(p, profileRoot, spaceID, ws.SpaceKey, harness, profName)
+			}
+		}
 	}
 
 	realHome, err := os.UserHomeDir()
@@ -1850,6 +1861,7 @@ func cmdRun(p Paths, args []string) {
 		VaultPath:             chosenAcc.VaultPath,
 		SessionDir:            sessionDir,
 		OrchestratorStateRoot: orchestratorRoot,
+		ProfileStateRoot:      profileRoot,
 		EditProfile:           *editProfileFlag,
 		Autonomous:            *autonomousFlag,
 		Model:                 launchModel,
@@ -1989,12 +2001,7 @@ func cmdRun(p Paths, args []string) {
 	if hindsightBankID != "" {
 		envVars = append(envVars, "HERDR_HINDSIGHT_BANK="+hindsightBankID)
 	}
-	if ct := os.Getenv("COLORTERM"); ct != "" {
-		envVars = append(envVars, "COLORTERM="+ct)
-	}
-	if lc := os.Getenv("LC_ALL"); lc != "" {
-		envVars = append(envVars, "LC_ALL="+lc)
-	}
+	envVars = appendForwardedSandboxEnv(envVars, os.Getenv)
 	envVars = append(envVars, layout.ExtraEnv...)
 	envVars = append(envVars, proxyEnv...)
 
@@ -2307,6 +2314,22 @@ func cmdRun(p Paths, args []string) {
 	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
+}
+
+func appendForwardedSandboxEnv(envVars []string, getenv func(string) string) []string {
+	for _, key := range []string{
+		"COLORTERM",
+		"TERM_PROGRAM",
+		"TERM_PROGRAM_VERSION",
+		"KITTY_WINDOW_ID",
+		"WT_SESSION",
+		"LC_ALL",
+	} {
+		if val := getenv(key); val != "" {
+			envVars = append(envVars, key+"="+val)
+		}
+	}
+	return envVars
 }
 
 func envOrDefault(key, fallback string) string {
