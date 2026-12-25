@@ -180,6 +180,7 @@ type PoolStatus struct {
 	SupportsModelCards bool                           `json:"supports_model_cards"`
 	Harnesses          []HarnessMeta                  `json:"harnesses"`
 	Defaults           GlobalDefaults                 `json:"defaults"`
+	SystemTerminal     SystemTerminalInfo             `json:"system_terminal,omitempty"`
 	Containers         []ContainerStatus              `json:"containers"`
 	Accounts           []AccountStatus                `json:"accounts"`
 	Proxies            []ProxyEntry                   `json:"proxies"`
@@ -671,6 +672,7 @@ func assemblePoolStatus(p Paths, reg Registry, plans []ContainerPlan, byAccount 
 		SupportsModelCards: true,
 		Harnesses:          harnessMetasForStatus(),
 		Defaults:           sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
+		SystemTerminal:     detectSystemTerminalInfo(),
 		Containers:         containers,
 		Accounts:           accounts,
 		Proxies:            proxies,
@@ -1588,6 +1590,7 @@ Usage:
   herdr-pool orchestrator <list|set|inspect|mcp|skill|path|reset-prompt> ...
   herdr-pool browser <open URL [--new-tab]|show|tabs|tab N|close-tab [N]|snapshot|click|type|screenshot|close|help> ...  (local orchestrators)
   herdr-pool config <get|set> ...
+  herdr-pool open-terminal [--cwd DIR] [--title TITLE] [--terminal TERM] [-- argv...]
   herdr-pool space <list|get|set|reset> ...
   herdr-pool space set <fallback-folder> [--space-id=<id>] [--api-key-mode=<key-id>=pool|separate|off|inherit]
       [--api-pool-herdr=<provider>=true|false|inherit] [--api-separate-herdr=<key-id>=true|false|inherit]
@@ -1666,6 +1669,8 @@ func main() {
 		cmdBrowser(p, os.Args[2:])
 	case "config":
 		cmdConfig(p, os.Args[2:])
+	case "open-terminal":
+		cmdOpenTerminal(p, os.Args[2:])
 	case "space", "spaces":
 		cmdSpace(p, os.Args[2:])
 	case "available":

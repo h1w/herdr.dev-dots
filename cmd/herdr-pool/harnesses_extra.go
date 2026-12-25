@@ -1408,6 +1408,34 @@ func clearOpenRouterRouteOverrides(config map[string]any) {
 	}
 }
 
+func clearOpencodeDBCredentials(dbPath string) error {
+	if !isSQLiteFile(dbPath) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := runSQLite(ctx, dbPath, "SELECT name FROM sqlite_master WHERE type='table';")
+	if err != nil {
+		return fmt.Errorf("inspect opencode.db tables: %w", err)
+	}
+	present := map[string]bool{}
+	for _, line := range strings.Split(out, "\n") {
+		name := strings.TrimSpace(line)
+		if name != "" {
+			present[name] = true
+		}
+	}
+	for _, table := range []string{"credential", "account_state", "account", "control_account"} {
+		if !present[table] {
+			continue
+		}
+		if _, err := runSQLite(ctx, dbPath, "DELETE FROM "+table+";"); err != nil {
+			return fmt.Errorf("clear opencode.db table %s: %w", table, err)
+		}
+	}
+	return nil
+}
+
 func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := initOpencodeProfileDir(ctx.ProfileDir); err != nil {
 		return nil, err
@@ -1419,6 +1447,11 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	cfgStateDir := filepath.Join(ctx.SessionDir, "state", "opencode-cfg")
 	if err := os.MkdirAll(dataStateDir, 0o700); err != nil {
 		return nil, err
+	}
+	if ctx.OrchestratorStateRoot != "" {
+		if err := clearOpencodeDBCredentials(filepath.Join(dataStateDir, "opencode.db")); err != nil {
+			return nil, fmt.Errorf("clear opencode cached db credentials: %w", err)
+		}
 	}
 	if err := os.MkdirAll(cfgStateDir, 0o700); err != nil {
 		return nil, err

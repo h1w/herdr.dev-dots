@@ -1482,6 +1482,19 @@ export default class UsageBar extends View {
         network_mode: "host",
         sandbox_proxy: "same_as_account",
       };
+      this.systemTerminal = p.systemTerminal ?? { default: "", available: [] };
+      this.defaultTerminalDirty = false;
+      this.defaultTerminalDraft = String(this.defaults?.default_terminal || "").trim();
+      this.defaultTerminalInput = InputState.new({
+        placeholder: this.defaultTerminalPlaceholder(),
+      });
+      this.defaultTerminalInput.set_value(this.defaultTerminalDraft);
+      this.defaultTerminalInput.on("change", (_e, cx) => {
+        this.defaultTerminalDraft = this.defaultTerminalInput.value();
+        this.defaultTerminalDirty = true;
+        cx.notify();
+      });
+      this.defaultTerminalInput.on("submit", (_e, cx) => this.saveDefaultTerminal(cx));
       this.snapshots = p.snapshots ?? {};
       this.busy = false;
       this.busyLabel = "";
@@ -1914,6 +1927,7 @@ export default class UsageBar extends View {
         network_mode: "host",
         sandbox_proxy: "same_as_account",
       };
+      this.systemTerminal = p.systemTerminal ?? { default: "", available: [] };
       this.snapshots = p.snapshots ?? {};
       this.orchLoading = false;
       this.orchError = "";
@@ -2061,6 +2075,7 @@ export default class UsageBar extends View {
       network_mode: "host",
       sandbox_proxy: "same_as_account",
     };
+    this.systemTerminal = { default: "", available: [] };
     this.snapshots = {};
     this.poolError = "";
     this.poolMissing = false;
@@ -2255,6 +2270,7 @@ export default class UsageBar extends View {
         profiles: this.profiles,
         orchestrators: this.orchestrators,
         defaults: this.defaults,
+        systemTerminal: this.systemTerminal,
         snapshots: this.snapshots,
       },
     });
@@ -2476,18 +2492,16 @@ export default class UsageBar extends View {
     if (context.space.id) args.push("--space-id", context.space.id);
     this.workerHistoryLaunchingId = session.run_id;
     try {
-      run("tab.new", {
+      this.launchPoolTarget({
         name: `${session.profile || harnessBadgeLabel(session.harness)} · ${session.run_id.slice(-6)}`,
-        folder: context.folder,
-        ...(context.space.id ? { space: context.space.id } : {}),
-        argv: this.target.programArgs("herdr-pool", args),
-        focus: true,
+        cwd: context.folder,
+        spaceId: context.space.id || "",
+        poolArgs: args,
       });
     } catch (err) {
       this.workerHistoryLaunchingId = "";
       throw err;
     }
-    if (this.overlayId) closeOverlay(this.overlayId);
   }
 
   reloadLimits(cx, forceRefresh = false, { background = false } = {}) {
@@ -2552,6 +2566,7 @@ export default class UsageBar extends View {
         profiles: this.profiles,
         orchestrators: this.orchestrators,
         defaults: this.defaults,
+        systemTerminal: this.systemTerminal,
         snapshots: this.snapshots,
       },
     });
@@ -2705,8 +2720,58 @@ export default class UsageBar extends View {
       changed = this.replacePolled("defaults", st.defaults) || changed;
       this.reconcileJevPromptDefaults(st.defaults);
     }
+    if (st.system_terminal && typeof st.system_terminal === "object") {
+      changed = this.replacePolled("systemTerminal", st.system_terminal) || changed;
+    }
+    this.reconcileDefaultTerminalInput(this.defaults, this.systemTerminal);
     changed = this.updateLaunchModes(st.spaces ?? {}) || changed;
     return changed;
+  }
+
+  defaultTerminalPlaceholder(systemTerminal = this.systemTerminal) {
+    const detected = String(systemTerminal?.default || "").trim();
+    return detected ? `OS default (${detected})` : "OS default";
+  }
+
+  reconcileDefaultTerminalInput(defaults = this.defaults, systemTerminal = this.systemTerminal, force = false) {
+    if (this.view !== "settings" || !this.defaultTerminalInput) return;
+    const next = String(defaults?.default_terminal || "").trim();
+    if (!force && this.defaultTerminalDirty && this.defaultTerminalDraft !== next) return;
+    this.defaultTerminalDraft = next;
+    this.defaultTerminalDirty = false;
+    if (this.defaultTerminalInput.value() !== next) {
+      this.defaultTerminalInput.set_value(next);
+    }
+    const placeholder = this.defaultTerminalPlaceholder(systemTerminal);
+    if (typeof this.defaultTerminalInput.set_placeholder === "function") {
+      this.defaultTerminalInput.set_placeholder(placeholder);
+    } else {
+      this.defaultTerminalInput.placeholder = placeholder;
+    }
+  }
+
+  saveDefaultTerminal(cx, explicitValue = null) {
+    const raw = explicitValue !== null
+      ? String(explicitValue)
+      : String(this.defaultTerminalInput?.value() ?? this.defaultTerminalDraft ?? "");
+    const value = raw.trim();
+    if (value === "" || ["default", "os", "os_default", "reset", "none"].includes(value.toLowerCase())) {
+      this.resetDefaultTerminal(cx);
+      return;
+    }
+    this.defaultTerminalDraft = value;
+    this.defaultTerminalDirty = false;
+    if (this.defaultTerminalInput && this.defaultTerminalInput.value() !== value) {
+      this.defaultTerminalInput.set_value(value);
+    }
+    this.updateGlobalDefault(cx, "default-terminal", value);
+  }
+
+  resetDefaultTerminal(cx) {
+    this.defaultTerminalDraft = "";
+    this.defaultTerminalDirty = false;
+    if (this.defaultTerminalInput) this.defaultTerminalInput.set_value("");
+    this.updateGlobalDefault(cx, "default-terminal", "default");
   }
 
   reconcileJevPromptDefaults(defaults = this.defaults, force = false) {
@@ -2917,6 +2982,10 @@ export default class UsageBar extends View {
       try {
         const st = await this.target.pool(["config", "set", `--${flagName}=${value}`]);
         if (st.defaults) this.defaults = st.defaults;
+        if (st.system_terminal && typeof st.system_terminal === "object") this.systemTerminal = st.system_terminal;
+        if (flagName === "default-terminal") {
+          this.reconcileDefaultTerminalInput(this.defaults, this.systemTerminal, true);
+        }
         if (Array.isArray(st.profiles)) this.profiles = st.profiles;
         if (Array.isArray(st.orchestrators)) this.orchestrators = st.orchestrators;
         if (st.spaces) publishSpaceOverrides(st.spaces, this.target.machine);
@@ -4023,6 +4092,62 @@ export default class UsageBar extends View {
     return true;
   }
 
+  /**
+   * Launch a terminal, orchestrator, profile editor, or worker history resume in either
+   * the configured external terminal emulator (local only) or a built-in Herdr tab.
+   */
+  launchPoolTarget({ name, cwd, spaceId = "", poolArgs = null, argv = null, useExternal = true }) {
+    const customTerm = String(this.defaults?.default_terminal || "").trim();
+    const launchArgv = Array.isArray(argv)
+      ? argv
+      : Array.isArray(poolArgs)
+        ? this.target.programArgs("herdr-pool", poolArgs)
+        : [];
+    const shouldExternal = useExternal && !this.target.machine && customTerm !== "";
+    if (shouldExternal) {
+      const localPoolBin = `${home()}/.local/bin/herdr-pool`;
+      const openArgs = ["open-terminal"];
+      if (cwd) openArgs.push("--cwd", cwd);
+      if (name) openArgs.push("--title", name);
+      if (launchArgv.length > 0) openArgs.push("--", ...launchArgv);
+      const promise = exec(localPoolBin, openArgs, { timeout: 10000 });
+      if (promise && typeof promise.then === "function") {
+        promise
+          .then((res) => {
+            if (res && res.code !== 0) {
+              const msg = String(res.stderr || res.stdout || `herdr-pool open-terminal exited ${res.code}`).trim();
+              notify({ title: "Could not open external terminal", body: msg, level: "error" });
+            }
+          })
+          .catch((err) => {
+            notify({ title: "Could not open external terminal", body: String(err?.message || err), level: "error" });
+          });
+      }
+      if (this.overlayId) closeOverlay(this.overlayId);
+      return;
+    }
+    run("tab.new", {
+      name,
+      folder: cwd,
+      ...(spaceId ? { space: spaceId } : {}),
+      ...(launchArgv.length > 0 ? { argv: launchArgv } : {}),
+      focus: true,
+    });
+    if (this.overlayId) closeOverlay(this.overlayId);
+  }
+
+  /** Open a fresh shell terminal in the active Space's working directory. */
+  openTerminalSession() {
+    const space = activeSpace();
+    if ((space?.machine ?? null) !== this.target.machine) return;
+    const { cwd } = this.spaceFolders(space);
+    this.launchPoolTarget({
+      name: "Terminal",
+      cwd,
+      spaceId: space?.id || "",
+    });
+  }
+
   openOrchestratorInTab(harnessOrProfile, explicitAccId = "auto", explicitAccLabel = "") {
     const harness = typeof harnessOrProfile === "string" ? harnessOrProfile : harnessOrProfile?.harness;
     if (!harness) return;
@@ -4047,16 +4172,14 @@ export default class UsageBar extends View {
     ];
     if (spaceFolder) args.push("--space", spaceFolder);
     if (space?.id) args.push("--space-id", space.id);
-    run("tab.new", {
+    this.launchPoolTarget({
       name: accLabel
         ? `${harnessBadgeLabel(harness)} · Orchestrator (${accLabel})`
         : `${harnessBadgeLabel(harness)} · Orchestrator`,
-      folder: cwd,
-      ...(space?.id ? { space: space.id } : {}),
-      argv: this.target.programArgs("herdr-pool", args),
-      focus: true,
+      cwd,
+      spaceId: space?.id || "",
+      poolArgs: args,
     });
-    if (this.overlayId) closeOverlay(this.overlayId);
   }
 
   openProfileInTab(profile, explicitAccId = "auto") {
@@ -4080,14 +4203,12 @@ export default class UsageBar extends View {
       "--cwd",
       folder,
     ];
-    run("tab.new", {
+    this.launchPoolTarget({
       name: `${harnessBadgeLabel(profile.harness)} · ${profile.name}`,
-      folder,
-      ...(space?.id ? { space: space.id } : {}),
-      argv: this.target.programArgs("herdr-pool", args),
-      focus: true,
+      cwd: folder,
+      spaceId: space?.id || "",
+      poolArgs: args,
     });
-    if (this.overlayId) closeOverlay(this.overlayId);
   }
 
   openProfileFolder(cx, profile) {
@@ -6543,6 +6664,27 @@ export default class UsageBar extends View {
       )
       .child(
         h_flex()
+          .id("usage-open-terminal-btn")
+          .h(20)
+          .px(7)
+          .items_center()
+          .justify_center()
+          .rounded(5)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .text_size(10)
+          .font_semibold()
+          .text_color(t.foreground)
+          .hover((s) => s.bg(t.hover))
+          .cursor_pointer()
+          .flex_none()
+          .tooltip("Open a terminal in the active Space")
+          .on_click(() => this.openTerminalSession())
+          .child(">_ TERM")
+      )
+      .child(
+        h_flex()
           .id("usage-limits-overview-btn")
           .h(20)
           .px(7)
@@ -7678,6 +7820,76 @@ export default class UsageBar extends View {
           .child(
             segBtn("g-jev-open-tab", "Configure JEV…", false, (_e, cx) => this.selectSettingsTab("jev", cx))
           )
+      )
+      .child(
+        (() => {
+          const curTerm = String(this.defaults?.default_terminal || "").trim();
+          const detectedTerm = String(this.systemTerminal?.default || "").trim();
+          const availableTerms = Array.isArray(this.systemTerminal?.available) ? this.systemTerminal.available : [];
+          const osLabel = detectedTerm ? `OS default (${detectedTerm})` : "OS default";
+          const statusLabel = curTerm || osLabel;
+          return v_flex()
+            .w_full()
+            .gap(5)
+            .child(
+              h_flex()
+                .w_full()
+                .gap(6)
+                .items_center()
+                .flex_wrap()
+                .child(div().w(125).flex_none().text_size(11).text_color(t.dim).child("Default terminal:"))
+                .child(
+                  div()
+                    .w(240)
+                    .min_w(160)
+                    .child(Input.new(this.defaultTerminalInput).text_size(11))
+                )
+                .child(
+                  segBtn("g-terminal-save", "Save", false, (_e, cx) => this.saveDefaultTerminal(cx))
+                )
+                .child(
+                  segBtn("g-terminal-reset", "Reset to OS default", false, (_e, cx) =>
+                    this.resetDefaultTerminal(cx)
+                  )
+                )
+                .child(
+                  div()
+                    .id("g-terminal-status")
+                    .px(6)
+                    .py(2)
+                    .rounded(4)
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(10)
+                    .text_color(curTerm ? t.accent : t.muted)
+                    .child(statusLabel)
+                )
+            )
+            .child(
+              h_flex()
+                .w_full()
+                .gap(5)
+                .items_center()
+                .flex_wrap()
+                .child(div().w(125).flex_none())
+                .child(
+                  segBtn("g-terminal-preset-default", "OS default", curTerm === "", (_e, cx) =>
+                    this.resetDefaultTerminal(cx)
+                  )
+                )
+                .children(
+                  availableTerms.map((term) =>
+                    segBtn(`g-terminal-preset-${term}`, term, curTerm === term, (_e, cx) =>
+                      this.saveDefaultTerminal(cx, term)
+                    )
+                  )
+                )
+                .child(
+                  segBtn("g-terminal-open-now", ">_ Open", false, () => this.openTerminalSession())
+                )
+            );
+        })()
       );
 
     const renderProfileRow = (pr) => {

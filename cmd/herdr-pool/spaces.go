@@ -67,6 +67,7 @@ type GlobalDefaults struct {
 	ModelNotes            map[string]string `json:"model_notes,omitempty"`
 	ExtraROPaths          []string          `json:"extra_ro_paths,omitempty"`
 	ExtraRWPaths          []string          `json:"extra_rw_paths,omitempty"`
+	DefaultTerminal       string            `json:"default_terminal,omitempty"`
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -314,6 +315,11 @@ func normalizeJevConfig(cfg JevConfig, proxies []ProxyEntry) JevConfig {
 
 func sanitizeGlobalDefaultsForPublic(d GlobalDefaults) GlobalDefaults {
 	out := d
+	if norm, err := normalizeDefaultTerminal(d.DefaultTerminal); err == nil {
+		out.DefaultTerminal = norm
+	} else {
+		out.DefaultTerminal = ""
+	}
 	tsKey := strings.TrimSpace(d.JevConfig.TypesafeKey)
 	ocKey := strings.TrimSpace(d.JevConfig.OpencodeKey)
 	out.JevConfig.TypesafeKey = ""
@@ -618,6 +624,11 @@ func normalizeGlobalDefaults(d GlobalDefaults, proxies []ProxyEntry) GlobalDefau
 	out.ModelNotes = cleanModelNotesMap(d.ModelNotes, false)
 	out.ExtraROPaths = cleanPathList(d.ExtraROPaths)
 	out.ExtraRWPaths = cleanPathList(d.ExtraRWPaths)
+	if norm, err := normalizeDefaultTerminal(d.DefaultTerminal); err == nil {
+		out.DefaultTerminal = norm
+	} else {
+		out.DefaultTerminal = ""
+	}
 	return out
 }
 
@@ -1226,7 +1237,8 @@ func cmdConfig(p Paths, args []string) {
 			fatal("%v", err)
 		}
 		printJSON(map[string]any{
-			"defaults": sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
+			"defaults":        sanitizeGlobalDefaultsForPublic(normalizeGlobalDefaults(reg.Defaults, reg.Proxies)),
+			"system_terminal": detectSystemTerminalInfo(),
 		})
 	case "set":
 		cmdConfigSet(p, args[1:])
@@ -1304,10 +1316,12 @@ func cmdConfigSet(p Paths, args []string) {
 	jevModelPromptFlag := fs.String("jev-model-prompt", "", "custom JEV model selection instructions (empty to clear)")
 	extraROFlag := fs.String("extra-ro", "", "comma-separated extra read-only host paths (or 'none' to clear)")
 	extraRWFlag := fs.String("extra-rw", "", "comma-separated extra read-write host paths (or 'none' to clear)")
+	defaultTerminalFlag := fs.String("default-terminal", "", "external terminal emulator command (or 'default'/'reset'/'none' for OS default)")
 	_ = fs.Parse(args)
 
 	extraROSet := false
 	extraRWSet := false
+	defaultTerminalSet := false
 	minQuotaSet := false
 	jevModelSet := false
 	jevTypesafeKeySet := false
@@ -1321,6 +1335,8 @@ func cmdConfigSet(p Paths, args []string) {
 			extraROSet = true
 		case "extra-rw":
 			extraRWSet = true
+		case "default-terminal":
+			defaultTerminalSet = true
 		case "min-quota-pct":
 			minQuotaSet = true
 		case "jev-model":
@@ -1470,6 +1486,13 @@ func cmdConfigSet(p Paths, args []string) {
 			} else {
 				defs.ExtraRWPaths = cleanPathList(splitCSV(raw))
 			}
+		}
+		if defaultTerminalSet {
+			norm, err := normalizeDefaultTerminal(*defaultTerminalFlag)
+			if err != nil {
+				return err
+			}
+			defs.DefaultTerminal = norm
 		}
 		if jevTypesafeKeySet {
 			cfg, err := loadAPIKeyConfig(p, typesafeKeys, defs.JevConfig.TypesafeKey)

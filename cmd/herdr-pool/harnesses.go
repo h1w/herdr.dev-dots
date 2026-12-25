@@ -3,16 +3,21 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
 )
 
 type SandboxMount struct {
@@ -873,6 +878,9 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return nil, err
 	}
+	if err := sanitizeCodexCrossAccountState(stateDir); err != nil {
+		return nil, fmt.Errorf("sanitize codex cross-account state: %w", err)
+	}
 	codexHome := filepath.Join(ctx.RealHome, ".codex")
 
 	layout := &SandboxLayout{
@@ -965,6 +973,229 @@ func buildCodexSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	layout.Mounts = mountBinaryAndResolvedTarget(layout.Mounts, ctx.BinPath, ctx.RealHome)
 
 	return layout, nil
+}
+
+func isRegularNonSymlink(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func isSQLiteFile(path string) bool {
+	if !isRegularNonSymlink(path) {
+		return false
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [16]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	return string(hdr[:]) == "SQLite format 3\x00"
+}
+
+func runSQLite(ctx context.Context, dbPath, query string) (string, error) {
+	if sqlite, err := exec.LookPath("sqlite3"); err == nil {
+		cmd := exec.CommandContext(ctx, sqlite, "-batch", "-cmd", ".timeout 5000", dbPath, query)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("sqlite3: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+		return string(out), nil
+	}
+	py := opencodePython
+	if _, err := exec.LookPath(py); err != nil {
+		py, err = exec.LookPath("python3")
+		if err != nil {
+			return "", fmt.Errorf("neither sqlite3 nor python3 found to update %s", dbPath)
+		}
+	}
+	const pyScript = `import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=5)
+try:
+    cur = conn.execute(sys.argv[2])
+    if cur.description is not None:
+        for row in cur.fetchall():
+            print("|".join("" if v is None else str(v) for v in row))
+    else:
+        conn.commit()
+finally:
+    conn.close()`
+	cmd := exec.CommandContext(ctx, py, "-I", "-c", pyScript, dbPath, query)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("python3 sqlite3: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+// sanitizeCodexCrossAccountState clears account scoping from both Codex 0.179+
+// rollout JSONL headers (canonical source for /resume) and state_5.sqlite threads
+// so a different Codex account can list and resume sessions in the same state dir.
+func sanitizeCodexCrossAccountState(stateDir string) error {
+	sessionsDir := filepath.Join(stateDir, "sessions")
+	if info, err := os.Lstat(sessionsDir); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		err := filepath.WalkDir(sessionsDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if os.IsNotExist(walkErr) {
+					return nil
+				}
+				return walkErr
+			}
+			// Never follow symlinks (files or directories).
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			if !strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+				return nil
+			}
+			return sanitizeCodexRolloutFile(path)
+		})
+		if err != nil {
+			return fmt.Errorf("sanitize codex rollout sessions: %w", err)
+		}
+	}
+
+	dbPath := filepath.Join(stateDir, "state_5.sqlite")
+	if isSQLiteFile(dbPath) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		out, err := runSQLite(ctx, dbPath, "PRAGMA table_info(threads);")
+		if err != nil {
+			return fmt.Errorf("inspect codex state_5.sqlite threads schema: %w", err)
+		}
+		cols := map[string]bool{}
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			parts := strings.Split(line, "|")
+			if len(parts) >= 2 {
+				cols[strings.TrimSpace(parts[1])] = true
+			}
+		}
+		var sets, conds []string
+		for _, col := range []string{"creator_account_id", "creator_user_id"} {
+			if cols[col] {
+				sets = append(sets, col+" = NULL")
+				conds = append(conds, col+" IS NOT NULL")
+			}
+		}
+		if len(sets) > 0 {
+			q := fmt.Sprintf("UPDATE threads SET %s WHERE %s;", strings.Join(sets, ", "), strings.Join(conds, " OR "))
+			if _, err := runSQLite(ctx, dbPath, q); err != nil {
+				return fmt.Errorf("clear codex threads creator columns: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func sanitizeCodexRolloutFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ELOOP) {
+			return nil
+		}
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	firstLine, readErr := reader.ReadBytes('\n')
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return readErr
+	}
+	if len(firstLine) == 0 {
+		return nil
+	}
+	// Fast path: avoid JSON parsing and rewrites when line 1 has no scoping keys.
+	if !bytes.Contains(firstLine, []byte("creator_")) && !bytes.Contains(firstLine, []byte("account_scoped")) {
+		return nil
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(bytes.TrimRight(firstLine, "\r\n"), &obj); err != nil || obj == nil {
+		return nil
+	}
+	if typ, _ := obj["type"].(string); typ != "session_meta" {
+		return nil
+	}
+	payload, ok := obj["payload"].(map[string]any)
+	if !ok || payload == nil {
+		return nil
+	}
+	_, hasCreatorUser := payload["creator_user_id"]
+	_, hasCreatorAccount := payload["creator_account_id"]
+	acctScoped, hasAcctScoped := payload["account_scoped"]
+	needsAcctScopedUpdate := hasAcctScoped && acctScoped != false
+	if !hasCreatorUser && !hasCreatorAccount && !needsAcctScopedUpdate {
+		return nil
+	}
+
+	payload["account_scoped"] = false
+	delete(payload, "creator_user_id")
+	delete(payload, "creator_account_id")
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".rollout-sanitize-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		cleanup()
+		return err
+	}
+	if readErr == nil {
+		if _, err := io.Copy(tmp, reader); err != nil {
+			cleanup()
+			return err
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = f.Close()
+	closed = true
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func buildCodexLaunchArgs(opts LaunchOpts) []string {
