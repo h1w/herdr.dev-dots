@@ -29,20 +29,23 @@ func (r Registry) setSpaceAPIKeyMode(sp *SpacePolicy, arg string) error {
 		return fmt.Errorf("invalid --api-key-mode state %q (expected pool, separate, off, or inherit)", mode)
 	}
 	globalMode := configuredAPIKeyMode(*account)
-	if mode == "pool" && (account.Pending || globalMode != "pool") {
-		return fmt.Errorf("API key %q cannot be promoted to pool above its global mode", accountID)
-	}
-	if mode == "separate" && (account.Pending || globalMode == "off") {
-		return fmt.Errorf("API key %q cannot be promoted to separate above its global mode", accountID)
+	if (mode == "pool" || mode == "separate") && (account.Pending || globalMode == "off") {
+		return fmt.Errorf("API key %q cannot be promoted to %s above its global mode", accountID, mode)
 	}
 	previousMode := configuredSpaceAPIKeyMode(*sp, *account)
 	if sp.APIKeyModes == nil {
 		sp.APIKeyModes = map[string]string{}
 	}
 	switch mode {
-	case "pool", "inherit":
+	case "inherit":
 		delete(sp.APIKeyModes, accountID)
-	case "separate", "off":
+	case "pool", "separate":
+		if mode == globalMode {
+			delete(sp.APIKeyModes, accountID)
+		} else {
+			sp.APIKeyModes[accountID] = mode
+		}
+	case "off":
 		sp.APIKeyModes[accountID] = mode
 	}
 	poolHerdrEnabled, hasLocalPoolPreference := sp.APIPoolHerdrEnabled[account.Provider]
@@ -158,14 +161,16 @@ func configuredSpaceAPIKeyModeForMembership(sp SpacePolicy, account Account, bas
 	if !baseMember {
 		return "off"
 	}
-	if restriction, exists := sp.APIKeyModes[account.ID]; exists {
-		switch restriction {
+	if override, exists := sp.APIKeyModes[account.ID]; exists {
+		switch override {
+		case "pool":
+			return "pool"
 		case "off":
 			return "off"
 		case "separate":
 			return "separate"
 		default:
-			// Persisted restrictions may only narrow global configuration.
+			// Unknown persisted modes fail closed.
 			return "off"
 		}
 	}
@@ -187,7 +192,7 @@ func apiKeyModeAllows(policy ResolvedSpacePolicy, accountID string, pinned, allo
 	}
 	switch mode {
 	case "pool":
-		return !manualOnly
+		return true
 	case "separate":
 		return pinned
 	default:

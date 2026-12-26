@@ -42,7 +42,13 @@ func TestSpaceAPIKeyModesResolveAndBoundGlobalPolicy(t *testing.T) {
 		policy.EffectiveAPIKeyModes["gai-pool"] != "separate" || !slices.Contains(policy.AllowedAccounts, "gai-pool") {
 		t.Fatalf("custom-list exclusions must bound effective modes: modes=%v accounts=%v", policy.EffectiveAPIKeyModes, policy.AllowedAccounts)
 	}
-	sp.APIKeyModes["gai-pool"] = "pool" // Not a legal persisted restriction.
+	sp.APIKeyModes["gai-separate"] = "pool" // Promoting a globally Separate key to Pool in this Space is allowed.
+	reg.Spaces[space] = sp
+	policy = resolveSpacePolicyExact(reg, nil, space)
+	if policy.EffectiveAPIKeyModes["gai-separate"] != "pool" || !slices.Contains(policy.AllowedAccounts, "gai-separate") {
+		t.Fatalf("Space Pool promotion of a global Separate key failed: modes=%v accounts=%v", policy.EffectiveAPIKeyModes, policy.AllowedAccounts)
+	}
+	sp.APIKeyModes["gai-pool"] = "broken" // Malformed persisted mode must fail closed.
 	reg.Spaces[space] = sp
 	policy = resolveSpacePolicyExact(reg, nil, space)
 	if policy.EffectiveAPIKeyModes["gai-pool"] != "off" || slices.Contains(policy.AllowedAccounts, "gai-pool") {
@@ -139,8 +145,31 @@ func TestSpaceAPIKeyModesBoundPickerAndLegacyPolicies(t *testing.T) {
 		t.Fatal("global manual-only keys should remain selectable when pinned")
 	}
 	modern := ResolvedSpacePolicy{EffectiveAPIKeyModes: map[string]string{"gai-1": "pool"}}
-	if apiKeyModeAllows(modern, "gai-1", false, true, true) || apiKeyModeAllows(modern, "gai-1", true, true, true) {
-		t.Fatal("a modern Pool mode must not override global manual-only")
+	if !apiKeyModeAllows(modern, "gai-1", false, true, true) || !apiKeyModeAllows(modern, "gai-1", true, true, true) {
+		t.Fatal("a modern Space Pool override must allow automatic and pinned routing for a globally Separate key")
+	}
+	if apiKeyModeAllows(modern, "gai-1", false, false, true) || apiKeyModeAllows(modern, "gai-1", true, false, true) {
+		t.Fatal("a globally paused/disabled key must still be blocked even if EffectiveAPIKeyModes says pool")
+	}
+	// End-to-end picker & JEV catalog check: global Separate promoted to Space Pool enters auto pool & JEV catalog.
+	promotedStatus := status
+	promotedStatus.Accounts = slices.Clone(status.Accounts)
+	for i := range promotedStatus.Accounts {
+		if promotedStatus.Accounts[i].ID == "gai-2" {
+			promotedStatus.Accounts[i].ManualOnly = true
+			promotedStatus.Accounts[i].AllowHerdr = true
+		}
+	}
+	promotedPolicy := policy
+	promotedPolicy.EffectiveAPIKeyModes = map[string]string{"gai-1": "off", "gai-2": "pool", "or-1": "off"}
+	promotedPolicy.AllowedAccounts = []string{"gai-2"}
+	promotedRanked, _, _ := rankAccountsForHarness(reg, promotedStatus, snaps, promotedPolicy, "opencode", nil, nil)
+	if len(promotedRanked) != 1 || promotedRanked[0].AccountID != "gai-2" {
+		t.Fatalf("Space-promoted Separate key missing from auto rank: %+v", promotedRanked)
+	}
+	promotedCatalog := buildOrchestratorCatalog(reg, promotedStatus, snaps, promotedPolicy, "opencode", "", nil, nil)
+	if got := promotedCatalog.ModelsByHarness["opencode"]; len(got) == 0 {
+		t.Fatalf("Space-promoted Separate key missing from JEV catalog: %+v", promotedCatalog.ModelsByHarness)
 	}
 	modern.EffectiveAPIKeyModes["gai-1"] = "separate"
 	if apiKeyModeAllows(modern, "gai-1", false, true, true) || !apiKeyModeAllows(modern, "gai-1", true, true, true) {
@@ -233,11 +262,25 @@ func TestSpaceAPIKeyModeCommandPersistenceAndValidation(t *testing.T) {
 	if out, err := run("", "space", "set", space, "--api-key-mode=or-1=pool"); err != nil {
 		t.Fatalf("pool on a globally pooled key should succeed: %v: %s", err, out)
 	}
+	if out, err := run("", "space", "set", space, "--api-key-mode=gai-separate=pool"); err != nil {
+		t.Fatalf("promoting a globally Separate key to Pool in a Space should succeed: %v: %s", err, out)
+	}
+	policy = read()
+	if policy.RawPolicy.APIKeyModes["gai-separate"] != "pool" || policy.EffectiveAPIKeyModes["gai-separate"] != "pool" || !slices.Contains(policy.AllowedAccounts, "gai-separate") {
+		t.Fatalf("Space Pool promotion did not persist or resolve: raw=%v modes=%v accounts=%v", policy.RawPolicy.APIKeyModes, policy.EffectiveAPIKeyModes, policy.AllowedAccounts)
+	}
+	if out, err := run("", "space", "set", space, "--api-key-mode=gai-separate=inherit"); err != nil {
+		t.Fatalf("inherit on promoted Separate key should restore Separate: %v: %s", err, out)
+	}
+	policy = read()
+	if policy.EffectiveAPIKeyModes["gai-separate"] != "separate" || policy.RawPolicy.APIKeyModes["gai-separate"] != "" {
+		t.Fatalf("inherit did not restore global Separate: raw=%v modes=%v", policy.RawPolicy.APIKeyModes, policy.EffectiveAPIKeyModes)
+	}
 	registryBefore, err := os.ReadFile(paths.RegistryFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, item := range []string{"", "missing=off", "oauth-1=off", "gai-off=separate", "gai-separate=pool"} {
+	for _, item := range []string{"", "missing=off", "oauth-1=off", "gai-off=separate", "gai-off=pool"} {
 		out, err := run("", "space", "set", space, "--api-key-mode="+item)
 		if err == nil {
 			t.Fatalf("invalid or forbidden API mode %q succeeded: %s", item, out)

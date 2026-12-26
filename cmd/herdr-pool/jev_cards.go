@@ -196,7 +196,8 @@ func cardInputsChanged(args []string) bool {
 	case "space", "spaces", "config", "profile", "profiles":
 		return len(args) > 1 && slices.Contains([]string{"set", "reset", "delete", "remove", "rm", "create", "add", "update", "copy"}, args[1])
 	case "api-keys":
-		return len(args) > 2 && slices.Contains([]string{"set", "set-all", "add", "remove", "rm", "delete", "share-models", "pool-herdr", "override", "add-model", "remove-model", "models"}, args[2])
+		return (len(args) > 1 && slices.Contains([]string{"add-provider", "set-provider", "remove-provider", "rm-provider", "delete-provider"}, args[1])) ||
+			(len(args) > 2 && slices.Contains([]string{"set", "set-all", "add", "remove", "rm", "delete", "share-models", "pool-herdr", "override", "add-model", "remove-model", "models"}, args[2]))
 	}
 	return false
 }

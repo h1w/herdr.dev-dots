@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 
 	"herdr-pool/internal/hindroute"
 )
@@ -119,6 +121,188 @@ func cmdAddAPIProvider(p Paths, args []string) {
 		fatal("add API provider: %v", err)
 	}
 	printJSON(result)
+}
+
+func isBuiltinAPIProvider(id string) bool {
+	switch id {
+	case openRouterKeys.ID, googleStudioKeys.ID, typesafeKeys.ID, "go", "zen", "commandcode":
+		return true
+	}
+	return false
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsDigit(r) || r > 127 {
+			return false
+		}
+	}
+	return true
+}
+
+func cmdSetAPIProvider(p Paths, args []string) {
+	if len(args) < 1 || strings.HasPrefix(args[0], "-") {
+		fatal("usage: herdr-pool api-keys set-provider <provider-id> [--label=<name>] [--base-url=<url>]")
+	}
+	providerID := strings.TrimSpace(args[0])
+	if isBuiltinAPIProvider(providerID) {
+		fatal("built-in provider %q cannot be edited", providerID)
+	}
+	fs := flag.NewFlagSet("api-keys set-provider", flag.ExitOnError)
+	var labelValue, baseURLValue string
+	var labelSet, baseURLSet bool
+	fs.Func("label", "provider display name", func(v string) error {
+		labelValue, labelSet = strings.TrimSpace(v), true
+		return nil
+	})
+	fs.Func("base-url", "OpenAI-compatible API base URL", func(v string) error {
+		baseURLValue, baseURLSet = strings.TrimSpace(v), true
+		return nil
+	})
+	_ = fs.Parse(args[1:])
+	if fs.NArg() != 0 || (!labelSet && !baseURLSet) {
+		fatal("usage: herdr-pool api-keys set-provider <provider-id> [--label=<name>] [--base-url=<url>]")
+	}
+	if labelSet && labelValue == "" {
+		fatal("invalid --label: provider name is required")
+	}
+	if baseURLSet {
+		canonical, err := canonicalAPIBaseURL(baseURLValue)
+		if err != nil {
+			fatal("invalid --base-url: %v", err)
+		}
+		baseURLValue = canonical
+	}
+	var result struct {
+		Provider hindroute.APIProvider `json:"provider"`
+		Config   APIKeyConfigView      `json:"config"`
+	}
+	err := p.withLock(func() error {
+		providers, err := hindroute.Providers(p.ConfigDir)
+		if err != nil {
+			return err
+		}
+		idx := slices.IndexFunc(providers, func(pr hindroute.APIProvider) bool { return pr.ID == providerID })
+		if idx < 0 {
+			return fmt.Errorf("unknown custom API provider %q", providerID)
+		}
+		oldLabel := providers[idx].Label
+		oldBaseURL := providers[idx].BaseURL
+		if labelSet {
+			providers[idx].Label = labelValue
+		}
+		if baseURLSet {
+			providers[idx].BaseURL = baseURLValue
+		}
+		if providers[idx].Models == nil {
+			providers[idx].Models = []hindroute.Model{}
+		}
+		if err := saveAPIProviders(p.ConfigDir, providers); err != nil {
+			return err
+		}
+		if providers[idx].BaseURL != oldBaseURL {
+			if rmErr := os.Remove(registeredProviderCatalogPath(p, providerID)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+		}
+		reg, err := loadRegistry(p)
+		if err != nil {
+			return err
+		}
+		keyProvider := registeredAPIKeyProviderFrom(providers[idx])
+		cfg, err := loadAPIKeyConfig(p, keyProvider, "")
+		if err != nil {
+			return err
+		}
+		if providers[idx].Label != oldLabel && len(cfg.Keys) > 0 {
+			keysChanged := false
+			for i := range cfg.Keys {
+				if suffix, ok := strings.CutPrefix(cfg.Keys[i].Label, oldLabel+" "); ok && isASCIIDigits(suffix) {
+					cfg.Keys[i].Label = providers[idx].Label + " " + suffix
+					keysChanged = true
+				}
+			}
+			if keysChanged {
+				if err := saveAPIKeyConfig(p, keyProvider, cfg); err != nil {
+					return err
+				}
+			}
+		}
+		result.Provider = providers[idx]
+		result.Config = APIKeyConfigView{
+			Keys:                  sharedAPIKeyAccountViews(cfg.Keys, reg.Proxies),
+			OverrideKeys:          apiKeyAccountViews(cfg.OverrideKeys, reg.Proxies),
+			OverrideEnabled:       cfg.OverrideEnabled,
+			SupportsPoolModes:     true,
+			SupportsBulkPoolModes: true,
+			PoolHerdrEnabled:      boolPtr(cfg.poolHerdrEnabled()),
+			ShareModels:           boolPtr(boolDefaultTrue(cfg.ShareModels)),
+			Path:                  filepath.Join(p.ConfigDir, providerID+".json"),
+		}
+		return nil
+	})
+	if err != nil {
+		fatal("update API provider: %v", err)
+	}
+	printJSON(result)
+}
+
+func cmdRemoveAPIProvider(p Paths, args []string) {
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
+		fatal("usage: herdr-pool api-keys remove-provider <provider-id>")
+	}
+	providerID := strings.TrimSpace(args[0])
+	if isBuiltinAPIProvider(providerID) {
+		fatal("built-in provider %q cannot be removed", providerID)
+	}
+	err := p.withLock(func() error {
+		providers, err := hindroute.Providers(p.ConfigDir)
+		if err != nil {
+			return err
+		}
+		idx := slices.IndexFunc(providers, func(pr hindroute.APIProvider) bool { return pr.ID == providerID })
+		if idx < 0 {
+			return fmt.Errorf("unknown custom API provider %q", providerID)
+		}
+		providers = slices.Delete(providers, idx, idx+1)
+		if providers == nil {
+			providers = []hindroute.APIProvider{}
+		}
+		if err := saveAPIProviders(p.ConfigDir, providers); err != nil {
+			return err
+		}
+		for _, path := range []string{
+			filepath.Join(p.ConfigDir, providerID+".json"),
+			registeredProviderCatalogPath(p, providerID),
+		} {
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+		}
+		if prio, present, err := hindroute.ReadPriority(p.ConfigDir); err == nil && present {
+			kept := make([]hindroute.Entry, 0, len(prio.Entries))
+			for _, entry := range prio.Entries {
+				if entry.Provider != providerID {
+					kept = append(kept, entry)
+				}
+			}
+			if len(kept) != len(prio.Entries) {
+				prio.Entries = kept
+				prio.Revision++
+				if err := saveRouterPriority(p.ConfigDir, prio); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		fatal("remove API provider: %v", err)
+	}
+	printJSON(map[string]any{"removed": providerID})
 }
 
 func syncedProvider(dir string, existing []hindroute.APIProvider, id, label, base string) (hindroute.APIProvider, error) {

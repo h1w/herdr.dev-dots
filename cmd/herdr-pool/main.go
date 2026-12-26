@@ -1578,6 +1578,9 @@ Usage:
   herdr-pool set <account-id> [--show-usage=true|false] [--allow-herdr=true|false] [--allow-jev=true|false] [--label=NAME] [--proxy=<proxy-id|none>]
   herdr-pool proxy <list|add|edit|remove|check> ...
   herdr-pool api-keys providers
+  herdr-pool api-keys add-provider --label=<name> --base-url=<url> [--file=<path>|--stdin]
+  herdr-pool api-keys set-provider <provider-id> [--label=<name>] [--base-url=<url>]
+  herdr-pool api-keys remove-provider <provider-id>
   herdr-pool api-keys google-ai-studio quotas [--import-sessions]
   herdr-pool api-keys google-ai-studio add --stdin [--pool-mode=pool|separate|off] [--quota-project=<alias>]
   herdr-pool api-keys google-ai-studio set <key-id> [--pool-mode=pool|separate|off] [--quota-project=<alias>]

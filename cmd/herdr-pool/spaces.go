@@ -86,7 +86,7 @@ type SpacePolicy struct {
 	AllowedProfiles         []string                      `json:"allowed_profiles,omitempty"`           // used when UseDefaultProfiles == false
 	UseDefaultAccounts      bool                          `json:"use_default_accounts"`                 // true => all allow_herdr accounts
 	AllowedAccounts         []string                      `json:"allowed_accounts,omitempty"`           // used when UseDefaultAccounts == false
-	APIKeyModes             map[string]string             `json:"api_key_modes,omitempty"`              // per-key restrictions: separate | off
+	APIKeyModes             map[string]string             `json:"api_key_modes,omitempty"`              // per-key overrides: pool | separate | off
 	APIPoolHerdrEnabled     map[string]bool               `json:"api_pool_herdr_enabled,omitempty"`     // provider -> local Pool Herdr access; absent means enabled
 	APISeparateHerdrEnabled map[string]bool               `json:"api_separate_herdr_enabled,omitempty"` // account -> local Separate Herdr access; absent means enabled
 	AccountModelOverrides   map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`    // per-account model enable/disable overrides

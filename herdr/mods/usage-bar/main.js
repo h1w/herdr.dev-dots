@@ -799,6 +799,50 @@ function isAPIKeyAccount(account) {
   return isWorkerKeyProvider(account?.provider) || (account?.harness === "opencode" && Boolean(account.provider));
 }
 
+function compareNatural(a, b) {
+  const sa = String(a || "").toLowerCase();
+  const sb = String(b || "").toLowerCase();
+  if (sa === sb) return 0;
+  const pa = sa.split(/(\d+)/);
+  const pb = sb.split(/(\d+)/);
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    if (pa[i] === pb[i]) continue;
+    const da = pa[i] !== "" && /^\d+$/.test(pa[i]);
+    const db = pb[i] !== "" && /^\d+$/.test(pb[i]);
+    if (da && db) {
+      const na = Number(pa[i]);
+      const nb = Number(pb[i]);
+      if (na !== nb) return na - nb;
+      if (pa[i].length !== pb[i].length) return pa[i].length - pb[i].length;
+    }
+    return pa[i] < pb[i] ? -1 : 1;
+  }
+  return pa.length - pb.length;
+}
+
+function compareAccountLabels(a, b) {
+  const cmp = compareNatural(a?.label || a?.id || "", b?.label || b?.id || "");
+  return cmp !== 0 ? cmp : compareNatural(a?.id || "", b?.id || "");
+}
+
+function accountMatchesSearch(account, terms, snapshot = null) {
+  if (!terms || terms.length === 0) return true;
+  const haystack = [
+    account?.label,
+    account?.id,
+    account?.provider,
+    account?.provider_label,
+    account?.note,
+    account?.manual_only ? "separate" : "",
+    snapshot?.email,
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return terms.every((term) => haystack.includes(term));
+}
+
 function canRefreshAccountModels(acc) {
   return isWorkerKeyProvider(acc?.provider) || Boolean(acc?.id && acc?.base_url);
 }
@@ -1785,6 +1829,30 @@ export default class UsageBar extends View {
       this.apiKeyForms = {};
       this.customAPIProviderName = InputState.new({ placeholder: "Provider name" });
       this.customAPIProviderBaseURL = InputState.new({ placeholder: "Base URL (e.g. https://api.example.com/v1)" });
+      this.editingAPIProviderId = null;
+      this.confirmDeleteAPIProviderId = null;
+      this.editAPIProviderNameFocused = false;
+      this.editAPIProviderBaseURLFocused = false;
+      this.editAPIProviderName = InputState.new({ placeholder: "Provider name" });
+      this.editAPIProviderName.on("submit", (_e, cx) => this.saveAPIProviderEdit(cx));
+      this.editAPIProviderName.on("focus", (_e, cx) => {
+        this.editAPIProviderNameFocused = true;
+        cx.notify();
+      });
+      this.editAPIProviderName.on("blur", (_e, cx) => {
+        this.editAPIProviderNameFocused = false;
+        cx.notify();
+      });
+      this.editAPIProviderBaseURL = InputState.new({ placeholder: "Base URL (e.g. https://api.example.com/v1)" });
+      this.editAPIProviderBaseURL.on("submit", (_e, cx) => this.saveAPIProviderEdit(cx));
+      this.editAPIProviderBaseURL.on("focus", (_e, cx) => {
+        this.editAPIProviderBaseURLFocused = true;
+        cx.notify();
+      });
+      this.editAPIProviderBaseURL.on("blur", (_e, cx) => {
+        this.editAPIProviderBaseURLFocused = false;
+        cx.notify();
+      });
       this.customAPIModelInputs = new Map();
       this.ensureAPIModelInput("openrouter");
       this.apiKeyProxyPickerId = null;
@@ -1821,6 +1889,17 @@ export default class UsageBar extends View {
       this.profileError = "";
       this.profileAccountChoice = {};
       this.profileAccPickerId = null;
+      this.profileAccSearchFocused = false;
+      this.profileAccSearch = InputState.new({ placeholder: "Search account / provider…" });
+      this.profileAccSearch.on("change", (_e, cx) => cx.notify());
+      this.profileAccSearch.on("focus", (_e, cx) => {
+        this.profileAccSearchFocused = true;
+        cx.notify();
+      });
+      this.profileAccSearch.on("blur", (_e, cx) => {
+        this.profileAccSearchFocused = false;
+        cx.notify();
+      });
       this.profileProxyPickerId = null;
       this.profileNameInput = InputState.new({
         placeholder: "Profile name (e.g. developer, reviewer)",
@@ -1877,11 +1956,16 @@ export default class UsageBar extends View {
             this.jevRouterPriority?.saving ||
             this.jevCardsPriority?.saving ||
             this.apiKeyBusy ||
+            this.editingAPIProviderId ||
+            this.editAPIProviderNameFocused ||
+            this.editAPIProviderBaseURLFocused ||
+            this.confirmDeleteAPIProviderId ||
             this.apiKeyNoteFocused ||
             this.editingQuotaProjectId ||
             this.modelNoteFocused ||
             this.profileNameFocused ||
             this.profilePromptFocused ||
+            this.profileAccSearchFocused ||
             this.proxyInputFocused ||
             Object.values(this.apiKeyForms).some((form) => form.focused) ||
             this.jevOpencodeKeyFocused ||
@@ -1931,6 +2015,8 @@ export default class UsageBar extends View {
       this.snapshots = p.snapshots ?? {};
       this.orchLoading = false;
       this.orchError = "";
+      this.orchAccountSearch = InputState.new({ placeholder: "Filter accounts / providers…" });
+      this.orchAccountSearch.on("change", (_e, cx) => cx.notify());
       this.workerHistoryOpen = false;
       this.workerHistoryLoading = false;
       this.workerHistoryLoaded = false;
@@ -2701,9 +2787,10 @@ export default class UsageBar extends View {
       if (account.pending || !account.allow_herdr) continue;
       const mode = modes?.[account.id] ?? (hasLaunchModel(account, account.enabled_models) ? apiKeyPoolMode(account) : "off");
       if (mode === "pool" || mode === "separate") {
-        result.push(mode === "separate" ? { ...account, manual_only: true } : account);
+        result.push({ ...account, manual_only: mode === "separate" });
       }
     }
+    result.sort(compareAccountLabels);
     return result;
   }
 
@@ -4683,12 +4770,14 @@ export default class UsageBar extends View {
     });
   }
 
-  ensureAPIKeyForm(provider, scope, label) {
+  ensureAPIKeyForm(provider, scope, label, reset = false) {
     const id = `${provider}-${scope}`;
-    if (this.apiKeyForms[id]) return;
+    if (this.apiKeyForms[id] && !reset) return;
+    const prevValue = reset && this.apiKeyForms[id]?.input ? this.apiKeyForms[id].input.value() : "";
     const placeholder = `Paste ${label} ${scope === "override" ? "override key" : "API key"}`;
     const form = { input: InputState.new({ placeholder }), focused: false };
     form.input.set_masked(true);
+    if (prevValue) form.input.set_value(prevValue);
     form.input.on("submit", (_e, cx) => this.addAPIKey(cx, provider, scope));
     form.input.on("focus", (_e, cx) => {
       form.focused = true;
@@ -4726,9 +4815,14 @@ export default class UsageBar extends View {
           this.apiKeyDiscoveryWarning = typeof data.warning === "string" ? data.warning : "";
           this.customAPIModelDiscovery = data.custom_model_discovery === true;
           const providers = new Map();
-          for (const { id, label, base_url } of data.providers) {
+          for (const { id, label, base_url, editable } of data.providers) {
             if (!/^[a-z][a-z0-9-]{0,47}$/.test(id) || id === "openrouter" || id === "typesafe") continue;
-            providers.set(id, { id, label: label || id, ...(base_url ? { base_url } : {}) });
+            providers.set(id, {
+              id,
+              label: label || id,
+              ...(base_url ? { base_url } : {}),
+              editable: editable !== false && id !== GOOGLE_STUDIO,
+            });
           }
           this.extraAPIKeyProviders = [...providers.values()];
           for (const { id, label } of this.extraAPIKeyProviders) {
@@ -4799,7 +4893,7 @@ export default class UsageBar extends View {
         if (!provider?.id) throw new Error("Herdr Pool returned an invalid provider response.");
         this.apiKeyConfigs[provider.id] = result.config ?? {};
         this.extraAPIKeyProviders = [...this.extraAPIKeyProviders.filter((item) => item.id !== provider.id), {
-          id: provider.id, label: provider.label || label, base_url: provider.base_url || baseURL,
+          id: provider.id, label: provider.label || label, base_url: provider.base_url || baseURL, editable: true,
         }];
         this.ensureAPIKeyForm(provider.id, "shared", provider.label || label);
         this.ensureAPIModelInput(provider.id);
@@ -4809,6 +4903,127 @@ export default class UsageBar extends View {
       } catch (err) {
         this.apiKeyErrors["add-provider"] = String(err?.message || err);
       } finally {
+        this.apiKeyBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  startEditAPIProvider(cx, provider) {
+    if (this.apiKeyBusy) return;
+    if (this.editingAPIProviderId === provider) {
+      this.cancelEditAPIProvider(cx);
+      return;
+    }
+    const registration = (this.extraAPIKeyProviders ?? []).find((item) => item.id === provider);
+    if (!registration || provider === GOOGLE_STUDIO) return;
+    this.apiKeyCardExpanded ??= Object.create(null);
+    this.apiKeyCardExpanded[`${provider}:shared`] = true;
+    this.editingAPIProviderId = provider;
+    this.confirmDeleteAPIProviderId = null;
+    this.apiKeyErrors[provider] = "";
+    this.editAPIProviderName.set_value(registration.label || "");
+    this.editAPIProviderBaseURL.set_value(registration.base_url || "");
+    cx.notify();
+  }
+
+  cancelEditAPIProvider(cx) {
+    const provider = this.editingAPIProviderId;
+    this.editingAPIProviderId = null;
+    this.editAPIProviderNameFocused = false;
+    this.editAPIProviderBaseURLFocused = false;
+    if (provider && this.apiKeyErrors[provider]) this.apiKeyErrors[provider] = "";
+    cx.notify();
+  }
+
+  saveAPIProviderEdit(cx) {
+    const provider = this.editingAPIProviderId;
+    if (!provider || this.apiKeyBusy) return;
+    const label = this.editAPIProviderName.value().trim();
+    const baseURL = this.editAPIProviderBaseURL.value().trim();
+    if (!label || !baseURL) {
+      this.apiKeyErrors[provider] = "Enter a provider name and Base URL.";
+      cx.notify();
+      return;
+    }
+    this.apiKeyBusy = true;
+    this.apiKeyErrors[provider] = "";
+    ++this.apiKeyRefresh;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let changed = false;
+      try {
+        const result = await this.target.pool(["api-keys", "set-provider", provider, `--label=${label}`, `--base-url=${baseURL}`]);
+        const updated = result?.provider;
+        if (!updated?.id) throw new Error("Herdr Pool returned an invalid provider response.");
+        const nextLabel = updated.label || label;
+        const nextURL = updated.base_url || baseURL;
+        this.extraAPIKeyProviders = (this.extraAPIKeyProviders ?? []).map((item) =>
+          item.id === provider ? { ...item, label: nextLabel, base_url: nextURL } : item
+        );
+        if (result.config) this.apiKeyConfigs[provider] = result.config;
+        this.ensureAPIKeyForm(provider, "shared", nextLabel, true);
+        this.editingAPIProviderId = null;
+        this.editAPIProviderNameFocused = false;
+        this.editAPIProviderBaseURLFocused = false;
+        this.confirmDeleteAPIProviderId = null;
+        changed = true;
+        const status = await this.target.pool(["status"]);
+        if (Array.isArray(status.accounts)) this.accounts = status.accounts;
+        if (Array.isArray(status.containers)) this.containers = status.containers;
+        if (status.spaces) this.updateLaunchModes(status.spaces);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.apiKeyErrors[provider] = String(err?.message || err);
+      } finally {
+        if (changed) {
+          await this.hsPriority.readRuntime("/admin/reload", { method: "POST" }).catch(() => {});
+          this.refreshHindsightStatus(cx, true);
+        }
+        this.apiKeyBusy = false;
+        cx.notify();
+      }
+    });
+  }
+
+  removeAPIProvider(cx, provider) {
+    if (!provider || provider === GOOGLE_STUDIO || this.apiKeyBusy) return;
+    if (this.confirmDeleteAPIProviderId !== provider) {
+      this.confirmDeleteAPIProviderId = provider;
+      if (this.editingAPIProviderId === provider) this.editingAPIProviderId = null;
+      cx.notify();
+      return;
+    }
+    this.apiKeyBusy = true;
+    this.apiKeyErrors[provider] = "";
+    this.confirmDeleteAPIProviderId = null;
+    ++this.apiKeyRefresh;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let changed = false;
+      try {
+        await this.target.pool(["api-keys", "remove-provider", provider]);
+        this.extraAPIKeyProviders = (this.extraAPIKeyProviders ?? []).filter((item) => item.id !== provider);
+        delete this.apiKeyConfigs[provider];
+        delete this.apiKeyErrors[provider];
+        delete this.apiKeyForms[`${provider}-shared`];
+        this.customAPIModelInputs?.delete(provider);
+        if (this.editingAPIProviderId === provider) this.editingAPIProviderId = null;
+        changed = true;
+        const status = await this.target.pool(["status"]);
+        if (Array.isArray(status.accounts)) this.accounts = status.accounts;
+        if (Array.isArray(status.containers)) this.containers = status.containers;
+        if (status.spaces) this.updateLaunchModes(status.spaces);
+        this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
+        run("usage-bar.sync");
+      } catch (err) {
+        this.apiKeyErrors[provider] = String(err?.message || err);
+      } finally {
+        if (changed) {
+          await this.hsPriority.readRuntime("/admin/reload", { method: "POST" }).catch(() => {});
+          this.refreshHindsightStatus(cx, true);
+        }
         this.apiKeyBusy = false;
         cx.notify();
       }
@@ -7904,17 +8119,29 @@ export default class UsageBar extends View {
       const isEditing = this.editingProfile?.id === pr.id;
       const isAccOpen = this.profileAccPickerId === pr.id;
       const matchingAccs = isOrch ? this.orchestratorAccounts(pr.harness)
-        : isAccOpen ? this.accounts.filter((a) => a.harness === pr.harness && !isAPIKeyAccount(a)) : [];
+        : isAccOpen ? this.accounts.filter((a) => a.harness === pr.harness && !isAPIKeyAccount(a)).sort(compareAccountLabels) : [];
       const manualOnly = isOrch && matchingAccs.length > 0 && matchingAccs.every((a) => a.manual_only);
       const noKeys = isOrch && pr.harness === "opencode" && matchingAccs.length === 0;
       const preview = promptPreview(pr.system_prompt);
       const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
         (cx, value) => this.assignProfileProxy(cx, pr, value));
 
+      const accQuery = isAccOpen ? (this.profileAccSearch?.value() || "").trim().toLowerCase() : "";
+      const accTerms = accQuery ? accQuery.split(/\s+/).filter(Boolean) : [];
+      const filteredAccs = isAccOpen
+        ? (accTerms.length > 0
+          ? matchingAccs.filter((a) => accountMatchesSearch(a, accTerms, this.snapshots?.[a.id]))
+          : matchingAccs)
+        : [];
+      const showAutoOpt = !manualOnly && !noKeys && (accTerms.length === 0 ||
+        accTerms.every((term) => "auto best quota strategy".includes(term)));
+
       const openAsPopover = Popover.new(`prof-acc-pop-${pr.id}`)
         .open(isAccOpen)
         .on_open_change((open, cx) => {
           this.profileAccPickerId = open ? pr.id : null;
+          this.profileAccSearch?.set_value("");
+          if (open) this.profileAccSearch?.focus?.();
           cx.notify();
         })
         .anchor("bottom_right")
@@ -7938,23 +8165,83 @@ export default class UsageBar extends View {
         )
         .content(isAccOpen ?
           v_flex()
-            .w(195)
+            .w(260)
             .p(6)
-            .gap(2)
+            .gap(4)
             .rounded(7)
             .bg(t.popover)
             .border_1()
             .border_color(t.border)
+            .shadow_lg()
             .child(
-              div()
-                .px(8)
-                .py(3)
-                .text_size(10)
-                .font_semibold()
-                .text_color(t.dim)
-                .child(isOrch ? "Launch orchestrator as…" : "Open setup tab as…")
+              h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px(4)
+                .py(2)
+                .child(
+                  div()
+                    .text_size(10)
+                    .font_semibold()
+                    .text_color(t.dim)
+                    .child(isOrch ? "Launch orchestrator as…" : "Open setup tab as…")
+                )
+                .when(matchingAccs.length > 0, (el) =>
+                  el.child(
+                    div()
+                      .text_size(9.5)
+                      .text_color(t.dim)
+                      .child(accTerms.length > 0 ? `${filteredAccs.length}/${matchingAccs.length}` : String(matchingAccs.length))
+                  )
+                )
             )
-            .when(!manualOnly && !noKeys, (el) => el.child(
+            .when(Boolean(this.profileAccSearch) && (matchingAccs.length > 0 || Boolean(accQuery)), (el) =>
+              el.child(
+                h_flex()
+                  .w_full()
+                  .gap(4)
+                  .items_center()
+                  .child(
+                    Input.new(this.profileAccSearch)
+                      .id(`prof-acc-search-${pr.id}`)
+                      .flex_1()
+                      .min_w(0)
+                      .h(24)
+                      .px(7)
+                      .rounded(4)
+                      .border_1()
+                      .border_color(this.profileAccSearchFocused ? t.accent : t.input)
+                      .bg(t.background)
+                      .text_color(t.foreground)
+                      .text_size(10.5)
+                  )
+                  .when(Boolean(accQuery), (row) =>
+                    row.child(
+                      h_flex()
+                        .id(`prof-acc-search-clear-${pr.id}`)
+                        .h(24)
+                        .px(6)
+                        .items_center()
+                        .rounded(4)
+                        .bg(t.raised)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(10)
+                        .text_color(t.muted)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                        .on_click((_e, cx) => {
+                          this.profileAccSearch?.set_value("");
+                          this.profileAccSearch?.focus?.();
+                          cx.notify();
+                        })
+                        .child("×")
+                    )
+                  )
+              )
+            )
+            .when(showAutoOpt, (el) => el.child(
               h_flex()
                 .id(`prof-acc-auto-${pr.id}`)
                 .px(8)
@@ -7962,40 +8249,55 @@ export default class UsageBar extends View {
                 .rounded(5)
                 .bg(t.popover)
                 .text_size(11)
+                .font_medium()
                 .text_color(t.foreground)
                 .cursor_pointer()
                 .hover((s) => s.bg(t.hover))
                 .on_click((_e, cx) => {
                   this.profileAccPickerId = null;
+                  this.profileAccSearch?.set_value("");
                   cx.notify();
                   this.openProfileInTab(pr, "auto");
                 })
                 .child(isOrch ? "Auto (best quota)" : "Auto (by strategy)")
             ))
-            .when(matchingAccs.length === 0, (el) =>
-              el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child(noKeys ? "No accounts in this Space" : "No accounts yet"))
-            )
-            .children(
-              matchingAccs.map((a) =>
-                h_flex()
-                  .id(`prof-acc-opt-${pr.id}-${a.id}`)
-                  .px(8)
-                  .py(5)
-                  .rounded(5)
-                  .bg(t.popover)
-                  .text_size(11)
-                  .text_color(t.foreground)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover))
-                  .on_click((_e, cx) => {
-                    this.profileAccPickerId = null;
-                    cx.notify();
-                    this.openProfileInTab(pr, a.id);
-                  })
-                  .child(div().min_w(0).flex_1().truncate().child(a.label))
-                  .when(a.manual_only, (el) => el.gap(5).child(
-                    div().flex_none().text_size(10).text_color(t.accent).child("Separate")))
-              )
+            .child(
+              v_flex()
+                .id(`prof-acc-list-${pr.id}`)
+                .w_full()
+                .max_h(280)
+                .overflow_y_scroll()
+                .gap(2)
+                .when(matchingAccs.length === 0, (el) =>
+                  el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child(noKeys ? "No accounts in this Space" : "No accounts yet"))
+                )
+                .when(matchingAccs.length > 0 && filteredAccs.length === 0, (el) =>
+                  el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No matching accounts."))
+                )
+                .children(
+                  filteredAccs.map((a) =>
+                    h_flex()
+                      .id(`prof-acc-opt-${pr.id}-${a.id}`)
+                      .w_full()
+                      .px(8)
+                      .py(5)
+                      .rounded(5)
+                      .bg(t.popover)
+                      .text_size(11)
+                      .text_color(t.foreground)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => {
+                        this.profileAccPickerId = null;
+                        this.profileAccSearch?.set_value("");
+                        cx.notify();
+                        this.openProfileInTab(pr, a.id);
+                      })
+                      .child(div().min_w(0).flex_1().truncate().tooltip(a.label || a.id).child(a.label))
+                      .when(a.manual_only, (el) => el.gap(5).child(
+                        div().flex_none().text_size(10).text_color(t.accent).child("Separate")))
+                  )
+                )
             )
           : div());
 
@@ -8022,6 +8324,8 @@ export default class UsageBar extends View {
               .on_click((_e, cx) => {
                 if (!manualOnly) return this.openProfileInTab(pr, "auto");
                 this.profileAccPickerId = pr.id;
+                this.profileAccSearch?.set_value("");
+                this.profileAccSearch?.focus?.();
                 cx.notify();
               }))
             .child(manualOnly ? "Choose key" : "Open tab")
@@ -9321,8 +9625,7 @@ export default class UsageBar extends View {
       .border_1().border_color(t.border).bg(t.surface).when(disabled, (el) => el.opacity(0.55))
       .children(API_KEY_POOL_MODES.map((opt) => {
         const active = mode === opt.mode;
-        const isBlocked = (globalMode === "off" && opt.mode !== "off") ||
-          (globalMode === "separate" && opt.mode === "pool");
+        const isBlocked = globalMode === "off" && opt.mode !== "off";
         const modeColor = opt.color(t);
         return h_flex().id(`${buttonPrefix}-${opt.mode}`).h(20).px(6).gap(3).items_center().flex_none()
           .rounded(4).border_1().border_color(active ? modeColor : t.surface)
@@ -9330,9 +9633,8 @@ export default class UsageBar extends View {
           .text_color(active ? t.foreground : t.muted)
           .tooltip(!isBlocked ? (poolPaused && opt.mode === "pool"
             ? "Herdr is paused for Pool. New Pool keys stay paused."
-            : opt.tooltip) : globalMode === "off"
-            ? "Enable this key in global Accounts first."
-            : "This key is set to Separate in global Accounts. Change it there to allow automatic routing.")
+            : opt.tooltip)
+            : "Enable this key in global Accounts first.")
           .when(isBlocked && !active, (el) => el.opacity(0.5))
           .when(!disabled && !isBlocked && (!active || globalMode === null), (el) => el
             .when(!active, (button) => button.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
@@ -9779,6 +10081,9 @@ export default class UsageBar extends View {
     const error = this.apiKeyErrors[provider];
     const form = this.apiKeyForms[`${provider}-${scope}`];
     const registration = this.extraAPIKeyProviders.find((item) => item.id === provider);
+    const isEditableProvider = shared && Boolean(registration) && provider !== GOOGLE_STUDIO && registration.editable !== false;
+    const isEditingProvider = isEditableProvider && this.editingAPIProviderId === provider;
+    const isConfirmingDeleteProvider = isEditableProvider && this.confirmDeleteAPIProviderId === provider;
     const endpoint = shared && provider !== GOOGLE_STUDIO ? registration?.base_url : "";
     const label = provider === "openrouter" ? "OpenRouter" : provider === "typesafe" ? "TypeSafe"
       : registration?.label || provider;
@@ -9803,7 +10108,7 @@ export default class UsageBar extends View {
       : undefined;
 
     return v_flex()
-      .w_full().flex_shrink_0().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(t.border)
+      .w_full().flex_shrink_0().p(10).gap(7).rounded(7).bg(t.surface).border_1().border_color(isEditingProvider ? t.accent : t.border)
       .child(
         h_flex().w_full().items_center().gap(7)
           .child(this.renderAPIKeyDisclosureHeader(t, `api-key-card-toggle-${provider}-${scope}`,
@@ -9831,8 +10136,159 @@ export default class UsageBar extends View {
             `Herdr for Pool (${poolCount})`, "Pause or enable Herdr access for keys configured in Pool. Separate and Hindsight settings are unchanged.",
             this.apiKeyBusy || this.busy || this.hsPriority?.saving || !hasConfig,
             (_e, cx) => this.setPoolHerdrEnabled(cx, provider, !view.pool_herdr_enabled))))
+          .when(isEditableProvider, (el) => el
+            .child(
+              h_flex()
+                .id(`api-provider-edit-${provider}`)
+                .h(22)
+                .px(7)
+                .items_center()
+                .flex_none()
+                .rounded(5)
+                .border_1()
+                .border_color(isEditingProvider ? t.accent : t.border)
+                .bg(isEditingProvider ? t.selected : t.raised)
+                .text_color(isEditingProvider ? t.accent : t.muted)
+                .text_size(10)
+                .font_medium()
+                .when(this.apiKeyBusy, (btn) => btn.opacity(0.5))
+                .when(!this.apiKeyBusy, (btn) => btn
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .tooltip("Rename provider or edit Base URL")
+                  .on_click((_e, cx) => this.startEditAPIProvider(cx, provider)))
+                .child(isEditingProvider ? "Editing" : "Edit")
+            )
+            .child(
+              h_flex()
+                .id(`api-provider-del-${provider}`)
+                .h(22)
+                .px(7)
+                .items_center()
+                .flex_none()
+                .rounded(5)
+                .border_1()
+                .border_color(isConfirmingDeleteProvider ? t.blocked : t.border)
+                .bg(isConfirmingDeleteProvider ? t.blocked : t.raised)
+                .text_color(isConfirmingDeleteProvider ? t.solid_foreground : t.dim)
+                .text_size(10)
+                .font_medium()
+                .when(this.apiKeyBusy, (btn) => btn.opacity(0.5))
+                .when(!this.apiKeyBusy, (btn) => btn
+                  .cursor_pointer()
+                  .hover((s) =>
+                    isConfirmingDeleteProvider ? s.opacity(0.9) : s.border_color(t.blocked).text_color(t.blocked)
+                  )
+                  .tooltip(keys.length > 0
+                    ? `Delete provider and its ${keys.length} ${keys.length === 1 ? "key" : "keys"}`
+                    : "Delete provider")
+                  .on_click((_e, cx) => this.removeAPIProvider(cx, provider)))
+                .child(isConfirmingDeleteProvider ? "Confirm?" : "×")
+            )
+          )
       )
-      .when(expanded && Boolean(endpoint), (el) => el.child(div().id(`api-key-base-url-${provider}`).min_w(0).truncate().tooltip(endpoint)
+      .when(isEditingProvider, (el) => el.child(
+        v_flex()
+          .id(`api-provider-edit-form-${provider}`)
+          .w_full()
+          .gap(6)
+          .p(8)
+          .rounded(6)
+          .bg(t.background)
+          .border_1()
+          .border_color(t.accent)
+          .child(
+            h_flex()
+              .w_full()
+              .gap(6)
+              .flex_wrap()
+              .child(
+                Input.new(this.editAPIProviderName)
+                  .id(`api-provider-edit-name-${provider}`)
+                  .flex_1()
+                  .min_w(110)
+                  .h(26)
+                  .px(7)
+                  .rounded(5)
+                  .border_1()
+                  .border_color(this.editAPIProviderNameFocused ? t.accent : t.input)
+                  .bg(t.surface)
+                  .text_color(t.foreground)
+                  .text_size(10.5)
+              )
+              .child(
+                Input.new(this.editAPIProviderBaseURL)
+                  .id(`api-provider-edit-url-${provider}`)
+                  .flex_1()
+                  .min_w(180)
+                  .h(26)
+                  .px(7)
+                  .rounded(5)
+                  .border_1()
+                  .border_color(this.editAPIProviderBaseURLFocused ? t.accent : t.input)
+                  .bg(t.surface)
+                  .text_color(t.foreground)
+                  .text_size(10.5)
+              )
+          )
+          .child(
+            h_flex()
+              .w_full()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .text_size(10)
+                  .text_color(t.dim)
+                  .child("Edit provider name or OpenAI-compatible Base URL.")
+              )
+              .child(
+                h_flex()
+                  .gap(6)
+                  .items_center()
+                  .flex_none()
+                  .child(
+                    h_flex()
+                      .id(`api-provider-edit-cancel-${provider}`)
+                      .h(24)
+                      .px(9)
+                      .items_center()
+                      .rounded(5)
+                      .border_1()
+                      .border_color(t.border)
+                      .bg(t.surface)
+                      .text_size(10.5)
+                      .text_color(t.muted)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                      .on_click((_e, cx) => this.cancelEditAPIProvider(cx))
+                      .child("Cancel")
+                  )
+                  .child(
+                    h_flex()
+                      .id(`api-provider-edit-save-${provider}`)
+                      .h(24)
+                      .px(10)
+                      .items_center()
+                      .rounded(5)
+                      .bg(t.solid)
+                      .text_size(10.5)
+                      .font_medium()
+                      .text_color(t.solid_foreground)
+                      .when(this.apiKeyBusy, (btn) => btn.opacity(0.5))
+                      .when(!this.apiKeyBusy, (btn) => btn
+                        .cursor_pointer()
+                        .hover((s) => s.opacity(0.88))
+                        .on_click((_e, cx) => this.saveAPIProviderEdit(cx)))
+                      .child("Save")
+                  )
+              )
+          )
+      ))
+      .when(expanded && Boolean(endpoint) && !isEditingProvider, (el) => el.child(div().id(`api-key-base-url-${provider}`).min_w(0).truncate().tooltip(endpoint)
         .text_size(10).text_color(t.muted).child(endpoint)))
       .when(expanded && shared && typeof view.share_models === "boolean", (el) => el.child(
         this.renderCheckbox(t, `${provider}-share-models`, view.share_models, "Share model selection across keys",
@@ -11606,10 +12062,10 @@ export default class UsageBar extends View {
                                         this.spBusy,
                                         (_e, cx) => this.setSpaceAPIKeyHerdrEnabled(cx, "api-separate-herdr", acc.id, !separateHerdrEnabled)));
                                     })
-                                    .when(localAPIKeyMode === "separate" || localAPIKeyMode === "off", (row) =>
+                                    .when(localAPIKeyMode === "pool" || localAPIKeyMode === "separate" || localAPIKeyMode === "off", (row) =>
                                       row.child(h_flex().id(`sp-api-key-inherit-${acc.id}`).h(22).px(7).items_center().rounded(4)
                                         .border_1().border_color(t.border).bg(t.background).text_size(9.5).text_color(t.muted)
-                                        .tooltip("Remove this Space restriction and inherit the effective global and account-list mode")
+                                        .tooltip("Remove this Space override and inherit the effective global and account-list mode")
                                         .when(!this.spBusy, (button) => button.cursor_pointer().hover((s) => s.bg(t.hover))
                                           .on_click((_e, cx) => this.saveSpacePolicy(cx, [`--api-key-mode=${acc.id}=inherit`])))
                                         .when(this.spBusy, (button) => button.opacity(0.5)).child("Inherit")))
@@ -11620,7 +12076,7 @@ export default class UsageBar extends View {
                                           ? "Global Accounts settings pause Herdr access for this Separate key."
                                           : "Global Accounts settings pause Herdr access for this Pool key.")
                                           : globallyOff ? "Global API key settings disable Herdr access for this key."
-                                          : "Global Separate keeps this key manual-only, even if Space is set to Pool.")
+                                          : "Global Accounts default is Separate (manual-only). You can promote this key to Pool in this Space.")
                                         .child(paused ? (acc.manual_only ? "Global Separate paused" : "Global Pool paused")
                                           : globallyOff ? "Global Off" : "Global Separate")))
                                 )
@@ -12835,10 +13291,13 @@ export default class UsageBar extends View {
     this.addHarnessMenu = null;
     this.proxyPickerAccountId = null;
     this.profileAccPickerId = null;
+    this.profileAccSearch?.set_value("");
     this.profileProxyPickerId = null;
     this.apiKeyProxyPickerId = null;
     this.apiKeyAddMenus = Object.create(null);
     this.apiKeyConfirmDeleteId = null;
+    this.editingAPIProviderId = null;
+    this.confirmDeleteAPIProviderId = null;
     if (tabKey !== "sync" && tabKey !== "credentials") this.refreshAPIKeyConfigs(cx);
     if (tabKey === "hindsight") this.refreshHindsightStatus(cx, true);
     if (tabKey === "jev" || tabKey === "credentials") this.refreshJevStatus(cx);
@@ -13317,10 +13776,13 @@ export default class UsageBar extends View {
             this.apiKeyAddMenus = Object.create(null);
             this.proxyPickerAccountId = null;
             this.profileAccPickerId = null;
+            this.profileAccSearch?.set_value("");
             this.profileProxyPickerId = null;
             this.addHarnessMenu = null;
             this.apiKeyProxyPickerId = null;
             cx.notify();
+          } else if (this.editingAPIProviderId) {
+            if (!this.apiKeyBusy) this.cancelEditAPIProvider(cx);
           } else if (this.editingProxyId) {
             this.cancelEditProxy(cx);
           } else if (this.editingQuotaProjectId) {
@@ -13333,10 +13795,11 @@ export default class UsageBar extends View {
           } else if (this.addingProfileHarness) {
             this.addingProfileHarness = null;
             cx.notify();
-          } else if (this.confirmDeleteId || this.confirmDeleteProfileId || this.apiKeyConfirmDeleteId) {
+          } else if (this.confirmDeleteId || this.confirmDeleteProfileId || this.apiKeyConfirmDeleteId || this.confirmDeleteAPIProviderId) {
             this.confirmDeleteId = null;
             this.confirmDeleteProfileId = null;
             this.apiKeyConfirmDeleteId = null;
+            this.confirmDeleteAPIProviderId = null;
             this.copiedErrorId = null;
             cx.notify();
           } else if (this.overlayId) {
@@ -16043,7 +16506,57 @@ export default class UsageBar extends View {
             .child(this.orchError)
         )
       )
-      .when(!this.workerHistoryOpen, (el) => el.child(
+      .when(!this.workerHistoryOpen && Boolean(this.orchAccountSearch), (el) => {
+        const orchQuery = (this.orchAccountSearch.value() || "").trim();
+        return el.child(
+          h_flex()
+            .w_full()
+            .gap(6)
+            .items_center()
+            .flex_none()
+            .child(
+              Input.new(this.orchAccountSearch)
+                .id("orch-launcher-search")
+                .flex_1()
+                .min_w(0)
+                .h(26)
+                .px(8)
+                .rounded(5)
+                .border_1()
+                .border_color(t.input)
+                .bg(t.background)
+                .text_color(t.foreground)
+                .text_size(11)
+            )
+            .when(Boolean(orchQuery), (row) =>
+              row.child(
+                h_flex()
+                  .id("orch-launcher-search-clear")
+                  .h(26)
+                  .px(8)
+                  .items_center()
+                  .rounded(5)
+                  .bg(t.raised)
+                  .border_1()
+                  .border_color(t.border)
+                  .text_size(10.5)
+                  .text_color(t.muted)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .on_click((_e, cx) => {
+                    this.orchAccountSearch.set_value("");
+                    this.orchAccountSearch.focus?.();
+                    cx.notify();
+                  })
+                  .child("Clear")
+              )
+            )
+        );
+      })
+      .when(!this.workerHistoryOpen, (el) => {
+        const orchQuery = (this.orchAccountSearch?.value() || "").trim().toLowerCase();
+        const orchTerms = orchQuery ? orchQuery.split(/\s+/).filter(Boolean) : [];
+        return el.child(
         v_flex()
           .id("orch-launcher-list")
           .flex_1()
@@ -16053,6 +16566,9 @@ export default class UsageBar extends View {
           .children(
             orchs.map((orch) => {
               const matchingAccs = this.orchestratorAccounts(orch.harness);
+              const filteredAccs = orchTerms.length > 0
+                ? matchingAccs.filter((a) => accountMatchesSearch(a, orchTerms, this.snapshots?.[a.id]))
+                : matchingAccs;
               const hasAccs = matchingAccs.length > 0;
               const canAuto = matchingAccs.some((a) => !a.manual_only);
               const proxyLabel = sandboxProxyLabel(orch.sandbox_proxy || "same_as_account", this.proxies);
@@ -16094,7 +16610,9 @@ export default class UsageBar extends View {
                             .border_color(t.border)
                             .text_size(9.5)
                             .text_color(t.dim)
-                            .child(`${matchingAccs.length} ${matchingAccs.length === 1 ? "acc" : "accs"}`)
+                            .child(orchTerms.length > 0
+                              ? `${filteredAccs.length}/${matchingAccs.length} accs`
+                              : `${matchingAccs.length} ${matchingAccs.length === 1 ? "acc" : "accs"}`)
                         )
                         .child(
                           div()
@@ -16158,14 +16676,22 @@ export default class UsageBar extends View {
                         )
                     )
                 )
-                .when(hasAccs, (el) =>
+                .when(hasAccs && filteredAccs.length > 0, (el) =>
                   el.child(
                     h_flex()
                       .w_full()
                       .gap(5)
                       .items_center()
                       .flex_wrap()
-                      .children(matchingAccs.map(accountQuotaChip))
+                      .children(filteredAccs.map(accountQuotaChip))
+                  )
+                )
+                .when(hasAccs && filteredAccs.length === 0, (el) =>
+                  el.child(
+                    div()
+                      .text_size(10.5)
+                      .text_color(t.dim)
+                      .child("No matching accounts.")
                   )
                 )
                 .when(!hasAccs, (el) =>
@@ -16180,7 +16706,8 @@ export default class UsageBar extends View {
                 );
             })
           )
-      ))
+      );
+      })
       .child(
         h_flex()
           .pt(8)

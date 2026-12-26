@@ -402,6 +402,14 @@ func cmdAPIKeys(p Paths, args []string) {
 		cmdAddAPIProvider(p, args[1:])
 		return
 	}
+	if len(args) > 0 && args[0] == "set-provider" {
+		cmdSetAPIProvider(p, args[1:])
+		return
+	}
+	if len(args) > 0 && (args[0] == "remove-provider" || args[0] == "rm-provider" || args[0] == "delete-provider") {
+		cmdRemoveAPIProvider(p, args[1:])
+		return
+	}
 	if len(args) > 1 && args[1] == "add-model" {
 		fs := flag.NewFlagSet("api-keys "+args[0]+" add-model", flag.ExitOnError)
 		modelID := fs.String("id", "", "raw provider model ID")
@@ -417,13 +425,24 @@ func cmdAPIKeys(p Paths, args []string) {
 	}
 	if len(args) == 1 && args[0] == "providers" {
 		providers, err := hindroute.ChatAPIProviders(p.ConfigDir)
-		views := make([]map[string]string, 0, len(providers))
+		views := make([]map[string]any, 0, len(providers))
 		for _, pr := range providers {
-			views = append(views, map[string]string{"id": pr.ID, "label": pr.Label, "base_url": pr.BaseURL})
+			views = append(views, map[string]any{
+				"id":       pr.ID,
+				"label":    pr.Label,
+				"base_url": pr.BaseURL,
+				"editable": pr.ID != hindroute.GoogleAIStudioID,
+			})
 		}
 		// Sync needs to know whether a new provider on this machine can
 		// preserve Separate keys before its own key list exists.
-		result := map[string]any{"providers": views, "custom_model_discovery": true, "supports_pool_modes": true, "supports_herdr_switches": true}
+		result := map[string]any{
+			"providers":               views,
+			"custom_model_discovery":  true,
+			"supports_pool_modes":     true,
+			"supports_herdr_switches": true,
+			"supports_provider_edit":  true,
+		}
 		if err != nil {
 			result["warning"] = fmt.Sprintf("Could not load custom API providers: %v", err)
 		}
@@ -431,7 +450,7 @@ func cmdAPIKeys(p Paths, args []string) {
 		return
 	}
 	if len(args) < 2 {
-		fatal("usage: herdr-pool api-keys providers | add-provider ... | <provider> <list|add|set|remove|override|reveal|share-models|add-model> ...")
+		fatal("usage: herdr-pool api-keys providers | add-provider ... | set-provider ... | remove-provider <id> | <provider> <list|add|set|remove|override|reveal|share-models|add-model> ...")
 	}
 	provider := openRouterKeys
 	sharedOnly := false

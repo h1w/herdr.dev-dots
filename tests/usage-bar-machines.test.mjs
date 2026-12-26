@@ -3219,20 +3219,27 @@ test("Space API key modes are grouped, bounded by global modes, and inherit per 
   assert.ok(findNode(tree, "sp-api-quota-acme-key"), "custom provider cooldown hints appear when limited");
   assert.equal(findNode(tree, "sp-chk-acc-gai-separate"), undefined,
     "modern API key rows use the mode segment instead of the legacy checkbox");
-  assert.ok(findTooltip(tree, "Global Separate keeps this key manual-only, even if Space is set to Pool."));
+  assert.ok(findTooltip(tree, "Global Accounts default is Separate (manual-only). You can promote this key to Pool in this Space."));
   assert.ok(findTooltip(tree, "Global API key settings disable Herdr access for this key."));
-  assert.equal(findNode(tree, "sp-api-key-mode-gai-separate-pool").events.on_click, undefined,
-    "global Separate cannot be promoted to Pool");
+  assert.ok(findNode(tree, "sp-api-key-mode-gai-separate-pool").events.on_click,
+    "global Separate can be promoted to Pool in a Space");
   assert.equal(findNode(tree, "sp-api-key-mode-gai-off-separate").events.on_click, undefined,
     "global Off cannot be enabled in a Space");
+  assert.equal(findNode(tree, "sp-api-key-mode-gai-off-pool").events.on_click, undefined,
+    "global Off cannot be promoted to Pool in a Space");
   assert.equal(findNode(tree, "sp-chk-acc-gai-pool"), undefined);
-  assert.ok(findNode(tree, "sp-api-key-inherit-gai-separate"), "local per-key restrictions can be cleared");
+  assert.ok(findNode(tree, "sp-api-key-inherit-gai-separate"), "local per-key overrides can be cleared");
 
   eventFor(tree, "sp-api-key-mode-gai-pool-separate", "on_click")(null, f.cx);
+  eventFor(tree, "sp-api-key-mode-gai-separate-pool", "on_click")(null, f.cx);
   eventFor(tree, "sp-api-key-inherit-gai-separate", "on_click")(null, f.cx);
   eventFor(tree, "sp-api-filter-google-ai-studio-off", "on_click")(null, f.cx);
   tree = render();
-  assert.deepEqual(writes, [["--api-key-mode=gai-pool=separate"], ["--api-key-mode=gai-separate=inherit"]]);
+  assert.deepEqual(writes, [
+    ["--api-key-mode=gai-pool=separate"],
+    ["--api-key-mode=gai-separate=pool"],
+    ["--api-key-mode=gai-separate=inherit"],
+  ]);
   assert.ok(writes.every((args) => !args.some((arg) => arg.startsWith("--allowed-accounts="))),
     "per-key edits leave the full custom allowlist, including hidden IDs, to the CLI transaction");
   assert.equal(findNode(tree, "sp-acc-gai-pool"), undefined, "provider mode filters show effective Off keys only");
@@ -3287,8 +3294,8 @@ test("Space API key Herdr preferences keep configured modes visible through glob
     "pause label follows global mode even when the Space mode matches it");
   assert.ok(findNode(tree, "sp-api-key-mode-pool-key-separate").events.on_click,
     "a paused global Pool key can prepare a local Separate mode");
-  assert.equal(findNode(tree, "sp-api-key-mode-separate-key-pool").events.on_click, undefined,
-    "a paused global Separate key still cannot be promoted to Pool");
+  assert.ok(findNode(tree, "sp-api-key-mode-separate-key-pool").events.on_click,
+    "a paused global Separate key can prepare a local Pool mode while remaining paused globally");
   assert.equal(findNode(tree, "sp-api-key-mode-pending-key-separate").events.on_click, undefined,
     "a paused pending key does not inherit the mode inference");
   assert.equal(findNode(tree, "sp-api-separate-herdr-off-key"), undefined, "Off keys never get a local Herdr control");
@@ -3481,9 +3488,12 @@ test("clicking an active effective Space key mode does not pin or replace a loca
     "an inherited global Off value stays inherited when clicked");
   assert.equal(findNode(tree, "sp-api-key-mode-excluded-separate-off").events.on_click, undefined,
     "clicking effective Off does not replace a local Separate restriction while excluded");
-  assert.equal(findNode(tree, "sp-api-key-mode-separate-local-off-pool").events.on_click, undefined);
-  assert.ok(findTooltip(tree, "This key is set to Separate in global Accounts. Change it there to allow automatic routing."),
-    "disabled buttons describe the global bound, not a local Off mode");
+  assert.ok(findNode(tree, "sp-api-key-mode-separate-local-off-pool").events.on_click,
+    "a globally Separate key with local Off can still be switched to Pool in Space");
+  assert.equal(findNode(tree, "sp-api-key-mode-global-off-pool").events.on_click, undefined,
+    "a globally Off key cannot be promoted to Pool");
+  assert.ok(findTooltip(tree, "Enable this key in global Accounts first."),
+    "disabled buttons describe the global Off bound");
   assert.deepEqual(writes, []);
 });
 
@@ -6008,4 +6018,210 @@ test("JEV priority ignores stale A>B>A save replies, refreshes on credential/pro
   assert.equal(f.view.jevRouterPriority.snapshot.revision, 99);
 
   await f.view.close();
+});
+
+test("custom OpenAI-compatible providers can be edited (name & base URL) and deleted with confirmation", async () => {
+  const customId = "custom-apaid-runcomputer-a2e0bc50";
+  const f = await fixture({ view: "settings", tab: "accounts" });
+  f.view.extraAPIKeyProviders = [
+    { id: "google-ai-studio", label: "Google AI Studio", base_url: "https://generativelanguage.googleapis.com/v1beta/openai", editable: false },
+    { id: customId, label: "apaid runcomputer", base_url: "https://api.runcomputer.id/v1", editable: true },
+  ];
+  f.view.ensureAPIKeyForm("google-ai-studio", "shared", "Google AI Studio");
+  f.view.ensureAPIKeyForm(customId, "shared", "apaid runcomputer");
+  f.view.apiKeyConfigs["google-ai-studio"] = { keys: [], supports_pool_modes: true, pool_herdr_enabled: true };
+  f.view.apiKeyConfigs[customId] = {
+    keys: [{ id: `api-${customId}-1`, label: "apaid runcomputer 1", key_masked: "rc_liv••••5c97", enabled: true, allow_herdr: true, pool_mode: "pool" }],
+    supports_pool_modes: true,
+    pool_herdr_enabled: true,
+    share_models: true,
+  };
+  f.view.hsPriority.readRuntime = async () => ({});
+
+  const poolCalls = [];
+  f.view.target.pool = async (args) => {
+    poolCalls.push(args);
+    if (args[0] === "api-keys" && args[1] === "set-provider") {
+      return {
+        provider: { id: customId, label: "runcomputer paid", base_url: "https://api.new.runcomputer.id/v1" },
+        config: {
+          keys: [{ id: `api-${customId}-1`, label: "runcomputer paid 1", key_masked: "rc_liv••••5c97", enabled: true, allow_herdr: true, pool_mode: "pool" }],
+          supports_pool_modes: true,
+          pool_herdr_enabled: true,
+          share_models: true,
+        },
+      };
+    }
+    if (args[0] === "api-keys" && args[1] === "remove-provider") {
+      return { removed: customId };
+    }
+    if (args[0] === "status") return { accounts: [], containers: [] };
+    return {};
+  };
+
+  let tree = f.view.render(f.cx);
+  // Built-in providers cannot be edited or deleted.
+  assert.equal(findNode(tree, "api-provider-edit-openrouter"), undefined);
+  assert.equal(findNode(tree, "api-provider-del-openrouter"), undefined);
+  assert.equal(findNode(tree, "api-provider-edit-typesafe"), undefined);
+  assert.equal(findNode(tree, "api-provider-edit-google-ai-studio"), undefined);
+  assert.equal(findNode(tree, "api-provider-del-google-ai-studio"), undefined);
+  // Custom provider shows Edit and Delete controls.
+  assert.ok(findNode(tree, `api-provider-edit-${customId}`));
+  assert.ok(findNode(tree, `api-provider-del-${customId}`));
+
+  // Open inline edit form, update name and Base URL, and save.
+  eventFor(tree, `api-provider-edit-${customId}`, "on_click")(null, f.cx);
+  tree = f.view.render(f.cx);
+  assert.ok(findNode(tree, `api-provider-edit-form-${customId}`));
+  assert.equal(f.view.editAPIProviderName.value(), "apaid runcomputer");
+  assert.equal(f.view.editAPIProviderBaseURL.value(), "https://api.runcomputer.id/v1");
+
+  f.view.editAPIProviderName.set_value("runcomputer paid");
+  f.view.editAPIProviderBaseURL.set_value("https://api.new.runcomputer.id/v1");
+  eventFor(tree, `api-provider-edit-save-${customId}`, "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+
+  assert.ok(poolCalls.some((c) =>
+    c[0] === "api-keys" && c[1] === "set-provider" && c[2] === customId &&
+    c.includes("--label=runcomputer paid") && c.includes("--base-url=https://api.new.runcomputer.id/v1")
+  ));
+  assert.equal(f.view.editingAPIProviderId, null);
+  tree = f.view.render(f.cx);
+  assert.ok(hasText(findNode(tree, `api-key-base-url-${customId}`), "https://api.new.runcomputer.id/v1"));
+  assert.ok(hasText(findNode(tree, `api-key-card-toggle-${customId}-shared`), "runcomputer paid (1)"));
+
+  // Delete requires two-step confirmation.
+  eventFor(tree, `api-provider-del-${customId}`, "on_click")(null, f.cx);
+  assert.equal(f.view.confirmDeleteAPIProviderId, customId);
+  assert.equal(poolCalls.some((c) => c[1] === "remove-provider"), false);
+  tree = f.view.render(f.cx);
+  assert.ok(hasText(findNode(tree, `api-provider-del-${customId}`), "Confirm?"));
+
+  eventFor(tree, `api-provider-del-${customId}`, "on_click")(null, f.cx);
+  await Promise.all(f.tasks);
+  assert.ok(poolCalls.some((c) => c[0] === "api-keys" && c[1] === "remove-provider" && c[2] === customId));
+  assert.equal(f.view.extraAPIKeyProviders.some((p) => p.id === customId), false);
+  assert.equal(findNode(f.view.render(f.cx), `api-provider-edit-${customId}`), undefined);
+  await f.view.close();
+});
+
+test("profile and orchestrator account pickers sort alphabetically, scroll, and filter by search", async () => {
+  const mkKey = (id, label, provider, manualOnly = false) => ({
+    id,
+    label,
+    provider,
+    harness: "opencode",
+    allow_herdr: true,
+    manual_only: manualOnly,
+    enabled_models: [`${provider}/m1`],
+    catalog_models: [{ id: `${provider}/m1` }],
+  });
+  const accounts = [
+    mkKey("th-1", "tokenharbor.ai 1", "custom-th"),
+    mkKey("dl-10", "dl.new 10", "custom-dl"),
+    mkKey("gai-2", "Google AI Studio 2", "google-ai-studio"),
+    mkKey("dl-2", "dl.new 2", "custom-dl"),
+    mkKey("rc-2", "runcomputer.id 2", "custom-rc", true),
+    mkKey("or-1", "OpenRouter 1", "openrouter"),
+    mkKey("gai-1", "Google AI Studio 1", "google-ai-studio"),
+  ];
+  const orchProfile = { id: "orchestrator/opencode", harness: "opencode", name: "orchestrator", orchestrator: true };
+
+  // 1. Settings -> Profiles popover: natural alphabetical order, scrollable list, and search.
+  const settings = await fixture({ view: "settings", tab: "profiles", accounts, orchestrators: [orchProfile] });
+  let launched = null;
+  settings.view.openProfileInTab = (pr, accId) => { launched = [pr.id, accId]; };
+
+  let tree = settings.view.render(settings.cx);
+  eventFor(tree, `prof-acc-pop-${orchProfile.id}`, "on_open_change")(true, settings.cx);
+  tree = settings.view.render(settings.cx);
+
+  const listNode = findNode(tree, `prof-acc-list-${orchProfile.id}`);
+  assert.ok(listNode, "account popover should contain a bounded scrollable list");
+  assert.ok(findNode(tree, `prof-acc-search-${orchProfile.id}`), "account popover should include a search input");
+
+  const optionIds = (listNode.items ?? []).map((n) => n?.key).filter((k) => typeof k === "string" && k.startsWith(`prof-acc-opt-${orchProfile.id}-`));
+  assert.deepEqual(optionIds, [
+    `prof-acc-opt-${orchProfile.id}-dl-2`,
+    `prof-acc-opt-${orchProfile.id}-dl-10`,
+    `prof-acc-opt-${orchProfile.id}-gai-1`,
+    `prof-acc-opt-${orchProfile.id}-gai-2`,
+    `prof-acc-opt-${orchProfile.id}-or-1`,
+    `prof-acc-opt-${orchProfile.id}-rc-2`,
+    `prof-acc-opt-${orchProfile.id}-th-1`,
+  ]);
+
+  // Filter by provider/label substring.
+  settings.view.profileAccSearch.set_value("runcomputer");
+  tree = settings.view.render(settings.cx);
+  const filteredList = findNode(tree, `prof-acc-list-${orchProfile.id}`);
+  const filteredIds = (filteredList.items ?? []).map((n) => n?.key).filter((k) => typeof k === "string" && k.startsWith(`prof-acc-opt-${orchProfile.id}-`));
+  assert.deepEqual(filteredIds, [`prof-acc-opt-${orchProfile.id}-rc-2`]);
+  assert.ok(findNode(tree, `prof-acc-search-clear-${orchProfile.id}`));
+
+  // Clicking a filtered item launches that account and clears search.
+  eventFor(tree, `prof-acc-opt-${orchProfile.id}-rc-2`, "on_click")(null, settings.cx);
+  assert.deepEqual(launched, [orchProfile.id, "rc-2"]);
+  assert.equal(settings.view.profileAccSearch.value(), "");
+
+  // Reopen and verify non-matching query shows empty message and clear button resets.
+  eventFor(settings.view.render(settings.cx), `prof-acc-pop-${orchProfile.id}`, "on_open_change")(true, settings.cx);
+  settings.view.profileAccSearch.set_value("nonexistent-provider");
+  tree = settings.view.render(settings.cx);
+  assert.ok(containsText(findNode(tree, `prof-acc-list-${orchProfile.id}`), "No matching accounts."));
+  eventFor(tree, `prof-acc-search-clear-${orchProfile.id}`, "on_click")(null, settings.cx);
+  assert.equal(settings.view.profileAccSearch.value(), "");
+
+  // 2. Orchestrator launcher modal: alphabetical order + search filtering.
+  const launcher = await fixture({ view: "orchestrator-launcher", accounts, orchestrators: [orchProfile] });
+  let orchTree = launcher.view.renderOrchestratorLauncher(launcher.cx);
+  assert.ok(findNode(orchTree, "orch-launcher-search"));
+  const card = findNode(orchTree, "orch-card-opencode");
+  const chipIds = [];
+  const walkChips = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (typeof node.key === "string" && node.key.startsWith("orch-launch-acc-")) chipIds.push(node.key);
+    for (const child of node.items ?? []) walkChips(child);
+  };
+  walkChips(card);
+  assert.deepEqual(chipIds, [
+    "orch-launch-acc-dl-2",
+    "orch-launch-acc-dl-10",
+    "orch-launch-acc-gai-1",
+    "orch-launch-acc-gai-2",
+    "orch-launch-acc-or-1",
+    "orch-launch-acc-rc-2",
+    "orch-launch-acc-th-1",
+  ]);
+
+  launcher.view.orchAccountSearch.set_value("google");
+  orchTree = launcher.view.renderOrchestratorLauncher(launcher.cx);
+  assert.ok(findNode(orchTree, "orch-launch-acc-gai-1"));
+  assert.ok(findNode(orchTree, "orch-launch-acc-gai-2"));
+  assert.equal(findNode(orchTree, "orch-launch-acc-th-1"), undefined);
+  assert.ok(findNode(orchTree, "orch-launcher-search-clear"));
+
+  // Space Pool promotion clears manual_only in orchestratorAccounts and enables Launch Auto.
+  const promotedLauncher = await fixture({
+    view: "orchestrator-launcher",
+    accounts: [mkKey("rc-paid-2", "runcomputer paid 2", "custom-rc-paid", true)],
+    orchestrators: [orchProfile],
+  });
+  promotedLauncher.view.updateLaunchModes({
+    "/projects/repo": {
+      allowed_accounts: ["rc-paid-2"],
+      effective_api_key_modes: { "rc-paid-2": "pool" },
+    },
+  });
+  const promotedTree = promotedLauncher.view.renderOrchestratorLauncher(promotedLauncher.cx);
+  assert.ok(findNode(promotedTree, "orch-launch-acc-rc-paid-2"));
+  assert.equal(hasText(findNode(promotedTree, "orch-launch-acc-rc-paid-2"), "Separate"), false,
+    "Space-promoted Pool key does not show Separate badge");
+  assert.ok(findNode(promotedTree, "orch-launch-auto-opencode").events.on_click,
+    "Space-promoted Pool key enables Launch Auto");
+
+  await settings.view.close();
+  await launcher.view.close();
+  await promotedLauncher.view.close();
 });
