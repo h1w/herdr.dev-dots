@@ -102,6 +102,20 @@ func (d *CommandCodeDriver) FetchModels(ctx context.Context) ([]ModelInfo, error
 var commandCodePlans = []string{"individual-go", "individual-go-v1", "individual-goat", "individual-pro",
 	"individual-pro-v1", "individual-provider", "individual-max", "individual-ultra", "teams-pro"}
 
+// Fallback monthly credit allowances per plan (matching Command Code CLI) used
+// when /v1/usage/summary is unavailable or does not report a billing period.
+var commandCodePlanMonthlyCredits = map[string]float64{
+	"individual-go":       10,
+	"individual-go-v1":    10,
+	"individual-goat":     70,
+	"individual-pro":      30,
+	"individual-pro-v1":   80,
+	"individual-provider": 15,
+	"individual-max":      150,
+	"individual-ultra":    300,
+	"teams-pro":           40,
+}
+
 func commandCodePlan(value string) string {
 	id := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "_", "-")
 	// Match a complete plan name before a billing-cycle suffix. In

@@ -120,6 +120,8 @@ func TestCommandCodeSubscriptionPlan(t *testing.T) {
 						return
 					}
 					w.Write([]byte(tt.subscription))
+				case "/v1/usage/summary":
+					w.Write([]byte(`{"totalMonthlyCredits":0,"periodBasis":"billing-period"}`))
 				default:
 					t.Errorf("unexpected path %s", r.URL.Path)
 				}
@@ -210,6 +212,10 @@ func TestCommandCodeRetryRecoversFirstPoll(t *testing.T) {
 				return nil, errors.New("temporary network failure")
 			}
 			body = `{"credits":{"planId":"individual-max","monthlyCredits":12}}`
+		case "/v1/billing/subscriptions":
+			body = `{"data":null}`
+		case "/v1/usage/summary":
+			body = `{"totalMonthlyCredits":0}`
 		case "/provider/v1/models":
 			body = `{"data":[{"id":"lab/alpha","supported_endpoints":["/chat/completions"]}]}`
 		case "/provider/v1/models?view=client":
@@ -328,6 +334,198 @@ func TestCommandCodeGetJSONDoesNotRetryHTTPOrMalformedOrCanceled(t *testing.T) {
 		_, _, err := d.getJSON(ctx, "/x", "secret", new(any))
 		if calls != 1 || !errors.Is(err, errCommandCodeCanceled) {
 			t.Fatalf("calls %d err %v", calls, err)
+		}
+	})
+}
+
+func TestCommandCodeMonthlyLimitCalculation(t *testing.T) {
+	t.Run("computes monthly bucket from billing-period summary and subscription reset", func(t *testing.T) {
+		var sawSince, sawOrg string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/whoami":
+				w.Write([]byte(`{"user":{"email":"dev@example.com"},"org":{"id":"org_42"}}`))
+			case "/v1/billing/credits":
+				w.Write([]byte(`{
+					"credits":{"monthlyCredits":34.9855851037,"purchasedCredits":0,"freeCredits":0},
+					"windowLimits":{
+						"fiveHour":{"used":0,"cap":14,"resetAt":0},
+						"weekly":{"used":0,"cap":35,"resetAt":0}
+					}
+				}`))
+			case "/v1/billing/subscriptions":
+				w.Write([]byte(`{
+					"data":{
+						"status":"active",
+						"planId":"individual-goat",
+						"currentPeriodStart":"2026-12-18T02:24:40.000Z",
+						"currentPeriodEnd":"2027-01-18T02:24:40.000Z"
+					}
+				}`))
+			case "/v1/usage/summary":
+				sawSince = r.URL.Query().Get("since")
+				sawOrg = r.URL.Query().Get("orgId")
+				w.Write([]byte(`{
+					"totalCost":35.0144148963,
+					"totalMonthlyCredits":35.0144148963,
+					"totalPurchasedCredits":0,
+					"totalFreeCredits":0,
+					"periodBasis":"billing-period"
+				}`))
+			default:
+				t.Errorf("unexpected path %s", r.URL.Path)
+			}
+		}))
+		defer srv.Close()
+
+		d := NewCommandCodeDriver(SlotConfig{ID: "commandcode-1", Harness: "opencode", AuthProvider: "commandcode"}, 5*time.Second)
+		d.apiBase = srv.URL
+		snap := d.fetchUsageWithKey(context.Background(), "cc-key")
+		if snap.Status != "ok" || snap.PlanType != "individual-goat" {
+			t.Fatalf("unexpected snap: %+v", snap)
+		}
+		if sawSince != "2026-12-18T02:24:40.000Z" || sawOrg != "org_42" {
+			t.Fatalf("expected since and orgId forwarded to summary, got since=%q orgId=%q", sawSince, sawOrg)
+		}
+		if snap.Limits.Primary == nil || snap.Limits.Primary.FiveHour == nil || snap.Limits.Primary.Weekly == nil || snap.Limits.Primary.Monthly == nil {
+			t.Fatalf("expected 5h, weekly and monthly limits, got %+v", snap.Limits.Primary)
+		}
+		m := snap.Limits.Primary.Monthly
+		if m.ID != "cc_monthly" || m.Window != "monthly" || m.RemainingPercent != 50 || m.ResetTime != "2027-01-18T02:24:40Z" {
+			t.Fatalf("unexpected monthly bucket: %+v", m)
+		}
+		if len(snap.Groups) != 1 || len(snap.Groups[0].Buckets) != 3 || snap.Groups[0].Buckets[2].ID != "cc_monthly" {
+			t.Fatalf("expected 3 buckets in group including cc_monthly, got %+v", snap.Groups)
+		}
+	})
+
+	t.Run("falls back to plan cap when usage summary is unavailable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/whoami":
+				w.Write([]byte(`{"user":{"email":"dev@example.com"}}`))
+			case "/v1/billing/credits":
+				w.Write([]byte(`{
+					"credits":{"monthlyCredits":35,"purchasedCredits":0,"freeCredits":0},
+					"windowLimits":{"fiveHour":{"used":0,"cap":14},"weekly":{"used":0,"cap":35}}
+				}`))
+			case "/v1/billing/subscriptions":
+				w.Write([]byte(`{"data":{"status":"active","planId":"individual-goat","currentPeriodEnd":"2027-01-18T02:24:40.000Z"}}`))
+			case "/v1/usage/summary":
+				http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			}
+		}))
+		defer srv.Close()
+
+		d := NewCommandCodeDriver(SlotConfig{Harness: "opencode"}, 5*time.Second)
+		d.apiBase = srv.URL
+		snap := d.fetchUsageWithKey(context.Background(), "cc-key")
+		if snap.Limits.Primary == nil || snap.Limits.Primary.Monthly == nil {
+			t.Fatalf("missing monthly fallback: %+v", snap.Limits)
+		}
+		if snap.Limits.Primary.Monthly.RemainingPercent != 50 || snap.Limits.Primary.Monthly.ResetTime != "2027-01-18T02:24:40Z" {
+			t.Fatalf("unexpected fallback monthly bucket: %+v", snap.Limits.Primary.Monthly)
+		}
+	})
+
+	t.Run("reports 0 percent when monthly credits are exhausted", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/whoami":
+				w.Write([]byte(`{"user":{"email":"dev@example.com"}}`))
+			case "/v1/billing/credits":
+				w.Write([]byte(`{
+					"credits":{"monthlyCredits":0,"purchasedCredits":0,"freeCredits":0},
+					"windowLimits":{"fiveHour":{"used":0,"cap":14},"weekly":{"used":0,"cap":35}}
+				}`))
+			case "/v1/billing/subscriptions":
+				w.Write([]byte(`{"data":{"status":"active","planId":"individual-goat","currentPeriodEnd":"2027-01-18T02:24:40.000Z"}}`))
+			case "/v1/usage/summary":
+				w.Write([]byte(`{"totalMonthlyCredits":70,"periodBasis":"billing-period"}`))
+			}
+		}))
+		defer srv.Close()
+
+		d := NewCommandCodeDriver(SlotConfig{Harness: "opencode"}, 5*time.Second)
+		d.apiBase = srv.URL
+		snap := d.fetchUsageWithKey(context.Background(), "cc-key")
+		if snap.Limits.Primary == nil || snap.Limits.Primary.Monthly == nil || snap.Limits.Primary.Monthly.RemainingPercent != 0 {
+			t.Fatalf("expected 0%% monthly limit, got %+v", snap.Limits.Primary)
+		}
+	})
+
+	t.Run("uses dynamic billing-period total when plan cap increases", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/whoami":
+				w.Write([]byte(`{"user":{"email":"dev@example.com"}}`))
+			case "/v1/billing/credits":
+				w.Write([]byte(`{"credits":{"monthlyCredits":80}}`))
+			case "/v1/billing/subscriptions":
+				w.Write([]byte(`{"data":{"status":"active","planId":"individual-goat"}}`))
+			case "/v1/usage/summary":
+				w.Write([]byte(`{"totalMonthlyCredits":20,"periodBasis":"billing-period"}`))
+			}
+		}))
+		defer srv.Close()
+
+		d := NewCommandCodeDriver(SlotConfig{Harness: "opencode"}, 5*time.Second)
+		d.apiBase = srv.URL
+		snap := d.fetchUsageWithKey(context.Background(), "cc-key")
+		if snap.Limits.Primary == nil || snap.Limits.Primary.Monthly == nil || snap.Limits.Primary.Monthly.RemainingPercent != 80 {
+			t.Fatalf("expected 80%% monthly limit from 80/(80+20), got %+v", snap.Limits.Primary)
+		}
+	})
+
+	t.Run("keeps pure pay-as-you-go accounts credit-only without monthly bucket", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/whoami":
+				w.Write([]byte(`{"user":{"email":"payg@example.com"}}`))
+			case "/v1/billing/credits":
+				w.Write([]byte(`{"credits":{"monthlyCredits":0,"purchasedCredits":25,"freeCredits":0}}`))
+			case "/v1/billing/subscriptions":
+				w.Write([]byte(`{"data":null}`))
+			case "/v1/usage/summary":
+				w.Write([]byte(`{"totalCost":10,"totalMonthlyCredits":0,"totalPurchasedCredits":10,"periodBasis":"calendar-month"}`))
+			}
+		}))
+		defer srv.Close()
+
+		d := NewCommandCodeDriver(SlotConfig{Harness: "opencode"}, 5*time.Second)
+		d.apiBase = srv.URL
+		snap := d.fetchUsageWithKey(context.Background(), "cc-key")
+		if snap.Status != "ok" || snap.Limits.Primary != nil || snap.RemainingCredits == nil || *snap.RemainingCredits != 25 {
+			t.Fatalf("expected credit-only PAYG snapshot without limits, got %+v", snap)
+		}
+	})
+
+	t.Run("honors explicit windowLimits.monthly when provided by API", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/whoami":
+				w.Write([]byte(`{"user":{"email":"dev@example.com"}}`))
+			case "/v1/billing/credits":
+				w.Write([]byte(`{
+					"credits":{"monthlyCredits":35},
+					"windowLimits":{"monthly":{"used":30,"cap":100,"resetAt":0}}
+				}`))
+			case "/v1/billing/subscriptions":
+				w.Write([]byte(`{"data":{"status":"active","planId":"individual-goat","currentPeriodEnd":"2027-01-18T02:24:40.000Z"}}`))
+			default:
+				t.Errorf("unexpected summary call when windowLimits.monthly is already present: %s", r.URL.Path)
+			}
+		}))
+		defer srv.Close()
+
+		d := NewCommandCodeDriver(SlotConfig{Harness: "opencode"}, 5*time.Second)
+		d.apiBase = srv.URL
+		snap := d.fetchUsageWithKey(context.Background(), "cc-key")
+		if snap.Limits.Primary == nil || snap.Limits.Primary.Monthly == nil {
+			t.Fatalf("missing explicit monthly bucket: %+v", snap.Limits)
+		}
+		if snap.Limits.Primary.Monthly.RemainingPercent != 70 || snap.Limits.Primary.Monthly.ResetTime != "2027-01-18T02:24:40Z" {
+			t.Fatalf("unexpected explicit monthly bucket: %+v", snap.Limits.Primary.Monthly)
 		}
 	})
 }

@@ -291,6 +291,33 @@ test("Command Code models retain their vendor namespace, case, and exact efforts
   view.snapshots[commandCodeAccount.id] = { status: "ok", provider: "commandcode", plan_type: "individual-goat", remaining_credits: 4.5, models };
   assert.ok(containsText(view.render(cx), "GOAT · $4.50 credits"));
 
+  view.snapshots[commandCodeAccount.id] = {
+    status: "ok",
+    provider: "commandcode",
+    email: "dev@example.com",
+    plan_type: "individual-goat",
+    remaining_credits: 34.99,
+    limits: {
+      primary: {
+        five_hour: { id: "cc_5h", window: "5h", remaining_percent: 100 },
+        weekly: { id: "cc_weekly", window: "weekly", remaining_percent: 100 },
+        monthly: { id: "cc_monthly", window: "monthly", remaining_percent: 50, reset_time: "2027-01-18T02:24:40Z" },
+      },
+    },
+    models,
+  };
+  assert.ok(containsText(view.render(cx), "5h 100% · W 100% · M 50% · GOAT · $34.99 credits"));
+  const barAccount = { ...commandCodeAccount, show_usage: true };
+  const barView = await fixture({ view: "bar" });
+  barView.view.accounts = [barAccount];
+  barView.view.snapshots[barAccount.id] = view.snapshots[commandCodeAccount.id];
+  const pill = findNode(barView.view.render(barView.cx), "usage-pill-commandcode-1");
+  assert.ok(containsText(pill, "5h") && containsText(pill, "W") && containsText(pill, "M") && containsText(pill, "50%"));
+  const orchView = await fixture({ view: "orchestrator", accounts: [barAccount] });
+  orchView.view.accounts = [barAccount];
+  orchView.view.snapshots[barAccount.id] = view.snapshots[commandCodeAccount.id];
+  assert.ok(containsText(orchView.view.renderOrchestratorLauncher(orchView.cx), "5h 100% · W 100% · M 50%"));
+
   const priority = view.hsPanel;
   priority.state.snapshot = { revision: 1, entries: [], providers: [{ id: "commandcode", label: "Command Code", available: true,
     models: [{ id: "reflection/beam-contributor:free", reasoning_levels: ["off", "xhigh", "max"] }] }] };

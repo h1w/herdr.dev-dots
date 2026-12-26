@@ -12889,11 +12889,13 @@ export default class UsageBar extends View {
       if (status === "ok" && limits) {
         const p5 = limits.five_hour?.remaining_percent;
         const pw = limits.weekly?.remaining_percent;
-        dotColor = pctColor(Math.min(p5 ?? 100, pw ?? 100), t);
+        const pm = limits.monthly?.remaining_percent;
+        dotColor = pctColor(Math.min(p5 ?? 100, pw ?? 100, pm ?? 100), t);
         const parts = [];
         if (snap?.email) parts.push(snap.email);
         if (p5 != null) parts.push(`${bucketShortLabel(limits.five_hour, "5h")} ${p5}%`);
         if (pw != null) parts.push(`${bucketShortLabel(limits.weekly, "W")} ${pw}%`);
+        if (pm != null) parts.push(`${bucketShortLabel(limits.monthly, "M")} ${pm}%`);
         if (snap?.plan_type) parts.push(accountPlanLabel(snap));
         if (commandCodeBalance(snap)) parts.push(commandCodeBalance(snap));
         statusText = parts.join(" · ");
@@ -15732,7 +15734,7 @@ export default class UsageBar extends View {
       const parts = [];
       if (p5 != null) parts.push(`${bucketShortLabel(limits.five_hour, "5h")} ${p5}%`);
       if (pw != null) parts.push(`${bucketShortLabel(limits.weekly, "W")} ${pw}%`);
-      if (pm != null && p5 == null) parts.push(`${bucketShortLabel(limits.monthly, "M")} ${pm}%`);
+      if (pm != null) parts.push(`${bucketShortLabel(limits.monthly, "M")} ${pm}%`);
       const minPct = [p5, pw, pm].filter((v) => v != null).reduce((a, b) => Math.min(a, b), 100);
       const dotColor =
         status === "ok"
