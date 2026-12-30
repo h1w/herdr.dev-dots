@@ -235,6 +235,8 @@ type RouterReadiness struct {
 	OpencodeZenReady  bool         `json:"opencode_zen_ready"`
 	CommandCodeCount  int          `json:"commandcode_accounts"`
 	CommandCodeReady  bool         `json:"commandcode_ready"`
+	ZcodeCount        int          `json:"zcode_accounts"`
+	ZcodeReady        bool         `json:"zcode_ready"`
 	OpenRouterCount   int          `json:"openrouter_enabled_keys"`
 	OpenRouterReady   bool         `json:"openrouter_ready"`
 	OpenRouterKeys    []APIKeyView `json:"openrouter_keys"`
@@ -274,6 +276,7 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 	envOK, _, _, envDetail := detectEnvLLMConfigValues(env)
 	goCount := countAuthorizedOpencodeAccounts(p, reg)
 	commandCount := len(routerCommandCodeAccounts(p, reg))
+	zcodeCount := len(routerZcodeAccounts(p, reg))
 	orKeys, orSource := effectiveRouterOpenRouterKeys(orCfg, env)
 	enGo, enZen, enOR := sources["go"], sources["zen"], sources["openrouter"]
 	orEnabledCount := len(orKeys)
@@ -281,7 +284,8 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 	zenReady := enZen && goCount > 0
 	orReady := enOR && orEnabledCount > 0
 	commandReady := sources[commandcode.Provider] && commandCount > 0
-	canStart := envOK || goReady || zenReady || orReady || commandReady
+	zcodeReady := sources[hindroute.ZcodeProvider] && zcodeCount > 0
+	canStart := envOK || goReady || zenReady || orReady || commandReady || zcodeReady
 	if explicit && !canStart && len(sources) > 0 {
 		canStart = routerRegisteredAPIReady(p, sources)
 	}
@@ -308,6 +312,8 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 		OpencodeZenReady:  zenReady,
 		CommandCodeCount:  commandCount,
 		CommandCodeReady:  commandReady,
+		ZcodeCount:        zcodeCount,
+		ZcodeReady:        zcodeReady,
 		OpenRouterCount:   orEnabledCount,
 		OpenRouterReady:   orReady,
 		OpenRouterKeys:    apiKeyViews(orKeys, reg.Proxies),

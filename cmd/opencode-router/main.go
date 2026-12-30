@@ -87,10 +87,21 @@ type commandCodeAccount struct {
 	APIKey   string
 }
 
+// zcodeAccount is kept apart from OpenCode Go/Zen and Command Code accounts so
+// its vault credential can never be selected for either of them.
+type zcodeAccount struct {
+	ID       string
+	Number   int
+	ProxyURL string
+	APIKey   string
+	BaseURL  string
+}
+
 type providerCredential struct {
 	AccountID    string
 	APIKey       string
 	ProxyURL     string
+	BaseURL      string
 	QuotaProject string
 }
 
@@ -152,6 +163,7 @@ type Router struct {
 	zenBaseURL         string
 	openRouterBaseURL  string
 	commandCodeBaseURL string
+	zcodeBaseURL       string
 	reqTimeout         time.Duration
 	startedAt          time.Time
 
@@ -179,6 +191,7 @@ func NewRouter(configDir, dataDir string, rewriteLoopback bool) *Router {
 		zenBaseURL:         strings.TrimRight(envOr("OPENCODE_ZEN_BASE_URL", defaultZenBaseURL), "/"),
 		openRouterBaseURL:  strings.TrimRight(envOr("OPENROUTER_BASE_URL", defaultOpenRouterBaseURL), "/"),
 		commandCodeBaseURL: strings.TrimRight(commandcode.APIBase+commandcode.ProviderPath, "/"),
+		zcodeBaseURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("ZCODE_BASE_URL")), "/"),
 		reqTimeout:         90 * time.Second,
 		startedAt:          time.Now().UTC(),
 		clientsByProxy:     map[string]*http.Client{},
@@ -300,6 +313,7 @@ type proxyConfig struct {
 type sourceSnapshot struct {
 	accounts            []OpencodeAccount
 	commandCodeAccounts []commandCodeAccount
+	zcodeAccounts       []zcodeAccount
 	orAccounts          []apiKeyAccount
 	openRouterSource    string
 	proxies             map[string]proxyConfig
@@ -325,6 +339,20 @@ func (r *Router) loadSources() sourceSnapshot {
 			}
 			vaultRoot := filepath.Join(r.dataDir, "vaults")
 			for _, a := range reg.Accounts {
+				if a.Harness == "zcode" {
+					if a.Provider != "" || a.AuthProvider != "" || a.Pending {
+						continue
+					}
+					px := src.proxies[a.ProxyID]
+					key, baseURL := hindroute.ZcodeCredentials(vaultRoot, a.ID, a.ProxyID, px.url)
+					if key == "" {
+						continue
+					}
+					src.zcodeAccounts = append(src.zcodeAccounts, zcodeAccount{
+						ID: a.ID, Number: a.Number, ProxyURL: px.url, APIKey: key, BaseURL: baseURL,
+					})
+					continue
+				}
 				if strings.ToLower(strings.TrimSpace(a.Harness)) != "opencode" || a.Provider != "" {
 					continue
 				}
@@ -373,6 +401,13 @@ func (r *Router) loadSources() sourceSnapshot {
 	})
 	sort.Slice(src.commandCodeAccounts, func(i, j int) bool {
 		a, b := src.commandCodeAccounts[i], src.commandCodeAccounts[j]
+		if a.Number != b.Number {
+			return a.Number < b.Number
+		}
+		return a.ID < b.ID
+	})
+	sort.Slice(src.zcodeAccounts, func(i, j int) bool {
+		a, b := src.zcodeAccounts[i], src.zcodeAccounts[j]
 		if a.Number != b.Number {
 			return a.Number < b.Number
 		}
@@ -795,7 +830,11 @@ func (r *Router) executeFailover(
 					return nil, cred.AccountID, target, attempts, err
 				}
 
-				upstreamURL := route.provider.baseURL + apiPath
+				upstreamBase := strings.TrimRight(route.provider.baseURL, "/")
+				if cred.BaseURL != "" {
+					upstreamBase = strings.TrimRight(cred.BaseURL, "/")
+				}
+				upstreamURL := upstreamBase + apiPath
 				attemptCtx, attemptCancel := context.WithTimeout(ctx, perAttemptTimeout)
 				upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(encoded))
 				if err != nil {
@@ -821,7 +860,7 @@ func (r *Router) executeFailover(
 
 				t0 := time.Now()
 				client := r.clientForProxy(cred.ProxyURL)
-				if target.Endpoint == commandCodeProviderID {
+				if target.Endpoint == commandCodeProviderID || target.Endpoint == hindroute.ZcodeProvider {
 					client = r.clientForCommandCode(cred.ProxyURL)
 				}
 				upResp, callErr := client.Do(upReq)

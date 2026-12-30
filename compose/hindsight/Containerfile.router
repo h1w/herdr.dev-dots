@@ -4,6 +4,7 @@ COPY go.mod go.sum ./
 COPY cmd/opencode-router/ ./cmd/opencode-router/
 COPY internal/hindroute/ ./internal/hindroute/
 COPY shared/commandcode/ ./shared/commandcode/
+COPY shared/zcodecatalog/ ./shared/zcodecatalog/
 COPY internal/apipool/ ./internal/apipool/
 COPY internal/geminiquota/ ./internal/geminiquota/
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \

@@ -61,6 +61,7 @@ func TestProvidersRegistry(t *testing.T) {
 		`{"id":"manual-api-models","label":"Collision","base_url":"https://example.test"}`,
 		`{"id":"openrouter-models","label":"Collision","base_url":"https://example.test"}`,
 		`{"id":"commandcode","label":"Collision","base_url":"https://example.test"}`,
+		`{"id":"zcode","label":"Collision","base_url":"https://example.test"}`,
 	} {
 		writeFixture(t, dir, ProvidersFile, `{"providers":[`+invalid+`]}`)
 		if _, err := Providers(dir); err == nil {

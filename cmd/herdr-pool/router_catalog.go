@@ -10,6 +10,7 @@ import (
 
 	"herdr-pool/internal/hindroute"
 	"herdr-pool/shared/commandcode"
+	"herdr-pool/shared/zcodecatalog"
 )
 
 // Only ask the existing loopback Accounts usage servers for cached snapshots.
@@ -19,7 +20,7 @@ func routerCatalog(p Paths, reg Registry, env map[string]string, priority hindro
 	var st PoolStatus
 	ports := map[int]bool{}
 	for _, a := range reg.Accounts {
-		if !isRouterOpencodeAccount(a) && !isRouterCommandCodeAccount(a) {
+		if !isRouterOpencodeAccount(a) && !isRouterCommandCodeAccount(a) && !isRouterZcodeAccount(a) {
 			continue
 		}
 		if plan, ok := byAccount[a.ID]; ok && !ports[plan.Port] {
@@ -44,6 +45,10 @@ func isRouterCommandCodeAccount(a Account) bool {
 	return !a.Pending && a.Harness == "opencode" && a.Provider == "" && a.AuthProvider == commandcode.Provider
 }
 
+func isRouterZcodeAccount(a Account) bool {
+	return !a.Pending && a.Harness == "zcode" && a.Provider == "" && a.AuthProvider == ""
+}
+
 // Hindsight has its own explicit model priority. Worker permissions and the
 // worker model allowlist do not select routes for the memory server.
 func routerCommandCodeAccounts(p Paths, reg Registry) map[string]bool {
@@ -60,6 +65,20 @@ func routerCommandCodeAccounts(p Paths, reg Registry) map[string]bool {
 	return authorized
 }
 
+func routerZcodeAccounts(p Paths, reg Registry) map[string]bool {
+	authorized := make(map[string]bool)
+	for _, a := range reg.Accounts {
+		if !isRouterZcodeAccount(a) {
+			continue
+		}
+		proxy, _, _ := findProxyByID(reg.Proxies, a.ProxyID)
+		if key, _ := hindroute.ZcodeCredentials(p.VaultsDir, a.ID, a.ProxyID, proxy.URL); key != "" {
+			authorized[a.ID] = true
+		}
+	}
+	return authorized
+}
+
 func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority hindroute.Priority, snaps map[string]AccountQuotaSnap) ([]routerModelProvider, error) {
 	cfg, err := loadAPIKeyConfig(p, openRouterKeys, "")
 	if err != nil {
@@ -68,11 +87,13 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 	keys, _ := effectiveRouterOpenRouterKeys(cfg, env)
 	hasOpencode := countAuthorizedOpencodeAccounts(p, reg) > 0
 	commandAccounts := routerCommandCodeAccounts(p, reg)
+	zcodeAccounts := routerZcodeAccounts(p, reg)
 	providers := []routerModelProvider{
 		{ID: "go", Label: "OpenCode Go", Available: hasOpencode},
 		{ID: "zen", Label: "OpenCode Zen", Available: hasOpencode},
 		{ID: "openrouter", Label: "OpenRouter", Available: len(keys) > 0},
 		{ID: commandcode.Provider, Label: "Command Code", Available: len(commandAccounts) > 0},
+		{ID: hindroute.ZcodeProvider, Label: "ZCode (Z.AI GLM)", Available: len(zcodeAccounts) > 0},
 	}
 	apiProviders, _ := hindroute.ChatAPIProviders(p.ConfigDir)
 	for _, api := range apiProviders {
@@ -100,6 +121,23 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 	}
 
 	for _, account := range reg.Accounts {
+		if zcodeAccounts[account.ID] {
+			snap := snaps[account.ID]
+			if snap.Status != "ok" || (snap.AccountID != "" && snap.AccountID != account.ID) {
+				continue
+			}
+			for _, m := range snap.Models {
+				if !isRouterChatModel(m) {
+					continue
+				}
+				id, levels, _ := zcodecatalog.Apply(m.ID, m.Name, m.ReasoningLevels, m.ReasoningDefault)
+				if !zcodecatalog.IsCodingPlanModel(id) {
+					continue
+				}
+				add(hindroute.ZcodeProvider, id, m.Name, levels)
+			}
+			continue
+		}
 		if commandAccounts[account.ID] {
 			snap := snaps[account.ID]
 			if snap.Status != "ok" || snap.Provider != commandcode.Provider ||
@@ -142,6 +180,14 @@ func buildRouterCatalog(p Paths, reg Registry, env map[string]string, priority h
 	for _, model := range loadWorkerAPICatalog(p, openRouterKeys) {
 		if id := routerOpenRouterModelID(model.ID); strings.HasPrefix(model.ID, "openrouter/") && isRouterChatModel(model) {
 			add("openrouter", id, model.Name, model.ReasoningLevels)
+		}
+	}
+	// Seed the bundled Coding Plan catalog so ZCode models remain selectable
+	// before the monitor daemon has cached a usage snapshot for any account.
+	for _, model := range zcodecatalog.CodingPlanModels() {
+		id, levels, _ := zcodecatalog.Apply(model, "", nil, "")
+		if zcodecatalog.IsCodingPlanModel(id) {
+			add(hindroute.ZcodeProvider, id, "", levels)
 		}
 	}
 	for _, keySet := range [][]APIKeyEntry{cfg.Keys, cfg.OverrideKeys} {

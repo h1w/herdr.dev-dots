@@ -2,17 +2,20 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"herdr-pool/internal/hindroute"
 	"herdr-pool/shared/commandcode"
+	"herdr-pool/shared/zcodecatalog"
 )
 
 func routerTestPaths(t *testing.T) Paths {
@@ -62,7 +65,7 @@ openrouter:nvidia/nemotron-3.5-lightning:free openrouter:nvidia/nemotron-3-nano-
 	if _, err := os.Stat(filepath.Join(p.ConfigDir, "hindsight-model-priority.json")); !os.IsNotExist(err) {
 		t.Fatalf("read should not create a priority file: %v", err)
 	}
-	wantProviders := []string{"go", "zen", "openrouter", "commandcode", hindroute.GoogleAIStudioID}
+	wantProviders := []string{"go", "zen", "openrouter", "commandcode", hindroute.ZcodeProvider, hindroute.GoogleAIStudioID}
 	if len(status.Providers) != len(wantProviders) {
 		t.Fatalf("expected %d providers, got %d", len(wantProviders), len(status.Providers))
 	}
@@ -177,7 +180,7 @@ func TestRouterCatalogSeparatesSourcesAndFiltersNonChatModels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(providers) != 6 {
+	if len(providers) != 7 {
 		t.Fatalf("unexpected providers: %+v", providers)
 	}
 	byID := map[string]routerModelProvider{}
@@ -521,5 +524,160 @@ func TestRouterCommandCodeRequiresOwnCredentialAndProxy(t *testing.T) {
 	check(false)
 	reg.Accounts[0] = a
 	reg.Proxies = nil
+	check(false)
+}
+
+func zcodeVaultConfig(key, baseURL string) string {
+	if baseURL == "" {
+		return fmt.Sprintf(`{"provider":{"zai":{"options":{"apiKey":%q}}}}`, key)
+	}
+	return fmt.Sprintf(`{"provider":{"zai":{"options":{"apiKey":%q,"baseURL":%q}}}}`, key, baseURL)
+}
+
+func TestRouterZcodeCatalogAndPriority(t *testing.T) {
+	p := routerTestPaths(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/usage" || r.Header.Get("Authorization") != "" {
+			t.Error("catalog must only read the cached local snapshot")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`{"accounts":{"zcode-1":{
+			"account_id":"zcode-1","provider":"zai-glm","harness":"zcode","status":"ok","models":[
+			{"id":"glm-5.4","name":"GLM-5.4 Live","reasoning_levels":["low","high","max","off","ultra"]},
+			{"id":"GLM-5.3","type":"decision"},
+			{"id":"glm-5.3-flash","name":"GLM-5.3-Flash","reasoning_levels":["high","max"]},
+			{"id":"glm-5.2","name":"GLM-5.2","reasoning_levels":["disabled","high","max"]},
+			{"id":"glm-4.5","name":"GLM-4.5"},
+			{"id":"glm-5.4","type":"image_generation"},
+			{"id":"zcode/not-in-plan"}]}}}`))
+	}))
+	defer server.Close()
+	a := Account{ID: "zcode-1", Number: 1, Harness: "zcode", ShowUsage: true, AllowHerdr: false}
+	reg := Registry{BasePort: server.Listener.Addr().(*net.TCPAddr).Port, Accounts: []Account{a}}
+	routerTestFile(t, filepath.Join(p.VaultPath(a.ID), ".zcode/cli/config.json"), `{"api_key":"test-zcode-secret"}`)
+	env := filepath.Join(p.ConfigDir, "missing.env")
+	status, err := readRouterModels(p, reg, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(status)
+	if err != nil || strings.Contains(string(raw), "test-zcode-secret") {
+		t.Fatal("router catalog was not safe to serialize")
+	}
+	var zc routerModelProvider
+	for _, provider := range status.Providers {
+		if provider.ID == hindroute.ZcodeProvider {
+			zc = provider
+		} else if provider.ID != hindroute.GoogleAIStudioID && provider.Available {
+			t.Fatalf("ZCode unexpectedly authorized %s", provider.ID)
+		}
+	}
+	want := []hindroute.Model{
+		{ID: "GLM-5.3", Name: "GLM-5.3", ReasoningLevels: []string{"low", "high", "max"}},
+		{ID: "GLM-5.3-Flash", Name: "GLM-5.3-Flash", ReasoningLevels: []string{"low", "high", "max"}},
+		{ID: "GLM-5.4", Name: "GLM-5.4 Live", ReasoningLevels: []string{"low", "high", "max"}},
+	}
+	if !zc.Available || zc.Label != "ZCode (Z.AI GLM)" || !reflect.DeepEqual(zc.Models, want) {
+		t.Fatalf("unexpected ZCode catalog: %+v", zc)
+	}
+	entry := hindroute.Entry{ID: "z1", Provider: zc.ID, Model: "GLM-5.4", Effort: "high", Enabled: true}
+	for _, bad := range []struct{ model, effort string }{
+		{entry.Model, "medium"},
+		{entry.Model, "off"},
+		{entry.Model, "disabled"},
+		{"glm-5.4", ""},
+		{"GLM-5.2", ""},
+		{"GLM-4.5", ""},
+		{"not-in-plan", ""},
+	} {
+		other := entry
+		other.Model, other.Effort = bad.model, bad.effort
+		if err := validateRouterEntries(nil, []hindroute.Entry{other}, status.Providers); err == nil {
+			t.Errorf("accepted unsupported ZCode model/effort %+v", bad)
+		}
+	}
+	next, err := setRouterModels(p, reg, env, status.Revision, []hindroute.Entry{entry})
+	if err != nil || !reflect.DeepEqual(next.Entries, []hindroute.Entry{entry}) {
+		t.Fatalf("save priority: %v", err)
+	}
+	ready, err := computeRouterReadiness(p, reg, env)
+	if err != nil || !ready.CanStart || !ready.ZcodeReady || ready.ZcodeCount != 1 || ready.OpencodeGoCount != 0 {
+		t.Fatalf("ZCode-only priority readiness: %+v, %v", ready, err)
+	}
+	// A temporary outage must still allow disabling existing rows.
+	server.Close()
+	entry.Enabled = false
+	if _, err := setRouterModels(p, reg, env, next.Revision, []hindroute.Entry{entry}); err != nil {
+		t.Fatal(err)
+	}
+	ready, err = computeRouterReadiness(p, reg, env)
+	if err != nil || ready.CanStart || ready.ZcodeReady || ready.ZcodeCount != 1 {
+		t.Fatalf("disabled entry incorrectly selected: %+v, %v", ready, err)
+	}
+}
+
+func TestRouterZcodeBundledCatalogAvailableWithoutSnapshot(t *testing.T) {
+	p := routerTestPaths(t)
+	a := Account{ID: "zcode-1", Number: 1, Harness: "zcode"}
+	reg := Registry{Accounts: []Account{a}}
+	routerTestFile(t, filepath.Join(p.VaultPath(a.ID), ".zcode/cli/config.json"), `{"api_key":"zcode-secret"}`)
+	providers, err := buildRouterCatalog(p, reg, map[string]string{}, hindroute.Priority{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, provider := range providers {
+		if provider.ID != hindroute.ZcodeProvider {
+			continue
+		}
+		if !provider.Available || len(provider.Models) != len(zcodecatalog.CodingPlanModels()) {
+			t.Fatalf("bundled ZCode catalog missing: %+v", provider)
+		}
+		for _, id := range zcodecatalog.CodingPlanModels() {
+			if !slices.ContainsFunc(provider.Models, func(m hindroute.Model) bool {
+				return m.ID == id && len(m.ReasoningLevels) > 0
+			}) {
+				t.Errorf("bundled ZCode model %q missing reasoning levels: %+v", id, provider.Models)
+			}
+		}
+		return
+	}
+	t.Fatal("ZCode provider missing from catalog")
+}
+
+func TestRouterZcodeRequiresOwnCredentialAndProxy(t *testing.T) {
+	p := routerTestPaths(t)
+	a := Account{ID: "zcode-1", Harness: "zcode", ProxyID: "p1"}
+	reg := Registry{Accounts: []Account{a}}
+	routerTestFile(t, filepath.Join(p.ConfigDir, hindroute.PriorityFile),
+		`{"revision":1,"entries":[{"id":"z","provider":"zcode","model":"GLM-5.4","enabled":true}]}`)
+	routerTestFile(t, filepath.Join(p.VaultPath(a.ID), ".local/share/opencode/auth.json"), `{"zen":{"key":"test-only"}}`)
+	env := filepath.Join(p.ConfigDir, "missing.env")
+	check := func(want bool) {
+		t.Helper()
+		ready, err := computeRouterReadiness(p, reg, env)
+		if err != nil || ready.CanStart != want || ready.ZcodeReady != want || ready.OpencodeGoCount != 0 {
+			t.Fatalf("expected ZCode ready=%t, got %+v, %v", want, ready, err)
+		}
+	}
+	reg.Proxies = []ProxyEntry{{ID: "p1", URL: "socks5://127.0.0.1:8123"}}
+	check(false)
+	routerTestFile(t, filepath.Join(p.VaultPath(a.ID), ".zcode/cli/config.json"), zcodeVaultConfig("zcode-test", ""))
+	check(true)
+	if ready, _ := computeRouterReadiness(p, reg, env); ready.ZcodeCount != 1 {
+		t.Fatalf("ZCode account count = %d, want 1", ready.ZcodeCount)
+	}
+	reg.Accounts[0].Pending = true
+	check(false)
+	reg.Accounts[0] = a
+	reg.Proxies = nil
+	check(false)
+	reg.Proxies = []ProxyEntry{{ID: "p1", URL: "http://127.0.0.1:8123"}}
+	check(false)
+	reg.Proxies = []ProxyEntry{{ID: "p1", URL: "socks5://127.0.0.1:8123"}}
+	reg.Accounts[0].AuthProvider = "commandcode"
+	check(false)
+	reg.Accounts[0] = a
+	reg.Accounts[0].Provider = "go"
 	check(false)
 }

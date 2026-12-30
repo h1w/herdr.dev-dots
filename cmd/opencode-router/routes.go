@@ -11,6 +11,7 @@ import (
 	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
+	"herdr-pool/shared/zcodecatalog"
 )
 
 type routeProvider struct {
@@ -85,6 +86,29 @@ func sameGoogleScope(a, b geminiquota.Key) bool {
 	return a.ID == b.ID
 }
 
+func (r *Router) zcodeProviderBaseURL() string {
+	if override := strings.TrimRight(strings.TrimSpace(r.zcodeBaseURL), "/"); override != "" {
+		return override
+	}
+	if override := strings.TrimRight(strings.TrimSpace(os.Getenv("ZCODE_BASE_URL")), "/"); override != "" {
+		return override
+	}
+	return hindroute.DefaultZcodeChatBaseURL
+}
+
+func (r *Router) zcodeCredentialBaseURL(accountBaseURL string) string {
+	if override := strings.TrimRight(strings.TrimSpace(r.zcodeBaseURL), "/"); override != "" {
+		return override
+	}
+	if override := strings.TrimRight(strings.TrimSpace(os.Getenv("ZCODE_BASE_URL")), "/"); override != "" {
+		return override
+	}
+	if base := strings.TrimRight(strings.TrimSpace(accountBaseURL), "/"); base != "" {
+		return base
+	}
+	return hindroute.DefaultZcodeChatBaseURL
+}
+
 func (r *Router) builtinProviders(src sourceSnapshot, chat bool) map[string]routeProvider {
 	opencodeCredentials := func(endpoint string) []providerCredential {
 		creds := make([]providerCredential, 0, len(src.accounts))
@@ -100,8 +124,8 @@ func (r *Router) builtinProviders(src sourceSnapshot, chat bool) map[string]rout
 		"zen":        {baseURL: r.zenBaseURL, reasoningFormat: "openai", credentials: opencodeCredentials("zen")},
 		"openrouter": {baseURL: r.openRouterBaseURL, reasoningFormat: "openrouter", credentials: apiCredentials(src.orAccounts), sharedAPIKeys: chat && src.openRouterSource == "shared"},
 	}
-	// Command Code is chat-only. Embeddings keep their Go defaults and never
-	// inherit a Command Code vault credential.
+	// Command Code and ZCode are chat-only. Embeddings keep their Go defaults
+	// and never inherit a vault credential from either provider.
 	if chat {
 		creds := make([]providerCredential, 0, len(src.commandCodeAccounts))
 		for _, a := range src.commandCodeAccounts {
@@ -110,6 +134,19 @@ func (r *Router) builtinProviders(src sourceSnapshot, chat bool) map[string]rout
 			}
 		}
 		providers[commandCodeProviderID] = routeProvider{baseURL: r.commandCodeBaseURL, reasoningFormat: "commandcode", credentials: creds}
+
+		zcodeCreds := make([]providerCredential, 0, len(src.zcodeAccounts))
+		for _, a := range src.zcodeAccounts {
+			if a.APIKey != "" {
+				zcodeCreds = append(zcodeCreds, providerCredential{
+					AccountID: a.ID, APIKey: a.APIKey, ProxyURL: a.ProxyURL,
+					BaseURL: r.zcodeCredentialBaseURL(a.BaseURL),
+				})
+			}
+		}
+		providers[hindroute.ZcodeProvider] = routeProvider{
+			baseURL: r.zcodeProviderBaseURL(), reasoningFormat: "zcode", credentials: zcodeCreds,
+		}
 	}
 	return providers
 }
@@ -143,7 +180,7 @@ func (r *Router) chatRoutes(src sourceSnapshot, rotate bool) (routePlan, error) 
 		referenced[e.Provider] = true
 	}
 	for _, p := range apiProviders {
-		if referenced[p.ID] && p.ID != commandCodeProviderID {
+		if referenced[p.ID] && p.ID != commandCodeProviderID && p.ID != hindroute.ZcodeProvider {
 			keys, _ := r.loadAPIKeys(p.ID, src.proxies)
 			providers[p.ID] = routeProvider{baseURL: p.BaseURL, reasoningFormat: p.ReasoningFormat, credentials: apiCredentials(keys), sharedAPIKeys: p.ID != hindroute.GoogleAIStudioID}
 		}
@@ -225,6 +262,20 @@ func applyReasoning(body map[string]any, format, effort string) {
 		delete(body, "thinking")
 		delete(body, "output_config")
 		body["reasoning_effort"] = effort
+	case "zcode":
+		// ZCode's Coding Plan endpoint reads thinking plus reasoning_effort.
+		// Drop conflicting caller overrides and map "off" to disabled
+		// thinking without sending a reasoning_effort value.
+		delete(body, "reasoning")
+		delete(body, "output_config")
+		switch zcodecatalog.NormalizeEffort(effort) {
+		case "disabled":
+			body["thinking"] = map[string]any{"type": "disabled"}
+			delete(body, "reasoning_effort")
+		default:
+			body["thinking"] = map[string]any{"type": "enabled"}
+			body["reasoning_effort"] = effort
+		}
 	case "openrouter":
 		// The outer request copy is shallow. Preserve unrelated settings without
 		// writing into the original nested object used by other fallback routes.

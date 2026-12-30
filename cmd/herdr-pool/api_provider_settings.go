@@ -125,7 +125,7 @@ func cmdAddAPIProvider(p Paths, args []string) {
 
 func isBuiltinAPIProvider(id string) bool {
 	switch id {
-	case openRouterKeys.ID, googleStudioKeys.ID, typesafeKeys.ID, "go", "zen", "commandcode":
+	case openRouterKeys.ID, googleStudioKeys.ID, typesafeKeys.ID, "go", "zen", "commandcode", "zcode":
 		return true
 	}
 	return false
