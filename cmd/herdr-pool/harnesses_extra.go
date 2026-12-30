@@ -121,6 +121,8 @@ func extractZcodeKeyFromMap(obj map[string]any) (apiKey string, baseURL string, 
 					}
 					if u, ok := opts["baseURL"].(string); ok && strings.TrimSpace(u) != "" {
 						baseURL = strings.TrimSpace(u)
+					} else if apiKey != "" && pref == "bigmodel" {
+						baseURL = defaultBigModelAnthropicURL
 					}
 				}
 				if apiKey != "" {

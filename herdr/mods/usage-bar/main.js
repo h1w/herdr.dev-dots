@@ -620,7 +620,7 @@ function modelTierBadge(account, m, providerLabel) {
         ? { key: "api", label: `${label} FREE`, bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
         : { key: "api", label, bg: "#94a3b822", border: "#94a3b866", fg: "#94a3b8" };
     }
-    if (!provider && (account?.harness === "zcode" || account?.auth_provider === "zcode" || fid.startsWith("zcode/"))) {
+    if (!provider && (account?.auth_provider === "zcode" || fid.startsWith("zcode/"))) {
       return zcodeBadge();
     }
     const grp = String(m?.group || "").trim().toLowerCase();

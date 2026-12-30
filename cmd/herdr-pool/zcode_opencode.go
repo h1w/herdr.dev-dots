@@ -375,9 +375,19 @@ func zcodeNativeModel(rawID string, m ModelInfoSnap) (map[string]any, error) {
 		},
 		"variants": variants,
 	}
-	// Give OpenCode's unlabelled default an allowed effort as well.
+	// Give OpenCode's unlabelled default the model's canonical default effort
+	// when enabled, falling back to the first allowed variant otherwise.
 	if len(variants) > 0 {
-		cfg["body"] = variants[0]["body"]
+		defaultBody := variants[0]["body"]
+		if def := zcodecatalog.NormalizeEffort(m.ReasoningDefault); def != "" {
+			for _, v := range variants {
+				if id, _ := v["id"].(string); id == def {
+					defaultBody = v["body"]
+					break
+				}
+			}
+		}
+		cfg["body"] = defaultBody
 	}
 	if m.ContextWindow > 0 {
 		limit := map[string]int64{"context": m.ContextWindow}

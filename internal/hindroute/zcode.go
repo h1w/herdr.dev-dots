@@ -204,10 +204,16 @@ func validZcodeKey(key string) bool {
 func zcodeChatBaseURL(raw string, fromBigModel bool) string {
 	trimmed := strings.TrimSpace(raw)
 	lower := strings.ToLower(trimmed)
-	if fromBigModel || strings.Contains(lower, "bigmodel.cn") {
+	if trimmed == "" {
+		if fromBigModel {
+			return DefaultBigModelChatBaseURL
+		}
+		return DefaultZcodeChatBaseURL
+	}
+	if strings.Contains(lower, "bigmodel.cn") {
 		return DefaultBigModelChatBaseURL
 	}
-	if trimmed == "" || isZcodeHostedURL(trimmed) {
+	if isZcodeHostedURL(trimmed) {
 		return DefaultZcodeChatBaseURL
 	}
 	trimmed = strings.TrimRight(trimmed, "/")

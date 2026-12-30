@@ -249,6 +249,12 @@ func (r *Router) planRoutes(targets []ModelTarget, providers map[string]routePro
 func applyReasoning(body map[string]any, format, effort string) {
 	effort = strings.TrimSpace(effort)
 	if effort == "" || strings.EqualFold(effort, "default") {
+		if format == "zcode" {
+			delete(body, "reasoning")
+			delete(body, "output_config")
+			delete(body, "thinking")
+			delete(body, "reasoning_effort")
+		}
 		return
 	}
 	switch format {

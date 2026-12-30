@@ -1338,6 +1338,14 @@ func cmdRun(p Paths, args []string) {
 					if a.ID == requestedAccount {
 						chosenAcc = a
 						harness = a.Harness
+						if isZcodeAccountStatus(a) {
+							roleProfiles := allowedProfilesByRole(policy, roleStr)
+							if strings.HasPrefix(strings.ToLower(strings.TrimSpace(modelQuery)), zcodeOpencodeProvider+"/") {
+								harness = "opencode"
+							} else if roleProfiles["zcode"] == "" && roleProfiles["opencode"] != "" {
+								harness = "opencode"
+							}
+						}
 						profName = roleStr
 						found = true
 						break

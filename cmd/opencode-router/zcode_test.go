@@ -419,3 +419,21 @@ func TestZcodeIsNotAReplacementForRegisteredProvider(t *testing.T) {
 		t.Fatalf("registered provider replaced the built-in ZCode route: %+v", plan.routes)
 	}
 }
+
+func TestApplyReasoningStripsCallerOverridesForZcodeWithoutEffort(t *testing.T) {
+	for _, effort := range []string{"", "default"} {
+		body := map[string]any{
+			"model":            "GLM-5.4",
+			"reasoning":        map[string]any{"effort": "max"},
+			"output_config":    map[string]any{"effort": "high"},
+			"thinking":         map[string]any{"type": "enabled"},
+			"reasoning_effort": "low",
+		}
+		applyReasoning(body, "zcode", effort)
+		for _, key := range []string{"reasoning", "output_config", "thinking", "reasoning_effort"} {
+			if _, exists := body[key]; exists {
+				t.Fatalf("effort %q left caller key %q in body: %+v", effort, key, body)
+			}
+		}
+	}
+}

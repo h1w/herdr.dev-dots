@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"herdr-pool/shared/zcodecatalog"
@@ -79,7 +80,7 @@ func zcodeCredential(p Paths, ws WorkspaceResolution, account string, model Mode
 	if isZcodePolicyContext("opencode", account) {
 		normalizedEffort = zcodecatalog.NormalizeEffort(normalizedEffort)
 	}
-	if policy.NetworkMode != NetModeOffline && !slicesContainsString(policy.AllowedAccounts, account) {
+	if policy.NetworkMode != NetModeOffline && !slices.Contains(policy.AllowedAccounts, account) {
 		return apiCredential{}, errors.New("ZCode account is not allowed in this Space")
 	}
 	if policy.NetworkMode != NetModeOffline && allowsAPIModel(policy, account, model, normalizedEffort) {
@@ -95,23 +96,17 @@ func zcodeCredential(p Paths, ws WorkspaceResolution, account string, model Mode
 					return apiCredential{}, errors.New("ZCode proxy is unavailable")
 				}
 			}
-			key, _, err := readZcodeVaultCredential(p.VaultPath(account))
+			key, baseURL, err := readZcodeVaultCredential(p.VaultPath(account))
 			if err != nil || key == "" {
 				return apiCredential{}, errors.New("sign in to ZCode first")
+			}
+			if _, err := zcodeUpstreamMessagesURL(baseURL); err != nil {
+				return apiCredential{}, errors.New("ZCode base URL is invalid")
 			}
 			return apiCredential{secret: key, proxy: proxy}, nil
 		}
 	}
 	return apiCredential{}, errors.New("ZCode account, model or effort is disabled")
-}
-
-func slicesContainsString(list []string, value string) bool {
-	for _, item := range list {
-		if item == value {
-			return true
-		}
-	}
-	return false
 }
 
 func startZcodeGateway(p Paths, ws WorkspaceResolution, network, account string, runtime *zcodeRuntime) (string, func(), error) {
@@ -347,12 +342,15 @@ func (g *zcodeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if baseTransport == nil {
 			baseTransport = http.DefaultTransport
 		}
-		if transport, ok := baseTransport.(*http.Transport); ok {
-			cloned := transport.Clone()
-			cloned.Proxy = http.ProxyURL(cred.proxy)
-			clientCopy.Transport = cloned
-			defer cloned.CloseIdleConnections()
+		transport, ok := baseTransport.(*http.Transport)
+		if !ok {
+			compatibleError(w, http.StatusForbidden, "ZCode proxy is unavailable")
+			return
 		}
+		cloned := transport.Clone()
+		cloned.Proxy = http.ProxyURL(cred.proxy)
+		clientCopy.Transport = cloned
+		defer cloned.CloseIdleConnections()
 	}
 	resp, err := clientCopy.Do(upstream)
 	if err != nil {

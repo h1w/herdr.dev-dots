@@ -125,6 +125,11 @@ func TestZcodeCredentialsVaultAndProxyValidation(t *testing.T) {
 	root := t.TempDir()
 	writeZcodeFixture(t, root, "zcode-1", ".zcode/cli/config.json", `{"api_key":"secret-1"}`)
 
+	writeZcodeFixture(t, root, "zcode-2", ".zcode/cli/config.json",
+		`{"provider":{"bigmodel":{"options":{"apiKey":"bm-proxy","baseURL":"https://proxy.example/v1"}}}}`)
+	writeZcodeFixture(t, root, "zcode-3", ".zcode/cli/config.json",
+		`{"provider":{"zai":{"options":{"apiKey":"bad-scheme","baseURL":"file:///etc/passwd"}}}}`)
+
 	const socks = "socks5://user:pass@127.0.0.1:1080"
 	for _, tt := range []struct {
 		name              string
@@ -132,6 +137,8 @@ func TestZcodeCredentialsVaultAndProxyValidation(t *testing.T) {
 		proxyID, proxyURL string
 		wantKey, wantURL  string
 	}{
+		{"bigmodel explicit custom base url preserved", root, "zcode-2", "", "", "bm-proxy", "https://proxy.example/v1"},
+		{"invalid base url scheme rejected", root, "zcode-3", "", "", "", ""},
 		{"valid socks5 proxy", root, "zcode-1", "px-1", socks, "secret-1", DefaultZcodeChatBaseURL},
 		{"socks5h proxy", root, "zcode-1", "px-1", "socks5h://127.0.0.1:1080", "secret-1", DefaultZcodeChatBaseURL},
 		{"proxy url without proxy id still validated", root, "zcode-1", "", "socks5://127.0.0.1:1080", "secret-1", DefaultZcodeChatBaseURL},

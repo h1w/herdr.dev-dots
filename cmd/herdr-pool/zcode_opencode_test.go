@@ -1045,3 +1045,77 @@ func TestZcodeOpencodeInspectModelCard(t *testing.T) {
 		t.Fatalf("unexpected model card view: %+v", view)
 	}
 }
+
+func TestZcodeReviewHardening(t *testing.T) {
+	// 1. BigModel provider entry without explicit baseURL defaults to BigModel CN Anthropic endpoint.
+	bmVault := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(bmVault, ".zcode", "cli"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bmVault, ".zcode", "cli", "config.json"),
+		[]byte(`{"provider":{"bigmodel":{"options":{"apiKey":"bm-key"}}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	key, base, err := readZcodeVaultCredential(bmVault)
+	if err != nil || key != "bm-key" || base != defaultBigModelAnthropicURL {
+		t.Fatalf("bigmodel default credential = %q, %q, %v", key, base, err)
+	}
+
+	// 2. zcodeNativeModel default body uses model's ReasoningDefault when allowed.
+	native, err := zcodeNativeModel("GLM-5.3", ModelInfoSnap{
+		ID:               "zcode/GLM-5.3",
+		Name:             "GLM-5.3",
+		ReasoningLevels:  []string{"low", "high", "max"},
+		ReasoningDefault: "max",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyMap, _ := native["body"].(map[string]any)
+	outCfg, _ := bodyMap["output_config"].(map[string]string)
+	if outCfg["effort"] != "max" {
+		t.Fatalf("expected default body effort max, got %+v", bodyMap)
+	}
+
+	// 3. Invalid vault baseURL fails fast in zcodeCredential.
+	p := commandCodePaths(t.TempDir(), t.TempDir())
+	ws := WorkspaceResolution{SpaceKey: t.TempDir(), SpaceID: "zcode-bad-url", explicitSpace: true}
+	reg := defaultRegistry()
+	reg.Accounts = []Account{{
+		ID: "zcode-1", Number: 1, Harness: "zcode", AllowHerdr: true, ShowUsage: true,
+		EnabledModels: []string{"GLM-5.3"},
+	}}
+	if err := saveRegistry(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	badVault := filepath.Join(p.VaultPath("zcode-1"), ".zcode", "cli")
+	if err := os.MkdirAll(badVault, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badVault, "config.json"),
+		[]byte(`{"provider":{"zai":{"options":{"apiKey":"key","baseURL":"file:///etc/passwd"}}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zcodeCredential(p, ws, "zcode-1", ModelInfoSnap{ID: "zcode/GLM-5.3", ReasoningLevels: []string{"low", "high", "max"}}, "high"); err == nil {
+		t.Fatal("expected invalid vault baseURL to fail in zcodeCredential")
+	}
+
+	// 4. Non-*http.Transport fails closed when a SOCKS5 proxy is required.
+	pxURL, _ := url.Parse("socks5://127.0.0.1:1080")
+	gw := &zcodeGateway{
+		token:   "tok",
+		baseURL: "http://127.0.0.1:1/anthropic",
+		client:  &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { t.Fatal("direct transport invoked despite proxy"); return nil, nil })},
+		models:  map[string]ModelInfoSnap{"GLM-5.3": {ID: "zcode/GLM-5.3", ReasoningLevels: []string{"high"}}},
+		credential: func(ModelInfoSnap, string) (apiCredential, error) {
+			return apiCredential{secret: "k", proxy: pxURL}, nil
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"GLM-5.3","output_config":{"effort":"high"}}`))
+	req.Header.Set("X-Api-Key", "tok")
+	w := httptest.NewRecorder()
+	gw.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 fail-closed when proxy transport cannot be configured, got %d", w.Code)
+	}
+}
