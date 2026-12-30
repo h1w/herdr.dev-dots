@@ -171,14 +171,30 @@ func isModelIDGloballyAllowed(enabled []string, modelID string) bool {
 }
 
 func isModelIDDisabledOnAccount(policy ResolvedSpacePolicy, accID, harness, formattedID, rawID string) bool {
-	if enabled, strict := policy.EffectiveEnabledModels[accID]; strict && !isModelIDGloballyAllowed(enabled, formattedID) {
-		return true
+	zcodeCtx := isZcodePolicyIDContext(harness, accID, formattedID) || isZcodePolicyIDContext(harness, accID, rawID)
+	if enabled, strict := policy.EffectiveEnabledModels[accID]; strict {
+		if zcodeCtx {
+			if !modelIDAllowedByZcodePolicy(enabled, formattedID, rawID) {
+				return true
+			}
+		} else if !isModelIDGloballyAllowed(enabled, formattedID) {
+			return true
+		}
 	}
 	if len(policy.EffectiveDisabledModels) == 0 {
 		return false
 	}
 	disabled := policy.EffectiveDisabledModels[accID]
 	if len(disabled) == 0 {
+		return false
+	}
+	if zcodeCtx {
+		candidates := zcodePolicyCandidates(formattedID, rawID)
+		for _, d := range disabled {
+			if candidates[strings.ToLower(strings.TrimSpace(d))] {
+				return true
+			}
+		}
 		return false
 	}
 	candA := strings.ToLower(strings.TrimSpace(formattedID))
@@ -215,9 +231,23 @@ func isEffortDisabledOnAccount(policy ResolvedSpacePolicy, accID, harness, forma
 	if len(byModel) == 0 {
 		return false
 	}
+	zcodeCtx := isZcodePolicyIDContext(harness, accID, formattedID) || isZcodePolicyIDContext(harness, accID, rawID)
 	effLow := strings.ToLower(strings.TrimSpace(effort))
-	if strings.EqualFold(harness, "zcode") {
+	if zcodeCtx {
 		effLow = zcodecatalog.NormalizeEffort(effLow)
+		candidates := zcodePolicyCandidates(formattedID, rawID)
+		for mk, lvls := range byModel {
+			if !candidates[strings.ToLower(strings.TrimSpace(mk))] {
+				continue
+			}
+			for _, lv := range lvls {
+				policyLevel := zcodecatalog.NormalizeEffort(strings.ToLower(strings.TrimSpace(lv)))
+				if policyLevel == effLow {
+					return true
+				}
+			}
+		}
+		return false
 	}
 	candA := strings.ToLower(strings.TrimSpace(formattedID))
 	candB := strings.ToLower(strings.TrimSpace(rawID))
@@ -247,7 +277,7 @@ func isEffortDisabledOnAccount(policy ResolvedSpacePolicy, accID, harness, forma
 }
 
 func allowedReasoningLevelsForAccount(policy ResolvedSpacePolicy, accID, harness, formattedID string, m ModelInfoSnap) (levels []string, allDisabled bool) {
-	m = normalizeCatalogModel(harness, m)
+	m = normalizeCatalogModelForPolicy(harness, accID, formattedID, m)
 	if len(m.ReasoningLevels) == 0 {
 		return nil, false
 	}
@@ -268,7 +298,8 @@ func allowedReasoningLevelsForAccount(policy ResolvedSpacePolicy, accID, harness
 }
 
 func normalizeCatalogModel(harness string, m ModelInfoSnap) ModelInfoSnap {
-	if strings.EqualFold(strings.TrimSpace(harness), "zcode") {
+	h := strings.ToLower(strings.TrimSpace(harness))
+	if h == "zcode" || (h == "opencode" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), zcodeOpencodeProvider+"/")) {
 		m.ID, m.ReasoningLevels, m.ReasoningDefault = zcodecatalog.Apply(m.ID, m.Name, m.ReasoningLevels, m.ReasoningDefault)
 	}
 	return m
@@ -329,14 +360,19 @@ func formatAccountModelID(harness string, m ModelInfoSnap) string {
 	if id == "" {
 		return ""
 	}
-	if strings.EqualFold(harness, "zcode") {
+	h := strings.ToLower(strings.TrimSpace(harness))
+	if h == "zcode" {
 		id, _, _ = zcodecatalog.Apply(id, m.Name, m.ReasoningLevels, m.ReasoningDefault)
 	}
-	if strings.EqualFold(harness, "opencode") && !strings.Contains(id, "/") {
-		if strings.EqualFold(strings.TrimSpace(m.Group), "OpenCode Go") {
-			return "opencode-go/" + id
+	if h == "opencode" {
+		if strings.HasPrefix(strings.ToLower(id), zcodeOpencodeProvider+"/") {
+			id, _, _ = zcodecatalog.Apply(id, m.Name, m.ReasoningLevels, m.ReasoningDefault)
+		} else if !strings.Contains(id, "/") {
+			if strings.EqualFold(strings.TrimSpace(m.Group), "OpenCode Go") {
+				return "opencode-go/" + id
+			}
+			return "opencode/" + id
 		}
-		return "opencode/" + id
 	}
 	return id
 }
@@ -462,10 +498,10 @@ func extractFreeModelsForAccount(harness, accID string, snap AccountQuotaSnap, p
 	var secondaryFree []string
 	seen := make(map[string]bool)
 	for _, m := range snap.Models {
-		if isDecisionOnlyModel(m) || !isModelFree(m) {
+		if isDecisionOnlyModel(m) || !isModelFree(m) || skipModelInCatalogForAccount(harness, accID, snap, m) {
 			continue
 		}
-		id := formatAccountModelID(harness, m)
+		id := formatAccountModelIDForAccount(harness, accID, snap, m)
 		if id == "" || seen[id] {
 			continue
 		}
@@ -492,19 +528,7 @@ func extractFreeModelsForAccount(harness, accID string, snap AccountQuotaSnap, p
 }
 
 func skipModelInCatalog(harness string, snap AccountQuotaSnap, m ModelInfoSnap) bool {
-	if isDecisionOnlyModel(m) {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(harness), "zcode") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), "glm-") {
-		if snap.APIKeyAccount {
-			if !zcodecatalog.IsNativeGLM(m.ID) {
-				return true
-			}
-		} else if !zcodecatalog.IsCodingPlanModel(m.ID) {
-			return true
-		}
-	}
-	return false
+	return skipModelInCatalogForAccount(harness, "", snap, m)
 }
 
 func extractUsableModels(harness string, snap AccountQuotaSnap, policy ResolvedSpacePolicy, freeModelsOnly bool) []string {
@@ -518,10 +542,10 @@ func extractUsableModelsForAccount(harness, accID string, snap AccountQuotaSnap,
 	var out []string
 	seen := make(map[string]bool)
 	for _, m := range snap.Models {
-		if skipModelInCatalog(harness, snap, m) {
+		if skipModelInCatalogForAccount(harness, accID, snap, m) {
 			continue
 		}
-		id := formatAccountModelID(harness, m)
+		id := formatAccountModelIDForAccount(harness, accID, snap, m)
 		if id == "" || seen[id] {
 			continue
 		}
@@ -553,9 +577,13 @@ func extractUsableModelsForAccount(harness, accID string, snap AccountQuotaSnap,
 }
 
 func countAgentCatalogModels(harness string, snap AccountQuotaSnap) int {
+	return countAgentCatalogModelsForAccount(harness, "", snap)
+}
+
+func countAgentCatalogModelsForAccount(harness, accID string, snap AccountQuotaSnap) int {
 	n := 0
 	for _, m := range snap.Models {
-		if !skipModelInCatalog(harness, snap, m) {
+		if !skipModelInCatalogForAccount(harness, accID, snap, m) {
 			n++
 		}
 	}
@@ -563,8 +591,35 @@ func countAgentCatalogModels(harness string, snap AccountQuotaSnap) int {
 }
 
 func matchAccountModel(harness string, snap AccountQuotaSnap, requested string) (ModelInfoSnap, string, bool) {
+	return matchAccountModelForAccount(harness, "", snap, requested)
+}
+
+func matchAccountModelForAccount(harness, accID string, snap AccountQuotaSnap, requested string) (ModelInfoSnap, string, bool) {
 	req := strings.ToLower(strings.TrimSpace(requested))
 	if req == "" {
+		return ModelInfoSnap{}, "", false
+	}
+	if isZcodeOpencodeSnapshotFor(harness, accID, snap, requested) {
+		reqBase := strings.ToLower(stripZcodeProviderPrefix(req))
+		for _, m := range snap.Models {
+			nm := normalizeZcodeModel(m)
+			if nm.ID == "" {
+				continue
+			}
+			fid := zcodeOpencodeProvider + "/" + nm.ID
+			if strings.ToLower(fid) == req {
+				return nm, fid, true
+			}
+		}
+		for _, m := range snap.Models {
+			nm := normalizeZcodeModel(m)
+			if nm.ID == "" {
+				continue
+			}
+			if strings.ToLower(nm.ID) == reqBase || strings.ToLower(stripZcodeProviderPrefix(m.ID)) == reqBase {
+				return nm, zcodeOpencodeProvider + "/" + nm.ID, true
+			}
+		}
 		return ModelInfoSnap{}, "", false
 	}
 	// Pass 1: exact match on formatted CLI model ID
@@ -832,14 +887,18 @@ func rankAccountsForHarness(
 	var earliestReset string
 
 	for _, acc := range st.Accounts {
-		if harness != "" && acc.Harness != harness {
+		if harness != "" && !accountSupportsHarnessStatus(acc, harness) {
 			continue
+		}
+		modelHarness := acc.Harness
+		if harness != "" {
+			modelHarness = harness
 		}
 		if !acc.inAutoPool(allowedSet, exclude, policy) {
 			continue
 		}
 		snap, hasSnap := snaps[acc.ID]
-		freeModels := extractFreeModelsForAccount(acc.Harness, acc.ID, snap, policy)
+		freeModels := extractFreeModelsForAccount(modelHarness, acc.ID, snap, policy)
 		if !hasSnap || snap.Status != "ok" {
 			reason := "offline"
 			if hasSnap && snap.Error != "" {
@@ -850,7 +909,7 @@ func rankAccountsForHarness(
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:  acc.ID,
 				Label:      acc.Label,
-				Harness:    acc.Harness,
+				Harness:    modelHarness,
 				Status:     snap.Status,
 				Reason:     reason,
 				FreeModels: freeModels,
@@ -863,7 +922,7 @@ func rankAccountsForHarness(
 				ra := RankedAccount{
 					AccountID:       acc.ID,
 					Label:           acc.Label,
-					Harness:         acc.Harness,
+					Harness:         modelHarness,
 					VaultPath:       acc.VaultPath,
 					Email:           snap.Email,
 					PlanType:        snap.PlanType,
@@ -889,7 +948,7 @@ func rankAccountsForHarness(
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:  acc.ID,
 				Label:      acc.Label,
-				Harness:    acc.Harness,
+				Harness:    modelHarness,
 				Status:     snap.Status,
 				Reason:     "no primary quota data",
 				FreeModels: freeModels,
@@ -909,7 +968,7 @@ func rankAccountsForHarness(
 			if strings.EqualFold(acc.Harness, "agy") && snap.Limits.ThirdParty != nil {
 				tp5, tpw, tpm, tmin, trst, _, tExh := evalQuotaGroup(snap.Limits.ThirdParty, policy.MinQuotaPct)
 				if !tExh {
-					usable3P := extractUsableModelsForAccount(acc.Harness, acc.ID, snap, policy, false)
+					usable3P := extractUsableModelsForAccount(modelHarness, acc.ID, snap, policy, false)
 					if len(usable3P) > 0 {
 						p5, pw, pm, minP, reset = tp5, tpw, tpm, tmin, trst
 						isExh = false
@@ -926,7 +985,7 @@ func rankAccountsForHarness(
 					exhausted = append(exhausted, ExhaustedAccount{
 						AccountID:   acc.ID,
 						Label:       acc.Label,
-						Harness:     acc.Harness,
+						Harness:     modelHarness,
 						Status:      "exhausted",
 						Reason:      "quota below threshold",
 						FiveHourPct: p5,
@@ -940,12 +999,12 @@ func rankAccountsForHarness(
 			}
 		}
 
-		usableModels := extractUsableModelsForAccount(acc.Harness, acc.ID, snap, policy, freeModelsOnly)
-		if _, strict := policy.EffectiveEnabledModels[acc.ID]; len(usableModels) == 0 && (strict || isCommandCodeAuthProvider(acc.AuthProvider) || countAgentCatalogModels(acc.Harness, snap) > 0) {
+		usableModels := extractUsableModelsForAccount(modelHarness, acc.ID, snap, policy, freeModelsOnly)
+		if _, strict := policy.EffectiveEnabledModels[acc.ID]; len(usableModels) == 0 && (strict || isCommandCodeAuthProvider(acc.AuthProvider) || countAgentCatalogModelsForAccount(modelHarness, acc.ID, snap) > 0) {
 			status := "disabled"
 			reason := "all models disabled or unavailable by policy"
 			exhReset := reset
-			if cdReason, cdReset, hasCooldown := summarizeAccountModelCooldown(acc.Harness, acc.ID, snap, policy, freeModelsOnly); hasCooldown {
+			if cdReason, cdReset, hasCooldown := summarizeAccountModelCooldown(modelHarness, acc.ID, snap, policy, freeModelsOnly); hasCooldown {
 				status = "exhausted"
 				reason = cdReason
 				exhReset = cdReset
@@ -955,7 +1014,7 @@ func rankAccountsForHarness(
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:   acc.ID,
 				Label:       acc.Label,
-				Harness:     acc.Harness,
+				Harness:     modelHarness,
 				Status:      status,
 				Reason:      reason,
 				FiveHourPct: p5,
@@ -970,7 +1029,7 @@ func rankAccountsForHarness(
 		ra := RankedAccount{
 			AccountID:       acc.ID,
 			Label:           acc.Label,
-			Harness:         acc.Harness,
+			Harness:         modelHarness,
 			VaultPath:       acc.VaultPath,
 			Email:           snap.Email,
 			PlanType:        snap.PlanType,
@@ -1099,25 +1158,45 @@ func rankCandidatesForModelWithEffort(
 	var earliestReset string
 
 	for _, acc := range st.Accounts {
-		if harnessFilter != "" && acc.Harness != harnessFilter {
+		if harnessFilter != "" && !accountSupportsHarnessStatus(acc, harnessFilter) {
 			continue
 		}
 		if !acc.inAutoPool(allowedAccSet, exclude, policy) {
 			continue
 		}
+		target := acc.Harness
+		if harnessFilter != "" {
+			target = harnessFilter
+		} else if isZcodeOpencodeAccount(acc.Harness, acc.Provider, acc.AuthProvider) {
+			nativeProfileOK := true
+			if roleName != "" {
+				_, nativeProfileOK = roleProfileByHarness["zcode"]
+			} else if len(policy.AllowedProfiles) > 0 {
+				_, nativeProfileOK = roleProfileByHarness["zcode"]
+			}
+			opencodeProfileOK := true
+			if roleName != "" {
+				_, opencodeProfileOK = roleProfileByHarness["opencode"]
+			} else if len(policy.AllowedProfiles) > 0 {
+				_, opencodeProfileOK = roleProfileByHarness["opencode"]
+			}
+			if opencodeProfileOK && (strings.HasPrefix(strings.ToLower(modelQuery), zcodeOpencodeProvider+"/") || !nativeProfileOK) {
+				target = "opencode"
+			}
+		}
 		// When routing by role (or cross-harness without explicit harness), require an allowed profile on this harness.
 		if roleName != "" {
-			if _, ok := roleProfileByHarness[acc.Harness]; !ok {
+			if _, ok := roleProfileByHarness[target]; !ok {
 				continue
 			}
 		} else if harnessFilter == "" && len(policy.AllowedProfiles) > 0 {
-			if _, ok := roleProfileByHarness[acc.Harness]; !ok {
+			if _, ok := roleProfileByHarness[target]; !ok {
 				continue
 			}
 		}
 
 		snap, hasSnap := snaps[acc.ID]
-		freeModels := extractFreeModelsForAccount(acc.Harness, acc.ID, snap, policy)
+		freeModels := extractFreeModelsForAccount(target, acc.ID, snap, policy)
 		if !hasSnap || snap.Status != "ok" {
 			reason := "offline"
 			if hasSnap && snap.Error != "" {
@@ -1128,7 +1207,7 @@ func rankCandidatesForModelWithEffort(
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:  acc.ID,
 				Label:      acc.Label,
-				Harness:    acc.Harness,
+				Harness:    target,
 				Status:     snap.Status,
 				Reason:     reason,
 				FreeModels: freeModels,
@@ -1136,25 +1215,29 @@ func rankCandidatesForModelWithEffort(
 			continue
 		}
 
-		modInfo, resolvedModel, matched := matchAccountModel(acc.Harness, snap, modelQuery)
+		modInfo, resolvedModel, matched := matchAccountModelForAccount(target, acc.ID, snap, modelQuery)
 		if matched && isDecisionOnlyModel(modInfo) {
 			continue
 		}
 		if !matched {
 			// If the caller explicitly pinned a harness and the daemon has no model catalog yet,
 			// fall back to primary quota evaluation with the caller's raw model string.
-			if harnessFilter != "" && len(snap.Models) == 0 && !isCommandCodeAuthProvider(acc.AuthProvider) {
+			if harnessFilter != "" && len(snap.Models) == 0 && !isCommandCodeAuthProvider(acc.AuthProvider) && !isZcodeAccountID(acc.ID) {
 				resolvedModel = modelQuery
 			} else {
 				continue
 			}
 		}
+		effQuery := effortQuery
+		if isZcodePolicyContext(target, acc.ID) {
+			effQuery = zcodecatalog.NormalizeEffort(effQuery)
+		}
 
-		if isModelIDDisabledOnAccount(policy, acc.ID, acc.Harness, resolvedModel, modInfo.ID) {
+		if isModelIDDisabledOnAccount(policy, acc.ID, target, resolvedModel, modInfo.ID) {
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:  acc.ID,
 				Label:      acc.Label,
-				Harness:    acc.Harness,
+				Harness:    target,
 				Status:     "disabled",
 				Reason:     "model " + resolvedModel + " disabled on account by policy",
 				FreeModels: freeModels,
@@ -1162,26 +1245,26 @@ func rankCandidatesForModelWithEffort(
 			continue
 		}
 		if matched {
-			allowedLvls, allEffOff := allowedReasoningLevelsForAccount(policy, acc.ID, acc.Harness, resolvedModel, modInfo)
+			allowedLvls, allEffOff := allowedReasoningLevelsForAccount(policy, acc.ID, target, resolvedModel, modInfo)
 			if allEffOff {
 				exhausted = append(exhausted, ExhaustedAccount{
 					AccountID:  acc.ID,
 					Label:      acc.Label,
-					Harness:    acc.Harness,
+					Harness:    target,
 					Status:     "disabled",
 					Reason:     "all reasoning efforts disabled for " + resolvedModel + " on account",
 					FreeModels: freeModels,
 				})
 				continue
 			}
-			if effortQuery != "" {
-				if isEffortDisabledOnAccount(policy, acc.ID, acc.Harness, resolvedModel, modInfo.ID, effortQuery) {
+			if effQuery != "" {
+				if isEffortDisabledOnAccount(policy, acc.ID, target, resolvedModel, modInfo.ID, effQuery) {
 					exhausted = append(exhausted, ExhaustedAccount{
 						AccountID:  acc.ID,
 						Label:      acc.Label,
-						Harness:    acc.Harness,
+						Harness:    target,
 						Status:     "disabled",
-						Reason:     "effort " + effortQuery + " disabled for " + resolvedModel + " on account",
+						Reason:     "effort " + effQuery + " disabled for " + resolvedModel + " on account",
 						FreeModels: freeModels,
 					})
 					continue
@@ -1189,7 +1272,7 @@ func rankCandidatesForModelWithEffort(
 				if len(allowedLvls) > 0 {
 					foundLvl := false
 					for _, lv := range allowedLvls {
-						if lv == effortQuery {
+						if lv == effQuery {
 							foundLvl = true
 							break
 						}
@@ -1198,29 +1281,29 @@ func rankCandidatesForModelWithEffort(
 						exhausted = append(exhausted, ExhaustedAccount{
 							AccountID:  acc.ID,
 							Label:      acc.Label,
-							Harness:    acc.Harness,
+							Harness:    target,
 							Status:     "disabled",
-							Reason:     "effort " + effortQuery + " not supported by " + resolvedModel,
+							Reason:     "effort " + effQuery + " not supported by " + resolvedModel,
 							FreeModels: freeModels,
 						})
 						continue
 					}
-				} else if strings.EqualFold(acc.Harness, "zcode") || isCommandCodeAuthProvider(acc.AuthProvider) {
+				} else if strings.EqualFold(acc.Harness, "zcode") || isZcodePolicyContext(target, acc.ID) || isCommandCodeAuthProvider(acc.AuthProvider) {
 					exhausted = append(exhausted, ExhaustedAccount{
-						AccountID: acc.ID, Label: acc.Label, Harness: acc.Harness, Status: "disabled",
-						Reason:     "effort " + effortQuery + " is unsupported for " + resolvedModel,
+						AccountID: acc.ID, Label: acc.Label, Harness: target, Status: "disabled",
+						Reason:     "effort " + effQuery + " is unsupported for " + resolvedModel,
 						FreeModels: freeModels,
 					})
 					continue
 				}
 			}
-		} else if effortQuery != "" && isEffortDisabledOnAccount(policy, acc.ID, acc.Harness, resolvedModel, resolvedModel, effortQuery) {
+		} else if effQuery != "" && isEffortDisabledOnAccount(policy, acc.ID, target, resolvedModel, resolvedModel, effQuery) {
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:  acc.ID,
 				Label:      acc.Label,
-				Harness:    acc.Harness,
+				Harness:    target,
 				Status:     "disabled",
-				Reason:     "effort " + effortQuery + " disabled for " + resolvedModel + " on account",
+				Reason:     "effort " + effQuery + " disabled for " + resolvedModel + " on account",
 				FreeModels: freeModels,
 			})
 			continue
@@ -1233,7 +1316,7 @@ func rankCandidatesForModelWithEffort(
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:   acc.ID,
 				Label:       acc.Label,
-				Harness:     acc.Harness,
+				Harness:     target,
 				Status:      "exhausted",
 				Reason:      formatModelCooldownReason(resolvedModel, cd),
 				FiveHourPct: p5,
@@ -1248,7 +1331,7 @@ func rankCandidatesForModelWithEffort(
 		var qg *QuotaGroupSnap
 		var poolName string
 		if matched {
-			qg, poolName = quotaGroupForModel(acc.Harness, snap, &modInfo)
+			qg, poolName = quotaGroupForModel(target, snap, &modInfo)
 		} else {
 			qg, poolName = snap.Limits.Primary, "primary"
 		}
@@ -1259,7 +1342,7 @@ func rankCandidatesForModelWithEffort(
 				ra := RankedAccount{
 					AccountID:      acc.ID,
 					Label:          acc.Label,
-					Harness:        acc.Harness,
+					Harness:        target,
 					ResolvedModel:  resolvedModel,
 					QuotaPool:      "free",
 					VaultPath:      acc.VaultPath,
@@ -1271,7 +1354,7 @@ func rankCandidatesForModelWithEffort(
 					FreeModels:     freeModels,
 				}
 				if roleName != "" {
-					ra.ProfileID = roleProfileByHarness[acc.Harness]
+					ra.ProfileID = roleProfileByHarness[target]
 				}
 				if acc.ProxyID != "" {
 					if pr, ok := proxyByID[acc.ProxyID]; ok {
@@ -1285,7 +1368,7 @@ func rankCandidatesForModelWithEffort(
 			exhausted = append(exhausted, ExhaustedAccount{
 				AccountID:  acc.ID,
 				Label:      acc.Label,
-				Harness:    acc.Harness,
+				Harness:    target,
 				Status:     snap.Status,
 				Reason:     "no quota data for model",
 				FreeModels: freeModels,
@@ -1308,7 +1391,7 @@ func rankCandidatesForModelWithEffort(
 				exhausted = append(exhausted, ExhaustedAccount{
 					AccountID:   acc.ID,
 					Label:       acc.Label,
-					Harness:     acc.Harness,
+					Harness:     target,
 					Status:      "exhausted",
 					Reason:      "quota below threshold for " + resolvedModel,
 					FiveHourPct: p5,
@@ -1324,7 +1407,7 @@ func rankCandidatesForModelWithEffort(
 		ra := RankedAccount{
 			AccountID:      acc.ID,
 			Label:          acc.Label,
-			Harness:        acc.Harness,
+			Harness:        target,
 			ResolvedModel:  resolvedModel,
 			QuotaPool:      poolName,
 			VaultPath:      acc.VaultPath,
@@ -1341,7 +1424,7 @@ func rankCandidatesForModelWithEffort(
 			FreeModels:     freeModels,
 		}
 		if roleName != "" {
-			ra.ProfileID = roleProfileByHarness[acc.Harness]
+			ra.ProfileID = roleProfileByHarness[target]
 		}
 		if acc.ProxyID != "" {
 			if pr, ok := proxyByID[acc.ProxyID]; ok {
@@ -1373,60 +1456,72 @@ func buildModelsByHarness(
 	freeSeen := make(map[string]map[string]bool)
 
 	for _, acc := range st.Accounts {
-		if harnessFilter != "" && acc.Harness != harnessFilter {
-			continue
+		targets := []string{acc.Harness}
+		if isZcodeOpencodeAccount(acc.Harness, acc.Provider, acc.AuthProvider) && acc.Harness != "opencode" {
+			targets = append(targets, "opencode")
 		}
-		if !acc.inAutoPool(allowedAccSet, exclude, policy) {
+		if harnessFilter != "" {
+			var filtered []string
+			for _, h := range targets {
+				if strings.EqualFold(h, harnessFilter) {
+					filtered = append(filtered, harnessFilter)
+				}
+			}
+			targets = filtered
+		}
+		if len(targets) == 0 || !acc.inAutoPool(allowedAccSet, exclude, policy) {
 			continue
 		}
 		snap, ok := snaps[acc.ID]
 		if !ok || snap.Status != "ok" || len(snap.Models) == 0 {
 			continue
 		}
-		if paidSeen[acc.Harness] == nil {
-			paidSeen[acc.Harness] = make(map[string]bool)
-			freeSeen[acc.Harness] = make(map[string]bool)
-		}
-		cur := out[acc.Harness]
-		for _, m := range snap.Models {
-			if skipModelInCatalog(acc.Harness, snap, m) {
-				continue
+		for _, h := range targets {
+			if paidSeen[h] == nil {
+				paidSeen[h] = make(map[string]bool)
+				freeSeen[h] = make(map[string]bool)
 			}
-			fid := formatAccountModelID(acc.Harness, m)
-			if fid == "" {
-				continue
-			}
-			if isModelIDDisabledOnAccount(policy, acc.ID, acc.Harness, fid, m.ID) {
-				continue
-			}
-			if _, inCooldown := modelCooldownForSnap(snap, fid); inCooldown {
-				continue
-			}
-			qg, _ := quotaGroupForModel(acc.Harness, snap, &m)
-			if _, allOff := allowedReasoningLevelsForAccount(policy, acc.ID, acc.Harness, fid, m); allOff {
-				continue
-			}
-			qgHealthy := isOpencodeAPIAccount(acc.Harness, acc.Provider) || snap.creditOnly()
-			if qg != nil {
-				_, _, _, _, _, _, exh := evalQuotaGroup(qg, policy.MinQuotaPct)
-				qgHealthy = !exh
-			}
-			if isModelFree(m) {
-				if qgHealthy || policy.KeepFreeModelAccounts {
-					if !freeSeen[acc.Harness][fid] {
-						freeSeen[acc.Harness][fid] = true
-						cur.Free = append(cur.Free, fid)
+			cur := out[h]
+			for _, m := range snap.Models {
+				if skipModelInCatalogForAccount(h, acc.ID, snap, m) {
+					continue
+				}
+				fid := formatAccountModelIDForAccount(h, acc.ID, snap, m)
+				if fid == "" {
+					continue
+				}
+				if isModelIDDisabledOnAccount(policy, acc.ID, h, fid, m.ID) {
+					continue
+				}
+				if _, inCooldown := modelCooldownForSnap(snap, fid); inCooldown {
+					continue
+				}
+				qg, _ := quotaGroupForModel(h, snap, &m)
+				if _, allOff := allowedReasoningLevelsForAccount(policy, acc.ID, h, fid, m); allOff {
+					continue
+				}
+				qgHealthy := isOpencodeAPIAccount(acc.Harness, acc.Provider) || snap.creditOnly()
+				if qg != nil {
+					_, _, _, _, _, _, exh := evalQuotaGroup(qg, policy.MinQuotaPct)
+					qgHealthy = !exh
+				}
+				if isModelFree(m) {
+					if qgHealthy || policy.KeepFreeModelAccounts {
+						if !freeSeen[h][fid] {
+							freeSeen[h][fid] = true
+							cur.Free = append(cur.Free, fid)
+						}
+					}
+				} else if qgHealthy {
+					if !paidSeen[h][fid] {
+						paidSeen[h][fid] = true
+						cur.Paid = append(cur.Paid, fid)
 					}
 				}
-			} else if qgHealthy {
-				if !paidSeen[acc.Harness][fid] {
-					paidSeen[acc.Harness][fid] = true
-					cur.Paid = append(cur.Paid, fid)
-				}
 			}
-		}
-		if len(cur.Paid) > 0 || len(cur.Free) > 0 {
-			out[acc.Harness] = cur
+			if len(cur.Paid) > 0 || len(cur.Free) > 0 {
+				out[h] = cur
+			}
 		}
 	}
 	return out
@@ -1563,11 +1658,11 @@ func buildOrchestratorCatalog(
 				continue
 			}
 			for _, m := range snap.Models {
-				m = normalizeCatalogModel(h, m)
-				if skipModelInCatalog(h, snap, m) {
+				m = normalizeCatalogModelForAccount(h, ra.AccountID, snap, m)
+				if skipModelInCatalogForAccount(h, ra.AccountID, snap, m) {
 					continue
 				}
-				fid := formatAccountModelID(h, m)
+				fid := formatAccountModelIDForAccount(h, ra.AccountID, snap, m)
 				if fid == "" {
 					continue
 				}
@@ -1619,7 +1714,7 @@ func buildOrchestratorCatalog(
 				if policy.JevAutoSelect {
 					entry.addRouteFacts(m, allowedLvls, lowReserve)
 				} else {
-					entry.Note = resolveModelNote(policy.EffectiveModelNotes, h, fid, m.ID)
+					entry.Note = resolvePolicyModelNote(policy.EffectiveModelNotes, h, ra.AccountID, fid, m.ID)
 				}
 				hModels = append(hModels, entry)
 			}
@@ -1629,7 +1724,7 @@ func buildOrchestratorCatalog(
 		if len(hModels) == 0 {
 			hasCataloglessAccount := false
 			for _, ra := range ranked {
-				if snap, ok := snaps[ra.AccountID]; ok && countAgentCatalogModels(h, snap) == 0 {
+				if snap, ok := snaps[ra.AccountID]; ok && countAgentCatalogModelsForAccount(h, ra.AccountID, snap) == 0 {
 					hasCataloglessAccount = true
 					break
 				}

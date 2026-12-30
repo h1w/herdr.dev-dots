@@ -1,0 +1,428 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"herdr-pool/shared/zcodecatalog"
+)
+
+const (
+	zcodeOpencodeProvider = "zcode"
+	zcodeOpencodeLabel    = "ZCode (Z.AI GLM)"
+	zcodeTokenEnv         = "HERDR_ZCODE_TOKEN"
+)
+
+// Existing zcode-* accounts keep their native "zcode" harness identity, and
+// are also eligible to run through the OpenCode harness. They are never mixed
+// with OpenCode Go/Zen, Command Code, or registered API providers.
+func isZcodeOpencodeAccount(harness, provider, authProvider string) bool {
+	return strings.EqualFold(strings.TrimSpace(harness), "zcode") &&
+		strings.TrimSpace(provider) == "" && strings.TrimSpace(authProvider) == ""
+}
+
+func isZcodeAccountID(id string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "zcode-")
+}
+
+// accountSupportsHarness reports whether an account can serve a target harness.
+// Native OpenCode accounts serve only opencode; zcode accounts serve both their
+// native zcode harness and opencode.
+func accountSupportsHarness(harness, provider, authProvider, target string) bool {
+	target = strings.ToLower(strings.TrimSpace(target))
+	if target == "" || strings.EqualFold(strings.TrimSpace(harness), target) {
+		return true
+	}
+	return target == "opencode" && isZcodeOpencodeAccount(harness, provider, authProvider)
+}
+
+func accountSupportsHarnessStatus(acc AccountStatus, target string) bool {
+	return accountSupportsHarness(acc.Harness, acc.Provider, acc.AuthProvider, target)
+}
+
+func accountSupportsHarnessRegistry(acc Account, target string) bool {
+	return accountSupportsHarness(acc.Harness, acc.Provider, acc.AuthProvider, target)
+}
+
+func isZcodeAccountStatus(acc AccountStatus) bool {
+	return isZcodeOpencodeAccount(acc.Harness, acc.Provider, acc.AuthProvider)
+}
+
+func isZcodeOpencodeLaunch(harness string, acc AccountStatus) bool {
+	return strings.EqualFold(strings.TrimSpace(harness), "opencode") && isZcodeAccountStatus(acc)
+}
+
+func stripZcodeProviderPrefix(id string) string {
+	s := strings.TrimSpace(id)
+	lower := strings.ToLower(s)
+	for _, pref := range []string{"zcode/", "zai/", "bigmodel/"} {
+		if strings.HasPrefix(lower, pref) {
+			return strings.TrimSpace(s[len(pref):])
+		}
+	}
+	return s
+}
+
+func hasZcodeModelPrefix(id string) bool {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	return strings.HasPrefix(lower, "zcode/") ||
+		strings.HasPrefix(lower, "zai/") ||
+		strings.HasPrefix(lower, "bigmodel/")
+}
+
+func normalizeZcodeModel(m ModelInfoSnap) ModelInfoSnap {
+	base := stripZcodeProviderPrefix(m.ID)
+	id, levels, defaultLevel := zcodecatalog.Apply(base, m.Name, m.ReasoningLevels, m.ReasoningDefault)
+	m.ID = id
+	m.ReasoningLevels = levels
+	m.ReasoningDefault = defaultLevel
+	return m
+}
+
+func formatZcodeOpencodeModelID(m ModelInfoSnap) string {
+	n := normalizeZcodeModel(m)
+	if n.ID == "" {
+		return ""
+	}
+	return zcodeOpencodeProvider + "/" + n.ID
+}
+
+func isZcodePolicyContext(harness, accID string) bool {
+	h := strings.ToLower(strings.TrimSpace(harness))
+	return h == "zcode" || (h == "opencode" && isZcodeAccountID(accID))
+}
+
+func isZcodePolicyIDContext(harness, accID, formattedID string) bool {
+	if isZcodePolicyContext(harness, accID) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(harness), "opencode") &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(formattedID)), zcodeOpencodeProvider+"/")
+}
+
+func isZcodeOpencodeSnapshot(harness, accID string, snap AccountQuotaSnap) bool {
+	if !strings.EqualFold(strings.TrimSpace(harness), "opencode") {
+		return false
+	}
+	if isZcodeAccountID(accID) || isZcodeAccountID(snap.AccountID) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(snap.Harness), "zcode") {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(snap.Provider)) {
+	case "zai-glm", "zcode", "zai", "bigmodel":
+		return true
+	}
+	// Explicit provider-backed OpenCode accounts (including OpenCode Go/Zen
+	// and Command Code) are never reinterpreted as ZCode snapshots.
+	if strings.TrimSpace(snap.Provider) != "" {
+		return false
+	}
+	if h := strings.TrimSpace(snap.Harness); h != "" && !strings.EqualFold(h, "opencode") {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(snap.Harness), "opencode") && strings.TrimSpace(snap.AccountID) != "" && !isZcodeAccountID(snap.AccountID) {
+		return false
+	}
+	// Bare snapshots without identity fields (or an OpenCode view without an
+	// account ID) are recognized by their native GLM model IDs.
+	for _, m := range snap.Models {
+		if zcodecatalog.IsNativeGLM(stripZcodeProviderPrefix(m.ID)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isZcodeOpencodeSnapshotFor(harness, accID string, snap AccountQuotaSnap, requested string) bool {
+	if isZcodeOpencodeSnapshot(harness, accID, snap) {
+		return true
+	}
+	if !strings.EqualFold(strings.TrimSpace(harness), "opencode") {
+		return false
+	}
+	if strings.TrimSpace(snap.Harness) != "" || strings.TrimSpace(snap.Provider) != "" || strings.TrimSpace(snap.AccountID) != "" || isZcodeAccountID(accID) {
+		return false
+	}
+	if hasZcodeModelPrefix(requested) {
+		return true
+	}
+	return false
+}
+
+func zcodePolicyCandidates(formattedID, rawID string) map[string]bool {
+	set := map[string]bool{}
+	add := func(id string) {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "" {
+			return
+		}
+		set[id] = true
+		base := stripZcodeProviderPrefix(id)
+		if base != "" {
+			set[base] = true
+			set[zcodeOpencodeProvider+"/"+base] = true
+			set["zai/"+base] = true
+			set["bigmodel/"+base] = true
+		}
+	}
+	add(formattedID)
+	add(rawID)
+	return set
+}
+
+func modelIDAllowedByZcodePolicy(enabled []string, formattedID, rawID string) bool {
+	if enabled == nil {
+		return true
+	}
+	candidates := zcodePolicyCandidates(formattedID, rawID)
+	for _, id := range enabled {
+		if candidates[strings.ToLower(strings.TrimSpace(id))] {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeCatalogModelForPolicy(harness, accID, formattedID string, m ModelInfoSnap) ModelInfoSnap {
+	if isZcodePolicyIDContext(harness, accID, formattedID) {
+		return normalizeZcodeModel(m)
+	}
+	return normalizeCatalogModel(harness, m)
+}
+
+func normalizeCatalogModelForAccount(harness, accID string, snap AccountQuotaSnap, m ModelInfoSnap) ModelInfoSnap {
+	if isZcodeOpencodeSnapshot(harness, accID, snap) {
+		return normalizeZcodeModel(m)
+	}
+	return normalizeCatalogModel(harness, m)
+}
+
+func formatAccountModelIDForAccount(harness, accID string, snap AccountQuotaSnap, m ModelInfoSnap) string {
+	if isZcodeOpencodeSnapshot(harness, accID, snap) {
+		return formatZcodeOpencodeModelID(m)
+	}
+	return formatAccountModelID(harness, m)
+}
+
+func skipModelInCatalogForAccount(harness, accID string, snap AccountQuotaSnap, m ModelInfoSnap) bool {
+	if isDecisionOnlyModel(m) {
+		return true
+	}
+	if isZcodeOpencodeSnapshot(harness, accID, snap) {
+		base := stripZcodeProviderPrefix(m.ID)
+		if strings.HasPrefix(strings.ToLower(base), "glm-") {
+			if snap.APIKeyAccount {
+				if !zcodecatalog.IsNativeGLM(base) {
+					return true
+				}
+			} else if !zcodecatalog.IsCodingPlanModel(base) {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(harness), "zcode") && strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.ID)), "glm-") {
+		if snap.APIKeyAccount {
+			if !zcodecatalog.IsNativeGLM(m.ID) {
+				return true
+			}
+		} else if !zcodecatalog.IsCodingPlanModel(m.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolvePolicyModelNote(notes map[string]string, harness, accID, formattedID, rawID string) string {
+	if len(notes) == 0 {
+		return ""
+	}
+	if note := resolveModelNote(notes, harness, formattedID, rawID); note != "" {
+		return note
+	}
+	if !isZcodePolicyIDContext(harness, accID, formattedID) {
+		return ""
+	}
+	base := stripZcodeProviderPrefix(rawID)
+	if base == "" {
+		base = stripZcodeProviderPrefix(formattedID)
+	}
+	if base == "" {
+		return ""
+	}
+	for _, candidate := range []string{
+		base,
+		zcodeOpencodeProvider + "/" + base,
+		"zai/" + base,
+		"bigmodel/" + base,
+	} {
+		if note := resolveModelNote(notes, "zcode", candidate, base); note != "" {
+			return note
+		}
+		if note := resolveModelNote(notes, "", candidate, base); note != "" {
+			return note
+		}
+	}
+	return ""
+}
+
+// zcodeRuntime is the fixed per-launch view exposed to the private gateway.
+// The provider credential itself never enters the sandbox.
+type zcodeRuntime struct {
+	baseURL string
+	models  map[string]ModelInfoSnap
+}
+
+func zcodeModels(account string, snap AccountQuotaSnap, policy ResolvedSpacePolicy, freeOnly bool) map[string]ModelInfoSnap {
+	models := make(map[string]ModelInfoSnap)
+	if snap.Status != "ok" || !isZcodeOpencodeSnapshot("opencode", account, withZcodeSnapshotAccount(account, snap)) ||
+		!slices.Contains(policy.AllowedAccounts, account) {
+		return models
+	}
+	snap = withZcodeSnapshotAccount(account, snap)
+	allowed := extractUsableModelsForAccount("opencode", account, snap, policy, freeOnly)
+	for _, raw := range snap.Models {
+		m := normalizeCatalogModelForAccount("opencode", account, snap, raw)
+		if skipModelInCatalogForAccount("opencode", account, snap, m) {
+			continue
+		}
+		fid := formatAccountModelIDForAccount("opencode", account, snap, m)
+		if fid == "" || !slices.Contains(allowed, fid) {
+			continue
+		}
+		levels, allDisabled := allowedReasoningLevelsForAccount(policy, account, "opencode", fid, m)
+		if allDisabled {
+			continue
+		}
+		out := raw
+		out.ID = fid
+		out.ReasoningLevels = levels
+		out.ReasoningDefault = m.ReasoningDefault
+		models[m.ID] = out
+	}
+	return models
+}
+
+func withZcodeSnapshotAccount(account string, snap AccountQuotaSnap) AccountQuotaSnap {
+	if snap.AccountID == "" {
+		snap.AccountID = account
+	}
+	if snap.Harness == "" && isZcodeAccountID(account) {
+		snap.Harness = "zcode"
+	}
+	return snap
+}
+
+func zcodeEffortBody(effort string) map[string]any {
+	e := zcodecatalog.NormalizeEffort(effort)
+	if e == "" || e == "disabled" {
+		return map[string]any{"thinking": map[string]string{"type": "disabled"}}
+	}
+	return map[string]any{
+		"thinking":      map[string]string{"type": "adaptive"},
+		"output_config": map[string]string{"effort": e},
+	}
+}
+
+func zcodeNativeModel(rawID string, m ModelInfoSnap) (map[string]any, error) {
+	input := []string{"text"}
+	for _, mode := range m.InputModalities {
+		if mode == "file" {
+			mode = "pdf"
+		}
+		if (mode == "image" || mode == "pdf") && !slices.Contains(input, mode) {
+			input = append(input, mode)
+		}
+	}
+	variants := make([]map[string]any, 0, len(m.ReasoningLevels))
+	seen := map[string]bool{}
+	for _, rawLevel := range m.ReasoningLevels {
+		level := zcodecatalog.NormalizeEffort(rawLevel)
+		switch level {
+		case "disabled", "low", "high", "max":
+		default:
+			return nil, fmt.Errorf("unknown ZCode reasoning effort on %s", m.ID)
+		}
+		if seen[level] {
+			continue
+		}
+		seen[level] = true
+		variants = append(variants, map[string]any{"id": level, "body": zcodeEffortBody(level)})
+	}
+	name := m.Name
+	if name == "" {
+		name = rawID
+	}
+	cfg := map[string]any{
+		"name": name, "modelID": rawID, "package": "@opencode/ai/providers/anthropic-compatible",
+		"capabilities": map[string]any{
+			"tools": true, "input": input, "output": []string{"text"},
+			// Suppress the adapter's inferred variants. Use only verified
+			// native ZCode reasoning levels.
+			"reasoning": map[string]bool{"supported": len(variants) > 0},
+		},
+		"variants": variants,
+	}
+	// Give OpenCode's unlabelled default an allowed effort as well.
+	if len(variants) > 0 {
+		cfg["body"] = variants[0]["body"]
+	}
+	if m.ContextWindow > 0 {
+		limit := map[string]int64{"context": m.ContextWindow}
+		if m.MaxOutputTokens > 0 {
+			limit["output"] = m.MaxOutputTokens
+		}
+		cfg["limit"] = limit
+	}
+	if m.InputPricePer1M != nil && m.OutputPricePer1M != nil {
+		cfg["cost"] = map[string]any{"input": *m.InputPricePer1M, "output": *m.OutputPricePer1M}
+	}
+	return cfg, nil
+}
+
+func (runtime *zcodeRuntime) stage(path string, layout *SandboxLayout, configDir string) error {
+	if runtime.baseURL == "" || len(runtime.models) == 0 {
+		return errors.New("no authorized ZCode models")
+	}
+	cfg, err := readJSONMapFile(path)
+	if err != nil {
+		return err
+	}
+	models := make(map[string]any, len(runtime.models))
+	for rawID, m := range runtime.models {
+		native, err := zcodeNativeModel(rawID, m)
+		if err != nil {
+			return err
+		}
+		models[rawID] = native
+	}
+	const emptyCatalog = "herdr-models.json"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), emptyCatalog), []byte("{}\n"), 0o600); err != nil {
+		return err
+	}
+	layout.ExtraEnv = append(layout.ExtraEnv,
+		"OPENCODE_MODELS_PATH="+filepath.Join(configDir, emptyCatalog),
+		"OPENCODE_DISABLE_MODELS_FETCH=1",
+	)
+	delete(cfg, "provider")
+	delete(cfg, "enabled_providers")
+	delete(cfg, "disabled_providers")
+	delete(cfg, "small_model")
+	cfg["providers"] = map[string]any{zcodeOpencodeProvider: map[string]any{
+		"name": zcodeOpencodeLabel, "package": "@opencode/ai/providers/anthropic-compatible",
+		"settings": map[string]string{"baseURL": runtime.baseURL, "apiKey": "{env:" + zcodeTokenEnv + "}"},
+		"models":   models,
+	}}
+	policies, _ := cfg["policies"].([]any)
+	cfg["policies"] = append(policies,
+		map[string]string{"action": "provider.use", "resource": "*", "effect": "deny"},
+		map[string]string{"action": "provider.use", "resource": zcodeOpencodeProvider, "effect": "allow"},
+	)
+	return writeJSONMapFileAtomic(path, cfg, 0o600)
+}

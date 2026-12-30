@@ -46,8 +46,20 @@ func enabledCardRoutes(st PoolStatus, snaps map[string]AccountQuotaSnap) []model
 			allowed[id] = true
 		}
 		for _, acc := range st.Accounts {
-			h := acc.Harness
-			if acc.Pending || !harnesses[h] || !acc.inAutoPool(allowed, nil, policy) {
+			if acc.Pending || !acc.inAutoPool(allowed, nil, policy) {
+				continue
+			}
+			targets := []string{acc.Harness}
+			if isZcodeOpencodeAccount(acc.Harness, acc.Provider, acc.AuthProvider) && acc.Harness != "opencode" {
+				targets = append(targets, "opencode")
+			}
+			var eligibleTargets []string
+			for _, h := range targets {
+				if harnesses[h] {
+					eligibleTargets = append(eligibleTargets, h)
+				}
+			}
+			if len(eligibleTargets) == 0 {
 				continue
 			}
 			snap := snaps[acc.ID]
@@ -55,38 +67,40 @@ func enabledCardRoutes(st PoolStatus, snaps map[string]AccountQuotaSnap) []model
 			if !acc.Active && !snap.APIKeyAccount {
 				continue
 			}
-			for _, raw := range snap.Models {
-				m := normalizeCatalogModel(h, raw)
-				id := formatAccountModelID(h, m)
-				if id == "" || skipModelInCatalog(h, snap, m) || isModelIDDisabledOnAccount(policy, acc.ID, h, id, m.ID) {
-					continue
-				}
-				levels, off := allowedReasoningLevelsForAccount(policy, acc.ID, h, id, m)
-				if off {
-					continue
-				}
-				key := h + "::" + id
-				r, exists := unique[key]
-				// Only the explicit provider label is evidence of a current-release
-				// endpoint. Do not retain or forward display names.
-				current := h == "opencode" && !strings.HasPrefix(id, "custom-") && !strings.HasPrefix(id, "openrouter/~") && strings.HasSuffix(strings.ToLower(strings.TrimSpace(m.Name)), "(latest)")
-				r.Current = current && (!exists || r.Current)
-				r.Harness = h
-				r.Model = id
-				if modelcards.IsOpenRouterRolling(r) {
-					target := ""
-					if acc.Provider == openRouterProvider && snap.APIKeyAccount {
-						target = m.AliasTarget
+			for _, h := range eligibleTargets {
+				for _, raw := range snap.Models {
+					m := normalizeCatalogModelForAccount(h, acc.ID, snap, raw)
+					id := formatAccountModelIDForAccount(h, acc.ID, snap, m)
+					if id == "" || skipModelInCatalogForAccount(h, acc.ID, snap, m) || isModelIDDisabledOnAccount(policy, acc.ID, h, id, m.ID) {
+						continue
 					}
-					if !exists {
-						r.Redirect = target
-					} else if r.Redirect != target {
-						r.Redirect = ""
+					levels, off := allowedReasoningLevelsForAccount(policy, acc.ID, h, id, m)
+					if off {
+						continue
 					}
+					key := h + "::" + id
+					r, exists := unique[key]
+					// Only the explicit provider label is evidence of a current-release
+					// endpoint. Do not retain or forward display names.
+					current := h == "opencode" && !strings.HasPrefix(id, "custom-") && !strings.HasPrefix(id, "openrouter/~") && !strings.HasPrefix(id, zcodeOpencodeProvider+"/") && strings.HasSuffix(strings.ToLower(strings.TrimSpace(m.Name)), "(latest)")
+					r.Current = current && (!exists || r.Current)
+					r.Harness = h
+					r.Model = id
+					if modelcards.IsOpenRouterRolling(r) {
+						target := ""
+						if acc.Provider == openRouterProvider && snap.APIKeyAccount {
+							target = m.AliasTarget
+						}
+						if !exists {
+							r.Redirect = target
+						} else if r.Redirect != target {
+							r.Redirect = ""
+						}
+					}
+					r.Levels = mergeReasoningLevels(r.Levels, levels)
+					slices.Sort(r.Levels)
+					unique[key] = r
 				}
-				r.Levels = mergeReasoningLevels(r.Levels, levels)
-				slices.Sort(r.Levels)
-				unique[key] = r
 			}
 		}
 	}

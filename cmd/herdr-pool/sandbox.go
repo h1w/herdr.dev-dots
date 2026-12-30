@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"herdr-pool/shared/zcodecatalog"
 )
 
 type SessionMeta struct {
@@ -55,7 +57,19 @@ type SessionMeta struct {
 }
 
 func canUseUnrankedAccountFallback(harness string, isOrchestrator, editProfile bool) bool {
-	return editProfile || (isOrchestrator && !strings.EqualFold(harness, "zcode"))
+	return editProfile || (isOrchestrator && !strings.EqualFold(harness, "zcode") && !strings.EqualFold(harness, "opencode"))
+}
+
+// ZCode accounts are always policy-ranked; only profile editing may select a
+// ZCode account without a ranked quota snapshot.
+func canUseUnrankedAccountFallbackFor(harness string, isOrchestrator, editProfile bool, acc AccountStatus) bool {
+	if !accountSupportsHarnessStatus(acc, harness) {
+		return false
+	}
+	if isZcodeAccountStatus(acc) {
+		return editProfile
+	}
+	return canUseUnrankedAccountFallback(harness, isOrchestrator, editProfile)
 }
 
 func isZcodeAccountAllowed(policy ResolvedSpacePolicy, accountID string) bool {
@@ -1439,7 +1453,8 @@ func cmdRun(p Paths, args []string) {
 					if canUseUnrankedAccountFallback(harness, isOrchestrator, *editProfileFlag) {
 						// Keep the legacy orchestrator/edit fallback for non-ZCode harnesses.
 						for _, a := range st.Accounts {
-							if a.Harness == harness && a.AuthProvider == "" && !isOpencodeAPIAccount(a.Harness, a.Provider) && !exclude[a.ID] {
+							if canUseUnrankedAccountFallbackFor(harness, isOrchestrator, *editProfileFlag, a) &&
+								a.AuthProvider == "" && !isOpencodeAPIAccount(a.Harness, a.Provider) && !exclude[a.ID] {
 								chosenAcc = a
 								break
 							}
@@ -1509,7 +1524,7 @@ func cmdRun(p Paths, args []string) {
 
 		// Check every selection path before acquiring a lease or staging
 		// credentials. Similar model names never make accounts interchangeable.
-		if chosenAcc.Harness != harness {
+		if !accountSupportsHarnessStatus(chosenAcc, harness) {
 			return fmt.Errorf("account %q is harness %q, expected %q", chosenAcc.ID, chosenAcc.Harness, harness)
 		}
 		isCommandCode := isCommandCodeAuthProvider(chosenAcc.AuthProvider)
@@ -1519,7 +1534,7 @@ func cmdRun(p Paths, args []string) {
 		if isCommandCode && !*editProfileFlag && !slices.Contains(policy.AllowedAccounts, chosenAcc.ID) {
 			return fmt.Errorf("Command Code account %q is not allowed in this Space", chosenAcc.ID)
 		}
-		if strings.EqualFold(harness, "zcode") && !*editProfileFlag && !isZcodeAccountAllowed(policy, chosenAcc.ID) {
+		if isZcodeAccountStatus(chosenAcc) && !*editProfileFlag && !isZcodeAccountAllowed(policy, chosenAcc.ID) {
 			return fmt.Errorf("account %q is not allowed by Space policy for %s", chosenAcc.ID, ws.SpaceKey)
 		}
 		if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
@@ -1528,7 +1543,8 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 
-		if (!isOrchestrator || strings.EqualFold(harness, "zcode") || isCommandCode) && !*editProfileFlag {
+		zcodeOpencode := isZcodeOpencodeLaunch(harness, chosenAcc)
+		if (!isOrchestrator || strings.EqualFold(harness, "zcode") || isCommandCode || zcodeOpencode) && !*editProfileFlag {
 			if !hasChosenSnap {
 				if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
 					chosenSnap = workerAPISnapshot(chosenAcc, provider)
@@ -1537,9 +1553,12 @@ func cmdRun(p Paths, args []string) {
 				}
 				hasChosenSnap = true
 			}
-			if isOrchestrator && isCommandCode && modelQuery == "" {
+			if isOrchestrator && harness == "opencode" && (isCommandCode || zcodeOpencode) && modelQuery == "" {
 				savedModel, savedEffort := readOpencodeRuntimeModel(orchestratorRoot)
-				if info, canonical, ok := matchAccountModel(harness, chosenSnap, savedModel); ok &&
+				if isZcodePolicyContext(harness, chosenAcc.ID) {
+					savedEffort = zcodecatalog.NormalizeEffort(savedEffort)
+				}
+				if info, canonical, ok := matchAccountModelForAccount(harness, chosenAcc.ID, chosenSnap, savedModel); ok &&
 					slices.Contains(extractUsableModelsForAccount(harness, chosenAcc.ID, chosenSnap, policy, false), canonical) {
 					modelQuery = canonical
 					if effortQuery == "" && allowsAPIModel(policy, chosenAcc.ID, info, savedEffort) {
@@ -1639,7 +1658,7 @@ func cmdRun(p Paths, args []string) {
 	}
 
 	effectiveModel := modelQuery
-	if isOrchestrator && (strings.EqualFold(harness, "zcode") || isCommandCodeAuthProvider(chosenAcc.AuthProvider)) && strings.TrimSpace(modelQuery) != "" {
+	if isOrchestrator && (strings.EqualFold(harness, "zcode") || isCommandCodeAuthProvider(chosenAcc.AuthProvider) || isZcodeOpencodeLaunch(harness, chosenAcc)) && strings.TrimSpace(modelQuery) != "" {
 		effectiveModel = strings.TrimSpace(modelQuery)
 	} else if isOrchestrator && chosenRanked != nil && strings.TrimSpace(chosenRanked.ResolvedModel) != "" {
 		effectiveModel = strings.TrimSpace(chosenRanked.ResolvedModel)
@@ -1687,6 +1706,13 @@ func cmdRun(p Paths, args []string) {
 		// must never write the launch-only provider into the profile.
 		commandCode = &commandCodeRuntime{}
 	}
+	var zcode *zcodeRuntime
+	var zcodeToken string
+	if isZcodeOpencodeLaunch(harness, chosenAcc) {
+		// Editing the profile must also skip OpenCode auth.json sync so no
+		// OpenCode credential is written into the ZCode vault.
+		zcode = &zcodeRuntime{}
+	}
 	if commandCode != nil && !*editProfileFlag {
 		commandCode.models = commandCodeModels(chosenAcc.ID, chosenSnap, policy, chosenRanked != nil && chosenRanked.FreeModelsOnly)
 		_, rawID, _ := strings.Cut(effectiveModel, "/")
@@ -1709,6 +1735,27 @@ func cmdRun(p Paths, args []string) {
 		}
 		defer closeGateway()
 		commandCodeToken = token
+	}
+	if zcode != nil && !*editProfileFlag {
+		zcode.models = zcodeModels(chosenAcc.ID, chosenSnap, policy, chosenRanked != nil && chosenRanked.FreeModelsOnly)
+		rawID := stripZcodeProviderPrefix(effectiveModel)
+		selected, ok := zcode.models[rawID]
+		normalizedEffort := zcodecatalog.NormalizeEffort(effortQuery)
+		if !ok || !strings.EqualFold(formatZcodeOpencodeModelID(selected), effectiveModel) ||
+			!allowsAPIModel(policy, chosenAcc.ID, selected, normalizedEffort) {
+			fatal("choose an enabled ZCode model and effort for this account")
+		}
+		if netMode != NetModeOffline {
+			if _, err := zcodeCredential(p, ws, chosenAcc.ID, selected, normalizedEffort); err != nil {
+				fatal("verify ZCode account: %v", err)
+			}
+		}
+		token, closeGateway, err := startZcodeGateway(p, ws, netMode, chosenAcc.ID, zcode)
+		if err != nil {
+			fatal("start ZCode gateway: %v", err)
+		}
+		defer closeGateway()
+		zcodeToken = token
 	}
 	var launchAPIKey string
 	var launchAPIModel ModelInfoSnap
@@ -1790,7 +1837,7 @@ func cmdRun(p Paths, args []string) {
 	// TUI's first render. Warm the private server only for those pinned
 	// interactive launches so their startup prompt is submitted exactly once.
 	opencodeWarm := opencodeWarmLaunch(pinOpenCode, interactiveTTY, isAPIKey, apiProvider, workerTask)
-	if commandCode != nil && pinOpenCode && interactiveTTY && strings.TrimSpace(workerTask) != "" {
+	if (commandCode != nil || zcode != nil) && pinOpenCode && interactiveTTY && strings.TrimSpace(workerTask) != "" {
 		opencodeWarm = true
 	}
 	parentRunID, nativeSessionID := workerContinuationIDs(source, resumeSessionValid)
@@ -1855,6 +1902,7 @@ func cmdRun(p Paths, args []string) {
 		OpencodeAPIProvider:   apiProvider,
 		OpencodeAPIModel:      launchAPIModel,
 		CommandCode:           commandCode,
+		Zcode:                 zcode,
 		RealHome:              realHome,
 		ProfileDir:            profInfo.Path,
 		SystemPrompt:          effectiveSystemPrompt,
@@ -2032,6 +2080,9 @@ func cmdRun(p Paths, args []string) {
 	var privateValues []string
 	if commandCodeToken != "" {
 		privateValues = append(privateValues, commandCodeTokenEnv+"="+commandCodeToken)
+	}
+	if zcodeToken != "" {
+		privateValues = append(privateValues, zcodeTokenEnv+"="+zcodeToken)
 	}
 	if launchAPIKey != "" {
 		privateValues = append(privateValues, apiProvider.Env+"="+launchAPIKey)

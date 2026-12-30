@@ -72,6 +72,9 @@ func (r Route) reference() (string, string) {
 	case "opencode":
 		provider, name, ok := strings.Cut(id, "/")
 		if ok && name != "" && provider != "" && !strings.HasPrefix(provider, "custom-") {
+			if provider == "zcode" {
+				return "zai-coding-plan", strings.ToLower(name)
+			}
 			return provider, name
 		}
 	}

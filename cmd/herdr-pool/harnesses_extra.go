@@ -1514,6 +1514,10 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		if err := ctx.CommandCode.stage(runCfg, layout, ocConfigDst); err != nil {
 			return nil, fmt.Errorf("stage Command Code config: %w", err)
 		}
+	} else if ctx.Zcode != nil && !ctx.EditProfile {
+		if err := ctx.Zcode.stage(runCfg, layout, ocConfigDst); err != nil {
+			return nil, fmt.Errorf("stage ZCode config: %w", err)
+		}
 	} else if ctx.OpencodeAPIModel.ID != "" {
 		if err := stageOpencodeAPIConfig(runCfg, ctx.OpencodeAPIProvider, ctx.OpencodeAPIModel); err != nil {
 			return nil, fmt.Errorf("stage %s config: %w", ctx.OpencodeAPIProvider.Label, err)
@@ -1531,7 +1535,7 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 
 	// Only OAuth accounts stage or sync auth.json. API keys use the
 	// per-launch provider setting without importing into persistent SQLite.
-	if ctx.OpencodeAPIModel.ID == "" && ctx.CommandCode == nil {
+	if ctx.OpencodeAPIModel.ID == "" && ctx.CommandCode == nil && ctx.Zcode == nil {
 		// Stage single account auth.json into writable dataStateDir + vault sync-back
 		vaultAuth := filepath.Join(ctx.VaultPath, ".local", "share", "opencode", "auth.json")
 		runAuth := filepath.Join(dataStateDir, "auth.json")

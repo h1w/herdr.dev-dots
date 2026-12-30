@@ -46,16 +46,18 @@ func permittedSavedZcodePreference(account string, snap AccountQuotaSnap, policy
 // workers with an implicit model must not ask the harness to choose a default.
 func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQuotaSnap, ranked *RankedAccount, policy ResolvedSpacePolicy, model, effort string) (string, string, error) {
 	harness := profile.Harness
+	snap = withZcodeSnapshotAccount(account, snap)
 	if snap.Status != "ok" || len(snap.Models) == 0 {
 		return "", "", fmt.Errorf("cannot verify the model catalog for account %q; refusing to launch a worker with an unverified model", account)
 	}
 	if ranked != nil && ranked.ResolvedModel != "" {
 		model = ranked.ResolvedModel
 	}
+	zcodeContext := strings.EqualFold(harness, "zcode") || isZcodePolicyContext(harness, account)
 	if model == "" {
 		available := extractUsableModelsForAccount(harness, account, snap, policy, ranked != nil && ranked.FreeModelsOnly)
 		if preferred := profileModelForAccount(profile, snap); preferred != "" {
-			_, preferred, ok := matchAccountModel(harness, snap, preferred)
+			_, preferred, ok := matchAccountModelForAccount(harness, account, snap, preferred)
 			if ok && slices.Contains(available, preferred) {
 				model = preferred
 			}
@@ -82,16 +84,17 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 		}
 	}
 
-	info, canonical, matched := matchAccountModel(harness, snap, model)
-	if strings.EqualFold(harness, "zcode") && matched && strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.ID)), "glm-") {
-		if snap.APIKeyAccount && !zcodecatalog.IsNativeGLM(info.ID) {
+	info, canonical, matched := matchAccountModelForAccount(harness, account, snap, model)
+	zcodeModelID := stripZcodeProviderPrefix(info.ID)
+	if zcodeContext && matched && strings.HasPrefix(strings.ToLower(strings.TrimSpace(zcodeModelID)), "glm-") {
+		if snap.APIKeyAccount && !zcodecatalog.IsNativeGLM(zcodeModelID) {
 			return "", "", fmt.Errorf("model %q is listed by the account but is unavailable in the native ZCode model catalog", canonical)
 		}
-		if !snap.APIKeyAccount && !zcodecatalog.IsCodingPlanModel(info.ID) {
+		if !snap.APIKeyAccount && !zcodecatalog.IsCodingPlanModel(zcodeModelID) {
 			return "", "", fmt.Errorf("model %q is listed by the account but is unavailable in the native ZCode Coding Plan catalog (supported: GLM-5.4, GLM-5.3, GLM-5.3-Flash)", canonical)
 		}
 	}
-	if !matched || skipModelInCatalog(harness, snap, info) || isModelIDDisabledOnAccount(policy, account, harness, canonical, info.ID) ||
+	if !matched || skipModelInCatalogForAccount(harness, account, snap, info) || isModelIDDisabledOnAccount(policy, account, harness, canonical, info.ID) ||
 		(ranked != nil && ranked.FreeModelsOnly && !isModelFree(info)) {
 		return "", "", fmt.Errorf("model %q is disabled or unavailable on account %q", model, account)
 	}
@@ -103,7 +106,7 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 	}
 	levels, allOff := allowedReasoningLevelsForAccount(policy, account, harness, canonical, info)
 	effort = strings.ToLower(strings.TrimSpace(effort))
-	if strings.EqualFold(harness, "zcode") {
+	if zcodeContext {
 		effort = zcodecatalog.NormalizeEffort(effort)
 	}
 	if allOff || (effort != "" && !slices.Contains(levels, effort)) {
@@ -113,14 +116,18 @@ func resolveWorkerLaunchModel(profile ProfileInfo, account string, snap AccountQ
 		effort = levels[0]
 		// Prefer the provider's default unless the profile pins an allowed
 		// effort for this same model.
-		if preferred := strings.ToLower(strings.TrimSpace(info.ReasoningDefault)); slices.Contains(levels, preferred) {
+		preferred := strings.ToLower(strings.TrimSpace(info.ReasoningDefault))
+		if zcodeContext {
+			preferred = zcodecatalog.NormalizeEffort(preferred)
+		}
+		if slices.Contains(levels, preferred) {
 			effort = preferred
 		}
-		if strings.EqualFold(harness, "zcode") {
+		if zcodeContext {
 			if preferred := zcodecatalog.NormalizeEffort(profile.ReasoningEffort); slices.Contains(levels, preferred) {
 				effort = preferred
 			}
-		} else if _, pinned, ok := matchAccountModel(harness, snap, profile.DefaultModel); ok && pinned == canonical {
+		} else if _, pinned, ok := matchAccountModelForAccount(harness, account, snap, profile.DefaultModel); ok && pinned == canonical {
 			if preferred := strings.ToLower(strings.TrimSpace(profile.ReasoningEffort)); slices.Contains(levels, preferred) {
 				effort = preferred
 			}
