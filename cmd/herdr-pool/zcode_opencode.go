@@ -130,9 +130,15 @@ func isZcodeOpencodeSnapshot(harness, accID string, snap AccountQuotaSnap) bool 
 		return false
 	}
 	// Bare snapshots without identity fields (or an OpenCode view without an
-	// account ID) are recognized by their native GLM model IDs.
+	// account ID) are recognized only by native ZCode GLM IDs (never by
+	// other providers' prefixed IDs like opencode-go/glm-5.3-flash).
 	for _, m := range snap.Models {
-		if zcodecatalog.IsNativeGLM(stripZcodeProviderPrefix(m.ID)) {
+		grp := strings.ToLower(strings.TrimSpace(m.Group))
+		if strings.Contains(grp, "opencode") || strings.Contains(grp, "openrouter") || strings.Contains(grp, "google") || strings.Contains(grp, "command code") {
+			continue
+		}
+		base := stripZcodeProviderPrefix(m.ID)
+		if !strings.Contains(base, "/") && zcodecatalog.IsNativeGLM(base) {
 			return true
 		}
 	}

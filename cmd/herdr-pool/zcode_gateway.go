@@ -54,15 +54,19 @@ func readZcodeVaultCredential(vault string) (apiKey, baseURL string, err error) 
 	return "", "", errors.New("sign in to ZCode first")
 }
 
-func zcodeUpstreamMessagesURL(baseURL string) string {
+func zcodeUpstreamMessagesURL(baseURL string) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
 		base = defaultZcodeAnthropicURL
 	}
-	if strings.HasSuffix(strings.ToLower(base), "/v1") {
-		return base + "/messages"
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("invalid ZCode base URL")
 	}
-	return base + "/v1/messages"
+	if strings.HasSuffix(strings.ToLower(base), "/v1") {
+		return base + "/messages", nil
+	}
+	return base + "/v1/messages", nil
 }
 
 func zcodeCredential(p Paths, ws WorkspaceResolution, account string, model ModelInfoSnap, effort string) (apiCredential, error) {
@@ -136,7 +140,7 @@ func (g *zcodeGateway) messagesTarget() (string, error) {
 		}
 		base = resolved
 	}
-	return zcodeUpstreamMessagesURL(base), nil
+	return zcodeUpstreamMessagesURL(base)
 }
 
 func zcodeAuthorizedModel(models map[string]ModelInfoSnap, requested string) (ModelInfoSnap, string, bool) {

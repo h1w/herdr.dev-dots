@@ -157,13 +157,13 @@ func inspectModelCard(p Paths, reg Registry, st PoolStatus, snaps map[string]Acc
 	local := OrchestratorModel{ID: id}
 	accounts := make([]AccountStatus, 0)
 	for _, acc := range st.Accounts {
-		if acc.Harness != h || (account != "" && acc.ID != account) {
+		if !accountSupportsHarnessStatus(acc, h) || (account != "" && acc.ID != account) {
 			continue
 		}
 		snap := snaps[acc.ID]
 		for _, raw := range snap.Models {
-			m := normalizeCatalogModel(h, raw)
-			if formatAccountModelID(h, m) != id || skipModelInCatalog(h, snap, m) {
+			m := normalizeCatalogModelForAccount(h, acc.ID, snap, raw)
+			if formatAccountModelIDForAccount(h, acc.ID, snap, m) != id || skipModelInCatalogForAccount(h, acc.ID, snap, m) {
 				continue
 			}
 			accounts = append(accounts, acc)

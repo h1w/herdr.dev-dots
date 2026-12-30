@@ -612,11 +612,14 @@ func TestZcodeVaultCredentialReadFallbackAndDefaultBaseURL(t *testing.T) {
 	if err != nil || key != "cli-key" || base != "https://custom.example/anthropic" {
 		t.Fatalf("cli credential = %q, %q, %v", key, base, err)
 	}
-	if got := zcodeUpstreamMessagesURL(""); got != defaultZcodeAnthropicURL+"/v1/messages" {
-		t.Fatalf("default upstream URL = %q", got)
+	if got, err := zcodeUpstreamMessagesURL(""); err != nil || got != defaultZcodeAnthropicURL+"/v1/messages" {
+		t.Fatalf("default upstream URL = %q, %v", got, err)
 	}
-	if got := zcodeUpstreamMessagesURL("https://api.z.ai/api/anthropic/v1"); got != "https://api.z.ai/api/anthropic/v1/messages" {
-		t.Fatalf("v1 upstream URL = %q", got)
+	if got, err := zcodeUpstreamMessagesURL("https://api.z.ai/api/anthropic/v1"); err != nil || got != "https://api.z.ai/api/anthropic/v1/messages" {
+		t.Fatalf("v1 upstream URL = %q, %v", got, err)
+	}
+	if got, err := zcodeUpstreamMessagesURL("file:///etc/passwd"); err == nil {
+		t.Fatalf("expected invalid scheme to fail, got %q", got)
 	}
 }
 
@@ -984,5 +987,61 @@ func TestZcodeOpencodeModelCardReferenceMatchesNativeZcode(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("missing opencode zcode alias row: %+v", rows)
+	}
+}
+
+func TestZcodeOpencodeBareSnapshotDoesNotMisclassifyOtherProviders(t *testing.T) {
+	goSnap := AccountQuotaSnap{
+		Status: "ok",
+		Models: []ModelInfoSnap{{ID: "opencode-go/glm-5.3-flash", Group: "OpenCode Go"}},
+	}
+	if isZcodeOpencodeSnapshot("opencode", "", goSnap) {
+		t.Fatal("opencode-go/glm-5.3-flash bare snapshot was misclassified as ZCode")
+	}
+	barePrefixed := AccountQuotaSnap{
+		Status: "ok",
+		Models: []ModelInfoSnap{{ID: "opencode/glm-5.3-flash"}},
+	}
+	if isZcodeOpencodeSnapshot("opencode", "", barePrefixed) {
+		t.Fatal("opencode/glm-5.3-flash bare snapshot was misclassified as ZCode")
+	}
+	bareNative := AccountQuotaSnap{
+		Status: "ok",
+		Models: []ModelInfoSnap{{ID: "GLM-5.3-Flash"}},
+	}
+	if !isZcodeOpencodeSnapshot("opencode", "", bareNative) {
+		t.Fatal("native GLM-5.3-Flash bare snapshot was not recognized as ZCode")
+	}
+}
+
+func TestZcodeOpencodeInspectModelCard(t *testing.T) {
+	p := Paths{ConfigDir: t.TempDir(), DataDir: t.TempDir()}
+	reg := defaultRegistry()
+	acc := AccountStatus{ID: "zcode-1", Harness: "zcode", AllowHerdr: true, Active: true}
+	st := PoolStatus{
+		Accounts: []AccountStatus{acc},
+		Profiles: []ProfileInfo{{ID: "opencode/developer", Harness: "opencode", Name: "developer", Enabled: true}},
+	}
+	quota := &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 90}}
+	snaps := map[string]AccountQuotaSnap{
+		"zcode-1": {
+			AccountID: "zcode-1", Harness: "zcode", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: quota},
+			Models: []ModelInfoSnap{{ID: "GLM-5.3-Flash", Name: "GLM-5.3-Flash"}},
+		},
+	}
+	policy := ResolvedSpacePolicy{
+		AllowedAccounts:        []string{"zcode-1"},
+		AllowedProfiles:        []string{"opencode/developer"},
+		EffectiveEnabledModels: map[string][]string{"zcode-1": {"GLM-5.3-Flash"}},
+		JevAutoSelect:          true,
+		MinQuotaPct:            2,
+	}
+	view, err := inspectModelCard(p, reg, st, snaps, policy, "opencode", "zcode/GLM-5.3-Flash", "zcode-1", "global")
+	if err != nil {
+		t.Fatalf("inspectModelCard failed for opencode zcode route: %v", err)
+	}
+	if view.Harness != "opencode" || view.Model != "zcode/GLM-5.3-Flash" || view.Provider != "zcode" || !view.Enabled || !view.Available {
+		t.Fatalf("unexpected model card view: %+v", view)
 	}
 }

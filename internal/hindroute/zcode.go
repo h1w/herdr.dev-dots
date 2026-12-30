@@ -46,7 +46,11 @@ func ZcodeCredentials(vaultRoot, accountID, proxyID, proxyURL string) (apiKey, b
 	if key == "" || !validZcodeKey(key) {
 		return "", ""
 	}
-	return key, zcodeChatBaseURL(extractedBase, fromBigModel)
+	resolvedBase := zcodeChatBaseURL(extractedBase, fromBigModel)
+	if resolvedBase == "" {
+		return "", ""
+	}
+	return key, resolvedBase
 }
 
 func extractZcodeFile(path string) (apiKey, baseURL string, fromBigModel bool) {
@@ -209,6 +213,10 @@ func zcodeChatBaseURL(raw string, fromBigModel bool) string {
 	trimmed = strings.TrimRight(trimmed, "/")
 	if trimmed == "" {
 		return DefaultZcodeChatBaseURL
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return ""
 	}
 	return trimmed
 }
