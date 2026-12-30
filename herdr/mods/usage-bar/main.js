@@ -606,6 +606,11 @@ function modelTierBadge(account, m, providerLabel) {
   const h = String(account?.harness || "").toLowerCase();
   const provider = account?.provider;
   const isFree = m?.is_free === true;
+  const fid = String(m?._fid || m?.id || "").trim().toLowerCase();
+  const zcodeBadge = () => isFree
+    ? { key: "zcode_free", label: "ZCODE FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
+    : { key: "zcode", label: "ZCODE", bg: "#0284c722", border: "#0ea5e966", fg: "#38bdf8" };
+  if (h === "zcode") return zcodeBadge();
   if (h === "opencode") {
     // The harness runs both OpenCode's catalog and independent API providers.
     // An API-key account's provider takes precedence over model IDs and groups.
@@ -615,8 +620,10 @@ function modelTierBadge(account, m, providerLabel) {
         ? { key: "api", label: `${label} FREE`, bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
         : { key: "api", label, bg: "#94a3b822", border: "#94a3b866", fg: "#94a3b8" };
     }
+    if (!provider && (account?.harness === "zcode" || account?.auth_provider === "zcode" || fid.startsWith("zcode/"))) {
+      return zcodeBadge();
+    }
     const grp = String(m?.group || "").trim().toLowerCase();
-    const fid = String(m?._fid || m?.id || "").trim().toLowerCase();
     if (!provider && (account?.auth_provider === "commandcode" || fid.startsWith("commandcode/"))) {
       return isFree
         ? { key: "free", label: "COMMAND CODE FREE", bg: "#16a34a22", border: "#22c55e66", fg: "#22c55e" }
@@ -675,6 +682,9 @@ function renderPriorityProviderBadge(entry, provider, t) {
   } else if (id === "commandcode") {
     badge = modelTierBadge({ harness: "opencode", auth_provider: id }, model);
     badge.title = "Command Code";
+  } else if (id === "zcode") {
+    badge = modelTierBadge({ harness: "zcode" }, model);
+    badge.title = "ZCode (Z.AI GLM)";
   } else if (id === GOOGLE_STUDIO || id === "openrouter") {
     badge = modelTierBadge({ harness: "opencode", provider: id }, model);
   } else {
@@ -683,7 +693,7 @@ function renderPriorityProviderBadge(entry, provider, t) {
     badge.title = id && id !== fullName ? `${fullName} (${id})` : fullName;
   }
   badge.title ||= ({ go: "OpenCode Go", opencode_go: "OpenCode Go", zen: "OpenCode Zen", opencode_zen: "OpenCode Zen",
-    typesafe: "TypeSafe API", [GOOGLE_STUDIO]: "Google AI Studio", openrouter: "OpenRouter" })[id] ||
+    zcode: "ZCode (Z.AI GLM)", typesafe: "TypeSafe API", [GOOGLE_STUDIO]: "Google AI Studio", openrouter: "OpenRouter" })[id] ||
     provider?.label || id || "Unknown provider";
   const background = String(t?.background || "");
   const rgb = background.match(/^#([\da-f]{3}|[\da-f]{6})$/i)?.[1];
@@ -691,7 +701,9 @@ function renderPriorityProviderBadge(entry, provider, t) {
     [0, 2, 4].map((i) => parseInt(rgb.slice(i, i + 2), 16))) : null;
   if (channels && (0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]) / 255 > 0.6) {
     badge.fg = badge.key === "google" || badge.key === "go" ? "#1d4ed8" :
-      badge.key === "commandcode" ? "#0f766e" : badge.key === "api" ? "#334155" : "#6b21a8";
+      badge.key === "commandcode" ? "#0f766e" :
+      badge.key === "zcode" ? "#0369a1" : badge.key === "zcode_free" ? "#166534" :
+      badge.key === "api" ? "#334155" : "#6b21a8";
   }
   return renderTierBadgeEl(badge);
 }
@@ -700,7 +712,7 @@ function modelFilterOptions(account, models) {
   const list = Array.isArray(models) ? models : [];
   const h = String(account?.harness || "").toLowerCase();
   if (h === "opencode" && account?.auth_provider !== "commandcode" && !isCustomAPIKeyProvider(account?.provider)) {
-    const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0, or: 0, or_free: 0, google: 0 };
+    const counts = { go: 0, go_free: 0, zen: 0, zen_free: 0, or: 0, or_free: 0, google: 0, zcode: 0, zcode_free: 0 };
     for (const m of list) {
       const b = modelTierBadge(account, m);
       if (b && counts[b.key] !== undefined) counts[b.key]++;
@@ -713,6 +725,8 @@ function modelFilterOptions(account, models) {
     if (counts.or > 0) opts.push({ key: "or", label: `OpenRouter (${counts.or})` });
     if (counts.or_free > 0) opts.push({ key: "or_free", label: `OpenRouter Free (${counts.or_free})` });
     if (counts.google > 0) opts.push({ key: "google", label: `Google AI Studio (${counts.google})` });
+    if (counts.zcode > 0) opts.push({ key: "zcode", label: `ZCode (${counts.zcode})` });
+    if (counts.zcode_free > 0) opts.push({ key: "zcode_free", label: `ZCode Free (${counts.zcode_free})` });
     return opts.length > 2 ? opts : [];
   }
   const freeCount = list.filter((m) => m?.is_free === true).length;
@@ -2773,7 +2787,9 @@ export default class UsageBar extends View {
     const modes = this.launchModes[policyKey];
     const result = [];
     for (const account of this.accounts) {
-      if (account.harness !== harness) continue;
+      const isZCodeForOpenCode = harness === "opencode" && account.harness === "zcode" &&
+        !account.provider && !account.auth_provider;
+      if (account.harness !== harness && !isZCodeForOpenCode) continue;
       if (!isAPIKeyAccount(account)) {
         if (account.harness === "zcode" || account.auth_provider === "commandcode") {
           const allowed = this.spaceIdPolicies && Array.isArray(policy?.allowed_accounts)
@@ -8119,7 +8135,10 @@ export default class UsageBar extends View {
       const isEditing = this.editingProfile?.id === pr.id;
       const isAccOpen = this.profileAccPickerId === pr.id;
       const matchingAccs = isOrch ? this.orchestratorAccounts(pr.harness)
-        : isAccOpen ? this.accounts.filter((a) => a.harness === pr.harness && !isAPIKeyAccount(a)).sort(compareAccountLabels) : [];
+        : isAccOpen ? this.accounts.filter((a) => (
+            a.harness === pr.harness ||
+            (pr.harness === "opencode" && a.harness === "zcode" && !a.provider && !a.auth_provider)
+          ) && !isAPIKeyAccount(a)).sort(compareAccountLabels) : [];
       const manualOnly = isOrch && matchingAccs.length > 0 && matchingAccs.every((a) => a.manual_only);
       const noKeys = isOrch && pr.harness === "opencode" && matchingAccs.length === 0;
       const preview = promptPreview(pr.system_prompt);
@@ -15036,6 +15055,32 @@ export default class UsageBar extends View {
                           .child("⚡ Orchestrator")
                       )
                     )
+                    .when(Boolean(
+                      this.account?.id &&
+                      this.account?.harness === "zcode" &&
+                      !this.account?.provider &&
+                      !this.account?.auth_provider
+                    ), (el) =>
+                      el.child(
+                        h_flex()
+                          .id("usage-popup-launch-opencode-orch")
+                          .flex_none()
+                          .px(8)
+                          .py(3)
+                          .rounded(5)
+                          .bg(t.surface)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(11)
+                          .font_medium()
+                          .text_color(t.foreground)
+                          .hover((s) => s.bg(t.hover))
+                          .cursor_pointer()
+                          .tooltip(`Launch sandboxed OPENCODE Orchestrator using ${name} in active Space`)
+                          .on_click(() => this.openOrchestratorInTab("opencode", this.account.id, name))
+                          .child("⚡ OpenCode")
+                      )
+                    )
                     .child(
                       h_flex()
                         .id("usage-popup-refresh")
@@ -16187,7 +16232,7 @@ export default class UsageBar extends View {
             sandbox_proxy: "same_as_account",
           }));
 
-    const accountQuotaChip = (acc) => {
+    const accountQuotaChip = (acc, targetHarness) => {
       const snap = this.snapshots?.[acc.id];
       const limits = snap ? primaryLimits(snap) : null;
       const status = snap?.status || "loading";
@@ -16217,7 +16262,7 @@ export default class UsageBar extends View {
               : status;
 
       return h_flex()
-        .id(`orch-launch-acc-${acc.id}`)
+        .id(`orch-launch-acc-${targetHarness}-${acc.id}`)
         .h(26)
         .px(8)
         .gap(5)
@@ -16229,8 +16274,8 @@ export default class UsageBar extends View {
         .border_color(t.border)
         .cursor_pointer()
         .hover((s) => s.border_color(t.accent).bg(t.hover))
-        .tooltip(`Launch ${harnessBadgeLabel(acc.harness)} Orchestrator on ${acc.label}${snap?.email ? ` (${snap.email})` : ""}`)
-        .on_click(() => this.openOrchestratorInTab(acc.harness, acc.id, acc.label))
+        .tooltip(`Launch ${harnessBadgeLabel(targetHarness)} Orchestrator on ${acc.label}${snap?.email ? ` (${snap.email})` : ""}`)
+        .on_click(() => this.openOrchestratorInTab(targetHarness, acc.id, acc.label))
         .child(div().size(6).rounded_full().bg(dotColor).flex_none())
         .child(div().text_size(11).font_medium().text_color(t.foreground).child(acc.label))
         .when(acc.manual_only, (el) => el.child(div().text_size(10).text_color(t.accent).child("Separate")))
@@ -16683,7 +16728,7 @@ export default class UsageBar extends View {
                       .gap(5)
                       .items_center()
                       .flex_wrap()
-                      .children(filteredAccs.map(accountQuotaChip))
+                      .children(filteredAccs.map((acc) => accountQuotaChip(acc, orch.harness)))
                   )
                 )
                 .when(hasAccs && filteredAccs.length === 0, (el) =>

@@ -324,7 +324,7 @@ export class PriorityPanel {
           .child(div().min_w(0).truncate().child(m.name || m.id))
           .when(Boolean(m.name && m.name !== m.id), (el) =>
             el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(m.id)))))
-      .when(this.allowManualModel && this.draftProvider?.id !== "commandcode", (el) => el
+      .when(this.allowManualModel && this.draftProvider?.id !== "commandcode" && this.draftProvider?.id !== "zcode", (el) => el
         .child(fieldLabel(t, `Add a model ID to ${providerLabel(this.draftProvider)}'s catalog`))
         .child(h_flex().w_full().gap(5).items_center()
           .child(Input.new(this.manualModelInput).id(`${p}-model-manual-id`).flex_1().min_w(0).h(26).px(7)

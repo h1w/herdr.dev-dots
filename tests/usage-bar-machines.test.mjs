@@ -598,9 +598,9 @@ test("Separate Google keys allow a pinned orchestrator and do not enable Auto", 
   await f.tasks.at(-1);
   let tree = f.view.renderOrchestratorLauncher(f.cx);
   assert.equal(findNode(tree, "orch-launch-auto-opencode").events.on_click, undefined);
-  assert.equal(findNode(tree, "orch-launch-acc-gai-3"), undefined);
-  assert.ok(hasText(findNode(tree, "orch-launch-acc-gai-2"), "Separate"));
-  eventFor(tree, "orch-launch-acc-gai-2", "on_click")(null, f.cx);
+  assert.equal(findNode(tree, "orch-launch-acc-opencode-gai-3"), undefined);
+  assert.ok(hasText(findNode(tree, "orch-launch-acc-opencode-gai-2"), "Separate"));
+  eventFor(tree, "orch-launch-acc-opencode-gai-2", "on_click")(null, f.cx);
   const args = f.commands.at(-1).args.argv;
   assert.equal(args[args.indexOf("--account") + 1], key.id);
   f.view.accounts = [...accounts, { ...key, id: "gai-1", manual_only: false }];
@@ -1858,11 +1858,11 @@ test("both launch pickers respect Space key modes without changing the Accounts 
   const f = await fixture(bar.overlays.at(-1).props);
   f.setPaneCwd("/live");
   let tree = f.view.render(f.cx);
-  assert.equal(findNode(tree, "orch-launch-acc-gai-1"), undefined);
-  assert.equal(findNode(tree, "orch-launch-acc-vendor-1"), undefined);
+  assert.equal(findNode(tree, "orch-launch-acc-opencode-gai-1"), undefined);
+  assert.equal(findNode(tree, "orch-launch-acc-opencode-vendor-1"), undefined);
   assert.equal(findNode(tree, "orch-launch-auto-opencode").events.on_click, undefined);
-  assert.ok(hasText(findNode(tree, "orch-launch-acc-or-1"), "Separate"));
-  eventFor(tree, "orch-launch-acc-or-1", "on_click")(null, f.cx);
+  assert.ok(hasText(findNode(tree, "orch-launch-acc-opencode-or-1"), "Separate"));
+  eventFor(tree, "orch-launch-acc-opencode-or-1", "on_click")(null, f.cx);
   const args = f.commands.at(-1).args.argv;
   assert.equal(args[args.indexOf("--account") + 1], "or-1");
   assert.equal(args[args.indexOf("--space") + 1], "/live");
@@ -1892,8 +1892,8 @@ test("both launch pickers respect Space key modes without changing the Accounts 
   await f.tasks.at(-1);
   tree = f.view.render(f.cx);
   eventFor(tree, "orch-launch-auto-opencode", "on_click");
-  assert.ok(findNode(tree, "orch-launch-acc-gai-1"));
-  assert.ok(!hasText(findNode(tree, "orch-launch-acc-or-1"), "Separate"));
+  assert.ok(findNode(tree, "orch-launch-acc-opencode-gai-1"));
+  assert.ok(!hasText(findNode(tree, "orch-launch-acc-opencode-or-1"), "Separate"));
 });
 
 test("late replies cannot overwrite the selected machine, including A → B → A", async () => {
@@ -2187,12 +2187,12 @@ test("the launcher recognizes custom API keys without Accounts provider discover
   assert.equal(f.view.snapshots[key.id].status, "ok");
   assert.equal(f.view.snapshots[key.id].models[0].id, model.id);
   const tree = f.view.renderOrchestratorLauncher(f.cx);
-  assert.ok(findNode(tree, "orch-launch-acc-eligible-key"));
-  assert.ok(findNode(tree, "orch-launch-acc-eligible-key").items.some((child) => child.items?.includes("API key")));
-  assert.ok(findNode(tree, "orch-launch-acc-oauth"));
-  assert.equal(findNode(tree, "orch-launch-acc-disabled-key"), undefined);
-  assert.equal(findNode(tree, "orch-launch-acc-empty-selection-key"), undefined);
-  eventFor(tree, "orch-launch-acc-eligible-key", "on_click")(null, f.cx);
+  assert.ok(findNode(tree, "orch-launch-acc-opencode-eligible-key"));
+  assert.ok(findNode(tree, "orch-launch-acc-opencode-eligible-key").items.some((child) => child.items?.includes("API key")));
+  assert.ok(findNode(tree, "orch-launch-acc-opencode-oauth"));
+  assert.equal(findNode(tree, "orch-launch-acc-opencode-disabled-key"), undefined);
+  assert.equal(findNode(tree, "orch-launch-acc-opencode-empty-selection-key"), undefined);
+  eventFor(tree, "orch-launch-acc-opencode-eligible-key", "on_click")(null, f.cx);
   const launch = f.commands.at(-1);
   assert.equal(launch.command, "tab.new");
   assert.equal(launch.args.argv[launch.args.argv.indexOf("--account") + 1], key.id);
@@ -6181,25 +6181,25 @@ test("profile and orchestrator account pickers sort alphabetically, scroll, and 
   const chipIds = [];
   const walkChips = (node) => {
     if (!node || typeof node !== "object") return;
-    if (typeof node.key === "string" && node.key.startsWith("orch-launch-acc-")) chipIds.push(node.key);
+    if (typeof node.key === "string" && node.key.startsWith("orch-launch-acc-opencode-")) chipIds.push(node.key);
     for (const child of node.items ?? []) walkChips(child);
   };
   walkChips(card);
   assert.deepEqual(chipIds, [
-    "orch-launch-acc-dl-2",
-    "orch-launch-acc-dl-10",
-    "orch-launch-acc-gai-1",
-    "orch-launch-acc-gai-2",
-    "orch-launch-acc-or-1",
-    "orch-launch-acc-rc-2",
-    "orch-launch-acc-th-1",
+    "orch-launch-acc-opencode-dl-2",
+    "orch-launch-acc-opencode-dl-10",
+    "orch-launch-acc-opencode-gai-1",
+    "orch-launch-acc-opencode-gai-2",
+    "orch-launch-acc-opencode-or-1",
+    "orch-launch-acc-opencode-rc-2",
+    "orch-launch-acc-opencode-th-1",
   ]);
 
   launcher.view.orchAccountSearch.set_value("google");
   orchTree = launcher.view.renderOrchestratorLauncher(launcher.cx);
-  assert.ok(findNode(orchTree, "orch-launch-acc-gai-1"));
-  assert.ok(findNode(orchTree, "orch-launch-acc-gai-2"));
-  assert.equal(findNode(orchTree, "orch-launch-acc-th-1"), undefined);
+  assert.ok(findNode(orchTree, "orch-launch-acc-opencode-gai-1"));
+  assert.ok(findNode(orchTree, "orch-launch-acc-opencode-gai-2"));
+  assert.equal(findNode(orchTree, "orch-launch-acc-opencode-th-1"), undefined);
   assert.ok(findNode(orchTree, "orch-launcher-search-clear"));
 
   // Space Pool promotion clears manual_only in orchestratorAccounts and enables Launch Auto.
@@ -6215,8 +6215,8 @@ test("profile and orchestrator account pickers sort alphabetically, scroll, and 
     },
   });
   const promotedTree = promotedLauncher.view.renderOrchestratorLauncher(promotedLauncher.cx);
-  assert.ok(findNode(promotedTree, "orch-launch-acc-rc-paid-2"));
-  assert.equal(hasText(findNode(promotedTree, "orch-launch-acc-rc-paid-2"), "Separate"), false,
+  assert.ok(findNode(promotedTree, "orch-launch-acc-opencode-rc-paid-2"));
+  assert.equal(hasText(findNode(promotedTree, "orch-launch-acc-opencode-rc-paid-2"), "Separate"), false,
     "Space-promoted Pool key does not show Separate badge");
   assert.ok(findNode(promotedTree, "orch-launch-auto-opencode").events.on_click,
     "Space-promoted Pool key enables Launch Auto");
