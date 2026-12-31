@@ -105,10 +105,15 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 		}
 		model, effort := meta.Model, meta.Effort
 		if meta.Orchestrator {
-			profile = "Orchestrator"
+			spaceID := firstSidebarValue(meta.SpaceID, terminal.SpaceID)
+			root := orchestratorStateRoot(p, spaceID, meta.SpaceKey, meta.Harness)
+			if meta.Profile == "orchestrator/"+meta.Harness {
+				profile = "Orchestrator"
+			} else if harness, name, err := parseProfileID(meta.Profile); err == nil && harness == meta.Harness {
+				profile = name
+				root = orchestratorProfileStateRoot(p, spaceID, meta.SpaceKey, meta.Harness, name)
+			}
 			if model == "" || effort == "" {
-				spaceID := firstSidebarValue(meta.SpaceID, terminal.SpaceID)
-				root := orchestratorStateRoot(p, spaceID, meta.SpaceKey, meta.Harness)
 				savedModel, savedEffort := readOrchestratorModelDefaults(root, meta.Harness)
 				if meta.Harness == "opencode" && savedModel == "" {
 					savedModel, savedEffort = readOpencodeProfileModel(filepath.Join(p.SessionDir(meta.RunID), "state", "opencode-cfg"))

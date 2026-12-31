@@ -203,7 +203,19 @@ func browserSessionEligible(p Paths, m SessionMeta, spaceID string) bool {
 		return false
 	}
 	if m.Orchestrator {
-		return m.NetworkMode == NetModeHost && m.Profile == "orchestrator/"+m.Harness && activityTerminalID.MatchString(m.TerminalID)
+		if m.NetworkMode != NetModeHost || !isValidOrchestratorProfile(m.Harness, m.Profile) || !activityTerminalID.MatchString(m.TerminalID) {
+			return false
+		}
+		if m.Profile == "orchestrator/"+m.Harness {
+			return true
+		}
+		// A live --as-orchestrator profile must still exist in the profile catalog.
+		harness, name, err := parseProfileID(m.Profile)
+		if err != nil || harness != m.Harness {
+			return false
+		}
+		_, err = loadProfileInfo(p, harness, name)
+		return err == nil
 	}
 	if (m.NetworkMode != NetModeHost && m.NetworkMode != NetModeIsolated) ||
 		m.Profile == "" || m.Profile == "orchestrator/"+m.Harness ||

@@ -341,7 +341,7 @@ func questionParent(p Paths, worker SessionMeta, term coreTerminal) bool {
 		if m.SpaceID != worker.SpaceID || (m.SpaceID == "" && (m.SpaceKey == "" || m.SpaceKey != worker.SpaceKey)) {
 			return false
 		}
-		return m.Orchestrator && m.TerminalID == term.Address && m.Harness != "" && m.Profile == "orchestrator/"+m.Harness &&
+		return m.Orchestrator && m.TerminalID == term.Address && m.Harness != "" && isValidOrchestratorProfile(m.Harness, m.Profile) &&
 			term.Status.App == terminalApp(m.Harness) &&
 			!m.EditProfile && m.EndedAt == "" && m.StartedAt <= worker.StartedAt &&
 			sidebarLaunchDelay(m, sidebarTerminal{CreatedMS: term.CreatedMS}) >= 0

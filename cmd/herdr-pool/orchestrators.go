@@ -30,6 +30,34 @@ func orchestratorStateRoot(p Paths, spaceID, spaceKey, harness string) string {
 	return filepath.Join(p.DataDir, "orchestrator-state", fmt.Sprintf("%x", sha256.Sum256([]byte(identity))), harness)
 }
 
+// A regular profile launched with --as-orchestrator gets its own persistent
+// state root per Space and profile, independent of the built-in
+// orchestrator/<harness> session in the same Space.
+func orchestratorProfileStateRoot(p Paths, spaceID, spaceKey, harness, profName string) string {
+	identity := "id:" + spaceID
+	if spaceID == "" {
+		identity = "path:" + spaceKey
+	}
+	key := identity + "|profile:" + harness + "/" + profName
+	return filepath.Join(p.DataDir, "orchestrator-state", fmt.Sprintf("%x", sha256.Sum256([]byte(key))), harness)
+}
+
+// isValidOrchestratorProfile reports whether a host orchestrator session's
+// profile identifies either the built-in system orchestrator or a regular
+// profile of the same harness launched with --as-orchestrator.
+func isValidOrchestratorProfile(harness, profile string) bool {
+	harness = strings.TrimSpace(harness)
+	profile = strings.TrimSpace(profile)
+	if harness == "" {
+		return false
+	}
+	if profile == "orchestrator/"+harness {
+		return true
+	}
+	parsedHarness, _, err := parseProfileID(profile)
+	return err == nil && parsedHarness == harness
+}
+
 // The runtime home contains credentials and config staged for the current launch.
 // Keep a single writer per Space and harness until the final vault sync completes.
 func lockOrchestratorState(root string) (*os.File, error) {

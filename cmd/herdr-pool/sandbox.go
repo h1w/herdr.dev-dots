@@ -883,6 +883,33 @@ func validateJevRunPolicy(policy ResolvedSpacePolicy, req JevRunPolicyCheck) err
 	return nil
 }
 
+// --as-orchestrator elevates a regular profile to host orchestrator capabilities.
+// It must never be requested from inside another orchestrator sandbox, where a
+// delegated worker command is the only supported way to start child work.
+func validateAsOrchestratorLaunch(profile, orchestrator, role, harness, handoffFrom, sessionID string, auto, editProfile, resume, inOrchestratorEnv bool) error {
+	switch {
+	case strings.TrimSpace(orchestrator) != "":
+		return errors.New("--as-orchestrator cannot be combined with --orchestrator")
+	case inOrchestratorEnv:
+		return errors.New("--as-orchestrator is not allowed inside another orchestrator; launch delegated workers with normal worker commands")
+	case auto || strings.EqualFold(strings.TrimSpace(profile), "auto"):
+		return errors.New("--as-orchestrator requires --profile <harness>/<name> (not 'auto')")
+	case strings.TrimSpace(profile) == "":
+		return errors.New("--as-orchestrator requires --profile <harness>/<name>")
+	case strings.TrimSpace(role) != "":
+		return errors.New("--as-orchestrator cannot be combined with --role")
+	case strings.TrimSpace(harness) != "":
+		return errors.New("--as-orchestrator cannot be combined with --harness")
+	case editProfile:
+		return errors.New("--as-orchestrator cannot be combined with --edit-profile")
+	case strings.TrimSpace(handoffFrom) != "":
+		return errors.New("--as-orchestrator cannot be combined with --handoff-from")
+	case resume && strings.TrimSpace(sessionID) != "":
+		return errors.New("--as-orchestrator cannot be combined with --resume --session-id")
+	}
+	return nil
+}
+
 func cmdRun(p Paths, args []string) {
 	// Split args before and after "--"
 	var flagArgs []string
@@ -900,6 +927,7 @@ func cmdRun(p Paths, args []string) {
 
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	orchestratorFlag := fs.String("orchestrator", "", "launch the built-in system orchestrator sandbox for a harness ("+supportedHarnessIDs()+")")
+	asOrchestratorFlag := fs.Bool("as-orchestrator", false, "launch --profile <harness>/<name> with full orchestrator host capabilities while keeping only the profile prompt, MCP servers and skills")
 	profileFlag := fs.String("profile", "", "profile ID (<harness>/<name>, or 'auto' for JEV auto-selection)")
 	roleFlag := fs.String("role", "", "role profile name in manual mode (e.g. developer, reviewer)")
 	harnessFlag := fs.String("harness", "", "legacy filter, unavailable for JEV worker launches")
@@ -924,7 +952,10 @@ func cmdRun(p Paths, args []string) {
 	_ = fs.Parse(flagArgs)
 
 	orchestratorStr := strings.TrimSpace(*orchestratorFlag)
-	isOrchestrator := orchestratorStr != ""
+	isSystemOrchestrator := orchestratorStr != ""
+	isHostProfile := *asOrchestratorFlag
+	isOrchestrator := isSystemOrchestrator || isHostProfile
+	inOrchestratorEnv := strings.TrimSpace(os.Getenv("HERDR_POOL_ORCHESTRATOR")) == "1"
 	spaceID := strings.TrimSpace(*spaceIDFlag)
 	if !isOrchestrator {
 		spaceID, _, _ = spaceCommandContext(p, *spaceFlag, spaceID)
@@ -939,19 +970,25 @@ func cmdRun(p Paths, args []string) {
 	}
 	modelQuery := strings.TrimSpace(*modelFlag)
 	effortQuery := strings.ToLower(strings.TrimSpace(*effortFlag))
-	useAutoJev := *autoFlag || strings.EqualFold(profileStr, "auto")
-	if strings.EqualFold(profileStr, "auto") {
-		profileStr = ""
-	}
 	requestedID := strings.TrimSpace(*sessionIDFlag)
 	if requestedID != "" && !validRunID(requestedID) {
 		fatal("invalid worker run ID %q", requestedID)
+	}
+	handoffFrom := strings.TrimSpace(*handoffFromFlag)
+	if isHostProfile {
+		if err := validateAsOrchestratorLaunch(profileStr, orchestratorStr, roleStr, harnessFilter, handoffFrom, requestedID,
+			*autoFlag, *editProfileFlag, *resumeFlag, inOrchestratorEnv); err != nil {
+			fatal("%v", err)
+		}
+	}
+	useAutoJev := *autoFlag || strings.EqualFold(profileStr, "auto")
+	if strings.EqualFold(profileStr, "auto") {
+		profileStr = ""
 	}
 	sessionID := ""
 	if *resumeFlag {
 		sessionID = requestedID
 	}
-	handoffFrom := strings.TrimSpace(*handoffFromFlag)
 	if handoffFrom != "" && *resumeFlag {
 		fatal("--handoff-from starts a fresh session and cannot be combined with --resume")
 	}
@@ -1011,11 +1048,11 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 	}
-	if isOrchestrator {
+	if isSystemOrchestrator {
 		if useAutoJev || profileStr != "" || roleStr != "" || harnessFilter != "" {
 			fatal("--orchestrator cannot be combined with --auto, --profile, --role, or --harness")
 		}
-	} else {
+	} else if !isHostProfile {
 		if !useAutoJev && profileStr == "" && roleStr == "" {
 			fatal("usage: herdr-pool run (--orchestrator <%s> | --auto | --profile <%s>/<name> | --role <name>) [--account auto] [--cwd <path>] [--space <path>] [--space-id <id>] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe())
 		}
@@ -1038,7 +1075,7 @@ func cmdRun(p Paths, args []string) {
 		profName string
 		spec     HarnessSpec
 	)
-	if isOrchestrator {
+	if isSystemOrchestrator {
 		var oerr error
 		spec, oerr = parseOrchestratorHarness(orchestratorStr)
 		if oerr != nil {
@@ -1081,7 +1118,11 @@ func cmdRun(p Paths, args []string) {
 
 	var orchestratorRoot string
 	if isOrchestrator {
-		orchestratorRoot = orchestratorStateRoot(p, spaceID, ws.SpaceKey, harness)
+		if isHostProfile {
+			orchestratorRoot = orchestratorProfileStateRoot(p, spaceID, ws.SpaceKey, harness, profName)
+		} else {
+			orchestratorRoot = orchestratorStateRoot(p, spaceID, ws.SpaceKey, harness)
+		}
 		lock, err := lockOrchestratorState(orchestratorRoot)
 		if err != nil {
 			fatal("open orchestrator state: %v", err)
@@ -1137,7 +1178,6 @@ func cmdRun(p Paths, args []string) {
 		jevModel    string
 	)
 
-	inOrchestratorEnv := strings.TrimSpace(os.Getenv("HERDR_POOL_ORCHESTRATOR")) == "1"
 	resumeSessionValid := sessionID != "" && source.Harness == harness && source.Profile == harness+"/"+profName
 	if sessionID != "" && !resumeSessionValid {
 		fatal("worker session %q has an incompatible harness or profile", sessionID)
@@ -1373,9 +1413,18 @@ func cmdRun(p Paths, args []string) {
 		}
 
 		if isOrchestrator {
-			profInfo, lerr = loadOrchestratorInfo(p, harness)
+			if isHostProfile {
+				profInfo, lerr = loadProfileInfo(p, harness, profName)
+			} else {
+				profInfo, lerr = loadOrchestratorInfo(p, harness)
+			}
 			if lerr != nil {
 				return lerr
+			}
+			if isHostProfile {
+				// Runtime model reconciliation treats elevated profiles like
+				// system orchestrators without altering the profile on disk.
+				profInfo.Orchestrator = true
 			}
 			savedModel, savedEffort := readOrchestratorModelDefaults(orchestratorRoot, harness)
 			if savedModel != "" {
@@ -1832,9 +1881,9 @@ func cmdRun(p Paths, args []string) {
 	hindsightDisabled := hindsightDisabledForRun(ws.Cwd)
 	var hindsightBankID, hindsightProject string
 	effectiveSystemPrompt := profInfo.SystemPrompt
-	if isOrchestrator {
+	if isSystemOrchestrator {
 		effectiveSystemPrompt = orchestratorLaunchPrompt(effectiveSystemPrompt)
-	} else {
+	} else if !isHostProfile {
 		effectiveSystemPrompt = workerLaunchPrompt(profInfo.Name, effectiveSystemPrompt)
 		if !*editProfileFlag && profInfo.AllowBrowser {
 			effectiveSystemPrompt = appendWorkerBrowserPromptHint(effectiveSystemPrompt)
