@@ -1914,6 +1914,18 @@ export default class UsageBar extends View {
         this.profileAccSearchFocused = false;
         cx.notify();
       });
+      this.profileHostPickerId = null;
+      this.profileHostSearchFocused = false;
+      this.profileHostSearch = InputState.new({ placeholder: "Search account / provider…" });
+      this.profileHostSearch.on("change", (_e, cx) => cx.notify());
+      this.profileHostSearch.on("focus", (_e, cx) => {
+        this.profileHostSearchFocused = true;
+        cx.notify();
+      });
+      this.profileHostSearch.on("blur", (_e, cx) => {
+        this.profileHostSearchFocused = false;
+        cx.notify();
+      });
       this.profileProxyPickerId = null;
       this.profileNameInput = InputState.new({
         placeholder: "Profile name (e.g. developer, reviewer)",
@@ -1980,6 +1992,7 @@ export default class UsageBar extends View {
             this.profileNameFocused ||
             this.profilePromptFocused ||
             this.profileAccSearchFocused ||
+            this.profileHostSearchFocused ||
             this.proxyInputFocused ||
             Object.values(this.apiKeyForms).some((form) => form.focused) ||
             this.jevOpencodeKeyFocused ||
@@ -1990,6 +2003,7 @@ export default class UsageBar extends View {
             this.editingProxyId ||
             this.savingProxyEdit ||
             this.profileAccPickerId ||
+            this.profileHostPickerId ||
             this.profileProxyPickerId ||
             this.apiKeyProxyPickerId ||
             Object.values(this.apiKeyAddMenus).some(Boolean) ||
@@ -2304,6 +2318,8 @@ export default class UsageBar extends View {
       this.peExtraRWInput,
       this.peMcpNameInput,
       this.peMcpJsonInput,
+      this.profileAccSearch,
+      this.profileHostSearch,
     ]) {
       if (st) {
         try {
@@ -4002,6 +4018,8 @@ export default class UsageBar extends View {
     this.profileError = "";
     this.confirmDeleteProfileId = null;
     this.profileAccPickerId = null;
+    this.profileHostPickerId = null;
+    this.profileHostSearch?.set_value("");
     this.profileProxyPickerId = null;
     this.profileNameInput?.set_value("");
     this.profilePromptInput?.set_value("");
@@ -4018,6 +4036,8 @@ export default class UsageBar extends View {
     this.profileError = "";
     this.confirmDeleteProfileId = null;
     this.profileAccPickerId = null;
+    this.profileHostPickerId = null;
+    this.profileHostSearch?.set_value("");
     this.profileProxyPickerId = null;
     this.profileNameInput?.set_value(this.profileNameValue);
     this.profilePromptInput?.set_value(this.profilePromptValue);
@@ -4280,6 +4300,41 @@ export default class UsageBar extends View {
       name: accLabel
         ? `${harnessBadgeLabel(harness)} · Orchestrator (${accLabel})`
         : `${harnessBadgeLabel(harness)} · Orchestrator`,
+      cwd,
+      spaceId: space?.id || "",
+      poolArgs: args,
+      useExternal: false,
+    });
+  }
+
+  openProfileAsOrchestratorInTab(profile, explicitAccId = "auto", explicitAccLabel = "") {
+    if (!profile?.id || !profile?.harness) return;
+    const accId = explicitAccId || "auto";
+    const space = activeSpace();
+    if ((space?.machine ?? null) !== this.target.machine) return;
+    const { folder: spaceFolder, cwd } = this.spaceFolders(space);
+    let accLabel = explicitAccLabel;
+    if (!accLabel && accId !== "auto") {
+      const found = (this.accounts ?? []).find((a) => a.id === accId);
+      if (found?.label) accLabel = found.label;
+    }
+    const args = [
+      "run",
+      "--as-orchestrator",
+      "--profile",
+      profile.id,
+      "--autonomous",
+      "--account",
+      accId,
+      "--cwd",
+      cwd,
+    ];
+    if (spaceFolder) args.push("--space", spaceFolder);
+    if (space?.id) args.push("--space-id", space.id);
+    this.launchPoolTarget({
+      name: accLabel
+        ? `${harnessBadgeLabel(profile.harness)} · ${profile.name} (${accLabel})`
+        : `${harnessBadgeLabel(profile.harness)} · ${profile.name}`,
       cwd,
       spaceId: space?.id || "",
       poolArgs: args,
@@ -7901,7 +7956,11 @@ export default class UsageBar extends View {
         if (this.busy && open) return;
         if (isProfile) {
           this.profileProxyPickerId = open ? id : null;
-          if (open) this.profileAccPickerId = null;
+          if (open) {
+            this.profileAccPickerId = null;
+            this.profileHostPickerId = null;
+            this.profileHostSearch?.set_value("");
+          }
         } else {
           this.proxyPickerAccountId = open ? id : null;
         }
@@ -8141,6 +8200,14 @@ export default class UsageBar extends View {
           ) && !isAPIKeyAccount(a)).sort(compareAccountLabels) : [];
       const manualOnly = isOrch && matchingAccs.length > 0 && matchingAccs.every((a) => a.manual_only);
       const noKeys = isOrch && pr.harness === "opencode" && matchingAccs.length === 0;
+      const isHostOpen = !isOrch && this.profileHostPickerId === pr.id;
+      const hostAccs = !isOrch ? this.orchestratorAccounts(pr.harness) : [];
+      const hostManualOnly = hostAccs.length > 0 && hostAccs.every((a) => a.manual_only);
+      const canHostAuto = hostAccs.some((a) => !a.manual_only);
+      const hostUnavailable = hostAccs.length === 0;
+      const hostUnavailableTip = pr.harness === "opencode" && this.accounts.some(isAPIKeyAccount)
+        ? "No OpenCode accounts available for Host mode. Check the keys and models allowed in this Space."
+        : `No ${harnessBadgeLabel(pr.harness)} accounts added yet — add one in Settings → Accounts.`;
       const preview = promptPreview(pr.system_prompt);
       const profileProxyPopover = this.renderProxyPicker(t, pr.id, pr.name, pr.sandbox_proxy || "same_as_account", true,
         (cx, value) => this.assignProfileProxy(cx, pr, value));
@@ -8154,13 +8221,26 @@ export default class UsageBar extends View {
         : [];
       const showAutoOpt = !manualOnly && !noKeys && (accTerms.length === 0 ||
         accTerms.every((term) => "auto best quota strategy".includes(term)));
+      const hostQuery = isHostOpen ? (this.profileHostSearch?.value() || "").trim().toLowerCase() : "";
+      const hostTerms = hostQuery ? hostQuery.split(/\s+/).filter(Boolean) : [];
+      const filteredHostAccs = isHostOpen
+        ? (hostTerms.length > 0
+          ? hostAccs.filter((a) => accountMatchesSearch(a, hostTerms, this.snapshots?.[a.id]))
+          : hostAccs)
+        : [];
+      const showHostAutoOpt = canHostAuto && (hostTerms.length === 0 ||
+        hostTerms.every((term) => "auto best quota strategy".includes(term)));
 
       const openAsPopover = Popover.new(`prof-acc-pop-${pr.id}`)
         .open(isAccOpen)
         .on_open_change((open, cx) => {
           this.profileAccPickerId = open ? pr.id : null;
           this.profileAccSearch?.set_value("");
-          if (open) this.profileAccSearch?.focus?.();
+          if (open) {
+            this.profileHostPickerId = null;
+            this.profileHostSearch?.set_value("");
+            this.profileAccSearch?.focus?.();
+          }
           cx.notify();
         })
         .anchor("bottom_right")
@@ -8343,6 +8423,8 @@ export default class UsageBar extends View {
               .on_click((_e, cx) => {
                 if (!manualOnly) return this.openProfileInTab(pr, "auto");
                 this.profileAccPickerId = pr.id;
+                this.profileHostPickerId = null;
+                this.profileHostSearch?.set_value("");
                 this.profileAccSearch?.set_value("");
                 this.profileAccSearch?.focus?.();
                 cx.notify();
@@ -8350,6 +8432,215 @@ export default class UsageBar extends View {
             .child(manualOnly ? "Choose key" : "Open tab")
         )
         .child(openAsPopover);
+
+      const hostAsPopover = isOrch
+        ? null
+        : Popover.new(`prof-host-pop-${pr.id}`)
+            .open(isHostOpen)
+            .on_open_change((open, cx) => {
+              this.profileHostPickerId = open ? pr.id : null;
+              this.profileHostSearch?.set_value("");
+              if (open) {
+                this.profileAccPickerId = null;
+                this.profileAccSearch?.set_value("");
+                this.profileProxyPickerId = null;
+                this.profileHostSearch?.focus?.();
+              }
+              cx.notify();
+            })
+            .anchor("bottom_right")
+            .trigger(
+              h_flex()
+                .id(`prof-host-arrow-${pr.id}`)
+                .h(24)
+                .px(6)
+                .items_center()
+                .justify_center()
+                .flex_none()
+                .rounded_r(5)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.solid)
+                .text_color(t.solid_foreground)
+                .text_size(9.5)
+                .cursor_pointer()
+                .hover((s) => s.opacity(0.88))
+                .tooltip("Launch Host orchestrator using a specific account")
+                .child("▾")
+            )
+            .content(isHostOpen
+              ? v_flex()
+                  .w(260)
+                  .p(6)
+                  .gap(4)
+                  .rounded(7)
+                  .bg(t.popover)
+                  .border_1()
+                  .border_color(t.border)
+                  .shadow_lg()
+                  .child(
+                    h_flex()
+                      .w_full()
+                      .items_center()
+                      .justify_between()
+                      .px(4)
+                      .py(2)
+                      .child(
+                        div()
+                          .text_size(10)
+                          .font_semibold()
+                          .text_color(t.dim)
+                          .child("Launch Host orchestrator as…")
+                      )
+                      .when(hostAccs.length > 0, (el) =>
+                        el.child(
+                          div()
+                            .text_size(9.5)
+                            .text_color(t.dim)
+                            .child(hostTerms.length > 0 ? `${filteredHostAccs.length}/${hostAccs.length}` : String(hostAccs.length))
+                        )
+                      )
+                  )
+                  .when(Boolean(this.profileHostSearch) && (hostAccs.length > 0 || Boolean(hostQuery)), (el) =>
+                    el.child(
+                      h_flex()
+                        .w_full()
+                        .gap(4)
+                        .items_center()
+                        .child(
+                          Input.new(this.profileHostSearch)
+                            .id(`prof-host-search-${pr.id}`)
+                            .flex_1()
+                            .min_w(0)
+                            .h(24)
+                            .px(7)
+                            .rounded(4)
+                            .border_1()
+                            .border_color(this.profileHostSearchFocused ? t.accent : t.input)
+                            .bg(t.background)
+                            .text_color(t.foreground)
+                            .text_size(10.5)
+                        )
+                        .when(Boolean(hostQuery), (row) =>
+                          row.child(
+                            h_flex()
+                              .id(`prof-host-search-clear-${pr.id}`)
+                              .h(24)
+                              .px(6)
+                              .items_center()
+                              .rounded(4)
+                              .bg(t.raised)
+                              .border_1()
+                              .border_color(t.border)
+                              .text_size(10)
+                              .text_color(t.muted)
+                              .cursor_pointer()
+                              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                              .on_click((_e, cx) => {
+                                this.profileHostSearch?.set_value("");
+                                this.profileHostSearch?.focus?.();
+                                cx.notify();
+                              })
+                              .child("×")
+                          )
+                        )
+                    )
+                  )
+                  .when(showHostAutoOpt, (el) => el.child(
+                    h_flex()
+                      .id(`prof-host-auto-${pr.id}`)
+                      .px(8)
+                      .py(5)
+                      .rounded(5)
+                      .bg(t.popover)
+                      .text_size(11)
+                      .font_medium()
+                      .text_color(t.foreground)
+                      .cursor_pointer()
+                      .hover((s) => s.bg(t.hover))
+                      .on_click((_e, cx) => {
+                        this.profileHostPickerId = null;
+                        this.profileHostSearch?.set_value("");
+                        cx.notify();
+                        this.openProfileAsOrchestratorInTab(pr, "auto");
+                      })
+                      .child("Auto (best quota)")
+                  ))
+                  .child(
+                    v_flex()
+                      .id(`prof-host-list-${pr.id}`)
+                      .w_full()
+                      .max_h(280)
+                      .overflow_y_scroll()
+                      .gap(2)
+                      .when(hostAccs.length === 0, (el) =>
+                        el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child(hostUnavailableTip))
+                      )
+                      .when(hostAccs.length > 0 && filteredHostAccs.length === 0, (el) =>
+                        el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No matching accounts."))
+                      )
+                      .children(
+                        filteredHostAccs.map((a) =>
+                          h_flex()
+                            .id(`prof-host-opt-${pr.id}-${a.id}`)
+                            .w_full()
+                            .px(8)
+                            .py(5)
+                            .rounded(5)
+                            .bg(t.popover)
+                            .text_size(11)
+                            .text_color(t.foreground)
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover))
+                            .on_click((_e, cx) => {
+                              this.profileHostPickerId = null;
+                              this.profileHostSearch?.set_value("");
+                              cx.notify();
+                              this.openProfileAsOrchestratorInTab(pr, a.id, a.label);
+                            })
+                            .child(div().min_w(0).flex_1().truncate().tooltip(a.label || a.id).child(a.label))
+                            .when(a.manual_only, (el) => el.gap(5).child(
+                              div().flex_none().text_size(10).text_color(t.accent).child("Separate")))
+                        )
+                      )
+                  )
+              : div());
+      const hostSplitBtn = !isOrch
+        ? h_flex()
+            .items_center()
+            .flex_none()
+            .child(
+              h_flex()
+                .id(`prof-host-${pr.id}`)
+                .h(24)
+                .px(8)
+                .items_center()
+                .flex_none()
+                .rounded_l(5)
+                .border_1()
+                .border_color(t.border)
+                .bg(t.raised)
+                .text_color(t.foreground)
+                .text_size(10.5)
+                .font_medium()
+                .when(hostUnavailable, (el) => el.opacity(0.5).tooltip(hostUnavailableTip))
+                .when(hostManualOnly, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+                  .tooltip("Only Separate keys are enabled. Choose one from the list.")
+                  .on_click((_e, cx) => {
+                    this.profileHostPickerId = pr.id;
+                    this.profileAccPickerId = null;
+                    this.profileProxyPickerId = null;
+                    this.profileHostSearch?.set_value("");
+                    this.profileHostSearch?.focus?.();
+                    cx.notify();
+                  }))
+                .when(canHostAuto, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover))
+                  .tooltip(`Launch ${harnessBadgeLabel(pr.harness)} · ${pr.name} as Host orchestrator using Auto account`)
+                  .on_click(() => this.openProfileAsOrchestratorInTab(pr, "auto")))
+                .child("⚡ Host")
+            )
+            .child(hostAsPopover)
+        : null;
 
       return h_flex()
         .id(`profile-row-${pr.id}`)
@@ -8514,6 +8805,7 @@ export default class UsageBar extends View {
             .items_center()
             .flex_none()
             .child(profileProxyPopover)
+            .when(!isOrch, (el) => el.child(hostSplitBtn))
             .child(openSplitBtn)
             .child(
               h_flex()
@@ -13310,7 +13602,9 @@ export default class UsageBar extends View {
     this.addHarnessMenu = null;
     this.proxyPickerAccountId = null;
     this.profileAccPickerId = null;
+    this.profileHostPickerId = null;
     this.profileAccSearch?.set_value("");
+    this.profileHostSearch?.set_value("");
     this.profileProxyPickerId = null;
     this.apiKeyProxyPickerId = null;
     this.apiKeyAddMenus = Object.create(null);
@@ -13791,11 +14085,13 @@ export default class UsageBar extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileProxyPickerId || this.apiKeyProxyPickerId || Object.values(this.apiKeyAddMenus).some(Boolean)) {
+          if (this.addHarnessMenu || this.proxyPickerAccountId || this.profileAccPickerId || this.profileHostPickerId || this.profileProxyPickerId || this.apiKeyProxyPickerId || Object.values(this.apiKeyAddMenus).some(Boolean)) {
             this.apiKeyAddMenus = Object.create(null);
             this.proxyPickerAccountId = null;
             this.profileAccPickerId = null;
+            this.profileHostPickerId = null;
             this.profileAccSearch?.set_value("");
+            this.profileHostSearch?.set_value("");
             this.profileProxyPickerId = null;
             this.addHarnessMenu = null;
             this.apiKeyProxyPickerId = null;
@@ -16231,8 +16527,15 @@ export default class UsageBar extends View {
             system: true,
             sandbox_proxy: "same_as_account",
           }));
+    const hostProfiles = (Array.isArray(this.profiles) ? [...this.profiles] : [])
+      .filter((pr) => pr?.id && pr?.harness)
+      .sort((a, b) =>
+        compareNatural(harnessBadgeLabel(a.harness) || a.harness || "", harnessBadgeLabel(b.harness) || b.harness || "") ||
+        compareNatural(a.harness || "", b.harness || "") ||
+        compareNatural(a.name || a.id || "", b.name || b.id || "") ||
+        compareNatural(a.id || "", b.id || ""));
 
-    const accountQuotaChip = (acc, targetHarness) => {
+    const accountQuotaChip = (acc, targetHarness, opts = {}) => {
       const snap = this.snapshots?.[acc.id];
       const limits = snap ? primaryLimits(snap) : null;
       const status = snap?.status || "loading";
@@ -16262,7 +16565,7 @@ export default class UsageBar extends View {
               : status;
 
       return h_flex()
-        .id(`orch-launch-acc-${targetHarness}-${acc.id}`)
+        .id(opts.id || `orch-launch-acc-${targetHarness}-${acc.id}`)
         .h(26)
         .px(8)
         .gap(5)
@@ -16274,8 +16577,8 @@ export default class UsageBar extends View {
         .border_color(t.border)
         .cursor_pointer()
         .hover((s) => s.border_color(t.accent).bg(t.hover))
-        .tooltip(`Launch ${harnessBadgeLabel(targetHarness)} Orchestrator on ${acc.label}${snap?.email ? ` (${snap.email})` : ""}`)
-        .on_click(() => this.openOrchestratorInTab(targetHarness, acc.id, acc.label))
+        .tooltip(opts.tooltip || `Launch ${harnessBadgeLabel(targetHarness)} Orchestrator on ${acc.label}${snap?.email ? ` (${snap.email})` : ""}`)
+        .on_click(opts.onClick || (() => this.openOrchestratorInTab(targetHarness, acc.id, acc.label)))
         .child(div().size(6).rounded_full().bg(dotColor).flex_none())
         .child(div().text_size(11).font_medium().text_color(t.foreground).child(acc.label))
         .when(acc.manual_only, (el) => el.child(div().text_size(10).text_color(t.accent).child("Separate")))
@@ -16750,6 +17053,179 @@ export default class UsageBar extends View {
                   )
                 );
             })
+          )
+          .when(hostProfiles.length > 0, (el) =>
+            el.child(
+              v_flex()
+                .id("orch-launcher-profiles-section")
+                .w_full()
+                .flex_shrink_0()
+                .gap(7)
+                .pt(4)
+                .border_t(1)
+                .border_color(t.border)
+                .child(
+                  div()
+                    .id("orch-launcher-profiles-title")
+                    .text_size(11)
+                    .font_semibold()
+                    .text_color(t.accent)
+                    .child("Agent Profiles (Host mode · own prompt, MCP & skills)")
+                )
+                .children(
+                  hostProfiles.map((pr) => {
+                    const matchingAccs = this.orchestratorAccounts(pr.harness);
+                    const filteredAccs = orchTerms.length > 0
+                      ? matchingAccs.filter((a) => accountMatchesSearch(a, orchTerms, this.snapshots?.[a.id]))
+                      : matchingAccs;
+                    const hasAccs = matchingAccs.length > 0;
+                    const canAuto = matchingAccs.some((a) => !a.manual_only);
+                    const proxyLabel = sandboxProxyLabel(pr.sandbox_proxy || "same_as_account", this.proxies);
+                    return v_flex()
+                      .id(`orch-card-prof-${pr.id}`)
+                      .w_full()
+                      .flex_shrink_0()
+                      .p(10)
+                      .gap(7)
+                      .rounded(7)
+                      .bg(t.surface)
+                      .border_1()
+                      .border_color(t.border)
+                      .child(
+                        h_flex()
+                          .w_full()
+                          .items_center()
+                          .justify_between()
+                          .gap(8)
+                          .child(
+                            h_flex()
+                              .gap(6)
+                              .items_center()
+                              .min_w(0)
+                              .child(
+                                div()
+                                  .text_size(12.5)
+                                  .font_semibold()
+                                  .text_color(t.foreground)
+                                  .truncate()
+                                  .child(`${harnessBadgeLabel(pr.harness)} · ${pr.name}`)
+                              )
+                              .child(
+                                div()
+                                  .px(5)
+                                  .py(1)
+                                  .rounded(4)
+                                  .bg(t.background)
+                                  .border_1()
+                                  .border_color(t.border)
+                                  .text_size(9.5)
+                                  .text_color(t.dim)
+                                  .flex_none()
+                                  .child(orchTerms.length > 0
+                                    ? `${filteredAccs.length}/${matchingAccs.length} accs`
+                                    : `${matchingAccs.length} ${matchingAccs.length === 1 ? "acc" : "accs"}`)
+                              )
+                              .child(
+                                div()
+                                  .px(5)
+                                  .py(1)
+                                  .rounded(4)
+                                  .bg(t.background)
+                                  .border_1()
+                                  .border_color(t.border)
+                                  .text_size(9.5)
+                                  .text_color(t.dim)
+                                  .flex_none()
+                                  .child(proxyLabel)
+                              )
+                          )
+                          .child(
+                            h_flex()
+                              .gap(5)
+                              .items_center()
+                              .flex_none()
+                              .child(
+                                h_flex()
+                                  .id(`orch-launch-prof-edit-${pr.id}`)
+                                  .h(24)
+                                  .px(8)
+                                  .items_center()
+                                  .rounded(5)
+                                  .bg(t.raised)
+                                  .border_1()
+                                  .border_color(t.border)
+                                  .text_size(10.5)
+                                  .text_color(t.muted)
+                                  .cursor_pointer()
+                                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                  .on_click(() => {
+                                    if (this.overlayId) closeOverlay(this.overlayId);
+                                    this.openProfileEditDialog(pr, "general");
+                                  })
+                                  .child("Edit")
+                              )
+                              .child(
+                                h_flex()
+                                  .id(`orch-launch-prof-auto-${pr.id}`)
+                                  .h(24)
+                                  .px(10)
+                                  .items_center()
+                                  .rounded(5)
+                                  .bg(canAuto ? t.solid : t.raised)
+                                  .text_color(canAuto ? t.solid_foreground : t.dim)
+                                  .text_size(11)
+                                  .font_medium()
+                                  .when(!canAuto, (el) => el.opacity(0.5))
+                                  .when(hasAccs && !canAuto, (el) => el.tooltip("Only Separate keys are enabled. Choose one below."))
+                                  .when(canAuto, (el) =>
+                                    el
+                                      .cursor_pointer()
+                                      .hover((s) => s.opacity(0.88))
+                                      .tooltip(`Launch ${harnessBadgeLabel(pr.harness)} · ${pr.name} (Host) on best available account (Auto)`)
+                                      .on_click(() => this.openProfileAsOrchestratorInTab(pr, "auto"))
+                                  )
+                                  .child("Launch Auto")
+                              )
+                          )
+                      )
+                      .when(hasAccs && filteredAccs.length > 0, (el) =>
+                        el.child(
+                          h_flex()
+                            .w_full()
+                            .gap(5)
+                            .items_center()
+                            .flex_wrap()
+                            .children(filteredAccs.map((acc) => {
+                              const snap = this.snapshots?.[acc.id];
+                              return accountQuotaChip(acc, pr.harness, {
+                                id: `orch-launch-prof-acc-${pr.id}-${acc.id}`,
+                                tooltip: `Launch ${harnessBadgeLabel(pr.harness)} · ${pr.name} (Host) on ${acc.label}${snap?.email ? ` (${snap.email})` : ""}`,
+                                onClick: () => this.openProfileAsOrchestratorInTab(pr, acc.id, acc.label),
+                              });
+                            }))
+                        )
+                      )
+                      .when(hasAccs && filteredAccs.length === 0, (el) =>
+                        el.child(
+                          div()
+                            .text_size(10.5)
+                            .text_color(t.dim)
+                            .child("No matching accounts.")
+                        )
+                      )
+                      .when(!hasAccs, (el) =>
+                        el.child(
+                          div()
+                            .text_size(10.5)
+                            .text_color(t.dim)
+                            .child(pr.harness === "opencode" && this.accounts.some(isAPIKeyAccount)
+                              ? "No OpenCode accounts available. Check the keys and models allowed in this Space."
+                              : `No ${harnessBadgeLabel(pr.harness)} accounts added yet — add one in Settings → Accounts.`)
+                        )
+                      );
+                  })
+                )
+            )
           )
       );
       })

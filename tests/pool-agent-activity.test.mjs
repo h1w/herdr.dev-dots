@@ -199,6 +199,43 @@ test("nested helpers with a wrapped command use exact session identity without e
   poolReply = "{}";
 });
 
+test("host-mode orchestrators launched with --as-orchestrator --profile are recognized as orchestrator sessions", async () => {
+  poolReads.length = 0;
+  currentSpaces = [{ active: true, machine: "vps" }];
+  currentTerminals = [
+    {
+      address: "vps/host519",
+      created_ms: 4242,
+      state: "live",
+      cwd: "/fallback/cwd",
+      argv: [
+        "/usr/local/bin/herdr-pool", "run", "--as-orchestrator", "--profile", "opencode/developer",
+        "--autonomous", "--account", "zcode-1", "--cwd", "/projects/repo",
+        "--space", "/projects/repo", "--space-id", "space-host",
+      ],
+    },
+    {
+      address: "vps/host520",
+      created_ms: 4243,
+      state: "live",
+      cwd: "/fallback/cwd",
+      argv: ["herdr-pool", "run", "--as-orchestrator", "--profile", "codex/reviewer", "--autonomous"],
+    },
+  ];
+  const jobs = [];
+  const cx = { timer: { every() {} }, notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+  const list = new AgentList(cx, true);
+  await Promise.all(jobs);
+  assert.deepEqual(JSON.parse(poolReads[0].args.at(-1)), [
+    { id: "host519", created_ms: 4242, orchestrator: "opencode", space_id: "space-host", cwd: "/projects/repo" },
+    { id: "host520", created_ms: 4243, orchestrator: "codex", cwd: "/fallback/cwd" },
+  ]);
+  assert.equal(list.poolBusy.size, 0);
+  currentSpaces = [];
+  currentTerminals = [terminal];
+  poolReply = "{}";
+});
+
 test("compact rail right-click opens a machine-bound monitor for an eligible terminal", () => {
   opened.length = 0;
   commands.length = 0;

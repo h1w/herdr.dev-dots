@@ -19,13 +19,17 @@ function terminalRef(terminal, knownAgent) {
   if (pool < 0 && !knownAgent && !helper) return null;
   const args = pool < 0 ? [] : argv.slice(pool + 2);
   const option = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
-  const orchestrator = option("--orchestrator");
+  const legacyOrchestrator = option("--orchestrator");
+  const hostMode = args.includes("--as-orchestrator");
+  const hostHarness = hostMode ? option("--profile")?.split("/")[0] : undefined;
+  const orchestrator = hostMode ? (hostHarness || undefined) : legacyOrchestrator;
+  const orchestratorSession = hostMode || Boolean(legacyOrchestrator);
   return {
     id: terminal.address.slice(terminal.address.indexOf("/") + 1),
     created_ms: terminal.created_ms,
     orchestrator,
-    space_id: orchestrator ? option("--space-id") : undefined,
-    cwd: orchestrator ? option("--cwd") ?? terminal.cwd : undefined,
+    space_id: orchestratorSession ? option("--space-id") : undefined,
+    cwd: orchestratorSession ? option("--cwd") ?? terminal.cwd : undefined,
   };
 }
 
