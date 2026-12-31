@@ -764,6 +764,13 @@ func buildBwrapArgs(
 		args = append(args, flagName, m.Src, m.Dst)
 	}
 
+	// Technically block external desktop browsers & URL openers inside every
+	// agent sandbox while keeping the host-side built-in Herdr Pool browser working.
+	if layout.ExternalBrowserBlock != nil {
+		args = append(args, layout.ExternalBrowserBlock.bwrapArgs()...)
+		envVars = layout.ExternalBrowserBlock.patchEnv(envVars)
+	}
+
 	// Sanitized environment (deduplicate keys, last wins)
 	args = append(args, "--clearenv")
 	seenEnv := make(map[string]int, len(envVars))
@@ -2010,6 +2017,11 @@ func cmdRun(p Paths, args []string) {
 	if err := mountArtifacts(p, meta, layout); err != nil {
 		fatal("prepare sandbox artifacts: %v", err)
 	}
+	extBrowserBlock, err := stageExternalBrowserBlock(sessionDir)
+	if err != nil {
+		fatal("prepare external browser blocker: %v", err)
+	}
+	layout.ExternalBrowserBlock = extBrowserBlock
 	// Exec the resolved binary: bwrap may replace a directory on the symlink chain
 	// (e.g. Codex's ~/.codex) with a bind mount, hiding intermediate symlinks.
 	layout.LaunchBin = launchBinaryPath(layout.LaunchBin)

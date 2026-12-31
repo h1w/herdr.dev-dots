@@ -33,6 +33,79 @@ func TestOrchestratorProfileStateRootIsDistinct(t *testing.T) {
 	}
 }
 
+func TestArtifactDirHostProfileIsDistinct(t *testing.T) {
+	p := Paths{DataDir: t.TempDir(), SessionsDir: filepath.Join(t.TempDir(), "sessions")}
+	builtin := artifactDir(p, SessionMeta{
+		RunID: "r1", SpaceID: "space-a", SpaceKey: "/repo",
+		Harness: "opencode", Profile: "orchestrator/opencode", Orchestrator: true,
+	})
+	hostProf := artifactDir(p, SessionMeta{
+		RunID: "r2", SpaceID: "space-a", SpaceKey: "/repo",
+		Harness: "opencode", Profile: "opencode/developer", Orchestrator: true,
+	})
+	worker := artifactDir(p, SessionMeta{
+		RunID: "r3", SpaceID: "space-a", SpaceKey: "/repo",
+		Harness: "opencode", Profile: "opencode/developer", Orchestrator: false,
+	})
+	wantBuiltin := filepath.Join(orchestratorStateRoot(p, "space-a", "/repo", "opencode"), "artifacts")
+	wantHostProf := filepath.Join(orchestratorProfileStateRoot(p, "space-a", "/repo", "opencode", "developer"), "artifacts")
+	wantWorker := filepath.Join(p.SessionDir("r3"), "artifacts")
+	if builtin != wantBuiltin {
+		t.Fatalf("builtin orchestrator artifactDir = %q, want %q", builtin, wantBuiltin)
+	}
+	if hostProf != wantHostProf {
+		t.Fatalf("host profile artifactDir = %q, want %q", hostProf, wantHostProf)
+	}
+	if hostProf == builtin {
+		t.Fatalf("host profile artifacts collided with built-in orchestrator: %q", hostProf)
+	}
+	if worker != wantWorker {
+		t.Fatalf("worker artifactDir = %q, want %q", worker, wantWorker)
+	}
+}
+
+func TestBuildBwrapArgsIncludesExternalBrowserBlock(t *testing.T) {
+	sessionDir := t.TempDir()
+	block, err := stageExternalBrowserBlock(sessionDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := WorkspaceResolution{Cwd: t.TempDir(), SpaceKey: t.TempDir()}
+	layout := &SandboxLayout{ExternalBrowserBlock: block}
+	args := buildBwrapArgs(
+		t.TempDir(), Paths{}, ws, NetModeHost, layout, nil, nil,
+		[]string{"PATH=/usr/bin:/bin", "BROWSER=/usr/bin/firefox"},
+		[]string{"/bin/true"},
+	)
+	joined := strings.Join(args, "\x00")
+	if !strings.Contains(joined, "--ro-bind\x00"+block.binDir+"\x00"+noBrowserBinDir) {
+		t.Fatalf("bwrap args missing no-browser bin mount: %v", args)
+	}
+	var gotPath, gotBrowser, gotHeadless string
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] != "--setenv" {
+			continue
+		}
+		switch args[i+1] {
+		case "PATH":
+			gotPath = args[i+2]
+		case "BROWSER":
+			gotBrowser = args[i+2]
+		case "PLAYWRIGHT_MCP_HEADLESS":
+			gotHeadless = args[i+2]
+		}
+	}
+	if !strings.HasPrefix(gotPath, noBrowserBinDir+":") {
+		t.Fatalf("PATH = %q, want prefix %q", gotPath, noBrowserBinDir+":")
+	}
+	if gotBrowser != filepath.Join(noBrowserBinDir, "xdg-open") {
+		t.Fatalf("BROWSER = %q, want blocked xdg-open shim", gotBrowser)
+	}
+	if gotHeadless != "true" {
+		t.Fatalf("PLAYWRIGHT_MCP_HEADLESS = %q, want true", gotHeadless)
+	}
+}
+
 func TestIsValidOrchestratorProfile(t *testing.T) {
 	for _, tc := range []struct {
 		harness, profile string

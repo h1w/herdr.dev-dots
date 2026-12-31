@@ -21,6 +21,11 @@ const artifactMount = "/mnt/data"
 func artifactDir(p Paths, meta SessionMeta) string {
 	root := p.SessionDir(meta.RunID)
 	if meta.Orchestrator {
+		if meta.Profile != "" && meta.Profile != "orchestrator/"+meta.Harness {
+			if h, name, err := parseProfileID(meta.Profile); err == nil && h == meta.Harness {
+				return filepath.Join(orchestratorProfileStateRoot(p, meta.SpaceID, meta.SpaceKey, h, name), "artifacts")
+			}
+		}
 		root = orchestratorStateRoot(p, meta.SpaceID, meta.SpaceKey, meta.Harness)
 	}
 	return filepath.Join(root, "artifacts")
