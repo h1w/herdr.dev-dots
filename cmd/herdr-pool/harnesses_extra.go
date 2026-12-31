@@ -1496,10 +1496,15 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		}
 	}
 	stagedModel := formatOpencodeModelWithEffort(model, effort)
-	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, stagedModel, ctx.EditProfile); err != nil {
+	zcodeStage := ctx.Zcode != nil && len(ctx.Zcode.models) > 0
+	var origProfRaw []byte
+	if ctx.EditProfile && zcodeStage {
+		origProfRaw, _ = os.ReadFile(profCfg)
+	}
+	if hash, modNano, err := stageOpencodeConfig(profCfg, runCfg, stagedModel, ctx.EditProfile && !zcodeStage); err != nil {
 		return nil, fmt.Errorf("stage opencode config: %w", err)
 	} else {
-		if ctx.EditProfile {
+		if ctx.EditProfile && !zcodeStage {
 			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
 				SandboxPath: runCfg,
 				TargetPath:  profCfg,
@@ -1507,8 +1512,10 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 				OrigHash:    hash,
 				OrigModNano: modNano,
 			})
-		} else if err := ctx.stageMCPConfig("opencode", runCfg); err != nil {
-			return nil, err
+		} else if !ctx.EditProfile {
+			if err := ctx.stageMCPConfig("opencode", runCfg); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1516,9 +1523,21 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		if err := ctx.CommandCode.stage(runCfg, layout, ocConfigDst); err != nil {
 			return nil, fmt.Errorf("stage Command Code config: %w", err)
 		}
-	} else if ctx.Zcode != nil && !ctx.EditProfile {
+	} else if zcodeStage {
 		if err := ctx.Zcode.stage(runCfg, layout, ocConfigDst); err != nil {
 			return nil, fmt.Errorf("stage ZCode config: %w", err)
+		}
+		if ctx.EditProfile {
+			if hash, modNano, ok := fileSHA256AndMod(runCfg); ok {
+				layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
+					SandboxPath:         runCfg,
+					TargetPath:          profCfg,
+					Mode:                0o600,
+					OrigHash:            hash,
+					OrigModNano:         modNano,
+					TransformBeforeSync: stripEphemeralZcodeOpencodeConfig(origProfRaw),
+				})
+			}
 		}
 	} else if ctx.OpencodeAPIModel.ID != "" {
 		if err := stageOpencodeAPIConfig(runCfg, ctx.OpencodeAPIProvider, ctx.OpencodeAPIModel); err != nil {

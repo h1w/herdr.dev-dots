@@ -1119,3 +1119,88 @@ func TestZcodeReviewHardening(t *testing.T) {
 		t.Fatalf("expected 403 fail-closed when proxy transport cannot be configured, got %d", w.Code)
 	}
 }
+
+func TestZcodeEditProfileStagesGatewayAndStripsOnSync(t *testing.T) {
+	root := t.TempDir()
+	profile := filepath.Join(root, "profile")
+	vault := filepath.Join(root, "vault")
+	if err := initOpencodeProfileDir(profile); err != nil {
+		t.Fatal(err)
+	}
+	orig := "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n  \"autoupdate\": false,\n  \"permission\": {\n    \"*\": \"allow\"\n  }\n}\n"
+	profPath := filepath.Join(profile, "opencode.json")
+	if err := os.WriteFile(profPath, []byte(orig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	policy := ResolvedSpacePolicy{
+		EffectiveEnabledModels:   map[string][]string{"zcode-1": {"glm-5.3-flash"}},
+		EffectiveDisabledEfforts: map[string]map[string][]string{"zcode-1": {"glm-5.3-flash": {"max"}}},
+	}
+	models := zcodeEditProfileModels("zcode-1", AccountQuotaSnap{}, policy)
+	if len(models) != 1 {
+		t.Fatalf("expected 1 enabled fallback model in edit-profile, got %+v", models)
+	}
+	selModel, _, selEffort, ok := selectZcodeEditProfileModel(models, "", "")
+	if !ok || selModel != "zcode/GLM-5.3-Flash" || selEffort != "low" {
+		t.Fatalf("selected edit-profile model = %q, %q, %v", selModel, selEffort, ok)
+	}
+	ctx := SandboxBuildCtx{
+		RealHome:    filepath.Join(root, "home"),
+		ProfileDir:  profile,
+		SessionDir:  filepath.Join(root, "session"),
+		VaultPath:   vault,
+		BinPath:     "/usr/bin/test",
+		EditProfile: true,
+		Model:       selModel,
+		Effort:      selEffort,
+		Zcode:       &zcodeRuntime{baseURL: "http://127.0.0.1:43210/v1", models: models},
+	}
+	layout, err := buildOpencodeSandboxLayout(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCfg := filepath.Join(ctx.SessionDir, "state", "opencode-cfg", "opencode.json")
+	stagedRaw, err := os.ReadFile(runCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := string(stagedRaw)
+	for _, want := range []string{`"zcode"`, `"GLM-5.3-Flash"`, `http://127.0.0.1:43210/v1`, `{env:` + zcodeTokenEnv + `}`} {
+		if !strings.Contains(staged, want) {
+			t.Fatalf("staged --edit-profile opencode.json missing %q:\n%s", want, staged)
+		}
+	}
+	var cfgSync *SyncFileSpec
+	for i := range layout.SyncFiles {
+		s := &layout.SyncFiles[i]
+		if strings.HasPrefix(s.TargetPath, vault) || s.IsOAuth {
+			t.Fatalf("unexpected vault/oauth sync in --edit-profile: %+v", s)
+		}
+		if s.TargetPath == profPath {
+			cfgSync = s
+		}
+	}
+	if cfgSync == nil || cfgSync.TransformBeforeSync == nil {
+		t.Fatal("missing TransformBeforeSync for ZCode --edit-profile opencode.json")
+	}
+	// Simulate user adding a custom permission while running --edit-profile and syncing back.
+	var edited map[string]any
+	if err := json.Unmarshal(stagedRaw, &edited); err != nil {
+		t.Fatal(err)
+	}
+	edited["theme"] = "dark"
+	editedBytes, _ := json.MarshalIndent(edited, "", "  ")
+	cleaned, err := cfgSync.TransformBeforeSync(editedBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanedStr := string(cleaned)
+	for _, forbidden := range []string{"127.0.0.1:43210", zcodeTokenEnv, "provider.use", "zcode/GLM-5.3-Flash"} {
+		if strings.Contains(cleanedStr, forbidden) {
+			t.Fatalf("synced profile config leaked ephemeral ZCode field %q:\n%s", forbidden, cleanedStr)
+		}
+	}
+	if !strings.Contains(cleanedStr, `"theme": "dark"`) {
+		t.Fatalf("synced profile config lost user edit:\n%s", cleanedStr)
+	}
+}

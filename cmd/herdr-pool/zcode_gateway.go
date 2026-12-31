@@ -71,11 +71,18 @@ func zcodeUpstreamMessagesURL(baseURL string) (string, error) {
 }
 
 func zcodeCredential(p Paths, ws WorkspaceResolution, account string, model ModelInfoSnap, effort string) (apiCredential, error) {
+	return zcodeCredentialFor(p, ws, account, model, effort, false)
+}
+
+func zcodeCredentialFor(p Paths, ws WorkspaceResolution, account string, model ModelInfoSnap, effort string, editProfile bool) (apiCredential, error) {
 	reg, err := loadRegistry(p)
 	if err != nil {
 		return apiCredential{}, err
 	}
 	policy := resolveWorkspacePolicy(reg, nil, ws)
+	if editProfile && !slices.Contains(policy.AllowedAccounts, account) {
+		policy.AllowedAccounts = append(append([]string(nil), policy.AllowedAccounts...), account)
+	}
 	normalizedEffort := effort
 	if isZcodePolicyContext("opencode", account) {
 		normalizedEffort = zcodecatalog.NormalizeEffort(normalizedEffort)
@@ -110,6 +117,10 @@ func zcodeCredential(p Paths, ws WorkspaceResolution, account string, model Mode
 }
 
 func startZcodeGateway(p Paths, ws WorkspaceResolution, network, account string, runtime *zcodeRuntime) (string, func(), error) {
+	return startZcodeGatewayWithMode(p, ws, network, account, runtime, false)
+}
+
+func startZcodeGatewayWithMode(p Paths, ws WorkspaceResolution, network, account string, runtime *zcodeRuntime, editProfile bool) (string, func(), error) {
 	base, token, closeGateway, err := startLocalGateway(network, "/v1", func(token string, client *http.Client) http.Handler {
 		return &zcodeGateway{
 			token: token, models: runtime.models, client: client,
@@ -118,7 +129,7 @@ func startZcodeGateway(p Paths, ws WorkspaceResolution, network, account string,
 				return baseURL, err
 			},
 			credential: func(m ModelInfoSnap, effort string) (apiCredential, error) {
-				return zcodeCredential(p, ws, account, m, effort)
+				return zcodeCredentialFor(p, ws, account, m, effort, editProfile)
 			},
 		}
 	})

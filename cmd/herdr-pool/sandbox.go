@@ -1744,26 +1744,52 @@ func cmdRun(p Paths, args []string) {
 		defer closeGateway()
 		commandCodeToken = token
 	}
-	if zcode != nil && !*editProfileFlag {
-		zcode.models = zcodeModels(chosenAcc.ID, chosenSnap, policy, chosenRanked != nil && chosenRanked.FreeModelsOnly)
-		rawID := stripZcodeProviderPrefix(effectiveModel)
-		selected, ok := zcode.models[rawID]
-		normalizedEffort := zcodecatalog.NormalizeEffort(effortQuery)
-		if !ok || !strings.EqualFold(formatZcodeOpencodeModelID(selected), effectiveModel) ||
-			!allowsAPIModel(policy, chosenAcc.ID, selected, normalizedEffort) {
-			fatal("choose an enabled ZCode model and effort for this account")
-		}
-		if netMode != NetModeOffline {
-			if _, err := zcodeCredential(p, ws, chosenAcc.ID, selected, normalizedEffort); err != nil {
-				fatal("verify ZCode account: %v", err)
+	if zcode != nil {
+		if *editProfileFlag {
+			if !hasChosenSnap {
+				if st, serr := computeCurrentStatus(p, reg); serr == nil {
+					chosenSnap = fetchAllQuotaSnapshots(st)[chosenAcc.ID]
+					hasChosenSnap = true
+				}
 			}
+			zcode.models = zcodeEditProfileModels(chosenAcc.ID, chosenSnap, policy)
+			selModel, selected, selEffort, ok := selectZcodeEditProfileModel(zcode.models, effectiveModel, effortQuery)
+			if !ok {
+				fatal("choose an enabled ZCode model and effort for this account")
+			}
+			effectiveModel, effortQuery = selModel, selEffort
+			if netMode != NetModeOffline {
+				if _, err := zcodeCredentialFor(p, ws, chosenAcc.ID, selected, selEffort, true); err != nil {
+					fatal("verify ZCode account: %v", err)
+				}
+			}
+			token, closeGateway, err := startZcodeGatewayWithMode(p, ws, netMode, chosenAcc.ID, zcode, true)
+			if err != nil {
+				fatal("start ZCode gateway: %v", err)
+			}
+			defer closeGateway()
+			zcodeToken = token
+		} else {
+			zcode.models = zcodeModels(chosenAcc.ID, chosenSnap, policy, chosenRanked != nil && chosenRanked.FreeModelsOnly)
+			rawID := stripZcodeProviderPrefix(effectiveModel)
+			selected, ok := zcode.models[rawID]
+			normalizedEffort := zcodecatalog.NormalizeEffort(effortQuery)
+			if !ok || !strings.EqualFold(formatZcodeOpencodeModelID(selected), effectiveModel) ||
+				!allowsAPIModel(policy, chosenAcc.ID, selected, normalizedEffort) {
+				fatal("choose an enabled ZCode model and effort for this account")
+			}
+			if netMode != NetModeOffline {
+				if _, err := zcodeCredential(p, ws, chosenAcc.ID, selected, normalizedEffort); err != nil {
+					fatal("verify ZCode account: %v", err)
+				}
+			}
+			token, closeGateway, err := startZcodeGateway(p, ws, netMode, chosenAcc.ID, zcode)
+			if err != nil {
+				fatal("start ZCode gateway: %v", err)
+			}
+			defer closeGateway()
+			zcodeToken = token
 		}
-		token, closeGateway, err := startZcodeGateway(p, ws, netMode, chosenAcc.ID, zcode)
-		if err != nil {
-			fatal("start ZCode gateway: %v", err)
-		}
-		defer closeGateway()
-		zcodeToken = token
 	}
 	var launchAPIKey string
 	var launchAPIModel ModelInfoSnap

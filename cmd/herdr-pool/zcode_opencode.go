@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 
 	"herdr-pool/shared/zcodecatalog"
@@ -441,4 +443,141 @@ func (runtime *zcodeRuntime) stage(path string, layout *SandboxLayout, configDir
 		map[string]string{"action": "provider.use", "resource": zcodeOpencodeProvider, "effect": "allow"},
 	)
 	return writeJSONMapFileAtomic(path, cfg, 0o600)
+}
+
+func zcodeEditProfileModels(account string, snap AccountQuotaSnap, policy ResolvedSpacePolicy) map[string]ModelInfoSnap {
+	editPolicy := policy
+	if !slices.Contains(editPolicy.AllowedAccounts, account) {
+		editPolicy.AllowedAccounts = append(append([]string(nil), editPolicy.AllowedAccounts...), account)
+	}
+	if snap.Status != "ok" || len(snap.Models) == 0 {
+		bundled := zcodecatalog.CodingPlanModels()
+		models := make([]ModelInfoSnap, 0, len(bundled))
+		for _, id := range bundled {
+			models = append(models, ModelInfoSnap{ID: id, Name: id})
+		}
+		snap = AccountQuotaSnap{
+			AccountID: account,
+			Harness:   "zcode",
+			Provider:  "zai-glm",
+			Status:    "ok",
+			Limits: AccountQuotaLimitsSnap{
+				Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 100}},
+			},
+			Models: models,
+		}
+	}
+	return zcodeModels(account, snap, editPolicy, false)
+}
+
+func selectZcodeEditProfileModel(models map[string]ModelInfoSnap, requestedModel, requestedEffort string) (string, ModelInfoSnap, string, bool) {
+	if len(models) == 0 {
+		return "", ModelInfoSnap{}, "", false
+	}
+	pickEffort := func(m ModelInfoSnap, req string) string {
+		norm := zcodecatalog.NormalizeEffort(req)
+		if norm != "" && slices.Contains(m.ReasoningLevels, norm) {
+			return norm
+		}
+		if def := zcodecatalog.NormalizeEffort(m.ReasoningDefault); def != "" && slices.Contains(m.ReasoningLevels, def) {
+			return def
+		}
+		if len(m.ReasoningLevels) > 0 {
+			return m.ReasoningLevels[0]
+		}
+		return ""
+	}
+	if raw := stripZcodeProviderPrefix(requestedModel); raw != "" {
+		for k, m := range models {
+			if strings.EqualFold(k, raw) || strings.EqualFold(m.ID, requestedModel) {
+				return m.ID, m, pickEffort(m, requestedEffort), true
+			}
+		}
+	}
+	for _, preferred := range zcodecatalog.CodingPlanModels() {
+		if m, ok := models[preferred]; ok {
+			return m.ID, m, pickEffort(m, requestedEffort), true
+		}
+	}
+	keys := make([]string, 0, len(models))
+	for k := range models {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	m := models[keys[0]]
+	return m.ID, m, pickEffort(m, requestedEffort), true
+}
+
+// stripEphemeralZcodeOpencodeConfig strips the launch-only ZCode gateway
+// provider and provider.use policies before syncing an --edit-profile
+// opencode.json back to the persistent profile.
+func stripEphemeralZcodeOpencodeConfig(origProfRaw []byte) func([]byte) ([]byte, error) {
+	var orig map[string]any
+	_ = json.Unmarshal(origProfRaw, &orig)
+	return func(raw []byte) ([]byte, error) {
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+			return raw, err
+		}
+		if providers, ok := obj["providers"].(map[string]any); ok {
+			delete(providers, zcodeOpencodeProvider)
+			if len(providers) == 0 {
+				delete(obj, "providers")
+			}
+		}
+		if orig != nil {
+			for _, key := range []string{"provider", "providers", "enabled_providers", "disabled_providers", "small_model"} {
+				if val, exists := orig[key]; exists {
+					if _, present := obj[key]; !present {
+						obj[key] = val
+					}
+				}
+			}
+		}
+		if policies, ok := obj["policies"].([]any); ok {
+			filtered := make([]any, 0, len(policies))
+			for _, item := range policies {
+				m, _ := item.(map[string]any)
+				if m != nil && m["action"] == "provider.use" &&
+					((m["resource"] == "*" && m["effect"] == "deny") ||
+						(m["resource"] == zcodeOpencodeProvider && m["effect"] == "allow")) {
+					continue
+				}
+				filtered = append(filtered, item)
+			}
+			if len(filtered) == 0 {
+				delete(obj, "policies")
+			} else {
+				obj["policies"] = filtered
+			}
+		}
+		// Never persist a launch-only zcode/* model selection into a shared
+		// OpenCode profile unless the profile originally pointed to zcode/*.
+		isZcodeModel := func(v any) bool {
+			switch mv := v.(type) {
+			case string:
+				return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mv)), zcodeOpencodeProvider+"/")
+			case map[string]any:
+				p, _ := mv["providerID"].(string)
+				return strings.EqualFold(strings.TrimSpace(p), zcodeOpencodeProvider)
+			}
+			return false
+		}
+		if isZcodeModel(obj["model"]) && (orig == nil || !isZcodeModel(orig["model"])) {
+			if orig != nil {
+				if prev, ok := orig["model"]; ok {
+					obj["model"] = prev
+				} else {
+					delete(obj, "model")
+				}
+			} else {
+				delete(obj, "model")
+			}
+		}
+		out, err := json.MarshalIndent(obj, "", "  ")
+		if err != nil {
+			return nil, err
+		}
+		return append(out, '\n'), nil
+	}
 }
