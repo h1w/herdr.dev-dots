@@ -28,14 +28,17 @@ func (f fakeFileInfo) IsDir() bool        { return f.mode.IsDir() }
 func (f fakeFileInfo) Sys() any           { return nil }
 
 func TestExternalBrowserBlockStage(t *testing.T) {
-	sessionDir := t.TempDir()
-	b, err := stageExternalBrowserBlock(sessionDir)
+	b, err := stageExternalBrowserBlock()
 	if err != nil {
 		t.Fatalf("stageExternalBrowserBlock: %v", err)
 	}
+	t.Cleanup(b.Cleanup)
 
-	if b.binDir != filepath.Join(sessionDir, "no-browser", "bin") {
+	if b.binDir != filepath.Join(b.dir, "bin") {
 		t.Fatalf("unexpected binDir: %s", b.binDir)
+	}
+	if !strings.HasPrefix(filepath.Base(b.dir), "hpb-nobrowser-") {
+		t.Fatalf("expected private temp dir, got %s", b.dir)
 	}
 	for _, p := range []string{b.blockerScript, b.gioWrapperPath} {
 		fi, err := os.Stat(p)
@@ -72,13 +75,21 @@ func TestExternalBrowserBlockStage(t *testing.T) {
 	if !strings.Contains(stderr.String(), noBrowserBlockMsg) {
 		t.Fatalf("expected stderr to contain blocker message, got %q", stderr.String())
 	}
+
+	// Cleanup must remove the staged temp directory completely.
+	dir := b.dir
+	b.Cleanup()
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected Cleanup to remove %s, stat err=%v", dir, err)
+	}
 }
 
 func TestExternalBrowserBlockPatchEnv(t *testing.T) {
-	b, err := stageExternalBrowserBlock(t.TempDir())
+	b, err := stageExternalBrowserBlock()
 	if err != nil {
 		t.Fatalf("stageExternalBrowserBlock: %v", err)
 	}
+	t.Cleanup(b.Cleanup)
 
 	orig := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
@@ -122,31 +133,43 @@ func TestExternalBrowserBlockPatchEnv(t *testing.T) {
 }
 
 func TestExternalBrowserBlockBwrapArgsSymlinkSafety(t *testing.T) {
-	b, err := stageExternalBrowserBlock(t.TempDir())
+	b, err := stageExternalBrowserBlock()
 	if err != nil {
 		t.Fatalf("stageExternalBrowserBlock: %v", err)
 	}
+	t.Cleanup(b.Cleanup)
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	localBin := filepath.Join(home, ".local", "bin")
+	localBrowser := filepath.Join(localBin, "zen-browser")
+	unmountedHomeBrowser := filepath.Join(home, "waterfox")
 
 	fakeStats := map[string]fs.FileMode{
-		"/bin":                             fs.ModeSymlink | 0o777, // Fedora/Debian merged /usr
-		"/opt/google/chrome":               fs.ModeDir | 0o755,
-		"/opt/brave.com":                   fs.ModeSymlink | 0o777, // symlink dir must be skipped
-		"/usr/lib64/firefox":               fs.ModeDir | 0o755,
-		"/usr/bin/xdg-open":                0o755,
-		"/usr/bin/firefox":                 0o755,
-		"/usr/bin/google-chrome":           fs.ModeSymlink | 0o777,
-		"/usr/bin/chromium":                fs.ModeSymlink | 0o777,
-		"/usr/libexec/chromium/chrome":     0o755,
-		"/usr/bin/brave":                   fs.ModeSymlink | 0o777,
-		"/usr/bin/gio":                     0o755,
-		"/usr/bin/waterfox":                fs.ModeSymlink | 0o777,
-		filepath.Join(os.Getenv("HOME"), "waterfox"): 0o755,
+		"/usr/bin":                     fs.ModeDir | 0o755,
+		"/usr/local/bin":               fs.ModeDir | 0o755,
+		"/bin":                         fs.ModeSymlink | 0o777, // Fedora/Debian merged /usr
+		localBin:                       fs.ModeDir | 0o755,
+		"/opt/google/chrome":           fs.ModeDir | 0o755,
+		"/opt/brave.com":               fs.ModeSymlink | 0o777, // symlink dir must be skipped
+		"/usr/lib64/firefox":           fs.ModeDir | 0o755,
+		"/usr/bin/xdg-open":            0o755,
+		"/usr/bin/firefox":             0o755,
+		"/usr/local/bin/gtk-launch":    0o755,
+		localBrowser:                   0o755,
+		"/usr/bin/google-chrome":       fs.ModeSymlink | 0o777,
+		"/usr/bin/chromium":            fs.ModeSymlink | 0o777,
+		"/usr/libexec/chromium/chrome": 0o755,
+		"/usr/bin/brave":               fs.ModeSymlink | 0o777,
+		"/usr/bin/gio":                 0o755,
+		"/usr/bin/waterfox":            fs.ModeSymlink | 0o777,
+		unmountedHomeBrowser:           0o755,
 	}
 	fakeTargets := map[string]string{
 		"/usr/bin/google-chrome": "/opt/google/chrome/google-chrome", // inside masked dir
 		"/usr/bin/chromium":      "/usr/libexec/chromium/chrome",     // outside masked dir, real file
 		"/usr/bin/brave":         "/usr/bin/firefox",                 // already masked directly
-		"/usr/bin/waterfox":      filepath.Join(os.Getenv("HOME"), "waterfox"),
+		"/usr/bin/waterfox":      unmountedHomeBrowser,
 	}
 
 	lstatFn := func(path string) (os.FileInfo, error) {
@@ -183,11 +206,11 @@ func TestExternalBrowserBlockBwrapArgsSymlinkSafety(t *testing.T) {
 	assertContainsPair(t, args, "--tmpfs", "/usr/lib64/firefox")
 	assertContainsPair(t, args, "--ro-bind", b.blockerScript, "/usr/bin/xdg-open")
 	assertContainsPair(t, args, "--ro-bind", b.blockerScript, "/usr/bin/firefox")
+	assertContainsPair(t, args, "--ro-bind", b.blockerScript, "/usr/local/bin/gtk-launch")
+	assertContainsPair(t, args, "--ro-bind", b.blockerScript, localBrowser)
 	assertContainsPair(t, args, "--ro-bind", b.blockerScript, "/usr/libexec/chromium/chrome")
 	assertNotContains(t, args, "/opt/google/chrome/google-chrome")
-	if home := os.Getenv("HOME"); home != "" {
-		assertNotContains(t, args, filepath.Join(home, "waterfox"))
-	}
+	assertNotContains(t, args, unmountedHomeBrowser)
 
 	// /usr/bin/gio real-gio bind MUST precede overwriting /usr/bin/gio.
 	realGioIdx := findTriple(args, "--ro-bind", "/usr/bin/gio", noBrowserRealGio)
@@ -209,10 +232,11 @@ func TestExternalBrowserBlockRealBwrap(t *testing.T) {
 		t.Skipf("unprivileged bwrap unavailable: %v (%s)", err, string(out))
 	}
 
-	b, err := stageExternalBrowserBlock(t.TempDir())
+	b, err := stageExternalBrowserBlock()
 	if err != nil {
 		t.Fatalf("stageExternalBrowserBlock: %v", err)
 	}
+	t.Cleanup(b.Cleanup)
 
 	baseArgs := []string{
 		"--die-with-parent",
@@ -275,11 +299,15 @@ func TestExternalBrowserBlockRealBwrap(t *testing.T) {
 		}
 	}
 
-	// 3. gio open blocked, gio --version allowed
+	// 3. gio open and gio launch blocked, gio --version allowed
 	if _, err := os.Lstat("/usr/bin/gio"); err == nil {
 		code, _, stderr = runInSandbox("gio", "open", "https://example.com")
 		if code != noBrowserExitCode || !strings.Contains(stderr, noBrowserBlockMsg) {
 			t.Fatalf("gio open: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runInSandbox("gio", "launch", "/usr/share/applications/google-chrome.desktop")
+		if code != noBrowserExitCode || !strings.Contains(stderr, noBrowserBlockMsg) {
+			t.Fatalf("gio launch: code=%d stderr=%q", code, stderr)
 		}
 		code, _, stderr = runInSandbox("gio", "--version")
 		if code != 0 {

@@ -38,7 +38,7 @@ func orchestratorProfileStateRoot(p Paths, spaceID, spaceKey, harness, profName 
 	if spaceID == "" {
 		identity = "path:" + spaceKey
 	}
-	key := identity + "|profile:" + harness + "/" + profName
+	key := identity + "\x00profile\x00" + harness + "/" + profName
 	return filepath.Join(p.DataDir, "orchestrator-state", fmt.Sprintf("%x", sha256.Sum256([]byte(key))), harness)
 }
 

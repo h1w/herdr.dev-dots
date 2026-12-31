@@ -65,11 +65,11 @@ func TestArtifactDirHostProfileIsDistinct(t *testing.T) {
 }
 
 func TestBuildBwrapArgsIncludesExternalBrowserBlock(t *testing.T) {
-	sessionDir := t.TempDir()
-	block, err := stageExternalBrowserBlock(sessionDir)
+	block, err := stageExternalBrowserBlock()
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(block.Cleanup)
 	ws := WorkspaceResolution{Cwd: t.TempDir(), SpaceKey: t.TempDir()}
 	layout := &SandboxLayout{ExternalBrowserBlock: block}
 	args := buildBwrapArgs(

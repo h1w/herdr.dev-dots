@@ -2318,6 +2318,7 @@ export default class UsageBar extends View {
       this.peExtraRWInput,
       this.peMcpNameInput,
       this.peMcpJsonInput,
+      this.orchAccountSearch,
       this.profileAccSearch,
       this.profileHostSearch,
     ]) {

@@ -17,8 +17,17 @@ function terminalRef(terminal, knownAgent) {
   // terminal ID and start time before returning any activity for the row.
   const helper = terminal.parent && (terminal.program?.agent || terminal.program?.key === "opencode");
   if (pool < 0 && !knownAgent && !helper) return null;
-  const args = pool < 0 ? [] : argv.slice(pool + 2);
-  const option = name => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+  const rawArgs = pool < 0 ? [] : argv.slice(pool + 2);
+  const dd = rawArgs.indexOf("--");
+  const args = dd < 0 ? rawArgs : rawArgs.slice(0, dd);
+  const option = name => {
+    const prefix = `${name}=`;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === name) return args[i + 1];
+      if (args[i]?.startsWith(prefix)) return args[i].slice(prefix.length);
+    }
+    return undefined;
+  };
   const legacyOrchestrator = option("--orchestrator");
   const hostMode = args.includes("--as-orchestrator");
   const hostHarness = hostMode ? option("--profile")?.split("/")[0] : undefined;

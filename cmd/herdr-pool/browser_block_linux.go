@@ -28,28 +28,45 @@ var blockedBrowserNames = []string{
 	"kde-open5",
 	"kde-open6",
 	"exo-open",
+	"gtk-launch",
+	"kioclient",
+	"kioclient5",
+	"mimeopen",
 	// Desktop browsers
 	"google-chrome",
 	"google-chrome-stable",
 	"google-chrome-beta",
 	"google-chrome-unstable",
+	"google-chrome-canary",
 	"chromium",
 	"chromium-browser",
+	"chromium-freeworld",
+	"ungoogled-chromium",
+	"thorium-browser",
 	"firefox",
 	"firefox-esr",
+	"firefox-developer-edition",
+	"firefox-nightly",
 	"brave",
 	"brave-browser",
+	"brave-browser-stable",
+	"brave-browser-beta",
+	"brave-browser-nightly",
 	"microsoft-edge",
 	"microsoft-edge-stable",
 	"microsoft-edge-beta",
 	"microsoft-edge-dev",
 	"vivaldi",
 	"vivaldi-stable",
+	"vivaldi-snapshot",
 	"opera",
+	"opera-beta",
+	"opera-developer",
 	"epiphany",
 	"falkon",
 	"midori",
 	"qutebrowser",
+	"zen",
 	"zen-browser",
 	"librewolf",
 	"waterfox",
@@ -68,17 +85,25 @@ var blockedBrowserDirs = []string{
 	"/opt/vivaldi",
 	"/opt/opera",
 	"/opt/zen",
+	"/opt/zen-browser-bin",
+	"/opt/waterfox",
 	"/opt/Dolphin Anty",
 	"/usr/lib64/firefox",
 	"/usr/lib/firefox",
 	"/usr/lib64/firefox-esr",
 	"/usr/lib/firefox-esr",
+	"/usr/lib64/firefox-developer-edition",
+	"/usr/lib/firefox-developer-edition",
 	"/usr/lib64/chromium-browser",
 	"/usr/lib/chromium-browser",
+	"/usr/lib64/chromium-freeworld",
+	"/usr/lib/chromium-freeworld",
 	"/usr/lib64/chromium",
 	"/usr/lib/chromium",
 	"/usr/lib64/librewolf",
 	"/usr/lib/librewolf",
+	"/usr/lib64/waterfox",
+	"/usr/lib/waterfox",
 }
 
 var blockedBrowserScript = fmt.Sprintf(`#!/bin/sh
@@ -90,10 +115,12 @@ var gioWrapperScript = fmt.Sprintf(`#!/bin/sh
 after_dd=0
 for arg in "$@"; do
 	if [ "$after_dd" -eq 1 ]; then
-		if [ "$arg" = "open" ]; then
-			echo %q >&2
-			exit %d
-		fi
+		case "$arg" in
+			open|launch)
+				echo %q >&2
+				exit %d
+				;;
+		esac
 		break
 	fi
 	case "$arg" in
@@ -103,7 +130,7 @@ for arg in "$@"; do
 		-*)
 			continue
 			;;
-		open)
+		open|launch)
 			echo %q >&2
 			exit %d
 			;;
@@ -122,15 +149,24 @@ type externalBrowserBlock struct {
 	gioWrapperPath string
 }
 
-func stageExternalBrowserBlock(sessionDir string) (*externalBrowserBlock, error) {
-	dir := filepath.Join(sessionDir, "no-browser")
+// stageExternalBrowserBlock creates blocker scripts in a private host-only temp
+// directory outside p.DataDir so even orchestrator sandboxes (which mount
+// p.DataDir read-write) cannot tamper with them, and nothing persists in
+// session history after Cleanup.
+func stageExternalBrowserBlock() (*externalBrowserBlock, error) {
+	dir, err := os.MkdirTemp("", "hpb-nobrowser-")
+	if err != nil {
+		return nil, fmt.Errorf("create external browser block dir: %w", err)
+	}
 	binDir := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create external browser block dir: %w", err)
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("create external browser block bin dir: %w", err)
 	}
 
 	blockerPath := filepath.Join(binDir, "blocked-browser")
 	if err := os.WriteFile(blockerPath, []byte(blockedBrowserScript), 0o755); err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("write blocker script: %w", err)
 	}
 
@@ -139,6 +175,7 @@ func stageExternalBrowserBlock(sessionDir string) (*externalBrowserBlock, error)
 		_ = os.Remove(shimPath)
 		if err := os.Link(blockerPath, shimPath); err != nil {
 			if writeErr := os.WriteFile(shimPath, []byte(blockedBrowserScript), 0o755); writeErr != nil {
+				_ = os.RemoveAll(dir)
 				return nil, fmt.Errorf("write browser shim %s: %w", name, writeErr)
 			}
 		}
@@ -146,6 +183,7 @@ func stageExternalBrowserBlock(sessionDir string) (*externalBrowserBlock, error)
 
 	gioWrapperPath := filepath.Join(dir, "gio-wrapper")
 	if err := os.WriteFile(gioWrapperPath, []byte(gioWrapperScript), 0o755); err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("write gio wrapper script: %w", err)
 	}
 
@@ -155,6 +193,13 @@ func stageExternalBrowserBlock(sessionDir string) (*externalBrowserBlock, error)
 		blockerScript:  blockerPath,
 		gioWrapperPath: gioWrapperPath,
 	}, nil
+}
+
+func (b *externalBrowserBlock) Cleanup() {
+	if b == nil || b.dir == "" {
+		return
+	}
+	_ = os.RemoveAll(b.dir)
 }
 
 func (b *externalBrowserBlock) bwrapArgs() []string {
@@ -191,18 +236,42 @@ func (b *externalBrowserBlock) bwrapArgsFor(
 		maskedDirs = append(maskedDirs, dir)
 	}
 
-	searchDirs := []string{"/usr/bin"}
+	homeDir := strings.TrimSpace(os.Getenv("HOME"))
+	var localBinDir string
+	if homeDir != "" {
+		homeDir = filepath.Clean(homeDir)
+		localBinDir = filepath.Join(homeDir, ".local", "bin")
+	}
+
+	searchDirs := []string{"/usr/bin", "/usr/local/bin"}
 	if fi, err := lstatFn("/bin"); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
 		searchDirs = append(searchDirs, "/bin")
 	}
+	if localBinDir != "" {
+		if fi, err := lstatFn(localBinDir); err == nil && fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() && !hasSymlinkAncestor(localBinDir, lstatFn) {
+			searchDirs = append(searchDirs, localBinDir)
+		}
+	}
 
-	homeDir := strings.TrimSpace(os.Getenv("HOME"))
-	if homeDir != "" {
-		homeDir = filepath.Clean(homeDir)
+	isHomeUnmounted := func(path string) bool {
+		if homeDir == "" {
+			return false
+		}
+		if path != homeDir && !strings.HasPrefix(path, homeDir+string(os.PathSeparator)) {
+			return false
+		}
+		// ~/.local/bin is mounted read-only into every sandbox, so targets there are reachable.
+		if localBinDir != "" && strings.HasPrefix(path, localBinDir+string(os.PathSeparator)) {
+			return false
+		}
+		return true
 	}
 
 	maskedFiles := make(map[string]bool)
 	for _, base := range searchDirs {
+		if fi, err := lstatFn(base); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || hasSymlinkAncestor(base, lstatFn) {
+			continue
+		}
 		for _, name := range blockedBrowserNames {
 			path := filepath.Join(base, name)
 			fi, err := lstatFn(path)
@@ -228,7 +297,7 @@ func (b *externalBrowserBlock) bwrapArgsFor(
 			if !filepath.IsAbs(resolved) || isUnderAnyDir(resolved, maskedDirs) || maskedFiles[resolved] {
 				continue
 			}
-			if homeDir != "" && (resolved == homeDir || strings.HasPrefix(resolved, homeDir+string(os.PathSeparator))) {
+			if isHomeUnmounted(resolved) {
 				continue
 			}
 			if hasSymlinkAncestor(resolved, lstatFn) {
@@ -243,11 +312,34 @@ func (b *externalBrowserBlock) bwrapArgsFor(
 		}
 	}
 
-	const gioPath = "/usr/bin/gio"
-	if fi, err := lstatFn(gioPath); err == nil && fi.Mode().IsRegular() && !hasSymlinkAncestor(gioPath, lstatFn) {
+	gioTarget := ""
+	for _, cand := range []string{"/usr/bin/gio", "/usr/local/bin/gio"} {
+		fi, err := lstatFn(cand)
+		if err != nil {
+			continue
+		}
+		if fi.Mode().IsRegular() && !hasSymlinkAncestor(cand, lstatFn) {
+			gioTarget = cand
+			break
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			resolved, err := evalSymlinksFn(cand)
+			if err != nil {
+				continue
+			}
+			resolved = filepath.Clean(resolved)
+			if filepath.IsAbs(resolved) && !isHomeUnmounted(resolved) && !hasSymlinkAncestor(resolved, lstatFn) {
+				if rfi, err := lstatFn(resolved); err == nil && rfi.Mode().IsRegular() {
+					gioTarget = resolved
+					break
+				}
+			}
+		}
+	}
+	if gioTarget != "" {
 		args = append(args,
-			"--ro-bind", gioPath, noBrowserRealGio,
-			"--ro-bind", b.gioWrapperPath, gioPath,
+			"--ro-bind", gioTarget, noBrowserRealGio,
+			"--ro-bind", b.gioWrapperPath, gioTarget,
 		)
 	}
 

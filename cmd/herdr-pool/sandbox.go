@@ -2017,10 +2017,11 @@ func cmdRun(p Paths, args []string) {
 	if err := mountArtifacts(p, meta, layout); err != nil {
 		fatal("prepare sandbox artifacts: %v", err)
 	}
-	extBrowserBlock, err := stageExternalBrowserBlock(sessionDir)
+	extBrowserBlock, err := stageExternalBrowserBlock()
 	if err != nil {
 		fatal("prepare external browser blocker: %v", err)
 	}
+	defer extBrowserBlock.Cleanup()
 	layout.ExternalBrowserBlock = extBrowserBlock
 	// Exec the resolved binary: bwrap may replace a directory on the symlink chain
 	// (e.g. Codex's ~/.codex) with a bind mount, hiding intermediate symlinks.

@@ -219,7 +219,7 @@ test("host-mode orchestrators launched with --as-orchestrator --profile are reco
       created_ms: 4243,
       state: "live",
       cwd: "/fallback/cwd",
-      argv: ["herdr-pool", "run", "--as-orchestrator", "--profile", "codex/reviewer", "--autonomous"],
+      argv: ["herdr-pool", "run", "--as-orchestrator", "--profile=codex/reviewer", "--autonomous", "--", "--orchestrator", "agy"],
     },
   ];
   const jobs = [];
