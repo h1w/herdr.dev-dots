@@ -6,9 +6,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
+
+	"herdr-pool/shared/pooldto"
 )
 
 type SlotConfig struct {
@@ -20,36 +21,14 @@ type SlotConfig struct {
 	ProxyURL     string `json:"proxy_url,omitempty"`
 }
 
-type LimitBucket struct {
-	ID                string  `json:"id"`
-	Name              string  `json:"name"`
-	Window            string  `json:"window"`
-	WindowSeconds     int64   `json:"window_seconds,omitempty"`
-	RemainingFraction float64 `json:"remaining_fraction"`
-	RemainingPercent  int     `json:"remaining_percent"`
-	ResetTime         string  `json:"reset_time,omitempty"`
-	Description       string  `json:"description,omitempty"`
-}
+type LimitBucket = pooldto.LimitBucket
+type GroupLimits = pooldto.GroupLimits
+type LimitsSummary = pooldto.LimitsSummary
+type UsageLimits = pooldto.UsageLimits
+type UsageGroup = pooldto.UsageGroup
 
-type GroupLimits struct {
-	FiveHour *LimitBucket `json:"five_hour,omitempty"`
-	Weekly   *LimitBucket `json:"weekly,omitempty"`
-	Monthly  *LimitBucket `json:"monthly,omitempty"`
-}
-
-type LimitsSummary struct {
-	Primary    *GroupLimits `json:"primary,omitempty"`
-	Gemini     *GroupLimits `json:"gemini,omitempty"`
-	ThirdParty *GroupLimits `json:"third_party,omitempty"`
-	Codex      *GroupLimits `json:"codex,omitempty"`
-}
-
-type UsageGroup struct {
-	Name        string        `json:"name"`
-	Description string        `json:"description,omitempty"`
-	Buckets     []LimitBucket `json:"buckets"`
-}
-
+// ModelInfo mirrors pooldto.ModelInfo while retaining daemon-local Command
+// Code plan metadata that is not part of the shared wire DTO.
 type ModelInfo struct {
 	ID                 string   `json:"id"`
 	Name               string   `json:"name,omitempty"`
@@ -71,6 +50,8 @@ type ModelInfo struct {
 	minimumPlan        string
 }
 
+// UsageSnapshot mirrors pooldto.UsageSnapshot while retaining daemon-local
+// Command Code credit state that is not serialized.
 type UsageSnapshot struct {
 	AccountID        string        `json:"account_id"`
 	AccountName      string        `json:"account_name"`
@@ -229,17 +210,5 @@ func newSlotHTTPClient(proxyURL string, timeout time.Duration) (*http.Transport,
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmp, mode)
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return pooldto.WriteFileAtomic(path, data, mode)
 }

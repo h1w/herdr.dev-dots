@@ -1,12 +1,7 @@
 package main
 
 import (
-	"bytes"
-	"context"
-	"crypto/subtle"
-	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -69,43 +64,27 @@ func startCommandCodeGateway(p Paths, ws WorkspaceResolution, network, account, 
 }
 
 func (g *commandCodeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	bearer := subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+g.token))
-	key := subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Api-Key")), []byte(g.token))
-	if g.token == "" || (bearer|key) != 1 {
-		compatibleError(w, http.StatusUnauthorized, "Invalid Pool token")
-		return
+	g.anthropicGateway().ServeHTTP(w, r)
+}
+
+func (g *commandCodeGateway) anthropicGateway() *anthropicMessagesGateway {
+	return &anthropicMessagesGateway{
+		provider: "Command Code",
+		token:    g.token,
+		client:   g.client,
+		prepare:  g.prepareAnthropicRequest,
 	}
-	if r.Method != http.MethodPost || r.URL.RawQuery != "" {
-		compatibleError(w, http.StatusForbidden, "Only Command Code inference is available")
-		return
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
-	if err != nil {
-		compatibleError(w, http.StatusRequestEntityTooLarge, "Command Code request exceeds 32 MiB")
-		return
-	}
-	var req struct {
-		Model     string `json:"model"`
-		Effort    string `json:"reasoning_effort"`
-		Reasoning struct {
-			Effort string `json:"effort"`
-		} `json:"reasoning"`
-		OutputConfig struct {
-			Effort string `json:"effort"`
-		} `json:"output_config"`
-		Thinking struct {
-			Type string `json:"type"`
-		} `json:"thinking"`
-	}
-	if json.Unmarshal(body, &req) != nil || !hasSelectedAPIModel(body, req.Model) {
-		compatibleError(w, http.StatusBadRequest, "Invalid Command Code model request")
-		return
-	}
+}
+
+func (g *commandCodeGateway) prepareAnthropicRequest(r *http.Request, body []byte, req anthropicMessagesRequest) (anthropicUpstreamTarget, *anthropicGatewayFailure) {
+	const (
+		unavailable  = "Command Code account, proxy, model or effort is unavailable"
+		effortDenied = "Command Code effort is unavailable"
+	)
 	model, ok := g.models[req.Model]
 	endpoint := commandcode.Endpoint(model.SupportedEndpoints)
 	if !ok || endpoint == "" || r.URL.Path != "/v1"+endpoint {
-		compatibleError(w, http.StatusForbidden, "Command Code model or endpoint is unavailable")
-		return
+		return anthropicUpstreamTarget{}, anthropicFailure(http.StatusForbidden, "Command Code model or endpoint is unavailable")
 	}
 	effort := req.Effort
 	conflict := req.OutputConfig.Effort != "" || req.Reasoning.Effort != ""
@@ -121,25 +100,16 @@ func (g *commandCodeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		conflict = req.Effort != "" || req.OutputConfig.Effort != ""
 	}
 	if conflict || (effort == "" && len(model.ReasoningLevels) > 0) || (effort != "" && !slices.Contains(model.ReasoningLevels, effort)) {
-		compatibleError(w, http.StatusForbidden, "Command Code effort is unavailable")
-		return
+		return anthropicUpstreamTarget{}, anthropicFailure(http.StatusForbidden, effortDenied)
 	}
 	cred, err := g.credential(model, effort)
 	if err != nil || cred.secret == "" {
-		compatibleError(w, http.StatusForbidden, "Command Code account, proxy, model or effort is unavailable")
-		return
+		return anthropicUpstreamTarget{}, anthropicFailure(http.StatusForbidden, unavailable)
 	}
-	ctx := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
-	upstream, err := http.NewRequestWithContext(ctx, http.MethodPost, g.baseURL+endpoint, bytes.NewReader(body))
-	if err != nil {
-		compatibleError(w, http.StatusInternalServerError, "Cannot construct Command Code request")
-		return
-	}
-	upstream.Header.Set("Authorization", "Bearer "+cred.secret)
-	upstream.Header.Set("Content-Type", "application/json")
+	headers := make(map[string]string, 4)
 	for _, name := range []string{"Accept", "Anthropic-Version", "Anthropic-Beta"} {
 		if v := r.Header.Get(name); v != "" {
-			upstream.Header.Set(name, v)
+			headers[name] = v
 		}
 	}
 	// The Provider API groups requests by conversation. OpenCode preserves
@@ -148,32 +118,8 @@ func (g *commandCodeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if session == "" {
 		session = g.session
 	}
-	upstream.Header.Set("CommandCode-Session-Id", session)
-	resp, err := g.client.Do(upstream)
-	if err != nil {
-		compatibleError(w, http.StatusBadGateway, "Command Code request failed")
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Avoid echoing provider error bodies or headers into a session.
-		status := resp.StatusCode
-		message := "Command Code inference failed"
-		switch status {
-		case 400:
-			message = "Command Code rejected the request. Check the model and effort."
-		case 401:
-			message = "Command Code rejected the API key"
-		case 402, 403:
-			message = "Command Code denied access. Check your plan, model access and credits."
-		case 429:
-			message = "Command Code rate limit reached"
-		}
-		if status < 400 {
-			status = http.StatusBadGateway
-		}
-		compatibleError(w, status, message)
-		return
-	}
-	streamAPIResponse(w, resp, func(error, bool) {})
+	headers["CommandCode-Session-Id"] = session
+	return anthropicUpstreamTarget{
+		url: g.baseURL + endpoint, body: body, secret: cred.secret, proxy: cred.proxy, headers: headers,
+	}, nil
 }

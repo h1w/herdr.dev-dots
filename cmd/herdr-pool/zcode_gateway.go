@@ -2,11 +2,8 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -166,19 +163,7 @@ func zcodeAuthorizedModel(models map[string]ModelInfoSnap, requested string) (Mo
 
 // zcodeResolveEffort accepts only the native ZCode Anthropic effort shape and
 // returns the canonical native level (off maps to disabled).
-func zcodeResolveEffort(req struct {
-	Model     string `json:"model"`
-	Effort    string `json:"reasoning_effort"`
-	Reasoning struct {
-		Effort string `json:"effort"`
-	} `json:"reasoning"`
-	OutputConfig struct {
-		Effort string `json:"effort"`
-	} `json:"output_config"`
-	Thinking struct {
-		Type string `json:"type"`
-	} `json:"thinking"`
-}, model ModelInfoSnap) (string, bool) {
+func zcodeResolveEffort(req anthropicMessagesRequest, model ModelInfoSnap) (string, bool) {
 	if strings.TrimSpace(req.Effort) != "" || strings.TrimSpace(req.Reasoning.Effort) != "" {
 		return "", false
 	}
@@ -265,119 +250,55 @@ func zcodeCanonicalRequestBody(body []byte, upstreamModel, effort string) ([]byt
 }
 
 func (g *zcodeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	bearer := subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+g.token))
-	key := subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Api-Key")), []byte(g.token))
-	if g.token == "" || (bearer|key) != 1 {
-		compatibleError(w, http.StatusUnauthorized, "Invalid Pool token")
-		return
+	g.anthropicGateway().ServeHTTP(w, r)
+}
+
+func (g *zcodeGateway) anthropicGateway() *anthropicMessagesGateway {
+	return &anthropicMessagesGateway{
+		provider: "ZCode",
+		token:    g.token,
+		client:   g.client,
+		prepare:  g.prepareAnthropicRequest,
 	}
-	if r.Method != http.MethodPost || r.URL.RawQuery != "" {
-		compatibleError(w, http.StatusForbidden, "Only ZCode inference is available")
-		return
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
-	if err != nil {
-		compatibleError(w, http.StatusRequestEntityTooLarge, "ZCode request exceeds 32 MiB")
-		return
-	}
-	var req struct {
-		Model     string `json:"model"`
-		Effort    string `json:"reasoning_effort"`
-		Reasoning struct {
-			Effort string `json:"effort"`
-		} `json:"reasoning"`
-		OutputConfig struct {
-			Effort string `json:"effort"`
-		} `json:"output_config"`
-		Thinking struct {
-			Type string `json:"type"`
-		} `json:"thinking"`
-	}
-	if json.Unmarshal(body, &req) != nil || !hasSelectedAPIModel(body, req.Model) {
-		compatibleError(w, http.StatusBadRequest, "Invalid ZCode model request")
-		return
-	}
+}
+
+func (g *zcodeGateway) prepareAnthropicRequest(r *http.Request, body []byte, req anthropicMessagesRequest) (anthropicUpstreamTarget, *anthropicGatewayFailure) {
+	const unavailable = "ZCode account, proxy, model or effort is unavailable"
 	model, upstreamModel, ok := zcodeAuthorizedModel(g.models, req.Model)
 	if !ok || r.URL.Path != "/v1/messages" {
-		compatibleError(w, http.StatusForbidden, "ZCode model or endpoint is unavailable")
-		return
+		return anthropicUpstreamTarget{}, anthropicFailure(http.StatusForbidden, "ZCode model or endpoint is unavailable")
 	}
 	effort, ok := zcodeResolveEffort(req, model)
 	if !ok {
-		compatibleError(w, http.StatusForbidden, "ZCode effort is unavailable")
-		return
+		return anthropicUpstreamTarget{}, anthropicFailure(http.StatusForbidden, "ZCode effort is unavailable")
 	}
 	cred, err := g.credential(model, effort)
 	if err != nil || cred.secret == "" {
-		compatibleError(w, http.StatusForbidden, "ZCode account, proxy, model or effort is unavailable")
-		return
+		return anthropicUpstreamTarget{}, anthropicFailure(http.StatusForbidden, unavailable)
 	}
 	upstreamBody, err := zcodeCanonicalRequestBody(body, upstreamModel, effort)
 	if err != nil {
-		compatibleError(w, http.StatusBadRequest, "Invalid ZCode model request")
-		return
+		return anthropicUpstreamTarget{}, anthropicFailure(http.StatusBadRequest, "Invalid ZCode model request")
 	}
 	target, err := g.messagesTarget()
 	if err != nil {
-		compatibleError(w, http.StatusForbidden, "ZCode account, proxy, model or effort is unavailable")
-		return
+		return anthropicUpstreamTarget{}, anthropicFailure(http.StatusForbidden, unavailable)
 	}
-	upstream, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(upstreamBody))
-	if err != nil {
-		compatibleError(w, http.StatusInternalServerError, "Cannot construct ZCode request")
-		return
+	headers := map[string]string{
+		"x-api-key": cred.secret,
 	}
-	upstream = upstream.WithContext(context.WithValue(upstream.Context(), apiProxyContextKey{}, cred.proxy))
-	upstream.Header.Set("Authorization", "Bearer "+cred.secret)
-	upstream.Header.Set("x-api-key", cred.secret)
-	upstream.Header.Set("Content-Type", "application/json")
 	if v := r.Header.Get("Accept"); v != "" {
-		upstream.Header.Set("Accept", v)
+		headers["Accept"] = v
 	}
 	version := strings.TrimSpace(r.Header.Get("Anthropic-Version"))
 	if version == "" {
 		version = "2023-06-01"
 	}
-	upstream.Header.Set("Anthropic-Version", version)
+	headers["Anthropic-Version"] = version
 	if beta := r.Header.Get("Anthropic-Beta"); beta != "" {
-		upstream.Header.Set("Anthropic-Beta", beta)
+		headers["Anthropic-Beta"] = beta
 	}
-	client := g.client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	if client.CheckRedirect == nil {
-		// The production gateway client already disables redirects. Keep the
-		// same no-follow guarantee for callers passing a default client.
-		noFollow := *client
-		noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		client = &noFollow
-	}
-	resp, err := client.Do(upstream)
-	if err != nil {
-		compatibleError(w, http.StatusBadGateway, "ZCode request failed")
-		return
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Never echo provider bodies or headers into a session.
-		status := resp.StatusCode
-		message := "ZCode inference failed"
-		switch status {
-		case 400:
-			message = "ZCode rejected the request. Check the model and effort."
-		case 401:
-			message = "ZCode rejected the API key"
-		case 402, 403:
-			message = "ZCode denied access. Check your plan, model access and credits."
-		case 429:
-			message = "ZCode rate limit reached"
-		}
-		if status < 400 {
-			status = http.StatusBadGateway
-		}
-		compatibleError(w, status, message)
-		return
-	}
-	streamAPIResponse(w, resp, func(error, bool) {})
+	return anthropicUpstreamTarget{
+		url: target, body: upstreamBody, secret: cred.secret, proxy: cred.proxy, headers: headers,
+	}, nil
 }

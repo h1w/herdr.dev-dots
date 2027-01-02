@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"herdr-pool/shared/pooldto"
 )
 
 func TestZcodeDriverUsageAndAuth(t *testing.T) {
@@ -287,6 +289,60 @@ func TestKimiDriverDeviceFlowRefreshAndUsage(t *testing.T) {
 	snap2 := drv.FetchUsage(context.Background())
 	if !refreshed || snap2.Status != "ok" {
 		t.Fatalf("expected auto-refresh on 401, refreshed=%v snap=%+v", refreshed, snap2)
+	}
+}
+
+func TestDaemonDTOJSONCompatibilityAndAtomicWrite(t *testing.T) {
+	remaining := 42.5
+	free := true
+	sharedSnap := pooldto.UsageSnapshot{
+		AccountID: "account-1", AccountName: "Account One", Harness: "opencode", Provider: "commandcode",
+		PlanType: "individual-pro", RemainingCredits: &remaining, Status: "ok",
+		UpdatedAt: "2027-01-02T14:00:00Z",
+		Limits: pooldto.LimitsSummary{Primary: &pooldto.GroupLimits{
+			FiveHour: &pooldto.LimitBucket{ID: "cc_5h", Name: "5-Hour Window", Window: "5h", RemainingFraction: 0.5, RemainingPercent: 50},
+		}},
+		Groups: []pooldto.UsageGroup{{Name: "Command Code", Buckets: []pooldto.LimitBucket{{ID: "cc_5h"}}}},
+		Models: []pooldto.ModelInfo{{ID: "commandcode/vendor/model", Group: "Command Code", IsFree: &free, ContextWindow: 128000}},
+	}
+	localSnap := UsageSnapshot{
+		AccountID: "account-1", AccountName: "Account One", Harness: "opencode", Provider: "commandcode",
+		PlanType: "individual-pro", RemainingCredits: &remaining, Status: "ok",
+		UpdatedAt: "2027-01-02T14:00:00Z",
+		Limits: LimitsSummary{Primary: &GroupLimits{
+			FiveHour: &LimitBucket{ID: "cc_5h", Name: "5-Hour Window", Window: "5h", RemainingFraction: 0.5, RemainingPercent: 50},
+		}},
+		Groups:     []UsageGroup{{Name: "Command Code", Buckets: []LimitBucket{{ID: "cc_5h"}}}},
+		Models:     []ModelInfo{{ID: "commandcode/vendor/model", Group: "Command Code", IsFree: &free, ContextWindow: 128000, minimumPlan: "individual-pro"}},
+		RetryAfter: time.Minute, commandCodeExtraCredits: true,
+	}
+	sharedRaw, err := json.Marshal(sharedSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localRaw, err := json.Marshal(localSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(localRaw) != string(sharedRaw) {
+		t.Fatalf("daemon DTO JSON changed:\n got: %s\nwant: %s", localRaw, sharedRaw)
+	}
+	for _, forbidden := range []string{"minimumPlan", "minimum_plan", "commandCodeExtraCredits", "RetryAfter", "retry_after"} {
+		if strings.Contains(string(localRaw), forbidden) {
+			t.Fatalf("private daemon field %q leaked into JSON: %s", forbidden, localRaw)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "nested", "state.json")
+	if err := writeFileAtomic(path, []byte("first"), 0o600); err != nil {
+		t.Fatalf("writeFileAtomic: %v", err)
+	}
+	if raw, err := os.ReadFile(path); err != nil || string(raw) != "first" {
+		t.Fatalf("content = %q, err = %v", raw, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(entries) != 1 || entries[0].Name() != "state.json" {
+		t.Fatalf("unexpected files after atomic write: %+v, err=%v", entries, err)
 	}
 }
 
