@@ -3,5 +3,8 @@
   "autoupdate": false,
   "permission": {
     "*": "allow"
+  },
+  "websearch": {
+    "provider": "random"
   }
 }

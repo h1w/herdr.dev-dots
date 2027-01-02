@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -93,5 +94,70 @@ func TestProfileDefaults(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStageOpencodeConfigWebSearchDefault(t *testing.T) {
+	dir := t.TempDir()
+	profCfg := filepath.Join(dir, "prof.json")
+	runCfg := filepath.Join(dir, "run.json")
+
+	// Missing websearch gets default multi-provider random mode even without modelOverride.
+	if err := os.WriteFile(profCfg, []byte(`{"autoupdate":false}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stageOpencodeConfig(profCfg, runCfg, "", false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(runCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	ws, ok := got["websearch"].(map[string]any)
+	if !ok || ws["provider"] != "random" {
+		t.Fatalf("staged websearch = %#v, want {provider: random}", got["websearch"])
+	}
+
+	// Explicit false is preserved.
+	if err := os.WriteFile(profCfg, []byte(`{"autoupdate":false,"websearch":false}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stageOpencodeConfig(profCfg, runCfg, "opencode-go/deepseek-v4.1-flash", false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(runCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := got["websearch"].(bool); !ok || v {
+		t.Fatalf("explicit websearch=false was overwritten: %#v", got["websearch"])
+	}
+
+	// Explicit pinned provider is preserved.
+	if err := os.WriteFile(profCfg, []byte(`{"autoupdate":false,"websearch":{"provider":"exa"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := stageOpencodeConfig(profCfg, runCfg, "", false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(runCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	ws, ok = got["websearch"].(map[string]any)
+	if !ok || ws["provider"] != "exa" {
+		t.Fatalf("explicit websearch provider was overwritten: %#v", got["websearch"])
 	}
 }

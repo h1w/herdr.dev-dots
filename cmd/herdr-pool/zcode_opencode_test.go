@@ -457,14 +457,14 @@ func TestZcodeOpencodeLayoutIsolationAndEditProfile(t *testing.T) {
 		!strings.Contains(staged, `"output_config"`) {
 		t.Fatalf("missing ZCode provider staging: %s", staged)
 	}
-	for _, field := range []string{`"provider":`, `"enabled_providers"`, `"disabled_providers"`, `"small_model"`} {
-		if strings.Contains(staged, field) {
-			t.Fatalf("stale field %s remained in staged config: %s", field, staged)
-		}
-	}
 	var cfg map[string]any
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
+	}
+	for _, field := range []string{"provider", "enabled_providers", "disabled_providers", "small_model"} {
+		if _, exists := cfg[field]; exists {
+			t.Fatalf("stale top-level field %q remained in staged config: %s", field, staged)
+		}
 	}
 	providers := cfg["providers"].(map[string]any)
 	zprov := providers["zcode"].(map[string]any)

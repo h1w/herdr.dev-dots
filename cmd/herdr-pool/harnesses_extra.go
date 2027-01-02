@@ -1280,7 +1280,7 @@ func stageOpencodeConfig(profCfgPath, runCfgPath, modelOverride string, editProf
 		return "", 0, err
 	}
 	modelOverride = strings.TrimSpace(modelOverride)
-	if editProfile || modelOverride == "" {
+	if editProfile {
 		return hash, modNano, nil
 	}
 	raw, err := os.ReadFile(runCfgPath)
@@ -1291,13 +1291,28 @@ func stageOpencodeConfig(profCfgPath, runCfgPath, modelOverride string, editProf
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		obj = map[string]any{}
 	}
-	obj["model"] = modelOverride
-	// The CLI --model flag accepts provider/model#variant. The v2 TUI
-	// reads model variants from an object in opencode.json.
-	id, variant, _ := strings.Cut(modelOverride, "#")
-	provider, model, _ := strings.Cut(id, "/")
-	if provider != "" && model != "" && variant != "" {
-		obj["model"] = map[string]string{"providerID": provider, "model": model, "variant": variant}
+	changed := false
+	// Enable OpenCode's multi-provider web search ("random" = Exa, Firecrawl,
+	// Parallel, Tavily, TinyFish) by default so agents do not block on the
+	// first-use Web Search consent prompt. Respect explicit profile overrides
+	// (including `"websearch": false` or a pinned provider).
+	if _, hasWebSearch := obj["websearch"]; !hasWebSearch {
+		obj["websearch"] = map[string]any{"provider": "random"}
+		changed = true
+	}
+	if modelOverride != "" {
+		obj["model"] = modelOverride
+		// The CLI --model flag accepts provider/model#variant. The v2 TUI
+		// reads model variants from an object in opencode.json.
+		id, variant, _ := strings.Cut(modelOverride, "#")
+		provider, model, _ := strings.Cut(id, "/")
+		if provider != "" && model != "" && variant != "" {
+			obj["model"] = map[string]string{"providerID": provider, "model": model, "variant": variant}
+		}
+		changed = true
+	}
+	if !changed {
+		return hash, modNano, nil
 	}
 	out, err := json.MarshalIndent(obj, "", "  ")
 	if err != nil {
