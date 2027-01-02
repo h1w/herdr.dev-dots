@@ -627,3 +627,24 @@ func TestGoogleQuotaCorruptFilePreventsLaunch(t *testing.T) {
 		t.Fatal("bad quota state was treated as available")
 	}
 }
+
+func TestGoogleWorker503RecordsSharedGeminiquotaOutage(t *testing.T) {
+	route, reg, _ := newGoogleRouteFixture(t)
+	policy := resolveWorkspacePolicy(reg, nil, route.ws)
+	pinned := newAPIRoute(route.paths, route.ws, reg, policy, googleStudioKeys, "gai-1", true, nil, route.model, "")
+	started := time.Now()
+	g := apiGateway{route: pinned, token: "fixture", client: &http.Client{Transport: googleTestTransport(func(*http.Request) (*http.Response, error) {
+		return fixtureReply(http.StatusServiceUnavailable, "private-upstream-detail"), nil
+	})}}
+	if w := callGoogleGateway(&g, googleTestPath, g.token); w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "private-upstream-detail") {
+		t.Fatalf("unexpected 503 response: %d %q", w.Code, w.Body.String())
+	}
+	state, err := (geminiquota.Store{DataDir: route.paths.DataDir}).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := state.Blocked(geminiquota.Key{ID: "gai-1", Project: "a"}, googleTestModel, started)
+	if blocked.Window != "unavailable" || !blocked.Until.After(started) {
+		t.Fatalf("worker 503 missing from shared geminiquota state: %+v", blocked)
+	}
+}

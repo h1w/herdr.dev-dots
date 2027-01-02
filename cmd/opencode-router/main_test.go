@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -382,4 +383,95 @@ func TestOpenRouterKeyScopesAndSameModelFailover(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("routing attempts got %+v, want %+v", got, want)
 	}
+}
+
+func TestStreamingClientAndPerAttemptResponseDeadline(t *testing.T) {
+	client := newHTTPClientForProxy("", time.Second)
+	if client.Timeout != 0 {
+		t.Fatalf("streaming client has a total timeout: %s", client.Timeout)
+	}
+	tr, ok := client.Transport.(*http.Transport)
+	if !ok || tr.ResponseHeaderTimeout != time.Second || tr.TLSHandshakeTimeout == 0 || tr.DialContext == nil {
+		t.Fatalf("streaming transport timeouts = %+v", client.Transport)
+	}
+
+	stream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		time.Sleep(180 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: late\n\n")
+	}))
+	defer stream.Close()
+	router := setupTestRouter(t, stream.URL, stream.URL, 1)
+	chat, err := router.chatRoutes(router.loadSources(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, _, _, _, err := router.executeFailover(ctx, "/chat/completions", map[string]any{"messages": []any{}}, chat, http.Header{}, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("streaming response timed out after headers: %v", err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if readErr != nil || string(body) != "data: late\n\n" {
+		t.Fatalf("stream body = %q, err=%v", body, readErr)
+	}
+
+	slowHeader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(180 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowHeader.Close()
+	router2 := setupTestRouter(t, slowHeader.URL, slowHeader.URL, 1)
+	chat2, err := router2.chatRoutes(router2.loadSources(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	if _, _, _, attempts, err := router2.executeFailover(ctx2, "/chat/completions", map[string]any{"messages": []any{}}, chat2, http.Header{}, 40*time.Millisecond); err == nil || len(attempts) == 0 || !strings.Contains(attempts[0].Error, "upstream timeout after 40ms") {
+		t.Fatalf("initial response timeout was not enforced: err=%v attempts=%+v", err, attempts)
+	}
+}
+
+func TestOriginAndCrossSiteBrowserRequestsAreRejected(t *testing.T) {
+	router := setupTestRouter(t, "", "", 0)
+	h := router.Handler()
+	check := func(method, path string, header map[string]string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, nil)
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("%s %s %v = HTTP %d, want %d (%s)", method, path, header, w.Code, want, w.Body.String())
+		}
+		return w
+	}
+	for _, tc := range []struct {
+		method, path string
+		header       map[string]string
+	}{
+		{http.MethodGet, "/status", map[string]string{"Origin": "https://evil.example"}},
+		{http.MethodGet, "/status", map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		{http.MethodPost, "/admin/reset-cooldowns", map[string]string{"Origin": "https://evil.example"}},
+		{http.MethodPost, "/admin/reload", map[string]string{"Sec-Fetch-Site": "cross-site"}},
+		{http.MethodOptions, "/status", map[string]string{"Origin": "https://evil.example"}},
+	} {
+		w := check(tc.method, tc.path, tc.header, http.StatusForbidden)
+		if w.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatal("forbidden response allowed CORS")
+		}
+	}
+	w := check(http.MethodGet, "/status", nil, http.StatusOK)
+	if w.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("status still exposes wildcard CORS: %q", w.Header().Get("Access-Control-Allow-Origin"))
+	}
+	check(http.MethodPost, "/admin/reload", nil, http.StatusOK)
+	check(http.MethodGet, "/status", map[string]string{"Sec-Fetch-Site": "same-origin"}, http.StatusOK)
 }

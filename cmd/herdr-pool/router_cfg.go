@@ -273,6 +273,9 @@ func computeRouterReadiness(p Paths, reg Registry, envPath string) (RouterReadin
 		envPath = defaultHindsightEnvPath()
 	}
 	env := parseDotEnvFile(envPath)
+	if key := os.Getenv(openRouterKeys.Env); key != "" {
+		env[openRouterKeys.Env] = key
+	}
 	envOK, _, _, envDetail := detectEnvLLMConfigValues(env)
 	goCount := countAuthorizedOpencodeAccounts(p, reg)
 	commandCount := len(routerCommandCodeAccounts(p, reg))

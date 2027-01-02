@@ -97,7 +97,14 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 		googleError(w, 413, "Could not read Gemini request (maximum 32 MiB)")
 		return
 	}
+	unavailable := &googleUnavailableRecord{}
+	r = r.WithContext(context.WithValue(r.Context(), googleUnavailableContextKey{}, unavailable))
 	activity := g.newActivityRequest()
+	defer func() {
+		if !activity.localTimeout {
+			unavailable.flush(g.route.paths.DataDir)
+		}
+	}()
 	store := geminiquota.Store{DataDir: g.route.paths.DataDir}
 	apiStore := apipool.Store{DataDir: g.route.paths.DataDir}
 	var triedIDs, triedProjects = map[string]bool{}, map[string]bool{}
@@ -206,6 +213,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 			googleError(w, resp.StatusCode, "Google AI Studio returned "+http.StatusText(resp.StatusCode))
 			return
 		}
+		unavailable.flush(g.route.paths.DataDir)
 		var inStreamFailure atomic.Bool
 		store.TrackResponseWithProviderError(resp, key, model, func(status int, violations []geminiquota.Violation) {
 			inStreamFailure.Store(true)

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 )
@@ -600,5 +601,35 @@ func TestGoogleSameTargetFallsBackToOtherProject(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGoogleSelectionHonorsWorkerAPIPoolFailure(t *testing.T) {
+	fixture := &googleFixture{}
+	keys := `{"keys":[
+	 {"id":"gai-1","api_key":"key-a-fixture","enabled":true,"proxy_id":"proxy-1","quota_project":"proj-a"},
+	 {"id":"gai-2","api_key":"key-b-fixture","enabled":true,"proxy_id":"proxy-1","quota_project":"proj-b"}
+	]}`
+	r, h := setupGoogleRouter(t, fixture, keys, googleEntries(googleEntry("gemini-a", "gemini-a")))
+	store := apipool.Store{DataDir: r.dataDir}
+	if _, err := store.ObserveKeyFailure(hindroute.GoogleAIStudioID, "gai-1", "gemini-a", time.Now(), http.StatusServiceUnavailable, http.Header{"Retry-After": {"120"}}); err != nil {
+		t.Fatal(err)
+	}
+	w := routeRequest(h, "/v1/chat/completions", `{}`)
+	if w.Code != http.StatusOK || w.Header().Get("X-Herdr-Account") != "gai-2" {
+		t.Fatalf("worker apipool 503 was not skipped: HTTP %d acc=%q body=%s", w.Code, w.Header().Get("X-Herdr-Account"), w.Body.String())
+	}
+	if got := fixture.snapshot(); len(got) != 1 || got[0] != (googleHit{"key-b-fixture", "gemini-a"}) {
+		t.Fatalf("hits = %+v, want only gai-2", got)
+	}
+	if _, err := store.ObserveKeyFailure(hindroute.GoogleAIStudioID, "gai-2", "gemini-a", time.Now(), http.StatusServiceUnavailable, http.Header{"Retry-After": {"120"}}); err != nil {
+		t.Fatal(err)
+	}
+	w = routeRequest(h, "/v1/chat/completions", `{}`)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("all worker 503 keys bypassed: HTTP %d body=%s", w.Code, w.Body.String())
+	}
+	if got := fixture.snapshot(); len(got) != 1 {
+		t.Fatalf("blocked keys reached upstream: %+v", got)
 	}
 }

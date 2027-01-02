@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -479,5 +480,58 @@ func TestCorruptCacheDoesNotBlockReadFallbackOrKeyRemoval(t *testing.T) {
 	}
 	if b, err := os.ReadFile(s.file() + ".invalid"); err != nil || string(b) != "truncated" {
 		t.Fatal("did not preserve broken snapshot")
+	}
+}
+
+func TestBenchReadLimitsGrowsKnownLimitForPaidPlans(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	st := &sourceState{Used: 10, Limit: 1000, Reset: now.Add(time.Hour)}
+	r := requestSession{source: Bench, state: st}
+	resp := fixtureResponse(200, "{}")
+	resp.Header.Set("X-Data-Monthly-Remaining", "5000")
+	r.readLimits(resp, now)
+	if st.Limit != 5000 || st.Used != 0 {
+		t.Fatalf("paid plan limit not adopted: %+v", st)
+	}
+	resp.Header.Set("X-Data-Monthly-Remaining", "3500")
+	r.readLimits(resp, now)
+	if st.Limit != 5000 || st.Used != 1500 {
+		t.Fatalf("remaining count not applied to known paid limit: %+v", st)
+	}
+}
+
+func TestRefreshConsumesPendingTriggerAndClearsMarker(t *testing.T) {
+	now := time.Now().UTC()
+	s := localStore(t, &now, func(*http.Request) (*http.Response, error) { t.Fatal("unexpected request"); return nil, nil })
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var discoveries atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Refresh(context.Background(), func() ([]Route, error) {
+			n := discoveries.Add(1)
+			if n == 1 {
+				close(started)
+				<-release
+			}
+			return []Route{{Harness: "opencode", Model: fmt.Sprintf("m-%d", n)}}, nil
+		}, false)
+	}()
+	<-started
+	for range 3 {
+		if err := s.Refresh(context.Background(), func() ([]Route, error) { t.Fatal("concurrent discovery"); return nil, nil }, false); !errors.Is(err, ErrBusy) {
+			t.Fatalf("missing busy result: %v", err)
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Load()
+	if err != nil || len(d.Active) != 1 || d.Active[0].Model != fmt.Sprintf("m-%d", discoveries.Load()) || discoveries.Load() < 2 {
+		t.Fatalf("pending trigger was dropped: active=%+v discoveries=%d err=%v", d.Active, discoveries.Load(), err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, ".pending")); !os.IsNotExist(err) {
+		t.Fatalf(".pending was not consumed: %v", err)
 	}
 }

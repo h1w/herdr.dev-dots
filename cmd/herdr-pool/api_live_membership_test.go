@@ -130,3 +130,28 @@ func TestLiveSpacePoolMembershipTracksGlobalAndLocalChanges(t *testing.T) {
 	saveKeys(before)
 	check(inherited.snapshot(nil, nil), 0, first, second)
 }
+
+func TestAPIRouteFailsClosedWhenPersistedSpacePolicyDisappears(t *testing.T) {
+	route, reg, _ := newGoogleRouteFixture(t)
+	if ids, _, err := route.credentials(); err != nil || len(ids) == 0 {
+		t.Fatalf("initial space credentials = %v, err=%v", ids, err)
+	}
+	delete(reg.Spaces, route.ws.SpaceKey)
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _, err := route.credentials(); err == nil || len(ids) != 0 {
+		t.Fatalf("removed Space policy fell back to global defaults: %v, err=%v", ids, err)
+	}
+	// A live edit while the Space entry still exists remains legitimate.
+	sp := defaultSpacePolicy("live edit")
+	sp.UseDefaultAccounts = false
+	sp.AllowedAccounts = []string{"gai-1"}
+	reg.Spaces[route.ws.SpaceKey] = sp
+	if err := saveRegistry(route.paths, reg); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _, err := route.credentials(); err != nil || !slices.Equal(ids, []string{"gai-1"}) {
+		t.Fatalf("restored Space live edit = %v, err=%v", ids, err)
+	}
+}

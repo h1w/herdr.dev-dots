@@ -8,27 +8,96 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 )
+
+func (s Store) pendingFiles() (string, string) {
+	return filepath.Join(s.Dir, ".pending"), filepath.Join(s.Dir, ".pending.lock")
+}
+
+func acquirePendingLock(path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() { _ = f.Close() }, nil
+}
+
+func (s Store) clearPending() error {
+	pendingFile, pendingLockFile := s.pendingFiles()
+	lock, err := acquirePendingLock(pendingLockFile)
+	if err != nil {
+		return err
+	}
+	defer lock()
+	if err := os.Remove(pendingFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// acquireTriggered records a coalesced trigger while holding the pending
+// lock, then tries the refresh lock. If the refresh is still busy the marker
+// stays for the active refresher; if it succeeded this caller runs it.
+func (s Store) acquireTriggered() (func(), error) {
+	pendingFile, pendingLockFile := s.pendingFiles()
+	lock, err := acquirePendingLock(pendingLockFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(pendingFile, nil, 0600); err != nil {
+		lock()
+		return nil, err
+	}
+	release, err := s.acquire()
+	if err != nil {
+		lock() // Leave .pending for the active refresh to consume.
+		return nil, err
+	}
+	_ = os.Remove(pendingFile)
+	lock()
+	return release, nil
+}
 
 // Refresh is invoked only by explicit/background maintenance. It takes its
 // own nonblocking lock before discovery and never holds the Pool registry lock.
 func (s Store) Refresh(ctx context.Context, discover func() ([]Route, error), force bool) error {
-	pendingFile := filepath.Join(s.Dir, ".pending")
 	release, err := s.acquire()
+	triggered := false
 	if errors.Is(err, ErrBusy) && !force {
-		// A settings change arrived during a slower refresh. Coalesce any
-		// number of background triggers and re-read membership when it ends.
-		if err := os.WriteFile(pendingFile, nil, 0600); err != nil {
-			return err
-		}
-		release, err = s.acquire()
+		release, err = s.acquireTriggered()
+		triggered = err == nil
 	}
 	if err != nil {
 		return err
 	}
-	defer release()
-	_ = os.Remove(pendingFile)
+	released := false
+	releaseOnce := func() {
+		if !released {
+			released = true
+			release()
+		}
+	}
+	defer releaseOnce()
+	if !triggered {
+		if err := s.clearPending(); err != nil {
+			return err
+		}
+	}
 	d, err := s.loadForUpdate()
 	if err != nil {
 		return err
@@ -53,19 +122,39 @@ func (s Store) Refresh(ctx context.Context, discover func() ([]Route, error), fo
 			cancel()
 		}
 		d.dropSupersededManual(s.now())
-		if os.Remove(pendingFile) != nil {
-			break
+		after, err := json.Marshal(d)
+		if err != nil {
+			return err
 		}
-		force = false
-	}
-	after, err := json.Marshal(d)
-	if err != nil {
-		return err
-	}
-	if bytes.Equal(before, after) {
+		if !bytes.Equal(before, after) {
+			if err := s.save(d); err != nil {
+				return err
+			}
+			before = after
+		}
+		// Check and consume .pending while holding its lock. If there is no
+		// marker, release the refresh lock before dropping that lock so a
+		// trigger arriving at this boundary either sees ours, runs itself, or
+		// leaves a marker for our next pass. Nothing is dropped.
+		pendingFile, pendingLockFile := s.pendingFiles()
+		pendingLock, err := acquirePendingLock(pendingLockFile)
+		if err != nil {
+			return err
+		}
+		removeErr := os.Remove(pendingFile)
+		if removeErr == nil {
+			pendingLock()
+			force = false
+			continue
+		}
+		if !errors.Is(removeErr, os.ErrNotExist) {
+			pendingLock()
+			return removeErr
+		}
+		releaseOnce()
+		pendingLock()
 		return nil
 	}
-	return s.save(d)
 }
 
 func newLevels(prev, next []string) bool {

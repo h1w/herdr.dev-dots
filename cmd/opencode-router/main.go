@@ -629,17 +629,54 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// Google worker gateway failures are stored per credential in apipool while
+// sidecar outages are stored per project in geminiquota. Selection checks and
+// reserves against both stores so neither process can reuse a blocked key.
+func googleAPIFailureViolation(block apipool.Block) geminiquota.Violation {
+	window := "unavailable"
+	if block.Status == http.StatusTooManyRequests {
+		window = "unknown"
+	}
+	return geminiquota.Violation{Window: window, Limit: -1, Until: block.Until}
+}
+
 // selectGoogleCredential makes one cross-process Reserve over the pending
 // keys for a target, so worker and Hindsight traffic rotate consistently by
 // least-recently-used project instead of by this router's local rotation.
 // Callers discard locally cooled keys first (except the legacy last-resort
 // pass); the returned index is the chosen credential within creds.
 func (r *Router) selectGoogleCredential(target ModelTarget, creds []providerCredential) (int, geminiquota.Key, geminiquota.Violation, bool) {
-	keys := make([]geminiquota.Key, 0, len(creds))
+	now := time.Now()
+	apiState, apiErr := (apipool.Store{DataDir: r.dataDir}).Load()
+	if apiErr != nil {
+		return -1, geminiquota.Key{}, geminiquota.Violation{}, false
+	}
+	eligible := make([]providerCredential, 0, len(creds))
+	var apiBlock apipool.Block
 	for _, cred := range creds {
+		block := apiState.Blocked(target.Endpoint, cred.AccountID, target.Model, now)
+		if block.Until.After(now) {
+			if apiBlock.Until.IsZero() || block.Until.Before(apiBlock.Until) {
+				apiBlock = block
+			}
+			continue
+		}
+		eligible = append(eligible, cred)
+	}
+	if len(eligible) == 0 {
+		if !apiBlock.Until.IsZero() {
+			return -1, geminiquota.Key{}, googleAPIFailureViolation(apiBlock), false
+		}
+		return -1, geminiquota.Key{}, geminiquota.Violation{}, false
+	}
+	keys := make([]geminiquota.Key, 0, len(eligible))
+	for _, cred := range eligible {
 		keys = append(keys, googleQuotaKey(cred))
 	}
-	chosen, blocked, err := (geminiquota.Store{DataDir: r.dataDir}).Reserve(keys, target.Model, time.Now())
+	chosen, blocked, err := (geminiquota.Store{DataDir: r.dataDir}).Reserve(keys, target.Model, now)
+	if !apiBlock.Until.IsZero() && (blocked.Until.IsZero() || apiBlock.Until.Before(blocked.Until)) {
+		blocked = googleAPIFailureViolation(apiBlock)
+	}
 	if err != nil || chosen.ID == "" {
 		return -1, geminiquota.Key{}, blocked, false
 	}
@@ -835,10 +872,26 @@ func (r *Router) executeFailover(
 					upstreamBase = strings.TrimRight(cred.BaseURL, "/")
 				}
 				upstreamURL := upstreamBase + apiPath
-				attemptCtx, attemptCancel := context.WithTimeout(ctx, perAttemptTimeout)
+				attemptCtx, attemptCancel := context.WithCancelCause(ctx)
+				cancelAttempt := func() { attemptCancel(context.Canceled) }
+				var initialTimer *time.Timer
+				var timerMu sync.Mutex
+				headersReceived := false
+				if perAttemptTimeout > 0 {
+					initialTimer = time.AfterFunc(perAttemptTimeout, func() {
+						timerMu.Lock()
+						if !headersReceived {
+							attemptCancel(context.DeadlineExceeded)
+						}
+						timerMu.Unlock()
+					})
+				}
 				upReq, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, upstreamURL, bytes.NewReader(encoded))
 				if err != nil {
-					attemptCancel()
+					if initialTimer != nil {
+						initialTimer.Stop()
+					}
+					cancelAttempt()
 					return nil, cred.AccountID, target, attempts, err
 				}
 				upReq.Header.Set("Content-Type", "application/json")
@@ -865,16 +918,33 @@ func (r *Router) executeFailover(
 				}
 				upResp, callErr := client.Do(upReq)
 				latMs := time.Since(t0).Milliseconds()
+				if initialTimer != nil {
+					timerMu.Lock()
+					headersReceived = true
+					timedOut := errors.Is(context.Cause(attemptCtx), context.DeadlineExceeded)
+					timerMu.Unlock()
+					initialTimer.Stop()
+					if callErr == nil && timedOut {
+						if upResp != nil && upResp.Body != nil {
+							_ = upResp.Body.Close()
+						}
+						upResp = nil
+						callErr = context.DeadlineExceeded
+					}
+				}
 
 				if callErr != nil {
-					attemptCancel()
+					if initialTimer != nil {
+						initialTimer.Stop()
+					}
+					cancelAttempt()
 					// If the caller itself canceled/disconnected, stop immediately without poisoning cooldowns!
 					if ctx.Err() != nil {
 						return nil, "", ModelTarget{}, attempts, ctx.Err()
 					}
 					// Transport errors can include the proxy URL or its credentials.
 					errText := "upstream network error"
-					if errors.Is(callErr, context.DeadlineExceeded) {
+					if errors.Is(callErr, context.DeadlineExceeded) || errors.Is(context.Cause(attemptCtx), context.DeadlineExceeded) {
 						errText = fmt.Sprintf("upstream timeout after %s", perAttemptTimeout)
 					}
 					r.setCooldown(cred.AccountID, target, 30*time.Second, 0, "network_error", errText)
@@ -908,16 +978,21 @@ func (r *Router) executeFailover(
 						// the body and records on EOF, including for streams.
 						(geminiquota.Store{DataDir: r.dataDir}).TrackResponse(upResp, quotaKey, target.Model)
 					}
-					// Wrap body so attemptCancel runs when caller finishes reading response
+					// Wrap body so the request context is released when the
+					// caller finishes reading the stream; the initial-response
+					// timer is already stopped and never truncates the body.
 					origBody := upResp.Body
-					upResp.Body = &cancelReadCloser{ReadCloser: origBody, cancel: attemptCancel}
+					upResp.Body = &cancelReadCloser{ReadCloser: origBody, cancel: cancelAttempt}
 					return upResp, cred.AccountID, target, attempts, nil
 				}
 
 				errBody, _ := io.ReadAll(io.LimitReader(upResp.Body, 8192))
 				errBody = redactUpstreamKey(errBody, cred.APIKey)
 				_ = upResp.Body.Close()
-				attemptCancel()
+				if initialTimer != nil {
+					initialTimer.Stop()
+				}
+				cancelAttempt()
 
 				shouldFallback, cdDur, errType, shortReason := classifyUpstreamFailure(upResp.StatusCode, errBody)
 				sharedCooldown := false
@@ -1100,7 +1175,7 @@ func (r *Router) buildStatus() map[string]any {
 	apiPoolSnapOK, apiPoolUnavailable := false, false
 	if r.dataDir != "" {
 		for _, route := range chat.routes {
-			if route.target.Enabled && route.provider.sharedAPIKeys {
+			if route.target.Enabled && (route.provider.sharedAPIKeys || route.target.Endpoint == hindroute.GoogleAIStudioID) {
 				if snap, err := (apipool.Store{DataDir: r.dataDir}).Load(); err == nil {
 					apiPoolSnap, apiPoolSnapOK = snap, true
 				} else {
@@ -1196,7 +1271,7 @@ func (r *Router) buildStatus() map[string]any {
 			var apiSharedReason string
 			var apiSharedUntil time.Time
 			var apiSharedWide bool
-			apiStateUnavailable := apiPoolUnavailable && route.provider.sharedAPIKeys && m.Enabled && len(creds) > 0
+			apiStateUnavailable := apiPoolUnavailable && (route.provider.sharedAPIKeys || m.Endpoint == hindroute.GoogleAIStudioID) && m.Enabled && len(creds) > 0
 			for _, cred := range creds {
 				ce, hasLocal := r.cooldowns[cooldownKey(cred.AccountID, m)]
 				if !hasLocal || !now.Before(ce.Until) {
@@ -1210,7 +1285,7 @@ func (r *Router) buildStatus() map[string]any {
 				}
 				var apiBlock apipool.Block
 				hasAPIShared := false
-				if apiPoolSnapOK && route.provider.sharedAPIKeys {
+				if apiPoolSnapOK && (route.provider.sharedAPIKeys || m.Endpoint == hindroute.GoogleAIStudioID) {
 					apiBlock = apiPoolSnap.Blocked(m.Endpoint, cred.AccountID, m.Model, now)
 					hasAPIShared = apiBlock.Until.After(now)
 				}
@@ -1383,7 +1458,6 @@ func (r *Router) handleTest(w http.ResponseWriter, req *http.Request) {
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(code)
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -1431,7 +1505,14 @@ func (r *Router) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, r.buildStatus())
 	})
 	mux.HandleFunc("/admin/test", r.handleTest)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if strings.TrimSpace(req.Header.Get("Origin")) != "" ||
+			strings.EqualFold(strings.TrimSpace(req.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, req)
+	})
 }
 
 func main() {

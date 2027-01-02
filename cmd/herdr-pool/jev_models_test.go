@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -36,5 +37,31 @@ func TestFetchJevModels(t *testing.T) {
 				t.Fatalf("got %+v (%v), want %+v", got, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestFetchJevCatalogTriesAlternativesAfterFallbacks(t *testing.T) {
+	var attempts []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		attempts = append(attempts, key)
+		if key != "alt-key" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[{"id":"jev-alt","name":"Alt","type":"decision"}]}`)
+	}))
+	defer server.Close()
+	backend := JevResolvedBackend{
+		Provider: JevProviderTypesafe, Model: "jev-latest", apiKey: "primary-key",
+		fallbacks:    []JevResolvedBackend{{Provider: JevProviderTypesafe, Model: "jev-latest", apiKey: "fallback-key"}},
+		alternatives: []JevResolvedBackend{{Provider: JevProviderOpencodeZen, Model: "jev-alt", apiKey: "alt-key"}},
+	}
+	chosen, models, err := fetchJevCatalog(context.Background(), backend, func(JevResolvedBackend) string { return server.URL })
+	if err != nil || chosen.Provider != JevProviderOpencodeZen || len(models) != 1 || models[0].ID != "jev-alt" {
+		t.Fatalf("catalog chosen=%+v models=%+v err=%v", chosen, models, err)
+	}
+	if !reflect.DeepEqual(attempts, []string{"primary-key", "fallback-key", "alt-key"}) {
+		t.Fatalf("catalog attempts = %v", attempts)
 	}
 }

@@ -748,7 +748,7 @@ func buildJevSelectionRequest(task string, catalog OrchestratorCatalog) (JevSyst
 // questions are never compared with each other.
 const jevChoiceLimit = 255
 
-func shortlistJevOptions(ctx context.Context, backend JevResolvedBackend, req JevSystemOneRequest, opts map[string]jevChoiceOption) (int, error) {
+func shortlistJevOptions(ctx context.Context, backend JevResolvedBackend, req JevSystemOneRequest, opts map[string]jevChoiceOption, profiles map[string]string) (int, error) {
 	calls := 0
 	for {
 		batch := JevSystemOneRequest{Model: backend.Model, State: req.State, Questions: map[string]JevSystemOneQuestion{}}
@@ -810,8 +810,14 @@ func shortlistJevOptions(ctx context.Context, backend JevResolvedBackend, req Je
 			// The profile criteria are also the caller's validated profile set.
 			clear(req.Questions[name].Criteria)
 			maps.Copy(req.Questions[name].Criteria, selected)
-			if name == "model" {
+			switch name {
+			case "model":
 				maps.DeleteFunc(opts, func(k string, _ jevChoiceOption) bool {
+					_, ok := selected[k]
+					return !ok
+				})
+			case "profile":
+				maps.DeleteFunc(profiles, func(k string, _ string) bool {
 					_, ok := selected[k]
 					return !ok
 				})
@@ -848,7 +854,7 @@ func selectWithJevAttempt(ctx context.Context, backend JevResolvedBackend, task 
 		return JevSelectionResult{}, err
 	}
 	request.Model = backend.Model
-	calls, err := shortlistJevOptions(ctx, backend, request, opts)
+	calls, err := shortlistJevOptions(ctx, backend, request, opts, profiles)
 	if err != nil {
 		return JevSelectionResult{}, err
 	}

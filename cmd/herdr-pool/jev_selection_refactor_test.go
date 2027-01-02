@@ -347,3 +347,47 @@ func TestJevLowerFreeEffortStillSelectable(t *testing.T) {
 		t.Fatalf("lower effort was not retained/selectable: %+v", sel)
 	}
 }
+
+func TestJevShortlistPrunesEliminatedProfiles(t *testing.T) {
+	criteria := map[string]string{}
+	profiles := map[string]string{}
+	for i := range 300 {
+		id := fmt.Sprintf("codex/p%03d", i)
+		criteria[id] = "role " + id
+		profiles[id] = criteria[id]
+	}
+	req := JevSystemOneRequest{Questions: map[string]JevSystemOneQuestion{
+		"profile": {Type: "choice", Criteria: criteria},
+	}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req JevSystemOneRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		response := JevSystemOneResponse{Answers: map[string]JevSystemOneAnswer{}}
+		for name, q := range req.Questions {
+			keys := slices.Sorted(maps.Keys(q.Criteria))
+			if len(keys) == 0 || len(keys) > 255 {
+				t.Errorf("invalid shortlist group %s: %d", name, len(keys))
+				return
+			}
+			response.Answers[name] = JevSystemOneAnswer{Choice: keys[len(keys)-1], Confidence: 1}
+		}
+		_ = json.NewEncoder(w).Encode(response)
+	}))
+	defer srv.Close()
+	opts := map[string]jevChoiceOption{}
+	calls, err := shortlistJevOptions(context.Background(), JevResolvedBackend{Endpoint: srv.URL, Model: "jev"}, req, opts, profiles)
+	if err != nil || calls == 0 {
+		t.Fatalf("shortlist calls=%d err=%v", calls, err)
+	}
+	if len(profiles) == 0 || len(profiles) >= 300 || len(profiles) != len(req.Questions["profile"].Criteria) {
+		t.Fatalf("profiles were not pruned with shortlist criteria: profiles=%d criteria=%d", len(profiles), len(req.Questions["profile"].Criteria))
+	}
+	for id := range profiles {
+		if _, ok := req.Questions["profile"].Criteria[id]; !ok {
+			t.Fatalf("eliminated profile %q survived shortlist", id)
+		}
+	}
+}

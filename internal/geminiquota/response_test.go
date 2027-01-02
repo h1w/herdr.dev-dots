@@ -87,3 +87,44 @@ func TestQuotaAfterUnavailableFrameIsStillRecordedOnceWithoutCallback(t *testing
 		t.Fatalf("expected the first 429 quota to be recorded once after the 503 frame: %+v", v)
 	}
 }
+
+func TestUnavailableStreamInvokesCallbackAndDoesNotMarkAvailable(t *testing.T) {
+	const payload = "data: " + `{"error":{"code":503,"status":"UNAVAILABLE","message":"retry"}}` + "\n\n"
+	store := Store{DataDir: t.TempDir()}
+	key := Key{ID: "gai-1", Project: "proj-a"}
+	now := time.Now().UTC()
+	// Establish a cross-project model outage that a 503-only stream must not clear.
+	if _, err := store.ObserveUnavailable(Key{ID: "gai-2", Project: "proj-b"}, "gemini-text", now, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ObserveUnavailable(Key{ID: "gai-3", Project: "proj-c"}, "gemini-text", now, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.Load()
+	if err != nil || before.Availability["gemini-text"].Until.IsZero() {
+		t.Fatalf("missing outage evidence: %+v %v", before.Availability, err)
+	}
+	resp := &http.Response{Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(payload))}
+	var statuses []int
+	store.TrackResponseWithProviderError(resp, key, "gemini-text", func(status int, _ []Violation) {
+		statuses = append(statuses, status)
+	})
+	data, err := io.ReadAll(resp.Body)
+	if err != nil || string(data) != payload {
+		t.Fatalf("stream changed: %v %q", err, data)
+	}
+	_ = resp.Body.Close()
+	if len(statuses) != 1 || statuses[0] != http.StatusServiceUnavailable {
+		t.Fatalf("onError statuses = %v, want 503", statuses)
+	}
+	after, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Availability["gemini-text"].Until.IsZero() {
+		t.Fatalf("503-only stream cleared outage evidence: %+v", after.Availability)
+	}
+	if v := after.Blocked(key, "gemini-text", time.Now()); v.Window != "unavailable" || v.Until.IsZero() {
+		t.Fatalf("503-only stream was not recorded: %+v", v)
+	}
+}
