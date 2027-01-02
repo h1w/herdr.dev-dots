@@ -101,9 +101,7 @@ func (g *apiGateway) serveGoogle(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(context.WithValue(r.Context(), googleUnavailableContextKey{}, unavailable))
 	activity := g.newActivityRequest()
 	defer func() {
-		if !activity.localTimeout {
-			unavailable.flush(g.route.paths.DataDir)
-		}
+		unavailable.flush(g.route.paths.DataDir)
 	}()
 	store := geminiquota.Store{DataDir: g.route.paths.DataDir}
 	apiStore := apipool.Store{DataDir: g.route.paths.DataDir}

@@ -388,30 +388,73 @@ func isSafeExtraMountPath(realHome string, paths Paths, rawPath string, allowPoo
 		return false
 	}
 
+	hardSensitive := []string{
+		filepath.Join(realHome, ".ssh"),
+		filepath.Join(realHome, ".gnupg"),
+		filepath.Join(realHome, ".aws"),
+		filepath.Join(realHome, ".kube"),
+		filepath.Join(realHome, ".config", "herdr-app"),
+		filepath.Join(realHome, ".config", "herdr-core"),
+		filepath.Join(realHome, ".local", "share", "herdr-pool", "vaults"),
+		filepath.Join(realHome, ".local", "share", "herdr-pool", "leases"),
+		filepath.Join(realHome, ".local", "share", "herdr-pool", "sessions"),
+		paths.VaultsDir,
+		paths.LeasesDir,
+		paths.SessionsDir,
+		paths.RegistryFile,
+	}
+	for _, s := range hardSensitive {
+		if strings.TrimSpace(s) == "" {
+			continue
+		}
+		rs := resolveExtraPathForSafety(s)
+		if rs == "" || rs == "/" {
+			continue
+		}
+		for _, candidate := range []string{raw, resolved} {
+			if candidate == rs || isChildPath(rs, candidate) || isChildPath(candidate, rs) {
+				return false
+			}
+		}
+	}
+
 	if allowPoolMounted {
 		exempt := []string{}
-		addExempt := func(p string) {
-			if strings.TrimSpace(p) == "" {
+		addExempt := func(baseDir, sub string) {
+			if strings.TrimSpace(baseDir) == "" {
 				return
 			}
-			exempt = append(exempt, resolveExtraPathForSafety(p))
-		}
-		addExempt(paths.MCPDir)
-		addExempt(paths.SharedSkillsDir)
-		for _, base := range []string{paths.DataDir, filepath.Join(realHome, ".local", "share", "herdr-pool")} {
-			if strings.TrimSpace(base) == "" {
-				continue
+			full := baseDir
+			if sub != "" {
+				full = filepath.Join(baseDir, sub)
 			}
+			if fi, err := os.Lstat(full); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				return
+			}
+			resolvedBase := resolveExtraPathForSafety(baseDir)
+			resolvedFull := resolveExtraPathForSafety(full)
+			if resolvedFull == "" || resolvedFull == "/" {
+				return
+			}
+			if sub != "" && resolvedBase != "" && resolvedFull != resolvedBase && !isChildPath(resolvedBase, resolvedFull) {
+				return
+			}
+			exempt = append(exempt, resolvedFull)
+		}
+		if strings.TrimSpace(paths.MCPDir) != "" {
+			addExempt(filepath.Dir(paths.MCPDir), filepath.Base(paths.MCPDir))
+		}
+		if strings.TrimSpace(paths.SharedSkillsDir) != "" {
+			addExempt(filepath.Dir(paths.SharedSkillsDir), filepath.Base(paths.SharedSkillsDir))
+		}
+		for _, base := range []string{paths.DataDir, filepath.Join(realHome, ".local", "share", "herdr-pool")} {
 			for _, safe := range []string{"mcp", "ida-profile", "lsp"} {
-				addExempt(filepath.Join(base, safe))
+				addExempt(base, safe)
 			}
 		}
 		for _, base := range []string{paths.ConfigDir, filepath.Join(realHome, ".config", "herdr-pool")} {
-			if strings.TrimSpace(base) == "" {
-				continue
-			}
 			for _, safe := range []string{"shared-skills", "orchestrator-skill"} {
-				addExempt(filepath.Join(base, safe))
+				addExempt(base, safe)
 			}
 		}
 		for _, dir := range exempt {

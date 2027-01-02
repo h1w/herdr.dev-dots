@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -303,10 +304,10 @@ func (b *httpToSocksBridge) handleConn(c net.Conn) {
 	if bridgeIdleTimeout <= 0 {
 		_ = upstream.SetDeadline(time.Time{})
 	}
-	_, _ = copyStreamIdle(c, upstream, upstream, bridgeIdleTimeout)
+	_, _ = copyStreamIdle(c, upstream, upstream, bridgeIdleTimeout, nil)
 }
 
-func copyStreamIdle(dst net.Conn, src io.Reader, srcConn net.Conn, idle time.Duration) (int64, error) {
+func copyStreamIdle(dst net.Conn, src io.Reader, srcConn net.Conn, idle time.Duration, lastActivity *atomic.Int64) (int64, error) {
 	buf := make([]byte, 32*1024)
 	var written int64
 	for {
@@ -315,6 +316,9 @@ func copyStreamIdle(dst net.Conn, src io.Reader, srcConn net.Conn, idle time.Dur
 		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
+			if lastActivity != nil {
+				lastActivity.Store(time.Now().UnixNano())
+			}
 			if idle > 0 {
 				_ = dst.SetWriteDeadline(time.Now().Add(idle))
 			}
@@ -328,6 +332,14 @@ func copyStreamIdle(dst net.Conn, src io.Reader, srcConn net.Conn, idle time.Dur
 			}
 		}
 		if rerr != nil {
+			// In a bidirectional tunnel, an active one-way download (e.g. long
+			// LLM SSE stream) must not be killed just because the upload side
+			// had no bytes during the idle window.
+			if idle > 0 && lastActivity != nil && isBridgeTimeout(rerr) {
+				if time.Since(time.Unix(0, lastActivity.Load())) < idle {
+					continue
+				}
+			}
 			return written, rerr
 		}
 	}
@@ -340,16 +352,18 @@ func isBridgeTimeout(err error) bool {
 
 func pipeBidirectional(client net.Conn, clientReader *bufio.Reader, upstream net.Conn) {
 	idle := bridgeIdleTimeout
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
 	done := make(chan error, 2)
 	go func() {
-		_, err := copyStreamIdle(upstream, clientReader, client, idle)
+		_, err := copyStreamIdle(upstream, clientReader, client, idle, &lastActivity)
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 		done <- err
 	}()
 	go func() {
-		_, err := copyStreamIdle(client, upstream, upstream, idle)
+		_, err := copyStreamIdle(client, upstream, upstream, idle, &lastActivity)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}

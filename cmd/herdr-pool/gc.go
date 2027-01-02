@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -40,14 +41,16 @@ func parseGCMaxAge(raw string) (time.Duration, error) {
 	}
 	if strings.HasSuffix(s, "d") {
 		n, err := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
-		if err != nil || n < 0 {
+		const maxDays = float64(math.MaxInt64/2) / float64(24*time.Hour)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > maxDays {
 			return 0, fmt.Errorf("invalid --max-age %q", raw)
 		}
 		return time.Duration(n * float64(24*time.Hour)), nil
 	}
 	if strings.HasSuffix(s, "w") {
 		n, err := strconv.ParseFloat(strings.TrimSuffix(s, "w"), 64)
-		if err != nil || n < 0 {
+		const maxWeeks = float64(math.MaxInt64/2) / float64(7*24*time.Hour)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > maxWeeks {
 			return 0, fmt.Errorf("invalid --max-age %q", raw)
 		}
 		return time.Duration(n * float64(7*24*time.Hour)), nil
@@ -82,10 +85,17 @@ func runGC(p Paths, opts gcOptions) (gcReport, error) {
 
 	activeLeases := make(map[string]struct{})
 	if p.LeasesDir != "" {
-		if ids, ok := activeLeaseRunIDs(p); ok {
-			for _, id := range ids {
-				activeLeases[id] = struct{}{}
+		if _, statErr := os.Stat(p.LeasesDir); statErr == nil {
+			if _, dirErr := os.ReadDir(p.LeasesDir); dirErr != nil {
+				return report, fmt.Errorf("read leases directory: %w", dirErr)
 			}
+			if ids, ok := activeLeaseRunIDs(p); ok {
+				for _, id := range ids {
+					activeLeases[id] = struct{}{}
+				}
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return report, fmt.Errorf("stat leases directory: %w", statErr)
 		}
 	}
 
@@ -207,11 +217,33 @@ func runGC(p Paths, opts gcOptions) (gcReport, error) {
 			continue
 		}
 
-		// Re-check locks right before removal to avoid racing a concurrent launch/resume.
-		if sessionLocksHeld(c.dir) {
+		// Acquire an exclusive lock on the session across removal so a concurrent
+		// resume/launch cannot race between the probe and os.RemoveAll.
+		unlock, locked := acquireSessionGCLock(c.dir)
+		if !locked || pathLockHeld(filepath.Join(c.dir, "state", ".lock")) {
+			if unlock != nil {
+				unlock()
+			}
 			report.Eligible--
 			report.SkippedActive++
 			continue
+		}
+		if p.LeasesDir != "" {
+			if liveIDs, ok := activeLeaseRunIDs(p); ok {
+				nowLeased := false
+				for _, id := range liveIDs {
+					if id == c.name {
+						nowLeased = true
+						break
+					}
+				}
+				if nowLeased {
+					unlock()
+					report.Eligible--
+					report.SkippedActive++
+					continue
+				}
+			}
 		}
 
 		removeFailed := false
@@ -221,6 +253,7 @@ func runGC(p Paths, opts gcOptions) (gcReport, error) {
 				removeFailed = true
 			}
 		}
+		unlock()
 		if !removeFailed {
 			report.Removed++
 			report.ReclaimedBytes += bytes
@@ -228,6 +261,22 @@ func runGC(p Paths, opts gcOptions) (gcReport, error) {
 	}
 
 	return report, nil
+}
+
+func acquireSessionGCLock(sessDir string) (func(), bool) {
+	lockPath := filepath.Join(sessDir, ".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, false
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		return nil, false
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, true
 }
 
 // sessionLocksHeld performs non-blocking shared flock probes on both

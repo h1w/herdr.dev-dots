@@ -1506,8 +1506,10 @@ func (r *Router) Handler() http.Handler {
 	})
 	mux.HandleFunc("/admin/test", r.handleTest)
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		secFetchSite := strings.TrimSpace(req.Header.Get("Sec-Fetch-Site"))
 		if strings.TrimSpace(req.Header.Get("Origin")) != "" ||
-			strings.EqualFold(strings.TrimSpace(req.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			strings.EqualFold(secFetchSite, "cross-site") ||
+			strings.EqualFold(secFetchSite, "same-site") {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}

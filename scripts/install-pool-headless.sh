@@ -70,6 +70,15 @@ if [[ ! -e "$bin_dir/herdr-hindsight" ]]; then
       cp -Rf -- "$f" "$hindsight_root/compose/hindsight/$base"
     done
   fi
+  # Copy the router build context so herdr-hindsight up/rebuild work even after
+  # ephemeral staged upload directories are cleaned up.
+  for rel in go.mod go.sum cmd/opencode-router internal/hindroute internal/apipool internal/geminiquota shared/commandcode shared/zcodecatalog; do
+    if [[ -e "$repo_dir/$rel" ]]; then
+      mkdir -p -- "$hindsight_root/$(dirname "$rel")"
+      rm -rf -- "$hindsight_root/$rel"
+      cp -Rf -- "$repo_dir/$rel" "$hindsight_root/$rel"
+    fi
+  done
   ln -sfn -- "$hindsight_root/scripts/herdr-hindsight.sh" "$bin_dir/herdr-hindsight"
 fi
 "$build_dir/herdr-pool" orchestrator list >/dev/null
