@@ -13938,28 +13938,29 @@ export default class UsageBar extends View {
     }
     if (!this.storagePanelLoading) {
       this.storagePanelError = "";
-      this.storagePanelLoading = import("./storage-panel.js")
-        .then(({ StoragePanel }) => {
+      const runLoad = async (taskCx) => {
+        try {
+          const { StoragePanel } = await import("./storage-panel.js");
           const panel = new StoragePanel(this.target, {
             allowChanges: () => !this.busy && this.settingsTab === "storage" &&
               selectedMachine(spaces()) === this.target.machine,
           });
           this.storagePanel = panel;
+          if (this.settingsTab === "storage" && selectedMachine(spaces()) === this.target.machine) {
+            panel.refresh(taskCx);
+          }
+          taskCx?.notify?.();
           return panel;
-        })
-        .catch((error) => {
+        } catch (error) {
           this.storagePanelError = String(error?.message || error);
           this.storagePanelLoading = null;
+          taskCx?.notify?.();
           return null;
-        })
-        .then((panel) => {
-          if (panel && this.settingsTab === "storage" &&
-              selectedMachine(spaces()) === this.target.machine) {
-            panel.refresh(cx);
-          }
-          cx?.notify?.();
-          return panel;
-        });
+        }
+      };
+      this.storagePanelLoading = cx && typeof cx.spawn === "function"
+        ? cx.spawn(runLoad)
+        : runLoad(cx);
     }
     return this.storagePanelLoading;
   }

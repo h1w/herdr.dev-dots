@@ -52,27 +52,35 @@ export class StoragePanel {
     return Boolean(this.allowChanges());
   }
 
+  _spawn(cx, work) {
+    if (cx && typeof cx.spawn === "function") {
+      return cx.spawn(async (spawnedCx) => work(spawnedCx ?? cx));
+    }
+    const fallback = cx ?? { notify() {} };
+    return Promise.resolve().then(() => work(fallback));
+  }
+
   refresh(cx) {
     const seq = ++this._reqSeq;
     this.loading = true;
     this.error = "";
     cx?.notify?.();
-    return this.target
-      .pool(["gc", "--summary"], { timeout: 60000 })
-      .then((res) => {
+    return this._spawn(cx, async (taskCx) => {
+      try {
+        const res = await this.target.pool(["gc", "--summary"], { timeout: 60000 });
         if (seq !== this._reqSeq) return false;
         this.summary = res && typeof res === "object" ? res : null;
         this.loading = false;
-        cx?.notify?.();
+        taskCx?.notify?.();
         return true;
-      })
-      .catch((err) => {
+      } catch (err) {
         if (seq !== this._reqSeq) return false;
         this.loading = false;
         this.error = String(err?.message || err || "Could not scan storage");
-        cx?.notify?.();
+        taskCx?.notify?.();
         return false;
-      });
+      }
+    });
   }
 
   bucketReclaim(bucket) {
@@ -130,9 +138,9 @@ export class StoragePanel {
     this.notice = "";
     this.confirmDays = null;
     cx?.notify?.();
-    return this.target
-      .pool(args, { timeout: 120000 })
-      .then((report) => {
+    return this._spawn(cx, async (taskCx) => {
+      try {
+        const report = await this.target.pool(args, { timeout: 120000 });
         this.cleaning = false;
         const freed = formatStorageBytes(report?.reclaimed_bytes || 0);
         const parts = [];
@@ -146,15 +154,15 @@ export class StoragePanel {
         if (Array.isArray(report?.errors) && report.errors.length > 0) {
           this.error = `Completed with ${report.errors.length} error(s): ${report.errors[0]}`;
         }
-        cx?.notify?.();
-        return this.refresh(cx);
-      })
-      .catch((err) => {
+        taskCx?.notify?.();
+        return await this.refresh(taskCx);
+      } catch (err) {
         this.cleaning = false;
         this.error = String(err?.message || err || "Cleanup failed");
-        cx?.notify?.();
+        taskCx?.notify?.();
         return false;
-      });
+      }
+    });
   }
 
   renderCheckbox(t, id, checked, label, tooltip, onToggle) {

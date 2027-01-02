@@ -103,11 +103,26 @@ test("StoragePanel formats bytes, renders breakdown & 14/7/3/1d presets, and exe
     },
   };
   let notifies = 0;
-  const cx = { notify() { notifies++; } };
+  const makeStrictCx = () => {
+    let valid = true;
+    queueMicrotask(() => { valid = false; });
+    const cx = {
+      notify() {
+        if (!valid) throw new Error("cx is no longer valid");
+        notifies++;
+      },
+      spawn(fn) {
+        const taskCx = { notify() { notifies++; }, spawn: (nested) => cx.spawn(nested) };
+        return Promise.resolve().then(() => fn(taskCx));
+      },
+    };
+    return cx;
+  };
   const panel = new StoragePanel(target);
-  await panel.refresh(cx);
+  await panel.refresh(makeStrictCx());
   assert.equal(calls.length, 1);
   assert.deepEqual([...calls[0]], ["gc", "--summary"]);
+  assert.equal(panel.error, "");
 
   const tree = panel.render(theme);
   assert.ok(collectText(findById(tree, "storage-total-badge")).includes("35.0 GB"));
@@ -117,14 +132,15 @@ test("StoragePanel formats bytes, renders breakdown & 14/7/3/1d presets, and exe
   assert.ok(collectText(findById(tree, "storage-space-0")).includes("TestSim"));
 
   // Clicking 7d opens confirmation bar (does not immediately delete).
-  findById(tree, "storage-preset-7d").handlers.on_click(null, cx);
+  findById(tree, "storage-preset-7d").handlers.on_click(null, makeStrictCx());
   assert.equal(calls.length, 1);
   assert.equal(panel.confirmDays, 7);
 
   const confirmTree = panel.render(theme);
   const applyBtn = findById(confirmTree, "storage-confirm-apply");
   assert.ok(applyBtn);
-  await applyBtn.handlers.on_click(null, cx);
+  await applyBtn.handlers.on_click(null, makeStrictCx());
+  assert.equal(panel.error, "");
 
   // Confirm triggers gc --apply --max-age=7d with selected scopes, then refreshes summary.
   assert.equal(calls.length, 3);
