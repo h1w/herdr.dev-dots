@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -421,5 +422,29 @@ esac
 	}
 	if b, err := os.ReadFile(filepath.Join(root, "run-image")); err != nil || string(b) != id+"\n" {
 		t.Fatalf("unverified image was started: %s %v", b, err)
+	}
+}
+
+func TestPodmanOutputTimeoutIsBounded(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "podman")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexec sleep 5\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	oldOutput, oldReconcile, oldPodman := podmanOutputTimeout, reconcilePodmanTimeout, podmanTimeout
+	podmanOutputTimeout = 120 * time.Millisecond
+	defer func() {
+		podmanOutputTimeout, reconcilePodmanTimeout, podmanTimeout = oldOutput, oldReconcile, oldPodman
+	}()
+	start := time.Now()
+	_, err := podmanOutput("ps", "ps", "-a")
+	elapsed := time.Since(start)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected bounded timeout error, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("podmanOutput was not bounded: %s", elapsed)
 	}
 }

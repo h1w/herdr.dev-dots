@@ -26,12 +26,43 @@ type httpToSocksBridge struct {
 	ln          net.Listener
 	upstreamURL string
 	closeOnce   sync.Once
+
+	mu     sync.Mutex
+	conns  map[net.Conn]struct{}
+	closed bool
+	sem    chan struct{}
 }
 
 var (
 	proxyBridgeMu sync.Mutex
 	proxyBridges  = map[string]*httpToSocksBridge{}
+
+	bridgeHandshakeTimeout = 15 * time.Second
+	bridgeIdleTimeout      = 5 * time.Minute
+	bridgeMaxConnections   = 64
+	bridgeMaxBridges       = 64
 )
+
+func bridgeHandshakeLimit() time.Duration {
+	if bridgeHandshakeTimeout > 0 {
+		return bridgeHandshakeTimeout
+	}
+	return 15 * time.Second
+}
+
+func bridgeConnectionLimit() int {
+	if bridgeMaxConnections > 0 {
+		return bridgeMaxConnections
+	}
+	return 64
+}
+
+func bridgeLimit() int {
+	if bridgeMaxBridges > 0 {
+		return bridgeMaxBridges
+	}
+	return 64
+}
 
 func isSocks5ProxyURL(raw string) bool {
 	lower := strings.ToLower(strings.TrimSpace(raw))
@@ -50,7 +81,19 @@ func ensureHTTPProxyBridge(rawProxyURL string) string {
 	proxyBridgeMu.Lock()
 	defer proxyBridgeMu.Unlock()
 	if existing, ok := proxyBridges[trimmed]; ok && existing != nil {
-		return existing.URL()
+		if !existing.isClosed() {
+			return existing.URL()
+		}
+		delete(proxyBridges, trimmed)
+	}
+	if limit := bridgeLimit(); len(proxyBridges) >= limit {
+		for key, old := range proxyBridges {
+			delete(proxyBridges, key)
+			if old != nil {
+				old.Close()
+			}
+			break
+		}
 	}
 	br, err := startHTTPToSocksBridge(trimmed)
 	if err != nil {
@@ -59,6 +102,21 @@ func ensureHTTPProxyBridge(rawProxyURL string) string {
 	}
 	proxyBridges[trimmed] = br
 	return br.URL()
+}
+
+func closeHTTPProxyBridges() {
+	proxyBridgeMu.Lock()
+	bridges := make([]*httpToSocksBridge, 0, len(proxyBridges))
+	for key, br := range proxyBridges {
+		delete(proxyBridges, key)
+		if br != nil {
+			bridges = append(bridges, br)
+		}
+	}
+	proxyBridgeMu.Unlock()
+	for _, br := range bridges {
+		br.Close()
+	}
 }
 
 func startHTTPToSocksBridge(upstreamURL string) (*httpToSocksBridge, error) {
@@ -72,6 +130,8 @@ func startHTTPToSocksBridge(upstreamURL string) (*httpToSocksBridge, error) {
 	br := &httpToSocksBridge{
 		ln:          ln,
 		upstreamURL: strings.TrimSpace(upstreamURL),
+		conns:       map[net.Conn]struct{}{},
+		sem:         make(chan struct{}, bridgeConnectionLimit()),
 	}
 	go br.serve()
 	return br, nil
@@ -81,10 +141,42 @@ func (b *httpToSocksBridge) URL() string {
 	return "http://" + b.ln.Addr().String()
 }
 
+func (b *httpToSocksBridge) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
 func (b *httpToSocksBridge) Close() {
 	b.closeOnce.Do(func() {
+		b.mu.Lock()
+		b.closed = true
+		conns := make([]net.Conn, 0, len(b.conns))
+		for c := range b.conns {
+			conns = append(conns, c)
+		}
+		b.mu.Unlock()
 		_ = b.ln.Close()
+		for _, c := range conns {
+			_ = c.Close()
+		}
 	})
+}
+
+func (b *httpToSocksBridge) track(c net.Conn) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	b.conns[c] = struct{}{}
+	return true
+}
+
+func (b *httpToSocksBridge) untrack(c net.Conn) {
+	b.mu.Lock()
+	delete(b.conns, c)
+	b.mu.Unlock()
 }
 
 func (b *httpToSocksBridge) serve() {
@@ -93,18 +185,49 @@ func (b *httpToSocksBridge) serve() {
 		if err != nil {
 			return
 		}
-		go b.handleConn(c)
+		select {
+		case b.sem <- struct{}{}:
+		default:
+			_ = c.SetWriteDeadline(time.Now().Add(time.Second))
+			_, _ = io.WriteString(c, "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+			_ = c.Close()
+			continue
+		}
+		if !b.track(c) {
+			<-b.sem
+			_ = c.Close()
+			continue
+		}
+		go func(c net.Conn) {
+			defer func() {
+				b.untrack(c)
+				<-b.sem
+				_ = c.Close()
+			}()
+			b.handleConn(c)
+		}(c)
 	}
 }
 
+func writeBridgeError(c net.Conn, status string, timeout time.Duration) {
+	if timeout > 0 {
+		_ = c.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	_, _ = io.WriteString(c, "HTTP/1.1 "+status+"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+}
+
 func (b *httpToSocksBridge) handleConn(c net.Conn) {
-	defer c.Close()
+	handshake := bridgeHandshakeLimit()
+	if handshake > 0 {
+		_ = c.SetReadDeadline(time.Now().Add(handshake))
+	}
 	br := bufio.NewReader(c)
 	req, err := http.ReadRequest(br)
 	if err != nil {
 		return
 	}
 	defer req.Body.Close()
+	_ = c.SetReadDeadline(time.Time{})
 
 	if strings.EqualFold(req.Method, http.MethodConnect) {
 		host, portStr, splitErr := net.SplitHostPort(req.Host)
@@ -114,18 +237,22 @@ func (b *httpToSocksBridge) handleConn(c net.Conn) {
 		}
 		port, convErr := strconv.Atoi(portStr)
 		if convErr != nil || port < 1 || port > 65535 || strings.TrimSpace(host) == "" {
-			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
+			writeBridgeError(c, "400 Bad Request", handshake)
 			return
 		}
-		upstream, dialErr := dialViaSocks5(b.upstreamURL, host, port, 15*time.Second)
+		upstream, dialErr := dialViaSocks5(b.upstreamURL, host, port, handshake)
 		if dialErr != nil {
-			_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+			writeBridgeError(c, "502 Bad Gateway", handshake)
 			return
 		}
 		defer upstream.Close()
+		if handshake > 0 {
+			_ = c.SetWriteDeadline(time.Now().Add(handshake))
+		}
 		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
+		_ = c.SetWriteDeadline(time.Time{})
 		pipeBidirectional(c, br, upstream)
 		return
 	}
@@ -150,13 +277,13 @@ func (b *httpToSocksBridge) handleConn(c net.Conn) {
 		}
 	}
 	if strings.TrimSpace(targetHost) == "" {
-		_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
+		writeBridgeError(c, "400 Bad Request", handshake)
 		return
 	}
 
-	upstream, dialErr := dialViaSocks5(b.upstreamURL, targetHost, port, 15*time.Second)
+	upstream, dialErr := dialViaSocks5(b.upstreamURL, targetHost, port, handshake)
 	if dialErr != nil {
-		_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+		writeBridgeError(c, "502 Bad Gateway", handshake)
 		return
 	}
 	defer upstream.Close()
@@ -167,29 +294,72 @@ func (b *httpToSocksBridge) handleConn(c net.Conn) {
 	outReq.URL.Host = ""
 	outReq.Header.Del("Proxy-Connection")
 	outReq.Header.Set("Connection", "close")
+	if handshake > 0 {
+		_ = upstream.SetDeadline(time.Now().Add(handshake))
+	}
 	if err := outReq.Write(upstream); err != nil {
 		return
 	}
-	_, _ = io.Copy(c, upstream)
+	if bridgeIdleTimeout <= 0 {
+		_ = upstream.SetDeadline(time.Time{})
+	}
+	_, _ = copyStreamIdle(c, upstream, upstream, bridgeIdleTimeout)
+}
+
+func copyStreamIdle(dst net.Conn, src io.Reader, srcConn net.Conn, idle time.Duration) (int64, error) {
+	buf := make([]byte, 32*1024)
+	var written int64
+	for {
+		if idle > 0 {
+			_ = srcConn.SetReadDeadline(time.Now().Add(idle))
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if idle > 0 {
+				_ = dst.SetWriteDeadline(time.Now().Add(idle))
+			}
+			wn, werr := dst.Write(buf[:n])
+			written += int64(wn)
+			if werr != nil {
+				return written, werr
+			}
+			if wn != n {
+				return written, io.ErrShortWrite
+			}
+		}
+		if rerr != nil {
+			return written, rerr
+		}
+	}
+}
+
+func isBridgeTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func pipeBidirectional(client net.Conn, clientReader *bufio.Reader, upstream net.Conn) {
-	done := make(chan struct{}, 2)
+	idle := bridgeIdleTimeout
+	done := make(chan error, 2)
 	go func() {
-		_, _ = io.Copy(upstream, clientReader)
+		_, err := copyStreamIdle(upstream, clientReader, client, idle)
 		if tc, ok := upstream.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
-		done <- struct{}{}
+		done <- err
 	}()
 	go func() {
-		_, _ = io.Copy(client, upstream)
+		_, err := copyStreamIdle(client, upstream, upstream, idle)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
-		done <- struct{}{}
+		done <- err
 	}()
-	<-done
+	firstErr := <-done
+	if isBridgeTimeout(firstErr) {
+		_ = client.SetDeadline(time.Now())
+		_ = upstream.SetDeadline(time.Now())
+	}
 	<-done
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func startMockAuthSocks5Server(t *testing.T, wantUser, wantPass, targetAddr string) (string, *[]string, *sync.Mutex) {
@@ -196,5 +198,189 @@ func TestSlotEnvBridgesSocks5ToHTTPProxy(t *testing.T) {
 		if k, v, ok := strings.Cut(entry, "="); ok && k == "HTTPS_PROXY" && v != "http://127.0.0.1:3128" {
 			t.Fatalf("expected http proxy passthrough, got %q", v)
 		}
+	}
+}
+
+func TestDaemonRejectsBrowserOriginAndCrossSiteRequests(t *testing.T) {
+	handler := withBrowserCSRFProtection(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setCORS(w)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+	cases := []struct {
+		name    string
+		headers map[string]string
+		want    int
+	}{
+		{"plain client", nil, http.StatusOK},
+		{"origin header", map[string]string{"Origin": "https://evil.example"}, http.StatusForbidden},
+		{"null origin", map[string]string{"Origin": "null"}, http.StatusForbidden},
+		{"cross-site fetch", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		{"same-origin fetch", map[string]string{"Sec-Fetch-Site": "same-origin"}, http.StatusOK},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/health", nil)
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("status=%d want=%d body=%s", rec.Code, tc.want, rec.Body)
+			}
+			if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+				t.Fatalf("wildcard CORS header must not be emitted, got %q", got)
+			}
+		})
+	}
+	// Direct handler invocation is guarded as well.
+	d := &modelRefreshTestDriver{models: []ModelInfo{{ID: "m"}}}
+	mon := &SlotMonitor{cfg: SlotConfig{ID: "account-1"}, driver: d, modelsTTL: time.Hour}
+	refresh := refreshModelsHandler(map[string]*SlotMonitor{"account-1": mon})
+	req := httptest.NewRequest(http.MethodPost, "/models/refresh?account=account-1", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	rec := httptest.NewRecorder()
+	refresh.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || d.calls != 0 {
+		t.Fatalf("direct origin request status=%d calls=%d body=%s", rec.Code, d.calls, rec.Body)
+	}
+}
+
+func TestHTTPToSocksBridgeHandshakeReadDeadline(t *testing.T) {
+	oldHandshake := bridgeHandshakeTimeout
+	bridgeHandshakeTimeout = 120 * time.Millisecond
+	defer func() { bridgeHandshakeTimeout = oldHandshake }()
+
+	br, err := startHTTPToSocksBridge("socks5://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer br.Close()
+	conn, err := net.Dial("tcp4", strings.TrimPrefix(br.URL(), "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	start := time.Now()
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected stalled handshake to be closed")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("handshake deadline took too long: %s", elapsed)
+	}
+}
+
+func TestHTTPToSocksBridgeIdleTunnelDeadline(t *testing.T) {
+	oldIdle := bridgeIdleTimeout
+	bridgeIdleTimeout = 150 * time.Millisecond
+	defer func() { bridgeIdleTimeout = oldIdle }()
+
+	// Target accepts the tunnel but never sends anything.
+	target, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				time.Sleep(2 * time.Second)
+			}(c)
+		}
+	}()
+	socksAddr, _, _ := startMockAuthSocks5Server(t, "u", "p", target.Addr().String())
+	br, err := startHTTPToSocksBridge("socks5://u:p@" + socksAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer br.Close()
+	conn, err := net.Dial("tcp4", strings.TrimPrefix(br.URL(), "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = io.WriteString(conn, "CONNECT idle.example:443 HTTP/1.1\r\nHost: idle.example:443\r\n\r\n")
+	brReader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(brReader, &http.Request{Method: http.MethodConnect})
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT failed: resp=%v err=%v", resp, err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	start := time.Now()
+	if _, err := brReader.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected idle tunnel to be closed")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("idle tunnel deadline took too long: %s", elapsed)
+	}
+}
+
+func TestHTTPToSocksBridgeBoundsConnectionsAndClosesActive(t *testing.T) {
+	oldMax := bridgeMaxConnections
+	oldHandshake := bridgeHandshakeTimeout
+	bridgeMaxConnections = 1
+	bridgeHandshakeTimeout = 2 * time.Second
+	defer func() {
+		bridgeMaxConnections = oldMax
+		bridgeHandshakeTimeout = oldHandshake
+	}()
+
+	br, err := startHTTPToSocksBridge("socks5://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer br.Close()
+	addr := strings.TrimPrefix(br.URL(), "http://")
+	first, err := net.Dial("tcp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	// Hold the single connection slot in request parsing.
+	_, _ = io.WriteString(first, "GET http://example.com/ HTTP/1.1\r\n")
+	time.Sleep(50 * time.Millisecond)
+
+	second, err := net.Dial("tcp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	_ = second.SetReadDeadline(time.Now().Add(time.Second))
+	raw, _ := io.ReadAll(second)
+	if !strings.Contains(string(raw), "503 Service Unavailable") {
+		t.Fatalf("expected bounded connection rejection, got %q", raw)
+	}
+	// Closing the bridge must close active connections too.
+	br.Close()
+	_ = first.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := first.Read(make([]byte, 1)); err == nil {
+		t.Fatal("active connection survived bridge Close")
+	}
+}
+
+func TestHTTPProxyBridgeRegistryIsBounded(t *testing.T) {
+	oldLimit := bridgeMaxBridges
+	bridgeMaxBridges = 2
+	defer func() {
+		bridgeMaxBridges = oldLimit
+		closeHTTPProxyBridges()
+	}()
+	closeHTTPProxyBridges()
+	for _, port := range []string{"10811", "10812", "10813"} {
+		if url := ensureHTTPProxyBridge("socks5://u:p@127.0.0.1:" + port); !strings.HasPrefix(url, "http://127.0.0.1:") {
+			t.Fatalf("bridge not created for port %s: %q", port, url)
+		}
+	}
+	proxyBridgeMu.Lock()
+	count := len(proxyBridges)
+	proxyBridgeMu.Unlock()
+	if count > 2 {
+		t.Fatalf("bridge registry grew past bound: %d", count)
 	}
 }

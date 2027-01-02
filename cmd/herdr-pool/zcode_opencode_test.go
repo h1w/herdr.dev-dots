@@ -863,7 +863,15 @@ func TestZcodeGatewayValidationEffortProxyAndRedaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pg := makeGateway(parsedProxy, upstream.Client())
+	proxyClient := upstream.Client()
+	proxyTransport := proxyClient.Transport.(*http.Transport).Clone()
+	proxyTransport.Proxy = func(req *http.Request) (*url.URL, error) {
+		proxy, _ := req.Context().Value(apiProxyContextKey{}).(*url.URL)
+		return proxy, nil
+	}
+	defer proxyTransport.CloseIdleConnections()
+	proxyClient.Transport = proxyTransport
+	pg := makeGateway(parsedProxy, proxyClient)
 	req = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"GLM-5.3","output_config":{"effort":"high"}}`))
 	req.Header.Set("X-Api-Key", token)
 	pw := httptest.NewRecorder()
@@ -1100,13 +1108,23 @@ func TestZcodeReviewHardening(t *testing.T) {
 		t.Fatal("expected invalid vault baseURL to fail in zcodeCredential")
 	}
 
-	// 4. Non-*http.Transport fails closed when a SOCKS5 proxy is required.
+	// 4. Proxy routing is carried on the request context for the reused client
+	// transport (no per-request transport clone).
 	pxURL, _ := url.Parse("socks5://127.0.0.1:1080")
+	var sawProxy *url.URL
 	gw := &zcodeGateway{
 		token:   "tok",
 		baseURL: "http://127.0.0.1:1/anthropic",
-		client:  &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) { t.Fatal("direct transport invoked despite proxy"); return nil, nil })},
-		models:  map[string]ModelInfoSnap{"GLM-5.3": {ID: "zcode/GLM-5.3", ReasoningLevels: []string{"high"}}},
+		client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			sawProxy, _ = req.Context().Value(apiProxyContextKey{}).(*url.URL)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("data: ok\n\n")),
+				Request:    req,
+			}, nil
+		})},
+		models: map[string]ModelInfoSnap{"GLM-5.3": {ID: "zcode/GLM-5.3", ReasoningLevels: []string{"high"}}},
 		credential: func(ModelInfoSnap, string) (apiCredential, error) {
 			return apiCredential{secret: "k", proxy: pxURL}, nil
 		},
@@ -1115,8 +1133,8 @@ func TestZcodeReviewHardening(t *testing.T) {
 	req.Header.Set("X-Api-Key", "tok")
 	w := httptest.NewRecorder()
 	gw.ServeHTTP(w, req)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 fail-closed when proxy transport cannot be configured, got %d", w.Code)
+	if w.Code != http.StatusOK || sawProxy == nil || sawProxy.String() != pxURL.String() {
+		t.Fatalf("expected proxy context %v on reused client, status=%d proxy=%v", pxURL, w.Code, sawProxy)
 	}
 }
 

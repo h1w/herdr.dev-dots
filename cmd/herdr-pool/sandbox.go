@@ -198,6 +198,44 @@ func launchBinaryPath(binPath string) string {
 	return resolved
 }
 
+func writeSandboxSyncFileAtomic(target string, raw []byte, mode os.FileMode) error {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "."+filepath.Base(target)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func syncSandboxFiles(p Paths, specs []SyncFileSpec) {
 	for i := range specs {
 		sf := &specs[i]
@@ -223,32 +261,31 @@ func syncSandboxFiles(p Paths, specs []SyncFileSpec) {
 			if _, _, err := normalizeAndValidateOAuth(sf.Harness, raw); err != nil {
 				continue
 			}
-			_ = p.withLock(func() error {
+			if err := p.withLock(func() error {
 				// Guard against overwriting an even newer vault file
 				if _, targetMod, exists := fileSHA256AndMod(sf.TargetPath); exists && targetMod > curMod {
 					return nil
 				}
-				if err := os.MkdirAll(filepath.Dir(sf.TargetPath), 0o700); err != nil {
-					return err
-				}
-				tmp := sf.TargetPath + ".tmp"
-				if err := os.WriteFile(tmp, raw, sf.Mode); err != nil {
-					return err
-				}
-				_ = os.Chmod(tmp, sf.Mode)
-				return os.Rename(tmp, sf.TargetPath)
-			})
+				return writeSandboxSyncFileAtomic(sf.TargetPath, raw, sf.Mode)
+			}); err == nil {
+				sf.OrigHash = curHash
+				sf.OrigModNano = curMod
+			}
 		} else {
-			if err := os.MkdirAll(filepath.Dir(sf.TargetPath), 0o700); err == nil {
-				tmp := sf.TargetPath + ".tmp"
-				if err := os.WriteFile(tmp, raw, sf.Mode); err == nil {
-					_ = os.Chmod(tmp, sf.Mode)
-					_ = os.Rename(tmp, sf.TargetPath)
-				}
+			write := func() error {
+				return writeSandboxSyncFileAtomic(sf.TargetPath, raw, sf.Mode)
+			}
+			var werr error
+			if p.LockFile != "" {
+				werr = p.withLock(write)
+			} else {
+				werr = write()
+			}
+			if werr == nil {
+				sf.OrigHash = curHash
+				sf.OrigModNano = curMod
 			}
 		}
-		sf.OrigHash = curHash
-		sf.OrigModNano = curMod
 	}
 }
 
@@ -279,13 +316,112 @@ func parseProxyURLForRewrite(rawURL string) (string, error) {
 	return parsed.URL, nil
 }
 
-func isSafeExtraRWPath(realHome, p string) bool {
+func resolveExtraPathForSafety(p string) string {
 	p = filepath.Clean(strings.TrimSpace(p))
-	realHome = filepath.Clean(realHome)
-	if p == "" || p == "/" || p == realHome {
+	if p == "" || p == "." {
+		return p
+	}
+	if !filepath.IsAbs(p) {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+	}
+	return resolveExtraPathSymlinks(p, 0)
+}
+
+func resolveExtraPathSymlinks(p string, depth int) string {
+	if depth > 40 {
+		return filepath.Clean(p)
+	}
+	p = filepath.Clean(p)
+	info, err := os.Lstat(p)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, rerr := os.Readlink(p); rerr == nil {
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(p), target)
+				}
+				return resolveExtraPathSymlinks(target, depth+1)
+			}
+		}
+		if resolved, rerr := filepath.EvalSymlinks(p); rerr == nil {
+			return resolved
+		}
+		return p
+	}
+	parent := filepath.Dir(p)
+	if parent == p {
+		return p
+	}
+	if os.IsNotExist(err) {
+		return filepath.Join(resolveExtraPathSymlinks(parent, depth), filepath.Base(p))
+	}
+	if resolved, rerr := filepath.EvalSymlinks(p); rerr == nil {
+		return resolved
+	}
+	return filepath.Join(resolveExtraPathSymlinks(parent, depth), filepath.Base(p))
+}
+
+func extraPathOverlaps(a, b string) bool {
+	if a == "" || b == "" {
 		return false
 	}
-	forbidden := []string{
+	return a == b || isChildPath(a, b) || isChildPath(b, a)
+}
+
+// isSafeExtraMountPath rejects both descendants and ancestors of sensitive
+// host/Pool directories, after resolving symlinks along existing and
+// prospective path components. Pool-owned read-only mounts (MCP servers and
+// shared skills) are allowed when they are already mounted by Pool itself.
+func isSafeExtraMountPath(realHome string, paths Paths, rawPath string, allowPoolMounted bool) bool {
+	raw := filepath.Clean(strings.TrimSpace(rawPath))
+	if raw == "" || raw == "." || raw == "/" {
+		return false
+	}
+	realHome = filepath.Clean(strings.TrimSpace(realHome))
+	if realHome == "" {
+		return false
+	}
+	resolved := resolveExtraPathForSafety(raw)
+	resolvedHome := resolveExtraPathForSafety(realHome)
+	if raw == realHome || raw == resolvedHome || resolved == realHome || resolved == resolvedHome || resolved == "/" {
+		return false
+	}
+
+	if allowPoolMounted {
+		exempt := []string{}
+		addExempt := func(p string) {
+			if strings.TrimSpace(p) == "" {
+				return
+			}
+			exempt = append(exempt, resolveExtraPathForSafety(p))
+		}
+		addExempt(paths.MCPDir)
+		addExempt(paths.SharedSkillsDir)
+		for _, base := range []string{paths.DataDir, filepath.Join(realHome, ".local", "share", "herdr-pool")} {
+			if strings.TrimSpace(base) == "" {
+				continue
+			}
+			for _, safe := range []string{"mcp", "ida-profile", "lsp"} {
+				addExempt(filepath.Join(base, safe))
+			}
+		}
+		for _, base := range []string{paths.ConfigDir, filepath.Join(realHome, ".config", "herdr-pool")} {
+			if strings.TrimSpace(base) == "" {
+				continue
+			}
+			for _, safe := range []string{"shared-skills", "orchestrator-skill"} {
+				addExempt(filepath.Join(base, safe))
+			}
+		}
+		for _, dir := range exempt {
+			if dir != "" && dir != "/" && (resolved == dir || isChildPath(dir, resolved)) {
+				return true
+			}
+		}
+	}
+
+	sensitive := []string{
 		filepath.Join(realHome, ".ssh"),
 		filepath.Join(realHome, ".gnupg"),
 		filepath.Join(realHome, ".aws"),
@@ -294,13 +430,44 @@ func isSafeExtraRWPath(realHome, p string) bool {
 		filepath.Join(realHome, ".config", "herdr-app"),
 		filepath.Join(realHome, ".config", "herdr-core"),
 		filepath.Join(realHome, ".local", "share", "herdr-pool"),
+		filepath.Join(resolvedHome, ".ssh"),
+		filepath.Join(resolvedHome, ".gnupg"),
+		filepath.Join(resolvedHome, ".aws"),
+		filepath.Join(resolvedHome, ".kube"),
+		filepath.Join(resolvedHome, ".config", "herdr-pool"),
+		filepath.Join(resolvedHome, ".config", "herdr-app"),
+		filepath.Join(resolvedHome, ".config", "herdr-core"),
+		filepath.Join(resolvedHome, ".local", "share", "herdr-pool"),
 	}
-	for _, f := range forbidden {
-		if p == f || strings.HasPrefix(p, f+string(os.PathSeparator)) {
-			return false
+	for _, p := range []string{paths.ConfigDir, paths.DataDir, paths.VaultsDir, paths.LeasesDir, paths.SessionsDir} {
+		if strings.TrimSpace(p) != "" {
+			sensitive = append(sensitive, filepath.Clean(p), resolveExtraPathForSafety(p))
+		}
+	}
+
+	candidates := []string{raw, resolved}
+	for _, f := range sensitive {
+		if f == "" {
+			continue
+		}
+		resolvedF := resolveExtraPathForSafety(f)
+		for _, cand := range candidates {
+			for _, root := range []string{f, resolvedF} {
+				if extraPathOverlaps(root, cand) {
+					return false
+				}
+			}
 		}
 	}
 	return true
+}
+
+func isSafeExtraRWPath(realHome, p string) bool {
+	return isSafeExtraMountPath(realHome, Paths{}, p, false)
+}
+
+func isSafeExtraROPath(realHome, p string) bool {
+	return isSafeExtraMountPath(realHome, Paths{}, p, true)
 }
 
 // Neither the plugin nor its control socket belongs in an agent filesystem.
@@ -701,12 +868,15 @@ func buildBwrapArgs(
 
 	// Extra read-only host paths (from global defaults, space policy, profile)
 	for _, ro := range cleanPathList(extraRO) {
+		if !isSafeExtraMountPath(realHome, p, ro, true) {
+			continue
+		}
 		args = append(args, "--ro-bind-try", ro, ro)
 	}
 
 	// Extra read-write host paths (from global defaults, space policy, profile — e.g. build/REA/Playwright caches)
 	for _, rw := range cleanPathList(extraRW) {
-		if !isSafeExtraRWPath(realHome, rw) {
+		if !isSafeExtraMountPath(realHome, p, rw, false) {
 			continue
 		}
 		if _, err := os.Stat(rw); err != nil && isAutoCreatableCacheDir(realHome, rw) {
@@ -917,7 +1087,26 @@ func validateAsOrchestratorLaunch(profile, orchestrator, role, harness, handoffF
 	return nil
 }
 
+type runExitError struct{ code int }
+
+func (e *runExitError) Error() string {
+	return fmt.Sprintf("sandbox exited with status %d", e.code)
+}
+
 func cmdRun(p Paths, args []string) {
+	if err := runCmd(p, args); err != nil {
+		var exitErr *runExitError
+		if errors.As(err, &exitErr) {
+			if exitErr.code != 0 {
+				os.Exit(exitErr.code)
+			}
+			return
+		}
+		fatal("%v", err)
+	}
+}
+
+func runCmd(p Paths, args []string) error {
 	// Split args before and after "--"
 	var flagArgs []string
 	var extraArgs []string
@@ -972,20 +1161,20 @@ func cmdRun(p Paths, args []string) {
 	harnessFilter := strings.ToLower(strings.TrimSpace(*harnessFlag))
 	if harnessFilter != "" {
 		if _, _, ok := findHarnessSpec(harnessFilter); !ok {
-			fatal("unsupported harness %q", harnessFilter)
+			return fmt.Errorf("unsupported harness %q", harnessFilter)
 		}
 	}
 	modelQuery := strings.TrimSpace(*modelFlag)
 	effortQuery := strings.ToLower(strings.TrimSpace(*effortFlag))
 	requestedID := strings.TrimSpace(*sessionIDFlag)
 	if requestedID != "" && !validRunID(requestedID) {
-		fatal("invalid worker run ID %q", requestedID)
+		return fmt.Errorf("invalid worker run ID %q", requestedID)
 	}
 	handoffFrom := strings.TrimSpace(*handoffFromFlag)
 	if isHostProfile {
 		if err := validateAsOrchestratorLaunch(profileStr, orchestratorStr, roleStr, harnessFilter, handoffFrom, requestedID,
 			*autoFlag, *editProfileFlag, *resumeFlag, inOrchestratorEnv); err != nil {
-			fatal("%v", err)
+			return fmt.Errorf("%v", err)
 		}
 	}
 	useAutoJev := *autoFlag || strings.EqualFold(profileStr, "auto")
@@ -997,7 +1186,7 @@ func cmdRun(p Paths, args []string) {
 		sessionID = requestedID
 	}
 	if handoffFrom != "" && *resumeFlag {
-		fatal("--handoff-from starts a fresh session and cannot be combined with --resume")
+		return fmt.Errorf("--handoff-from starts a fresh session and cannot be combined with --resume")
 	}
 	sourceID := handoffFrom
 	if sessionID != "" {
@@ -1006,19 +1195,19 @@ func cmdRun(p Paths, args []string) {
 	var source SessionMeta
 	task := strings.TrimSpace(*taskFlag)
 	if *noPromptFlag && (sessionID == "" || task != "" || len(extraArgs) != 0) {
-		fatal("--no-prompt requires --resume --session-id <run-id> without a task or extra arguments")
+		return fmt.Errorf("--no-prompt requires --resume --session-id <run-id> without a task or extra arguments")
 	}
 	if *resumeFlag && !isOrchestrator && sessionID == "" {
-		fatal("choose a worker from herdr-pool history and pass --resume --session-id <run-id>")
+		return fmt.Errorf("choose a worker from herdr-pool history and pass --resume --session-id <run-id>")
 	}
 	workerTask, originalTask := task, task
 	if sourceID != "" {
 		if isOrchestrator || *editProfileFlag || !validRunID(sourceID) {
-			fatal("continuation requires a valid worker run ID and cannot edit a profile or start an orchestrator")
+			return fmt.Errorf("continuation requires a valid worker run ID and cannot edit a profile or start an orchestrator")
 		}
 		lock, err := lockWorkerSession(p.SessionDir(sourceID))
 		if err != nil {
-			fatal("open previous worker %q: %v", sourceID, err)
+			return fmt.Errorf("open previous worker %q: %v", sourceID, err)
 		}
 		defer lock.Close()
 		expectedSpace := *spaceFlag
@@ -1027,11 +1216,11 @@ func cmdRun(p Paths, args []string) {
 		}
 		source, err = loadWorkerForContinuation(p, sourceID, *cwdFlag, expectedSpace, spaceID)
 		if err != nil {
-			fatal("load previous worker %q: %v", sourceID, err)
+			return fmt.Errorf("load previous worker %q: %v", sourceID, err)
 		}
 		if source.SpaceID != "" {
 			if spaceID != "" && source.SpaceID != spaceID {
-				fatal("continue %q in its original Herdr Space", sourceID)
+				return fmt.Errorf("continue %q in its original Herdr Space", sourceID)
 			}
 			spaceID = source.SpaceID
 		}
@@ -1047,7 +1236,7 @@ func cmdRun(p Paths, args []string) {
 			workerTask = task
 		} else {
 			if useAutoJev || roleStr != "" || (profileStr != "" && !strings.EqualFold(profileStr, source.Profile)) {
-				fatal("native resume reuses profile %s; use --handoff-from for a fresh selection", source.Profile)
+				return fmt.Errorf("native resume reuses profile %s; use --handoff-from for a fresh selection", source.Profile)
 			}
 			profileStr = source.Profile
 			if workerTask == "" && !*noPromptFlag {
@@ -1057,23 +1246,23 @@ func cmdRun(p Paths, args []string) {
 	}
 	if isSystemOrchestrator {
 		if useAutoJev || profileStr != "" || roleStr != "" || harnessFilter != "" {
-			fatal("--orchestrator cannot be combined with --auto, --profile, --role, or --harness")
+			return fmt.Errorf("--orchestrator cannot be combined with --auto, --profile, --role, or --harness")
 		}
 	} else if !isHostProfile {
 		if !useAutoJev && profileStr == "" && roleStr == "" {
-			fatal("usage: herdr-pool run (--orchestrator <%s> | --auto | --profile <%s>/<name> | --role <name>) [--account auto] [--cwd <path>] [--space <path>] [--space-id <id>] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe())
+			return fmt.Errorf("usage: herdr-pool run (--orchestrator <%s> | --auto | --profile <%s>/<name> | --role <name>) [--account auto] [--cwd <path>] [--space <path>] [--space-id <id>] [--task \"...\"]", supportedHarnessPipe(), supportedHarnessPipe())
 		}
 		if useAutoJev && profileStr != "" {
-			fatal("cannot combine --auto with explicit --profile. For JEV use `" + jevWorkerLaunchExample + "`")
+			return fmt.Errorf("cannot combine --auto with explicit --profile. For JEV use `" + jevWorkerLaunchExample + "`")
 		}
 		if !useAutoJev && harnessFilter != "" {
-			fatal("--harness filter is only supported with --auto")
+			return fmt.Errorf("--harness filter is only supported with --auto")
 		}
 		if !useAutoJev && profileStr != "" && roleStr != "" {
-			fatal("specify either --profile or --role, not both")
+			return fmt.Errorf("specify either --profile or --role, not both")
 		}
 		if *editProfileFlag && (roleStr != "" || useAutoJev) {
-			fatal("--edit-profile requires an explicit --profile <harness>/<name>")
+			return fmt.Errorf("--edit-profile requires an explicit --profile <harness>/<name>")
 		}
 	}
 
@@ -1086,7 +1275,7 @@ func cmdRun(p Paths, args []string) {
 		var oerr error
 		spec, oerr = parseOrchestratorHarness(orchestratorStr)
 		if oerr != nil {
-			fatal("%v", oerr)
+			return fmt.Errorf("%v", oerr)
 		}
 		harness = spec.Meta.ID
 		profName = orchestratorProfileName
@@ -1094,17 +1283,17 @@ func cmdRun(p Paths, args []string) {
 		var perr error
 		harness, profName, perr = parseProfileID(profileStr)
 		if perr != nil {
-			fatal("%v", perr)
+			return fmt.Errorf("%v", perr)
 		}
 		var ok bool
 		spec, _, ok = findHarnessSpec(harness)
 		if !ok {
-			fatal("unsupported harness %q", harness)
+			return fmt.Errorf("unsupported harness %q", harness)
 		}
 	}
 
 	if _, err := exec.LookPath("bwrap"); err != nil {
-		fatal("bwrap (bubblewrap) not found in PATH: %v", err)
+		return fmt.Errorf("bwrap (bubblewrap) not found in PATH: %v", err)
 	}
 
 	var ws WorkspaceResolution
@@ -1115,12 +1304,12 @@ func cmdRun(p Paths, args []string) {
 	} else {
 		launchReg, loadErr := loadRegistry(p)
 		if loadErr != nil {
-			fatal("%v", loadErr)
+			return fmt.Errorf("%v", loadErr)
 		}
 		ws, err = resolveSpaceWorkspace(p, launchReg, *cwdFlag, *spaceFlag, spaceID, isOrchestrator)
 	}
 	if err != nil {
-		fatal("%v", err)
+		return fmt.Errorf("%v", err)
 	}
 
 	var orchestratorRoot string
@@ -1132,7 +1321,7 @@ func cmdRun(p Paths, args []string) {
 		}
 		lock, err := lockOrchestratorState(orchestratorRoot)
 		if err != nil {
-			fatal("open orchestrator state: %v", err)
+			return fmt.Errorf("open orchestrator state: %v", err)
 		}
 		defer lock.Close()
 	}
@@ -1150,7 +1339,7 @@ func cmdRun(p Paths, args []string) {
 
 	realHome, err := os.UserHomeDir()
 	if err != nil {
-		fatal("resolve home dir: %v", err)
+		return fmt.Errorf("resolve home dir: %v", err)
 	}
 
 	runID := requestedID
@@ -1187,27 +1376,27 @@ func cmdRun(p Paths, args []string) {
 
 	resumeSessionValid := sessionID != "" && source.Harness == harness && source.Profile == harness+"/"+profName
 	if sessionID != "" && !resumeSessionValid {
-		fatal("worker session %q has an incompatible harness or profile", sessionID)
+		return fmt.Errorf("worker session %q has an incompatible harness or profile", sessionID)
 	}
 	if resumeSessionValid {
 		// A resume keeps the saved selection and its provenance.
 		jevSelected, jevProvider, jevModel = source.JevSelected, source.JevProvider, source.JevModel
 		if state, err := os.Lstat(filepath.Join(sessionDir, "state")); err != nil || !state.IsDir() {
-			fatal("worker %q has no saved state; continue with --handoff-from %s", sourceID, sourceID)
+			return fmt.Errorf("worker %q has no saved state; continue with --handoff-from %s", sourceID, sourceID)
 		}
 	}
 	if resumeSessionValid && harness == "opencode" && source.NativeSessionID == "" {
-		fatal("this OpenCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
+		return fmt.Errorf("this OpenCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
 	}
 	interactiveTTY := isInteractiveTTY()
 	if resumeSessionValid && harness == "zcode" {
 		if !source.NativeSessionVerified || !zcodeSessionIDPattern.MatchString(source.NativeSessionID) {
-			fatal("this ZCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
+			return fmt.Errorf("this ZCode run has no verified native session ID; continue with --handoff-from %s", sourceID)
 		}
 		// The native --continue option may select a different conversation.
 		// Only the interactive adapter resumes a worker by exact session ID.
 		if !interactiveTTY || !*autonomousFlag || len(extraArgs) != 0 {
-			fatal("reopen ZCode workers in an autonomous terminal without extra arguments, or use --handoff-from %s", sourceID)
+			return fmt.Errorf("reopen ZCode workers in an autonomous terminal without extra arguments, or use --handoff-from %s", sourceID)
 		}
 	}
 	jevReqCheck := JevRunPolicyCheck{
@@ -1233,22 +1422,22 @@ func cmdRun(p Paths, args []string) {
 	if useAutoJev {
 		taskText := task
 		if taskText == "" {
-			fatal("--auto requires --task \"<description>\" so JEV can select the best profile and model")
+			return fmt.Errorf("--auto requires --task \"<description>\" so JEV can select the best profile and model")
 		}
 		preReg, lerr := loadRegistry(p)
 		if lerr != nil {
-			fatal("%v", lerr)
+			return fmt.Errorf("%v", lerr)
 		}
 		preSt, lerr := computeCurrentStatus(p, preReg)
 		if lerr != nil {
-			fatal("%v", lerr)
+			return fmt.Errorf("%v", lerr)
 		}
 		prePolicy := resolveWorkspacePolicy(preReg, preSt.Profiles, ws)
 		if !prePolicy.JevAutoSelect {
-			fatal("JEV auto-selection is disabled for Space %s; choose --profile and --model manually from `herdr-pool available`", ws.SpaceKey)
+			return fmt.Errorf("JEV auto-selection is disabled for Space %s; choose --profile and --model manually from `herdr-pool available`", ws.SpaceKey)
 		}
 		if verr := validateJevRunPolicy(prePolicy, jevReqCheck); verr != nil {
-			fatal("%v", verr)
+			return fmt.Errorf("%v", verr)
 		}
 		preSnaps := fetchAllQuotaSnapshots(preSt)
 		preLeases := pruneAndListLeases(p)
@@ -1257,23 +1446,23 @@ func cmdRun(p Paths, args []string) {
 		attachModelCards(p, catalog)
 		backend, berr := resolveJevRoute(p, preReg, false)
 		if berr != nil {
-			fatal("JEV backend unavailable: %v", berr)
+			return fmt.Errorf("JEV backend unavailable: %v", berr)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		sel, serr := selectWithJev(ctx, backend, taskText, catalog)
 		cancel()
 		if serr != nil {
-			fatal("JEV selection failed: %v", serr)
+			return fmt.Errorf("JEV selection failed: %v", serr)
 		}
 		var perr error
 		harness, profName, perr = parseProfileID(sel.Profile)
 		if perr != nil {
-			fatal("JEV returned invalid profile %q: %v", sel.Profile, perr)
+			return fmt.Errorf("JEV returned invalid profile %q: %v", sel.Profile, perr)
 		}
 		var ok bool
 		spec, _, ok = findHarnessSpec(harness)
 		if !ok {
-			fatal("JEV returned unsupported harness %q", harness)
+			return fmt.Errorf("JEV returned unsupported harness %q", harness)
 		}
 		if modelQuery == "" {
 			modelQuery = sel.Model
@@ -1689,7 +1878,10 @@ func cmdRun(p Paths, args []string) {
 		if leaseLock != nil {
 			_ = leaseLock.Close()
 		}
-		fatal("%v", err)
+		if sessionLock != nil {
+			_ = sessionLock.Close()
+		}
+		return err
 	}
 	if leaseLock != nil {
 		defer leaseLock.Close()
@@ -1705,13 +1897,13 @@ func cmdRun(p Paths, args []string) {
 		// the Git mounts again once the worker's own directory is available.
 		if err := ensureWorkerWorktree(source); err != nil {
 			removeLease(p, runID)
-			fatal("open previous workspace: %v", err)
+			return fmt.Errorf("open previous workspace: %v", err)
 		}
 		ws, err = resolveWorkspace(source.Cwd, source.SpaceKey)
 		ws.SpaceID = spaceID
 		if err != nil || ws.Cwd != source.Cwd || ws.SpaceKey != source.SpaceKey {
 			removeLease(p, runID)
-			fatal("cannot reopen the original workspace for %q", sourceID)
+			return fmt.Errorf("cannot reopen the original workspace for %q", sourceID)
 		}
 		if handoffFrom != "" {
 			workerTask = buildHandoffPacket(p.SessionDir(sourceID), source, 8000).Markdown
@@ -1782,11 +1974,11 @@ func cmdRun(p Paths, args []string) {
 		_, rawID, _ := strings.Cut(effectiveModel, "/")
 		selected, ok := commandCode.models[rawID]
 		if !ok || selected.ID != effectiveModel || !allowsAPIModel(policy, chosenAcc.ID, selected, effortQuery) {
-			fatal("choose an enabled Command Code model and effort for this account")
+			return fmt.Errorf("choose an enabled Command Code model and effort for this account")
 		}
 		if netMode != NetModeOffline {
 			if _, err := commandCodeCredential(p, ws, chosenAcc.ID, selected, effortQuery); err != nil {
-				fatal("verify Command Code account: %v", err)
+				return fmt.Errorf("verify Command Code account: %v", err)
 			}
 		}
 		session := runID
@@ -1795,7 +1987,7 @@ func cmdRun(p Paths, args []string) {
 		}
 		token, closeGateway, err := startCommandCodeGateway(p, ws, netMode, chosenAcc.ID, session, commandCode)
 		if err != nil {
-			fatal("start Command Code gateway: %v", err)
+			return fmt.Errorf("start Command Code gateway: %v", err)
 		}
 		defer closeGateway()
 		commandCodeToken = token
@@ -1811,17 +2003,17 @@ func cmdRun(p Paths, args []string) {
 			zcode.models = zcodeEditProfileModels(chosenAcc.ID, chosenSnap, policy)
 			selModel, selected, selEffort, ok := selectZcodeEditProfileModel(zcode.models, effectiveModel, effortQuery)
 			if !ok {
-				fatal("choose an enabled ZCode model and effort for this account")
+				return fmt.Errorf("choose an enabled ZCode model and effort for this account")
 			}
 			effectiveModel, effortQuery = selModel, selEffort
 			if netMode != NetModeOffline {
 				if _, err := zcodeCredentialFor(p, ws, chosenAcc.ID, selected, selEffort, true); err != nil {
-					fatal("verify ZCode account: %v", err)
+					return fmt.Errorf("verify ZCode account: %v", err)
 				}
 			}
 			token, closeGateway, err := startZcodeGatewayWithMode(p, ws, netMode, chosenAcc.ID, zcode, true)
 			if err != nil {
-				fatal("start ZCode gateway: %v", err)
+				return fmt.Errorf("start ZCode gateway: %v", err)
 			}
 			defer closeGateway()
 			zcodeToken = token
@@ -1832,16 +2024,16 @@ func cmdRun(p Paths, args []string) {
 			normalizedEffort := zcodecatalog.NormalizeEffort(effortQuery)
 			if !ok || !strings.EqualFold(formatZcodeOpencodeModelID(selected), effectiveModel) ||
 				!allowsAPIModel(policy, chosenAcc.ID, selected, normalizedEffort) {
-				fatal("choose an enabled ZCode model and effort for this account")
+				return fmt.Errorf("choose an enabled ZCode model and effort for this account")
 			}
 			if netMode != NetModeOffline {
 				if _, err := zcodeCredential(p, ws, chosenAcc.ID, selected, normalizedEffort); err != nil {
-					fatal("verify ZCode account: %v", err)
+					return fmt.Errorf("verify ZCode account: %v", err)
 				}
 			}
 			token, closeGateway, err := startZcodeGateway(p, ws, netMode, chosenAcc.ID, zcode)
 			if err != nil {
-				fatal("start ZCode gateway: %v", err)
+				return fmt.Errorf("start ZCode gateway: %v", err)
 			}
 			defer closeGateway()
 			zcodeToken = token
@@ -1869,7 +2061,7 @@ func cmdRun(p Paths, args []string) {
 			}
 		}
 		if launchAPIModel.ID == "" {
-			fatal("choose an enabled %s model from the local catalog", apiProvider.Label)
+			return fmt.Errorf("choose an enabled %s model from the local catalog", apiProvider.Label)
 		}
 		route := newAPIRoute(p, ws, reg, policy, apiProvider, chosenAcc.ID, pinned, exclude, launchAPIModel, effortQuery)
 		if !*editProfileFlag && netMode != NetModeOffline && os.Getenv("HC_TERMINAL_ID") != "" {
@@ -1878,7 +2070,7 @@ func cmdRun(p Paths, args []string) {
 		}
 		base, token, closeGateway, err := startAPIGateway(route, netMode)
 		if err != nil {
-			fatal("start %s router: %v", apiProvider.Label, err)
+			return fmt.Errorf("start %s router: %v", apiProvider.Label, err)
 		}
 		defer closeGateway()
 		apiProvider.BaseURL, launchAPIKey = base, token
@@ -1899,14 +2091,14 @@ func cmdRun(p Paths, args []string) {
 	if !*editProfileFlag && !hindsightDisabled {
 		hsBaseHTTP, err := profileHindsightBaseURL(harness, profInfo.Path)
 		if err != nil {
-			fatal("read %s MCP config: %v", harness, err)
+			return fmt.Errorf("read %s MCP config: %v", harness, err)
 		}
 		if hsBaseHTTP != "" {
 			hindsightProject = ws.hindsightProjectDir()
 			hindsightBankID, err = ws.resolveHindsightBank("")
 			if err != nil {
 				removeLease(p, runID)
-				fatal("resolve Hindsight bank: %v", err)
+				return fmt.Errorf("resolve Hindsight bank: %v", err)
 			}
 		}
 		if hsBaseHTTP != "" && netMode != NetModeOffline {
@@ -1975,7 +2167,7 @@ func cmdRun(p Paths, args []string) {
 	// A refused resume must not overwrite the original account/model metadata.
 	if !resumeSessionValid {
 		if err := saveSessionMeta(sessionDir, meta); err != nil {
-			fatal("save session meta: %v", err)
+			return fmt.Errorf("save session meta: %v", err)
 		}
 	}
 
@@ -2012,14 +2204,14 @@ func cmdRun(p Paths, args []string) {
 		NetworkMode:           netMode,
 	})
 	if err != nil {
-		fatal("prepare sandbox layout: %v", err)
+		return fmt.Errorf("prepare sandbox layout: %v", err)
 	}
 	if err := mountArtifacts(p, meta, layout); err != nil {
-		fatal("prepare sandbox artifacts: %v", err)
+		return fmt.Errorf("prepare sandbox artifacts: %v", err)
 	}
 	extBrowserBlock, err := stageExternalBrowserBlock()
 	if err != nil {
-		fatal("prepare external browser blocker: %v", err)
+		return fmt.Errorf("prepare external browser blocker: %v", err)
 	}
 	defer extBrowserBlock.Cleanup()
 	layout.ExternalBrowserBlock = extBrowserBlock
@@ -2062,7 +2254,7 @@ func cmdRun(p Paths, args []string) {
 			// The local API gateway applies the proxy of each key itself.
 			router, err = startSplitProxyRouter(spec.APIDomains, chosenProxy, sandboxUpstream)
 			if err != nil {
-				fatal("%v", err)
+				return fmt.Errorf("%v", err)
 			}
 			defer router.Close()
 
@@ -2147,7 +2339,6 @@ func cmdRun(p Paths, args []string) {
 	}
 	envVars = appendForwardedSandboxEnv(envVars, os.Getenv)
 	envVars = append(envVars, layout.ExtraEnv...)
-	envVars = append(envVars, proxyEnv...)
 
 	launchOpts := LaunchOpts{
 		BinPath:        layout.LaunchBin,
@@ -2173,7 +2364,8 @@ func cmdRun(p Paths, args []string) {
 
 	// For built-in system orchestrators, additionally expose hc/herdr-app sockets, herdr-pool state,
 	// worktrees root, and the shared local orchestrator skill while keeping real host $HOME isolated.
-	var privateValues []string
+	// Proxy credentials never belong in visible bwrap --setenv argv.
+	privateValues := append([]string(nil), proxyEnv...)
 	if commandCodeToken != "" {
 		privateValues = append(privateValues, commandCodeTokenEnv+"="+commandCodeToken)
 	}
@@ -2249,17 +2441,17 @@ func cmdRun(p Paths, args []string) {
 		cancel()
 		if err != nil {
 			removeLease(p, runID)
-			fatal("cannot verify AGY model %q with the native account catalog: %v", effectiveModel, err)
+			return fmt.Errorf("cannot verify AGY model %q with the native account catalog: %v", effectiveModel, err)
 		}
 		if err := pinAgyWorkerModel(layout.StateDir, catalog, effectiveModel, effortQuery); err != nil {
 			removeLease(p, runID)
-			fatal("prepare AGY launch: %v", err)
+			return fmt.Errorf("prepare AGY launch: %v", err)
 		}
 	}
 	if pinOpenCode {
 		if _, err := exec.LookPath(opencodePython); err != nil {
 			removeLease(p, runID)
-			fatal("OpenCode worker model verification requires %s: %v", opencodePython, err)
+			return fmt.Errorf("OpenCode worker model verification requires %s: %v", opencodePython, err)
 		}
 		preflightCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		requested := formatOpencodeModelWithEffort(effectiveModel, effortQuery)
@@ -2270,9 +2462,9 @@ func cmdRun(p Paths, args []string) {
 		if err != nil {
 			removeLease(p, runID)
 			if *resumeFlag {
-				fatal("%v; continue with --handoff-from %s", err, sourceID)
+				return fmt.Errorf("%v; continue with --handoff-from %s", err, sourceID)
 			}
-			fatal("%v", err)
+			return fmt.Errorf("%v", err)
 		}
 		meta.NativeSessionID = nativeSession
 		launchOpts.NativeSession = nativeSession
@@ -2287,14 +2479,14 @@ func cmdRun(p Paths, args []string) {
 		observer, err = newKimiTerminal(workerTask)
 		if err != nil {
 			removeLease(p, runID)
-			fatal("prepare Kimi terminal: %v", err)
+			return fmt.Errorf("prepare Kimi terminal: %v", err)
 		}
 	}
 	if harness == "zcode" && terminal != nil && isOrchestrator {
 		observer, err = newZcodeOrchestrator(orchestratorRoot, workerTask, terminal)
 		if err != nil {
 			removeLease(p, runID)
-			fatal("prepare ZCode terminal: %v", err)
+			return fmt.Errorf("prepare ZCode terminal: %v", err)
 		}
 		launchOpts.Task = ""
 	}
@@ -2307,7 +2499,7 @@ func cmdRun(p Paths, args []string) {
 			selection := readZcodeRuntimeModel(filepath.Join(sessionDir, "state"))
 			if err := verifyZcodeSavedSelection(runPreflight, nativeSessionID, selection.ProviderID, effectiveModel, effortQuery); err != nil {
 				removeLease(p, runID)
-				fatal("%v. Continue with --handoff-from %s", err, sourceID)
+				return fmt.Errorf("%v. Continue with --handoff-from %s", err, sourceID)
 			}
 		}
 		observer, err = newZcodeTerminal(filepath.Join(sessionDir, "state"), workerTask, nativeSessionID,
@@ -2318,7 +2510,7 @@ func cmdRun(p Paths, args []string) {
 			})
 		if err != nil {
 			removeLease(p, runID)
-			fatal("prepare ZCode terminal: %v", err)
+			return fmt.Errorf("prepare ZCode terminal: %v", err)
 		}
 	}
 	var browserBridge *workerBrowserBridge
@@ -2335,19 +2527,12 @@ func cmdRun(p Paths, args []string) {
 	}
 	cmd, cleanupPrivateEnv, err := newCommand(context.Background(), spec.BuildLaunchArgs(launchOpts))
 	if err != nil {
-		if browserBridge != nil {
-			browserBridge.Close()
-		}
-		fatal("%v", err)
+		return err
 	}
+	defer cleanupPrivateEnv()
 	if resumeSessionValid || pinOpenCode {
 		if err := saveSessionMeta(sessionDir, meta); err != nil {
-			cleanupPrivateEnv()
-			if browserBridge != nil {
-				browserBridge.Close()
-			}
-			removeLease(p, runID)
-			fatal("save session meta: %v", err)
+			return fmt.Errorf("save session meta: %v", err)
 		}
 	}
 
@@ -2394,11 +2579,7 @@ func cmdRun(p Paths, args []string) {
 			if stopActivity != nil {
 				stopActivity()
 			}
-			cleanupPrivateEnv()
-			if browserBridge != nil {
-				browserBridge.Close()
-			}
-			fatal("start sandbox: %v", err)
+			return fmt.Errorf("start sandbox: %v", err)
 		}
 
 		// Forward termination and resize signals to sandbox child
@@ -2459,8 +2640,9 @@ func cmdRun(p Paths, args []string) {
 		browserBridge.Close()
 	}
 	if exitCode != 0 {
-		os.Exit(exitCode)
+		return &runExitError{code: exitCode}
 	}
+	return nil
 }
 
 func appendForwardedSandboxEnv(envVars []string, getenv func(string) string) []string {

@@ -322,12 +322,12 @@ func (g *zcodeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		compatibleError(w, http.StatusForbidden, "ZCode account, proxy, model or effort is unavailable")
 		return
 	}
-	ctx := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
-	upstream, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(upstreamBody))
+	upstream, err := http.NewRequestWithContext(r.Context(), http.MethodPost, target, bytes.NewReader(upstreamBody))
 	if err != nil {
 		compatibleError(w, http.StatusInternalServerError, "Cannot construct ZCode request")
 		return
 	}
+	upstream = upstream.WithContext(context.WithValue(upstream.Context(), apiProxyContextKey{}, cred.proxy))
 	upstream.Header.Set("Authorization", "Bearer "+cred.secret)
 	upstream.Header.Set("x-api-key", cred.secret)
 	upstream.Header.Set("Content-Type", "application/json")
@@ -346,24 +346,14 @@ func (g *zcodeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	clientCopy := *client
-	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	if cred.proxy != nil {
-		baseTransport := clientCopy.Transport
-		if baseTransport == nil {
-			baseTransport = http.DefaultTransport
-		}
-		transport, ok := baseTransport.(*http.Transport)
-		if !ok {
-			compatibleError(w, http.StatusForbidden, "ZCode proxy is unavailable")
-			return
-		}
-		cloned := transport.Clone()
-		cloned.Proxy = http.ProxyURL(cred.proxy)
-		clientCopy.Transport = cloned
-		defer cloned.CloseIdleConnections()
+	if client.CheckRedirect == nil {
+		// The production gateway client already disables redirects. Keep the
+		// same no-follow guarantee for callers passing a default client.
+		noFollow := *client
+		noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &noFollow
 	}
-	resp, err := clientCopy.Do(upstream)
+	resp, err := client.Do(upstream)
 	if err != nil {
 		compatibleError(w, http.StatusBadGateway, "ZCode request failed")
 		return

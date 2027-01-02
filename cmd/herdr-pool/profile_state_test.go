@@ -135,3 +135,113 @@ func TestSeedProfileEditStateSkipsEmptyNewerAndMigratesSession(t *testing.T) {
 		t.Fatalf("expected sanitized rollout header for cross-account /resume, got: %s", string(gotRollout))
 	}
 }
+
+func TestSeedProfileEditStateSkipsHarnessCredentials(t *testing.T) {
+	root := t.TempDir()
+	space := filepath.Join(root, "TestSpace")
+	if err := os.MkdirAll(space, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := Paths{
+		DataDir:     filepath.Join(root, "data"),
+		SessionsDir: filepath.Join(root, "sessions"),
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		harness   string
+		runID     string
+		stateName string
+		files     map[string]string
+		secrets   []string
+		keep      string
+	}{
+		{
+			harness: "agy", runID: "run-agy-credentials", stateName: "agy-cli",
+			files: map[string]string{
+				"brain/session/state.json":                "{\"kept\":true}",
+				"settings.json":                           "{\"kept\":true}",
+				"antigravity-oauth-token":                 "{\"token\":\"secret\"}",
+				"antigravity-oauth-token-unified":         "{\"token\":\"secret\"}",
+				"antigravity-oauth-token-unified-session": "",
+				"auth.json":                               "{\"secret\":\"old\"}",
+			},
+			secrets: []string{"antigravity-oauth-token", "antigravity-oauth-token-unified", "antigravity-oauth-token-unified-session", "auth.json"},
+			keep:    "settings.json",
+		},
+		{
+			harness: "zcode", runID: "run-zcode-credentials", stateName: "zcode",
+			files: map[string]string{
+				"cli/rollout/session.jsonl": "{\"kept\":true}\n",
+				"cli/db/db.sqlite":          "sqlite-data",
+				"cli/config.json":           `{"provider":{"zai":{"options":{"apiKey":"secret"}}}}`,
+				"v2/credentials.json":       `{"account-provider:coding-plan:account:1:api-key":"secret"}`,
+				"v2/credential-secret":      "credential-secret",
+				"v2/provider_config.json":   `{"apiKey":"secret"}`,
+				".lock":                     "lock",
+			},
+			secrets: []string{"cli/config.json", "v2/credentials.json", "v2/credential-secret", "v2/provider_config.json", ".lock"},
+			keep:    "cli/rollout/session.jsonl",
+		},
+		{
+			harness: "kimi", runID: "run-kimi-credentials", stateName: "kimi-code",
+			files: map[string]string{
+				"sessions/session-1/wire.jsonl": "{\"kept\":true}\n",
+				"credentials/kimi-code.json":    `{"access_token":"secret","refresh_token":"secret"}`,
+			},
+			secrets: []string{"credentials/kimi-code.json"},
+			keep:    "sessions/session-1/wire.jsonl",
+		},
+	}
+	for idx, tc := range cases {
+		t.Run(tc.harness, func(t *testing.T) {
+			profileRoot := filepath.Join(root, "profile-"+tc.harness)
+			dst := filepath.Join(profileRoot, tc.stateName)
+			if err := os.MkdirAll(dst, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// Remove any previously seeded destination so each seed starts fresh.
+			if err := os.RemoveAll(dst); err != nil {
+				t.Fatal(err)
+			}
+			sessDir := p.SessionDir(tc.runID)
+			meta := SessionMeta{
+				RunID:       tc.runID,
+				Harness:     tc.harness,
+				Profile:     tc.harness + "/developer",
+				SpaceID:     "sp-credentials",
+				SpaceKey:    space,
+				Cwd:         space,
+				EditProfile: true,
+				StartedAt:   time.Date(2026, 12, 25, 1, 2, idx, 0, time.UTC).Format(time.RFC3339),
+			}
+			if err := saveSessionMeta(sessDir, meta); err != nil {
+				t.Fatal(err)
+			}
+			for rel, content := range tc.files {
+				write(filepath.Join(sessDir, "state", tc.stateName, rel), content)
+			}
+			lock, locked, err := lockProfileEditState(profileRoot)
+			if err != nil || !locked {
+				t.Fatalf("lock profile state: locked=%t err=%v", locked, err)
+			}
+			defer lock.Close()
+			seedProfileEditStateIfEmpty(p, profileRoot, "sp-credentials", space, tc.harness, "developer")
+			if _, err := os.Stat(filepath.Join(dst, tc.keep)); err != nil {
+				t.Fatalf("benign state file %q was not seeded: %v", tc.keep, err)
+			}
+			for _, rel := range tc.secrets {
+				if _, err := os.Lstat(filepath.Join(dst, rel)); !os.IsNotExist(err) {
+					t.Fatalf("credential/secret %q must not be copied during seed: %v", rel, err)
+				}
+			}
+		})
+	}
+}
