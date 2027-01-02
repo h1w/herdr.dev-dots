@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"herdr-pool/shared/commandcode"
@@ -234,5 +235,104 @@ func TestCommandCodeGateway(t *testing.T) {
 	}
 	if !slices.Equal(received, []string{"/provider/v1/chat/completions", "/provider/v1/messages", "/provider/v1/chat/completions"}) {
 		t.Errorf("unexpected upstream requests: %s", received)
+	}
+}
+
+func TestCommandCodeGatewaySharedPipelineStatusMappingAndRedirects(t *testing.T) {
+	const token = "local-token"
+	const secret = "vault-key"
+	var upstreamStatus atomic.Int32
+	var lastHeaders http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastHeaders = r.Header.Clone()
+		status := int(upstreamStatus.Load())
+		if status == 0 {
+			status = http.StatusOK
+		}
+		msg := "provider body " + secret
+		if status == http.StatusOK {
+			msg = "data: reply\n\n"
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(msg))
+	}))
+	defer upstream.Close()
+
+	var followed atomic.Int32
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed.Add(1)
+		_, _ = w.Write([]byte("redirect target " + secret))
+	}))
+	defer second.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, second.URL, http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	g := &commandCodeGateway{
+		token: token, session: "ses_default", baseURL: upstream.URL + "/provider/v1", client: upstream.Client(),
+		models: map[string]ModelInfoSnap{
+			"vendor/Test": {SupportedEndpoints: []string{commandcode.Chat}},
+		},
+		credential: func(ModelInfoSnap, string) (apiCredential, error) {
+			return apiCredential{secret: secret}, nil
+		},
+	}
+	for _, tt := range []struct {
+		status  int
+		want    int
+		message string
+	}{
+		{http.StatusBadRequest, http.StatusBadRequest, "Command Code rejected the request. Check the model and effort."},
+		{http.StatusUnauthorized, http.StatusUnauthorized, "Command Code rejected the API key"},
+		{http.StatusPaymentRequired, http.StatusPaymentRequired, "Command Code denied access. Check your plan, model access and credits."},
+		{http.StatusForbidden, http.StatusForbidden, "Command Code denied access. Check your plan, model access and credits."},
+		{http.StatusTooManyRequests, http.StatusTooManyRequests, "Command Code rate limit reached"},
+		{http.StatusTeapot, http.StatusTeapot, "Command Code inference failed"},
+		{http.StatusMultipleChoices, http.StatusBadGateway, "Command Code inference failed"},
+	} {
+		upstreamStatus.Store(int32(tt.status))
+		req := httptest.NewRequest(http.MethodPost, "/v1"+commandcode.Chat, strings.NewReader(`{"model":"vendor/Test"}`))
+		req.Header.Set("X-Api-Key", token)
+		req.Header.Set("X-Session-Id", "ses_override")
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Anthropic-Version", "2024-01-01")
+		req.Header.Set("Anthropic-Beta", "test-beta")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, req)
+		if w.Code != tt.want || strings.Contains(w.Body.String(), secret) {
+			t.Fatalf("status %d: got %d body=%q, want %d", tt.status, w.Code, w.Body.String(), tt.want)
+		}
+		var payload struct {
+			Error struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil || payload.Error.Code != tt.want || payload.Error.Message != tt.message {
+			t.Fatalf("status %d: error payload = %+v (err %v)", tt.status, payload.Error, err)
+		}
+		if lastHeaders.Get("Authorization") != "Bearer "+secret ||
+			lastHeaders.Get("CommandCode-Session-Id") != "ses_override" ||
+			lastHeaders.Get("Accept") != "text/event-stream" ||
+			lastHeaders.Get("Anthropic-Version") != "2024-01-01" ||
+			lastHeaders.Get("Anthropic-Beta") != "test-beta" {
+			t.Fatalf("status %d: forwarded headers = %#v", tt.status, lastHeaders)
+		}
+	}
+
+	redirectGateway := &commandCodeGateway{
+		token: token, baseURL: redirect.URL + "/provider/v1", client: redirect.Client(),
+		models: map[string]ModelInfoSnap{"vendor/Test": {SupportedEndpoints: []string{commandcode.Chat}}},
+		credential: func(ModelInfoSnap, string) (apiCredential, error) {
+			return apiCredential{secret: secret}, nil
+		},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1"+commandcode.Chat, strings.NewReader(`{"model":"vendor/Test"}`))
+	req.Header.Set("X-Api-Key", token)
+	w := httptest.NewRecorder()
+	redirectGateway.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway || followed.Load() != 0 || strings.Contains(w.Body.String(), secret) {
+		t.Fatalf("redirect handling status=%d followed=%d body=%q", w.Code, followed.Load(), w.Body.String())
 	}
 }
