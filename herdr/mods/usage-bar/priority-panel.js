@@ -290,7 +290,8 @@ export class PriorityPanel {
         this.picker = "";
         cx.notify();
       }, { primary: selected, disabled: !this.editable });
-    const choices = v_flex().w_full().gap(5).p(7).rounded(5).bg(t.background).border_1().border_color(t.input);
+    const choices = v_flex().w_full().gap(5).p(7).rounded(5).bg(t.background).border_1().border_color(t.input)
+      .on_scroll_wheel((_e, cx) => { cx?.stop_propagation?.(); });
     const optionRow = () => h_flex().w_full().gap(5).flex_wrap();
     if (this.showEffort && this.picker === "reasoning") {
       return choices.child(optionRow().children(levels.map((level) =>
@@ -385,28 +386,29 @@ export class PriorityPanel {
         cx.notify();
       })
       .trigger(fieldTrigger("provider", "Provider", provider ? providerLabel(provider) : draft.provider || "Choose provider", this.addingModel))
-      .content(this.picker === "provider" ? v_flex().id(`${p}-provider-options`).w(220).max_h(280).overflow_y_scroll().track_scroll(this.providerScroll)
-        .p(6).gap(3).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_lg()
-        .children(this.providers.map((prov) => Button.new(`${p}-provider-${prov.id}`).tab_index(0)
-          .accessibility_label(`${providerLabel(prov)}${prov.available ? "" : ", unavailable"}`).h(30).w_full().px(8).gap(6)
-          .items_center().flex_none().rounded(4).text_size(11).text_color(t.foreground)
-          .bg(draft.provider === prov.id ? t.selected : t.popover).hover((s) => s.bg(t.hover))
-          .tooltip(providerLabel(prov))
-          .on_click((_e, cx) => {
-            if (draft.provider !== prov.id) {
-              draft.provider = prov.id;
-              draft.model = "";
-              draft.effort = "";
-              this.resetSearch();
-              this.resetManualModel();
-            }
-            this.picker = "";
-            cx.notify();
-          })
-          .child(div().flex_1().min_w(0).truncate().child(providerLabel(prov)))
-          .child(div().text_size(10).text_color(prov.available ? t.accent : t.working)
-            .when(!prov.available, (el) => el.child("Unavailable"))
-            .when(prov.available && draft.provider === prov.id, (el) => el.child("Selected")))))
+      .content(this.picker === "provider" ? div().on_scroll_wheel((_e, cx) => { cx?.stop_propagation?.(); })
+        .child(v_flex().id(`${p}-provider-options`).w(220).max_h(280).overflow_y_scroll().track_scroll(this.providerScroll)
+          .p(6).gap(3).rounded(6).bg(t.popover).border_1().border_color(t.border).shadow_lg()
+          .children(this.providers.map((prov) => Button.new(`${p}-provider-${prov.id}`).tab_index(0)
+            .accessibility_label(`${providerLabel(prov)}${prov.available ? "" : ", unavailable"}`).h(30).w_full().px(8).gap(6)
+            .items_center().flex_none().rounded(4).text_size(11).text_color(t.foreground)
+            .bg(draft.provider === prov.id ? t.selected : t.popover).hover((s) => s.bg(t.hover))
+            .tooltip(providerLabel(prov))
+            .on_click((_e, cx) => {
+              if (draft.provider !== prov.id) {
+                draft.provider = prov.id;
+                draft.model = "";
+                draft.effort = "";
+                this.resetSearch();
+                this.resetManualModel();
+              }
+              this.picker = "";
+              cx.notify();
+            })
+            .child(div().flex_1().min_w(0).truncate().child(providerLabel(prov)))
+            .child(div().text_size(10).text_color(prov.available ? t.accent : t.working)
+              .when(!prov.available, (el) => el.child("Unavailable"))
+              .when(prov.available && draft.provider === prov.id, (el) => el.child("Selected"))))))
         : div()));
 
     return v_flex().gap(7).p(9).bg(t.selected).border_t(1).border_color(t.border)

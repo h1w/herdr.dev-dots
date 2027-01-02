@@ -891,6 +891,7 @@ export class GlobalRouterPanel {
       .child(trigger)
       .when(open, (el) => el.child(v_flex().id(`${p}-${key}-options`).w_full().flex_shrink_0().gap(3).p(5)
         .rounded(5).bg(t.popover ?? t.surface).border_1().border_color(t.border)
+        .on_scroll_wheel((_event, cx) => { cx?.stop_propagation?.(); })
         .when(searchable && Boolean(searchInput), (box) => box
           .child(Input.new(searchInput).id(`${p}-${key}-search`).w_full().h(26).px(7).rounded(4).border_1()
             .border_color(t.input).bg(t.background).text_color(t.foreground).text_size(11)
@@ -901,23 +902,24 @@ export class GlobalRouterPanel {
               : filtered.length > maxVisible
                 ? `Showing ${visible.length} of ${filtered.length} models · type to filter`
                 : `${filtered.length} model${filtered.length === 1 ? "" : "s"}`)))
-        .child(v_flex().id(`${p}-${key}-scroll`).w_full().max_h(185).overflow_y_scroll().gap(2)
-          .children(visible.map((option) => Button.new(`${p}-${key}-${option.key}`).tab_index(0)
-            .disabled(disabled).selected(option.value === value)
-            .accessibility_label(option.label).tooltip(option.tooltip ?? option.label)
-            .h(24).w_full().flex_none().px(7).gap(6).items_center().rounded(4)
-            .bg(option.value === value ? t.selected : t.background)
-            .text_size(11).text_color(t.foreground)
-            .when(!disabled, (child) => child.cursor_pointer().hover((s) => s.bg(t.hover)))
-            .on_click((_event, cx) => {
-              if (disabled) return;
-              onPick(option.value);
-              draft.picker = "";
-              cx.notify();
-            })
-            .child(div().flex_1().min_w(0).truncate().child(option.label))
-            .when(Boolean(option.badge), (child) => child.child(
-              div().flex_none().text_size(9.5).text_color(t.dim).child(option.badge))))))));
+        .child(div().id(`${p}-${key}-scroll`).w_full().max_h(220).overflow_y_scroll()
+          .child(v_flex().w_full().gap(2)
+            .children(visible.map((option) => Button.new(`${p}-${key}-${option.key}`).tab_index(0)
+              .disabled(disabled).selected(option.value === value)
+              .accessibility_label(option.label).tooltip(option.tooltip ?? option.label)
+              .h(24).w_full().flex_none().px(7).gap(6).items_center().rounded(4)
+              .bg(option.value === value ? t.selected : t.background)
+              .text_size(11).text_color(t.foreground)
+              .when(!disabled, (child) => child.cursor_pointer().hover((s) => s.bg(t.hover)))
+              .on_click((_event, cx) => {
+                if (disabled) return;
+                onPick(option.value);
+                draft.picker = "";
+                cx.notify();
+              })
+              .child(div().flex_1().min_w(0).truncate().child(option.label))
+              .when(Boolean(option.badge), (child) => child.child(
+                div().flex_none().text_size(9.5).text_color(t.dim).child(option.badge)))))))));
   }
 
   renderEditor(t) {
@@ -1011,6 +1013,7 @@ export class GlobalRouterPanel {
           }, { description: "Clear quick search" }))))
         .when(hasQuickQuery, (el) => el.child(v_flex().id(`${p}-quick-results`).w_full().flex_shrink_0()
           .gap(3).p(5).rounded(5).bg(t.surface).border_1().border_color(t.border)
+          .on_scroll_wheel((_event, cx) => { cx?.stop_propagation?.(); })
           .child(div().text_size(9.5).text_color(t.muted).child(
             quickMatches.length === 0
               ? "No catalog matches across providers · pick a provider or enter a custom model ID below"
@@ -1018,29 +1021,30 @@ export class GlobalRouterPanel {
                 ? `Showing ${quickVisible.length} of ${quickMatches.length} matches across all providers · type more to narrow`
                 : `${quickMatches.length} match${quickMatches.length === 1 ? "" : "es"} across providers · click + Add`))
           .when(quickVisible.length > 0, (box) => box.child(
-            v_flex().id(`${p}-quick-scroll`).w_full().max_h(170).overflow_y_scroll().gap(2)
-              .children(quickVisible.map((item) => {
-                const alreadyAdded = draft.routes.some((r) => r.provider === item.sourceId && r.model === item.modelId);
-                const incompat = !alreadyAdded ? this.compatibilityError(item.sourceId, item.modelId) : "";
-                const reasoningBadge = item.reasoningLevels.length ? item.reasoningLevels.join("·") : "";
-                return h_flex().id(`${p}-quick-item-${item.sourceId}-${item.modelId}`)
-                  .w_full().flex_none().gap(6).items_center().px(5).py(3).rounded(4).bg(t.background)
-                  .child(div().flex_none().px(5).py(1).rounded(4).bg(t.surface).border_1().border_color(t.border)
-                    .text_size(9.5).font_medium().text_color(t.foreground).child(item.sourceLabel))
-                  .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.foreground).truncate()
-                    .tooltip(`${item.modelName} (${item.modelId})`).child(item.modelId))
-                  .when(Boolean(reasoningBadge), (row) => row.child(
-                    div().flex_none().text_size(9).text_color(t.dim).tooltip(`Reasoning: ${reasoningBadge}`)
-                      .child(reasoningBadge)))
-                  .child(button(t, `${p}-quick-add-${item.sourceId}-${item.modelId}`,
-                    alreadyAdded ? "✓ Added" : incompat ? "Separate" : "+ Add",
-                    (_event, cx) => this.addRouteEntry(item.sourceId, item.modelId, item.modelName, cx),
-                    {
-                      primary: !alreadyAdded && !incompat,
-                      disabled: disabled || alreadyAdded || Boolean(incompat),
-                      description: incompat || (alreadyAdded ? "Already added" : `Add ${item.sourceLabel} · ${item.modelId}`),
-                    }));
-              }))))))
+            div().id(`${p}-quick-scroll`).w_full().max_h(210).overflow_y_scroll()
+              .child(v_flex().w_full().gap(2)
+                .children(quickVisible.map((item) => {
+                  const alreadyAdded = draft.routes.some((r) => r.provider === item.sourceId && r.model === item.modelId);
+                  const incompat = !alreadyAdded ? this.compatibilityError(item.sourceId, item.modelId) : "";
+                  const reasoningBadge = item.reasoningLevels.length ? item.reasoningLevels.join("·") : "";
+                  return h_flex().id(`${p}-quick-item-${item.sourceId}-${item.modelId}`)
+                    .w_full().flex_none().gap(6).items_center().px(5).py(3).rounded(4).bg(t.background)
+                    .child(div().flex_none().px(5).py(1).rounded(4).bg(t.surface).border_1().border_color(t.border)
+                      .text_size(9.5).font_medium().text_color(t.foreground).child(item.sourceLabel))
+                    .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.foreground).truncate()
+                      .tooltip(`${item.modelName} (${item.modelId})`).child(item.modelId))
+                    .when(Boolean(reasoningBadge), (row) => row.child(
+                      div().flex_none().text_size(9).text_color(t.dim).tooltip(`Reasoning: ${reasoningBadge}`)
+                        .child(reasoningBadge)))
+                    .child(button(t, `${p}-quick-add-${item.sourceId}-${item.modelId}`,
+                      alreadyAdded ? "✓ Added" : incompat ? "Separate" : "+ Add",
+                      (_event, cx) => this.addRouteEntry(item.sourceId, item.modelId, item.modelName, cx),
+                      {
+                        primary: !alreadyAdded && !incompat,
+                        disabled: disabled || alreadyAdded || Boolean(incompat),
+                        description: incompat || (alreadyAdded ? "Already added" : `Add ${item.sourceLabel} · ${item.modelId}`),
+                      }));
+                })))))))
         .child(h_flex().w_full().flex_shrink_0().gap(7).flex_wrap()
           .child(this.renderSelector(t, sourceKind, "route-source", draft.source, sourceOptions, (value) => {
             draft.source = value;

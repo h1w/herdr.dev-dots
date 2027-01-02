@@ -2746,8 +2746,8 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      width: 780,
-      height: 660,
+      width: 0.75,
+      height: 0.75,
       props: {
         view: "settings",
         machine: this.target.machine,
@@ -7991,12 +7991,17 @@ export default class UsageBar extends View {
       )
       .when(proxies.length > 0, (el) =>
         el.child(
-          v_flex()
-            .id(`proxy-picker-list-${pickerKey}`)
-            .gap(4)
-            .max_h(240)
-            .overflow_y_scroll()
-            .children(proxies.map(renderProxyOption))
+          div()
+            .w_full()
+            .on_scroll_wheel((_e, cx) => { cx?.stop_propagation?.(); })
+            .child(
+              v_flex()
+                .id(`proxy-picker-list-${pickerKey}`)
+                .gap(4)
+                .max_h(240)
+                .overflow_y_scroll()
+                .children(proxies.map(renderProxyOption))
+            )
         )
       );
 
@@ -8413,23 +8418,27 @@ export default class UsageBar extends View {
                 .child(isOrch ? "Auto (best quota)" : "Auto (by strategy)")
             ))
             .child(
-              v_flex()
-                .id(`prof-acc-list-${pr.id}`)
+              div()
                 .w_full()
-                .max_h(280)
-                .overflow_y_scroll()
-                .gap(2)
-                .when(matchingAccs.length === 0, (el) =>
-                  el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child(noKeys ? "No accounts in this Space" : "No accounts yet"))
-                )
-                .when(matchingAccs.length > 0 && filteredAccs.length === 0, (el) =>
-                  el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No matching accounts."))
-                )
-                .children(
-                  filteredAccs.map((a) =>
-                    h_flex()
-                      .id(`prof-acc-opt-${pr.id}-${a.id}`)
-                      .w_full()
+                .on_scroll_wheel((_e, cx) => { cx?.stop_propagation?.(); })
+                .child(
+                  v_flex()
+                    .id(`prof-acc-list-${pr.id}`)
+                    .w_full()
+                    .max_h(280)
+                    .overflow_y_scroll()
+                    .gap(2)
+                    .when(matchingAccs.length === 0, (el) =>
+                      el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child(noKeys ? "No accounts in this Space" : "No accounts yet"))
+                    )
+                    .when(matchingAccs.length > 0 && filteredAccs.length === 0, (el) =>
+                      el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No matching accounts."))
+                    )
+                    .children(
+                      filteredAccs.map((a) =>
+                        h_flex()
+                          .id(`prof-acc-opt-${pr.id}-${a.id}`)
+                          .w_full()
                       .px(8)
                       .py(5)
                       .rounded(5)
@@ -8449,6 +8458,7 @@ export default class UsageBar extends View {
                         div().flex_none().text_size(10).text_color(t.accent).child("Separate")))
                   )
                 )
+              )
             )
           : div());
 
@@ -8619,23 +8629,27 @@ export default class UsageBar extends View {
                       .child("Auto (best quota)")
                   ))
                   .child(
-                    v_flex()
-                      .id(`prof-host-list-${pr.id}`)
+                    div()
                       .w_full()
-                      .max_h(280)
-                      .overflow_y_scroll()
-                      .gap(2)
-                      .when(hostAccs.length === 0, (el) =>
-                        el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child(hostUnavailableTip))
-                      )
-                      .when(hostAccs.length > 0 && filteredHostAccs.length === 0, (el) =>
-                        el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No matching accounts."))
-                      )
-                      .children(
-                        filteredHostAccs.map((a) =>
-                          h_flex()
-                            .id(`prof-host-opt-${pr.id}-${a.id}`)
-                            .w_full()
+                      .on_scroll_wheel((_e, cx) => { cx?.stop_propagation?.(); })
+                      .child(
+                        v_flex()
+                          .id(`prof-host-list-${pr.id}`)
+                          .w_full()
+                          .max_h(280)
+                          .overflow_y_scroll()
+                          .gap(2)
+                          .when(hostAccs.length === 0, (el) =>
+                            el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child(hostUnavailableTip))
+                          )
+                          .when(hostAccs.length > 0 && filteredHostAccs.length === 0, (el) =>
+                            el.child(div().px(8).py(5).text_size(10.5).text_color(t.dim).child("No matching accounts."))
+                          )
+                          .children(
+                            filteredHostAccs.map((a) =>
+                              h_flex()
+                                .id(`prof-host-opt-${pr.id}-${a.id}`)
+                                .w_full()
                             .px(8)
                             .py(5)
                             .rounded(5)
@@ -8655,6 +8669,7 @@ export default class UsageBar extends View {
                               div().flex_none().text_size(10).text_color(t.accent).child("Separate")))
                         )
                       )
+                    )
                   )
               : div());
       const hostSplitBtn = !isOrch
@@ -17012,13 +17027,14 @@ export default class UsageBar extends View {
                     .cursor_pointer().tooltip(this.workerHistoryProfile || "Filter history by full worker profile ID")
                     .child(this.workerHistoryProfile || "All profiles · Filter ▾"))
                   .content(this.workerHistoryProfilePickerOpen
-                    ? v_flex().w(235).max_h(220).overflow_y_scroll().p(5).gap(2).rounded(6).bg(t.popover)
-                      .border_1().border_color(t.border).shadow_lg()
-                      .children(["", ...(this.workerHistoryProfiles ?? [])].map((profile) => h_flex()
-                        .id(`worker-history-profile-${profile || "all"}`).px(7).py(5).rounded(4).text_size(10)
-                        .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
-                        .on_click((_e, cx) => this.selectWorkerHistoryProfile(cx, profile, historyContextKey, historyListRequest))
-                        .child(profile || "All profiles")))
+                    ? div().on_scroll_wheel((_e, cx) => { cx?.stop_propagation?.(); })
+                      .child(v_flex().w(235).max_h(220).overflow_y_scroll().p(5).gap(2).rounded(6).bg(t.popover)
+                        .border_1().border_color(t.border).shadow_lg()
+                        .children(["", ...(this.workerHistoryProfiles ?? [])].map((profile) => h_flex()
+                          .id(`worker-history-profile-${profile || "all"}`).px(7).py(5).rounded(4).text_size(10)
+                          .text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+                          .on_click((_e, cx) => this.selectWorkerHistoryProfile(cx, profile, historyContextKey, historyListRequest))
+                          .child(profile || "All profiles"))))
                     : div()))
                 .child(h_flex().id("worker-history-refresh").h(22).px(7).items_center().rounded(4)
                   .bg(t.raised).border_1().border_color(t.border).text_size(9.5).text_color(t.muted)
