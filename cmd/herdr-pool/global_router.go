@@ -597,6 +597,21 @@ func inspectGlobalRouterNativeEffortModel(model GlobalRouterModel) (globalRouter
 	}, true
 }
 
+func globalRouterStrictForPolicy(cfg GlobalRouterConfig, policy ResolvedSpacePolicy) bool {
+	mode := strings.ToLower(strings.TrimSpace(policy.StrictGlobalRouter))
+	if mode == "" || mode == "inherit" {
+		mode = strings.ToLower(strings.TrimSpace(policy.RawPolicy.StrictGlobalRouter))
+	}
+	switch mode {
+	case "true":
+		return true
+	case "false":
+		return false
+	default:
+		return cfg.StrictJEV
+	}
+}
+
 func globalRouterModelEnabledForPolicy(model GlobalRouterModel, policy ResolvedSpacePolicy) bool {
 	if override, ok := policy.EffectiveGlobalRouterOverrides[model.ID]; ok {
 		return override
@@ -626,7 +641,7 @@ func globalRouterNativeLaunchPolicy(p Paths, harness, model string, policy Resol
 			}
 			if strings.EqualFold(strings.TrimSpace(route.Model), model) {
 				policy.AccountStrategy = globalRouterEffectiveStrategy(candidate, policy)
-				if cfg.StrictJEV {
+				if globalRouterStrictForPolicy(cfg, policy) {
 					policy.EffectiveEnabledModels = nil
 					policy.EffectiveDisabledModels = nil
 					policy.EffectiveDisabledEfforts = nil
@@ -670,7 +685,7 @@ func resolveGlobalRouterNativeLaunch(p Paths, harness, modelQuery, effortQuery s
 		}
 		outPolicy := policy
 		outPolicy.AccountStrategy = globalRouterEffectiveStrategy(candidate, policy)
-		if cfg.StrictJEV {
+		if globalRouterStrictForPolicy(cfg, policy) {
 			outPolicy.EffectiveEnabledModels = nil
 			outPolicy.EffectiveDisabledModels = nil
 			outPolicy.EffectiveDisabledEfforts = nil
@@ -1768,15 +1783,25 @@ func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string
 	p := globalRouterPathsForRegistry(reg)
 	cfg, err := loadGlobalRouterConfig(p)
 	if err != nil {
-		// Fail closed on any error when global-router.json exists, is a symlink
-		// (even dangling), or cannot be stat'd due to permission errors, rather
-		// than silently reverting JEV to legacy checkboxes.
+		// If this Space explicitly disabled Strict Global Router, let legacy
+		// selection proceed; otherwise fail closed when global-router.json exists,
+		// is a symlink (even dangling), or cannot be stat'd due to permission errors.
+		explicitMode := strings.ToLower(strings.TrimSpace(policy.StrictGlobalRouter))
+		if explicitMode == "" || explicitMode == "inherit" {
+			explicitMode = strings.ToLower(strings.TrimSpace(policy.RawPolicy.StrictGlobalRouter))
+		}
+		if explicitMode == "false" {
+			return nil, false
+		}
+		if explicitMode == "true" {
+			return map[string][]OrchestratorModel{}, true
+		}
 		if _, statErr := os.Lstat(p.GlobalRouterFile()); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
 			return map[string][]OrchestratorModel{}, true
 		}
 		return nil, false
 	}
-	if !cfg.StrictJEV {
+	if !globalRouterStrictForPolicy(cfg, policy) {
 		return nil, false
 	}
 	out := map[string][]OrchestratorModel{}

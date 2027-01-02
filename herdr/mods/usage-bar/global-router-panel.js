@@ -826,7 +826,7 @@ export class GlobalRouterPanel {
     return h_flex().id(`${p}-strict-banner`).w_full().flex_shrink_0().gap(8).items_center().p(9)
       .border_t(1).border_color(t.border).bg(strict ? t.selected : t.background)
       .child(Checkbox.new(`${p}-strict-toggle`).tab_index(0).checked(strict).disabled(disabled)
-        .accessibility_label("Strict Global Router for JEV (ignore legacy per-account checkboxes)")
+        .accessibility_label("Strict Global Router (JEV & orchestrators · ignore legacy per-account checkboxes)")
         .on_change((enabled, cx) => {
           if (enabled === strict) return;
           this.toggleStrict(enabled, cx);
@@ -836,11 +836,11 @@ export class GlobalRouterPanel {
           .text_color(t.solid_foreground).text_size(11).child(strict ? "✓" : "")))
       .child(v_flex().flex_1().min_w(0).gap(1)
         .child(div().text_size(11.5).font_medium().text_color(t.foreground)
-          .child("Strict Global Router for JEV (ignore legacy per-account checkboxes)"))
+          .child("Strict Global Router (JEV & orchestrators · ignore legacy per-account checkboxes)"))
         .child(div().text_size(10).text_color(t.muted)
           .child(strict
-            ? "Enabled · JEV uses only Global Router models"
-            : "Disabled · legacy per-account JEV checkboxes still apply")));
+            ? "Enabled · JEV and orchestrators use only Global Router models (overrideable per Space)"
+            : "Disabled · legacy per-account checkboxes still apply (overrideable per Space)")));
   }
 
   renderInput(t, input, id, disabled) {

@@ -80,8 +80,9 @@ type SpacePolicy struct {
 	NetworkMode             string                        `json:"network_mode,omitempty"`               // "inherit" | "host" | "isolated" | "offline"
 	SandboxProxy            string                        `json:"sandbox_proxy,omitempty"`              // legacy space-wide override: "inherit" | "same_as_account" | "direct" | "<proxy-id>"
 	ProfileProxies          map[string]string             `json:"profile_proxies,omitempty"`            // per-profile override: profileID -> "same_as_account" | "direct" | "<proxy-id>"
-	KeepFreeModelAccounts   string                        `json:"keep_free_model_accounts,omitempty"`   // "inherit" | "true" | "false"
-	JevAutoSelect           string                        `json:"jev_auto_select,omitempty"`            // "inherit" | "true" | "false"
+	KeepFreeModelAccounts      string                        `json:"keep_free_model_accounts,omitempty"`      // "inherit" | "true" | "false"
+	JevAutoSelect              string                        `json:"jev_auto_select,omitempty"`               // "inherit" | "true" | "false"
+	StrictGlobalRouter         string                        `json:"strict_global_router,omitempty"`          // "inherit" | "true" | "false"
 	UseDefaultProfiles      bool                          `json:"use_default_profiles"`                 // true => all globally enabled profiles
 	AllowedProfiles         []string                      `json:"allowed_profiles,omitempty"`           // used when UseDefaultProfiles == false
 	UseDefaultAccounts      bool                          `json:"use_default_accounts"`                 // true => all allow_herdr accounts
@@ -130,8 +131,9 @@ type ResolvedSpacePolicy struct {
 	SandboxProxy               string                         `json:"sandbox_proxy"`
 	EffectiveProfileProxies    map[string]string              `json:"effective_profile_proxies"`
 	MinQuotaPct                int                            `json:"min_quota_pct"`
-	KeepFreeModelAccounts      bool                           `json:"keep_free_model_accounts"`
-	JevAutoSelect              bool                           `json:"jev_auto_select"`
+	KeepFreeModelAccounts          bool                           `json:"keep_free_model_accounts"`
+	JevAutoSelect                  bool                           `json:"jev_auto_select"`
+	StrictGlobalRouter             string                         `json:"strict_global_router,omitempty"`
 	UseDefaultProfiles         bool                           `json:"use_default_profiles"`
 	AllowedProfiles            []string                       `json:"allowed_profiles"`
 	UseDefaultAccounts         bool                           `json:"use_default_accounts"`
@@ -178,6 +180,7 @@ func defaultSpacePolicy(label string) SpacePolicy {
 		ProfileProxies:        map[string]string{},
 		KeepFreeModelAccounts: "inherit",
 		JevAutoSelect:         "inherit",
+		StrictGlobalRouter:    "inherit",
 		UseDefaultProfiles:    true,
 		AllowedProfiles:       []string{},
 		UseDefaultAccounts:    true,
@@ -653,6 +656,9 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 	if sp.JevAutoSelect != "" && sp.JevAutoSelect != "inherit" {
 		return true
 	}
+	if sp.StrictGlobalRouter != "" && sp.StrictGlobalRouter != "inherit" {
+		return true
+	}
 	if len(sp.ProfileProxies) > 0 {
 		return true
 	}
@@ -1011,6 +1017,13 @@ func resolveSpacePolicyEntry(reg Registry, profiles []ProfileInfo, registryKey, 
 		} else {
 			sp.JevAutoSelect = "inherit"
 		}
+		if sp.StrictGlobalRouter == "" {
+			sp.StrictGlobalRouter = "inherit"
+		} else if norm, err := normalizeTriStateBool(sp.StrictGlobalRouter); err == nil {
+			sp.StrictGlobalRouter = norm
+		} else {
+			sp.StrictGlobalRouter = "inherit"
+		}
 		if sp.Label == "" {
 			sp.Label = filepath.Base(spaceKey)
 			if spaceKey == "" && spaceID != "" {
@@ -1216,6 +1229,7 @@ func resolveSpacePolicyEntry(reg Registry, profiles []ProfileInfo, registryKey, 
 		MinQuotaPct:                    defs.MinQuotaPct,
 		KeepFreeModelAccounts:          effKeepFree,
 		JevAutoSelect:                  effJevAuto,
+		StrictGlobalRouter:             sp.StrictGlobalRouter,
 		UseDefaultProfiles:             sp.UseDefaultProfiles,
 		AllowedProfiles:                allowedProfiles,
 		UseDefaultAccounts:             sp.UseDefaultAccounts,
@@ -1758,6 +1772,7 @@ func cmdSpaceSet(p Paths, args []string) {
 	profileProxyFlag := fs.String("profile-proxy", "", "per-profile proxy override: <harness/name>=<inherit|same_as_account|direct|proxy-id>")
 	keepFreeFlag := fs.String("keep-free-model-accounts", "", "inherit, true, or false")
 	jevAutoFlag := fs.String("jev-auto-select", "", "inherit, true, or false")
+	strictGlobalRouterFlag := fs.String("strict-global-router", "", "inherit, true, or false (per-Space override for Strict Global Router)")
 	accountModelFlag := fs.String("account-model", "", "comma-separated per-account model overrides: <account-id>:<model-id>=<inherit|enabled|disabled>")
 	apiSharingFlag := fs.String("api-model-sharing", "", "API key model selection: <provider>=<inherit|shared|separate>")
 	apiKeyModeFlag := fs.String("api-key-mode", "", "per-Space API key mode: <account-id>=<pool|separate|off|inherit>")
@@ -1937,6 +1952,13 @@ func cmdSpaceSet(p Paths, args []string) {
 				return fmt.Errorf("invalid --jev-auto-select: %w", err)
 			}
 			sp.JevAutoSelect = v
+		}
+		if *strictGlobalRouterFlag != "" {
+			v, err := normalizeTriStateBool(*strictGlobalRouterFlag)
+			if err != nil {
+				return fmt.Errorf("invalid --strict-global-router: %w", err)
+			}
+			sp.StrictGlobalRouter = v
 		}
 		if *apiSharingFlag != "" {
 			if err := reg.setSpaceAPIModelSharing(&sp, *apiSharingFlag); err != nil {

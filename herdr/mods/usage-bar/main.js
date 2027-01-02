@@ -11583,6 +11583,7 @@ export default class UsageBar extends View {
       sandbox_proxy: "inherit",
       keep_free_model_accounts: "inherit",
       jev_auto_select: "inherit",
+      strict_global_router: "inherit",
       use_default_profiles: true,
       allowed_profiles: [],
       use_default_accounts: true,
@@ -11610,6 +11611,14 @@ export default class UsageBar extends View {
         : rawJevAuto === "false"
         ? false
         : globalJevAuto;
+    const rawStrictGR = raw.strict_global_router || this.policy?.strict_global_router || "inherit";
+    const globalStrictGR = this.spGlobalRouter?.config?.strict_jev === true;
+    const effStrictGR =
+      rawStrictGR === "true"
+        ? true
+        : rawStrictGR === "false"
+        ? false
+        : globalStrictGR;
 
     const segBtn = (id, label, active, onClick) =>
       h_flex()
@@ -12161,6 +12170,48 @@ export default class UsageBar extends View {
                       )
                     )
                 )
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().w(118).flex_none().text_size(11).text_color(t.muted).child("Global Router:"))
+                    .child(
+                      this.renderCheckbox(
+                        t,
+                        "sp-strict-global-router",
+                        effStrictGR,
+                        "Strict Global Router (JEV & orchestrators)",
+                        rawStrictGR === "inherit"
+                          ? `Inheriting global default (${globalStrictGR ? "On" : "Off"}). Click to override for this Space.`
+                          : "Space override active. Click to toggle.",
+                        this.spBusy,
+                        (_e, cx) =>
+                          this.saveSpacePolicy(cx, [`--strict-global-router=${effStrictGR ? "false" : "true"}`])
+                      )
+                    )
+                    .when(rawStrictGR === "inherit", (el) =>
+                      el.child(
+                        div()
+                          .px(6)
+                          .py(2)
+                          .rounded(4)
+                          .bg(t.background)
+                          .border_1()
+                          .border_color(t.border)
+                          .text_size(10)
+                          .text_color(t.dim)
+                          .child(`Default (${globalStrictGR ? "On" : "Off"})`)
+                      )
+                    )
+                    .when(rawStrictGR !== "inherit", (el) =>
+                      el.child(
+                        segBtn("sp-strict-gr-reset", "Use default", false, (_e, cx) =>
+                          this.saveSpacePolicy(cx, ["--strict-global-router=inherit"])
+                        ).tooltip(`Revert to global default: ${globalStrictGR ? "On" : "Off"}`)
+                      )
+                    )
+                )
             )
             .child(
               v_flex()
@@ -12276,9 +12327,13 @@ export default class UsageBar extends View {
                           .flex_wrap()
                           .child(div().text_size(12).font_semibold().child("Global Router Models"))
                           .child(div().text_size(10.5).text_color(t.muted).child(`${enabledInSpace}/${grModels.length} enabled in this Space`))
-                          .when(grCfg.strict_jev === true, (row) => row.child(
+                          .when(effStrictGR, (row) => row.child(
                             div().px(5).py(1).rounded(4).bg(t.selected).border_1().border_color(t.accent)
-                              .text_size(9.5).text_color(t.accent).child("Strict JEV")
+                              .text_size(9.5).text_color(t.accent).child("Strict ON")
+                          ))
+                          .when(!effStrictGR, (row) => row.child(
+                            div().px(5).py(1).rounded(4).bg(t.background).border_1().border_color(t.border)
+                              .text_size(9.5).text_color(t.dim).child("Strict OFF · legacy per-account models apply")
                           ))
                       )
                       .when(overrideKeys.length > 0, (row) => row.child(

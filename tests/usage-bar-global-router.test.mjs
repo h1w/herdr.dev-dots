@@ -258,7 +258,7 @@ test("renders Strict JEV banner, model badges, and toggles strict mode", async (
   const tree = f.panel.render(theme);
 
   assert.ok(findNode(tree, "gr-strict-banner"));
-  assert.ok(hasText(tree, "Strict Global Router for JEV (ignore legacy per-account checkboxes)"));
+  assert.ok(hasText(tree, "Strict Global Router (JEV & orchestrators · ignore legacy per-account checkboxes)"));
   assert.equal(findNode(tree, "gr-strict-toggle").checked, false);
 
   const deepseek = findNode(tree, "gr-model-deepseek-v4.1-flash-1214");

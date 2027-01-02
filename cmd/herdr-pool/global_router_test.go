@@ -450,6 +450,66 @@ func TestGlobalRouterNativeExcludesExhaustedQuotaGroupFromJEV(t *testing.T) {
 	}
 }
 
+func TestGlobalRouterPerSpaceStrictOverrideForJEVAndManualOrchestrator(t *testing.T) {
+	p, reg, st, snaps, policy := globalRouterStrictFixture(t)
+	// Global StrictJEV = true with one virtual Global Router model ("model-gr").
+	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{{
+		ID: "model-gr", Name: "Model GR", Kind: "api_pool", Enabled: true,
+		Routes: []GlobalRouterRoute{{Provider: "fixture-a", Model: "vendor/m", Enabled: true}},
+	}}}
+	if err := saveGlobalRouterConfig(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Global Strict ON + Space inherit + JEV OFF (manual orchestrator): sees ONLY Global Router model.
+	manualInherit := policy
+	manualInherit.JevAutoSelect = false
+	manualInherit.StrictGlobalRouter = "inherit"
+	cat := buildOrchestratorCatalog(reg, st, snaps, manualInherit, "", "", nil, nil)
+	if len(cat.ModelsByHarness["opencode"]) != 1 || cat.ModelsByHarness["opencode"][0].ID != "herdr-pool/model-gr" {
+		t.Fatalf("inherit strict (JEV off) should expose only Global Router model, got %+v", cat.ModelsByHarness["opencode"])
+	}
+
+	// 2. Global Strict ON + Space override OFF: falls back to legacy per-account models (NOT herdr-pool/model-gr).
+	spaceOff := policy
+	spaceOff.JevAutoSelect = false
+	spaceOff.StrictGlobalRouter = "false"
+	catOff := buildOrchestratorCatalog(reg, st, snaps, spaceOff, "", "", nil, nil)
+	for _, m := range catOff.ModelsByHarness["opencode"] {
+		if m.ID == "herdr-pool/model-gr" {
+			t.Fatalf("Space strict=false leaked Global Router virtual model: %+v", catOff.ModelsByHarness["opencode"])
+		}
+	}
+	if len(catOff.ModelsByHarness["opencode"]) == 0 {
+		t.Fatalf("Space strict=false expected legacy opencode models, got empty catalog")
+	}
+
+	// 3. Global Strict OFF + Space override ON: enforces Global Router strictly for this Space alone!
+	cfg.StrictJEV = false
+	if err := saveGlobalRouterConfig(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+	spaceOn := policy
+	spaceOn.JevAutoSelect = true
+	spaceOn.StrictGlobalRouter = "true"
+	catOn := buildOrchestratorCatalog(reg, st, snaps, spaceOn, "", "", nil, nil)
+	if len(catOn.ModelsByHarness["opencode"]) != 1 || catOn.ModelsByHarness["opencode"][0].ID != "herdr-pool/model-gr" {
+		t.Fatalf("Space strict=true (with global strict=false) should expose only Global Router model, got %+v", catOn.ModelsByHarness["opencode"])
+	}
+
+	// 4. SpacePolicy persistence & override detection via resolveSpacePolicyExact.
+	reg.Spaces = map[string]SpacePolicy{
+		"id:space-off": {StrictGlobalRouter: "false", UseDefaultProfiles: true, UseDefaultAccounts: true},
+	}
+	if !spacePolicyHasOverrides(reg.Spaces["id:space-off"]) {
+		t.Fatal("expected strict_global_router=false to count as a Space policy override")
+	}
+	resolved := resolveWorkspacePolicy(reg, st.Profiles, WorkspaceResolution{SpaceKey: "/tmp/space-off", SpaceID: "space-off", explicitSpace: true})
+	if resolved.StrictGlobalRouter != "false" {
+		t.Fatalf("resolved StrictGlobalRouter = %q, want false", resolved.StrictGlobalRouter)
+	}
+}
+
 func TestGlobalRouterSpacePolicyOverridesModelInfoScopeAndMissingCatalog(t *testing.T) {
 	p, reg, st, snaps, policy := globalRouterStrictFixture(t)
 	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{
