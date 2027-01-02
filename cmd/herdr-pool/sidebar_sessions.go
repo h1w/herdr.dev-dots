@@ -303,7 +303,7 @@ func parseSidebarTime(s string) (time.Time, bool) {
 // The second return value is false if p.LeasesDir cannot be read (e.g. unset in tests).
 func activeLeaseRunIDs(p Paths) ([]string, bool) {
 	entries, err := os.ReadDir(p.LeasesDir)
-	if err != nil {
+	if err != nil || len(entries) == 0 {
 		return nil, false
 	}
 	seen := make(map[string]struct{}, len(entries))

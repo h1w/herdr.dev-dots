@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -131,19 +132,19 @@ func TestLiveSpacePoolMembershipTracksGlobalAndLocalChanges(t *testing.T) {
 	check(inherited.snapshot(nil, nil), 0, first, second)
 }
 
-func TestAPIRouteFailsClosedWhenPersistedSpacePolicyDisappears(t *testing.T) {
+func TestAPIRouteFailsClosedWhenPersistedRegistryDisappears(t *testing.T) {
 	route, reg, _ := newGoogleRouteFixture(t)
 	if ids, _, err := route.credentials(); err != nil || len(ids) == 0 {
 		t.Fatalf("initial space credentials = %v, err=%v", ids, err)
 	}
-	delete(reg.Spaces, route.ws.SpaceKey)
-	if err := saveRegistry(route.paths, reg); err != nil {
+	// Removing accounts.json must fail closed rather than falling back to defaults.
+	if err := os.Remove(route.paths.RegistryFile); err != nil {
 		t.Fatal(err)
 	}
 	if ids, _, err := route.credentials(); err == nil || len(ids) != 0 {
-		t.Fatalf("removed Space policy fell back to global defaults: %v, err=%v", ids, err)
+		t.Fatalf("missing persisted registry fell back to global defaults: %v, err=%v", ids, err)
 	}
-	// A live edit while the Space entry still exists remains legitimate.
+	// Restoring the persisted registry with a Space live edit works again.
 	sp := defaultSpacePolicy("live edit")
 	sp.UseDefaultAccounts = false
 	sp.AllowedAccounts = []string{"gai-1"}

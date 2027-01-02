@@ -33,10 +33,6 @@ type apiRoute struct {
 	allowed  []string
 	selected string
 	exclude  map[string]bool
-	// A Space policy that existed at launch must still exist on every refresh.
-	// A removed Space entry must not silently fall back to global defaults.
-	spacePolicyKey       string
-	spacePolicyPersisted bool
 	// Shared by the gateway and monitor. First-use defaults are only safe
 	// until either has seen persisted settings.
 	registrySeen *atomic.Bool
@@ -59,16 +55,6 @@ func newAPIRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedS
 		registrySeen: new(atomic.Bool),
 	}
 	route.registrySeen.Store(reg.persisted || policy.HasOverrides)
-	policyKey := policy.SpaceKey
-	if policy.SpaceID != "" {
-		policyKey = spaceIDPolicyKey(policy.SpaceID)
-	} else if policy.InheritedFrom != "" {
-		policyKey = policy.InheritedFrom
-	}
-	if policyKey != "" {
-		_, route.spacePolicyPersisted = reg.Spaces[policyKey]
-		route.spacePolicyKey = policyKey
-	}
 	for _, a := range reg.OpenCodeAPIAccounts {
 		if a.Provider != provider.ID || route.exclude[a.ID] ||
 			(pinned && a.ID != selected) ||
@@ -121,11 +107,6 @@ func (route apiRoute) resolveCredentials() ([]string, map[string]apiCredential, 
 	// are being edited while OpenCode is running.
 	reg.setOpenCodeAPIAccounts(provider, cfg)
 	policy := resolveWorkspacePolicy(reg, nil, route.ws)
-	if route.spacePolicyPersisted && !route.pinned {
-		if _, ok := reg.Spaces[route.spacePolicyKey]; !ok {
-			return nil, nil, 0, errors.New("API Space policy removed")
-		}
-	}
 	if policy.NetworkMode == NetModeOffline {
 		return nil, nil, 0, errors.New("offline Space")
 	}
