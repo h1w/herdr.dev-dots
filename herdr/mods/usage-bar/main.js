@@ -2067,7 +2067,7 @@ export default class UsageBar extends View {
       this.snapshots = p.snapshots ?? {};
       this.orchLoading = false;
       this.orchError = "";
-      this.orchAccountSearch = InputState.new({ placeholder: "Filter accounts / providers…" });
+      this.orchAccountSearch = InputState.new({ placeholder: "Filter Global Router models, accounts / providers…" });
       this.orchAccountSearch.on("change", (_e, cx) => cx.notify());
       this.workerHistoryOpen = false;
       this.workerHistoryLoading = false;
@@ -2429,6 +2429,17 @@ export default class UsageBar extends View {
       try {
         const st = await this.target.pool(["status"]);
         this.applyPoolTopology(st, ...this.poolRows(st));
+        try {
+          const space = activeSpace();
+          const { folder } = this.spaceFolders(space);
+          const grArgs = ["global-router", "status"];
+          if (folder) grArgs.push("--space", folder);
+          if (space?.id) grArgs.push(`--space-id=${space.id}`);
+          const gr = await this.target.pool(grArgs);
+          if (gr && typeof gr === "object" && gr.config) this.orchGlobalRouter = gr;
+        } catch (_grErr) {
+          // Optional on older Pool binaries.
+        }
         this.snapshots = await fetchAllSnapshots(this.target, this.containers, this.accounts, false, this.extraAPIKeyProviders);
       } catch (err) {
         this.orchError = String(err?.message || err);
@@ -2437,6 +2448,47 @@ export default class UsageBar extends View {
         cx.notify();
       }
     });
+  }
+
+  orchestratorGlobalRouterModels(harness) {
+    const gr = this.orchGlobalRouter;
+    const models = gr?.config?.models;
+    if (!Array.isArray(models) || !models.length) return [];
+    const targetHarness = String(harness || "").toLowerCase();
+    const space = activeSpace();
+    const spacePolicy = space?.id && this.spaceIdPolicies
+      ? this.spaceStatus?.[`id:${space.id}`]
+      : this.spaceStatus?.[this.spaceFolders(space).folder];
+    const overrides = spacePolicy?.effective_global_router_overrides ?? {};
+    const statusMap = gr.model_status ?? {};
+    const out = [];
+    for (const m of models) {
+      const enabled = Object.hasOwn(overrides, m.id) ? Boolean(overrides[m.id]) : m.enabled !== false;
+      if (!enabled) continue;
+      if (targetHarness === "opencode") {
+        if (m.kind !== "api_pool") continue;
+        out.push({
+          id: m.id,
+          name: m.name || m.id,
+          launchModel: `herdr-pool/${m.id}`,
+          status: statusMap[m.id] ?? null,
+        });
+      } else {
+        if (m.kind !== "native") continue;
+        const matchesHarness = (m.routes ?? []).some((r) =>
+          r.enabled !== false && String(r.harness || r.provider || "").toLowerCase() === targetHarness
+        );
+        if (!matchesHarness) continue;
+        out.push({
+          id: m.id,
+          name: m.name || m.id,
+          launchModel: m.id,
+          status: statusMap[m.id] ?? null,
+        });
+      }
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
+    return out;
   }
 
   workerHistoryContext() {
@@ -4289,7 +4341,7 @@ export default class UsageBar extends View {
     });
   }
 
-  openOrchestratorInTab(harnessOrProfile, explicitAccId = "auto", explicitAccLabel = "") {
+  openOrchestratorInTab(harnessOrProfile, explicitAccId = "auto", explicitAccLabel = "", explicitModel = "") {
     const harness = typeof harnessOrProfile === "string" ? harnessOrProfile : harnessOrProfile?.harness;
     if (!harness) return;
     const accId = explicitAccId || "auto";
@@ -4311,6 +4363,7 @@ export default class UsageBar extends View {
       "--cwd",
       cwd,
     ];
+    if (explicitModel) args.push("--model", explicitModel);
     if (spaceFolder) args.push("--space", spaceFolder);
     if (space?.id) args.push("--space-id", space.id);
     this.launchPoolTarget({
@@ -4324,7 +4377,7 @@ export default class UsageBar extends View {
     });
   }
 
-  openProfileAsOrchestratorInTab(profile, explicitAccId = "auto", explicitAccLabel = "") {
+  openProfileAsOrchestratorInTab(profile, explicitAccId = "auto", explicitAccLabel = "", explicitModel = "") {
     if (!profile?.id || !profile?.harness) return;
     const accId = explicitAccId || "auto";
     const space = activeSpace();
@@ -4346,6 +4399,7 @@ export default class UsageBar extends View {
       "--cwd",
       cwd,
     ];
+    if (explicitModel) args.push("--model", explicitModel);
     if (spaceFolder) args.push("--space", spaceFolder);
     if (space?.id) args.push("--space-id", space.id);
     this.launchPoolTarget({
@@ -17155,6 +17209,10 @@ export default class UsageBar extends View {
               const filteredAccs = orchTerms.length > 0
                 ? matchingAccs.filter((a) => accountMatchesSearch(a, orchTerms, this.snapshots?.[a.id]))
                 : matchingAccs;
+              const grModels = this.orchestratorGlobalRouterModels(orch.harness);
+              const filteredGR = orchTerms.length > 0
+                ? grModels.filter((m) => orchTerms.every((term) => `${m.name} ${m.id}`.toLowerCase().includes(term)))
+                : grModels;
               const hasAccs = matchingAccs.length > 0;
               const canAuto = matchingAccs.some((a) => !a.manual_only);
               const proxyLabel = sandboxProxyLabel(orch.sandbox_proxy || "same_as_account", this.proxies);
@@ -17262,6 +17320,45 @@ export default class UsageBar extends View {
                         )
                     )
                 )
+                .when(filteredGR.length > 0, (el) =>
+                  el.child(
+                    v_flex()
+                      .w_full()
+                      .gap(4)
+                      .child(div().text_size(9.5).font_semibold().text_color(t.accent).child("Global Router models"))
+                      .child(
+                        h_flex()
+                          .w_full()
+                          .gap(5)
+                          .items_center()
+                          .flex_wrap()
+                          .children(filteredGR.map((gm) => {
+                            const ready = gm.status?.ready !== false;
+                            const routeInfo = gm.status?.healthy_routes != null && gm.status?.total_routes != null
+                              ? `${gm.status.healthy_routes}/${gm.status.total_routes}`
+                              : "";
+                            return h_flex()
+                              .id(`orch-launch-gr-${orch.harness}-${gm.id}`)
+                              .h(26)
+                              .px(8)
+                              .gap(5)
+                              .items_center()
+                              .flex_none()
+                              .rounded(5)
+                              .bg(t.selected)
+                              .border_1()
+                              .border_color(t.accent)
+                              .cursor_pointer()
+                              .hover((s) => s.opacity(0.85))
+                              .tooltip(`Launch ${harnessBadgeLabel(orch.harness)} Orchestrator on Global Router model ${gm.name} (${gm.launchModel})`)
+                              .on_click(() => this.openOrchestratorInTab(orch.harness, "auto", gm.name, gm.launchModel))
+                              .child(div().size(6).rounded_full().bg(ready ? t.done : t.working).flex_none())
+                              .child(div().text_size(11).font_medium().text_color(t.foreground).child(gm.name))
+                              .when(Boolean(routeInfo), (chip) => chip.child(div().text_size(9.5).text_color(t.dim).child(routeInfo)));
+                          }))
+                      )
+                  )
+                )
                 .when(hasAccs && filteredAccs.length > 0, (el) =>
                   el.child(
                     h_flex()
@@ -17316,6 +17413,10 @@ export default class UsageBar extends View {
                     const filteredAccs = orchTerms.length > 0
                       ? matchingAccs.filter((a) => accountMatchesSearch(a, orchTerms, this.snapshots?.[a.id]))
                       : matchingAccs;
+                    const grModels = this.orchestratorGlobalRouterModels(pr.harness);
+                    const filteredGR = orchTerms.length > 0
+                      ? grModels.filter((m) => orchTerms.every((term) => `${m.name} ${m.id}`.toLowerCase().includes(term)))
+                      : grModels;
                     const hasAccs = matchingAccs.length > 0;
                     const canAuto = matchingAccs.some((a) => !a.manual_only);
                     const proxyLabel = sandboxProxyLabel(pr.sandbox_proxy || "same_as_account", this.proxies);
@@ -17425,6 +17526,45 @@ export default class UsageBar extends View {
                                   .child("Launch Auto")
                               )
                           )
+                      )
+                      .when(filteredGR.length > 0, (el) =>
+                        el.child(
+                          v_flex()
+                            .w_full()
+                            .gap(4)
+                            .child(div().text_size(9.5).font_semibold().text_color(t.accent).child("Global Router models"))
+                            .child(
+                              h_flex()
+                                .w_full()
+                                .gap(5)
+                                .items_center()
+                                .flex_wrap()
+                                .children(filteredGR.map((gm) => {
+                                  const ready = gm.status?.ready !== false;
+                                  const routeInfo = gm.status?.healthy_routes != null && gm.status?.total_routes != null
+                                    ? `${gm.status.healthy_routes}/${gm.status.total_routes}`
+                                    : "";
+                                  return h_flex()
+                                    .id(`orch-launch-prof-gr-${pr.id}-${gm.id}`)
+                                    .h(26)
+                                    .px(8)
+                                    .gap(5)
+                                    .items_center()
+                                    .flex_none()
+                                    .rounded(5)
+                                    .bg(t.selected)
+                                    .border_1()
+                                    .border_color(t.accent)
+                                    .cursor_pointer()
+                                    .hover((s) => s.opacity(0.85))
+                                    .tooltip(`Launch ${harnessBadgeLabel(pr.harness)} · ${pr.name} (Host) on Global Router model ${gm.name} (${gm.launchModel})`)
+                                    .on_click(() => this.openProfileAsOrchestratorInTab(pr, "auto", gm.name, gm.launchModel))
+                                    .child(div().size(6).rounded_full().bg(ready ? t.done : t.working).flex_none())
+                                    .child(div().text_size(11).font_medium().text_color(t.foreground).child(gm.name))
+                                    .when(Boolean(routeInfo), (chip) => chip.child(div().text_size(9.5).text_color(t.dim).child(routeInfo)));
+                                }))
+                            )
+                        )
                       )
                       .when(hasAccs && filteredAccs.length > 0, (el) =>
                         el.child(

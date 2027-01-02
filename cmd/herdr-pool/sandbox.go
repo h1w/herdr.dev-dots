@@ -1581,9 +1581,6 @@ func runCmd(p Paths, args []string) error {
 		}
 
 		if virtualID, ok := parseGlobalRouterVirtualModelID(modelQuery); ok && !*editProfileFlag {
-			if isOrchestrator {
-				return fmt.Errorf("global router virtual models are only available for OpenCode workers")
-			}
 			if harness != "" && harness != "opencode" {
 				return fmt.Errorf("global router virtual model %q requires the opencode harness", modelQuery)
 			}

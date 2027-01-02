@@ -1055,3 +1055,37 @@ test("displays missing-from-catalog warning badge and per-route status in Expand
   assert.ok(containsText(expanded, "missing from catalog"));
   assert.ok(containsText(expanded, "ready"));
 });
+
+test("orchestrator launcher renders Global Router chips for orchestrators and host profiles", async () => {
+  const f = await mainFixture({ view: "orchestrator-launcher" });
+  f.view.profiles = [
+    { id: "opencode/orchestrator", harness: "opencode", name: "orchestrator", orchestrator: true, enabled: true },
+    { id: "opencode/developer", harness: "opencode", name: "developer", orchestrator: false, enabled: true },
+    { id: "agy/orchestrator", harness: "agy", name: "orchestrator", orchestrator: true, enabled: true },
+  ];
+  f.view.orchGlobalRouter = baseStatus();
+  f.view.orchGlobalRouter.config.models[1].enabled = true;
+  const launched = [];
+  f.view.launchPoolTarget = (target) => launched.push(target);
+
+  const tree = f.view.render(f.cx);
+  const ocChip = findNode(tree, "orch-launch-gr-opencode-deepseek-v4.1-flash-1214");
+  const profChip = findNode(tree, "orch-launch-prof-gr-opencode/developer-deepseek-v4.1-flash-1214");
+  const agyChip = findNode(tree, "orch-launch-gr-agy-native-gemini");
+  assert.ok(ocChip, "OpenCode Orchestrator shows Global Router api_pool chip");
+  assert.ok(profChip, "Host profile shows Global Router api_pool chip");
+  assert.ok(agyChip, "AGY Orchestrator shows Global Router native chip");
+
+  eventFor(tree, "orch-launch-gr-opencode-deepseek-v4.1-flash-1214", "on_click")(null, f.cx);
+  eventFor(tree, "orch-launch-prof-gr-opencode/developer-deepseek-v4.1-flash-1214", "on_click")(null, f.cx);
+  eventFor(tree, "orch-launch-gr-agy-native-gemini", "on_click")(null, f.cx);
+
+  assert.equal(launched.length, 3);
+  assert.ok(launched[0].poolArgs.includes("--orchestrator"));
+  assert.ok(launched[0].poolArgs.includes("herdr-pool/deepseek-v4.1-flash-1214"));
+  assert.ok(launched[1].poolArgs.includes("--as-orchestrator"));
+  assert.ok(launched[1].poolArgs.includes("opencode/developer"));
+  assert.ok(launched[1].poolArgs.includes("herdr-pool/deepseek-v4.1-flash-1214"));
+  assert.ok(launched[2].poolArgs.includes("--orchestrator"));
+  assert.ok(launched[2].poolArgs.includes("native-gemini"));
+});
