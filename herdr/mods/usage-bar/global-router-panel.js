@@ -30,6 +30,9 @@ function normalizeModel(model, index) {
   if (!isObject(model) || typeof model.id !== "string" || !model.id || !Array.isArray(model.routes)) {
     throw new Error(`Invalid Global Router model at position ${index + 1}.`);
   }
+  const levels = Array.isArray(model.reasoning_levels)
+    ? model.reasoning_levels.filter((level) => typeof level === "string" && level.trim()).map((level) => level.trim())
+    : [];
   return {
     id: model.id,
     name: text(model.name) || model.id,
@@ -39,6 +42,7 @@ function normalizeModel(model, index) {
     tier: ["auto", "paid", "free"].includes(model.tier) ? model.tier : "auto",
     note: text(model.note),
     card_model: text(model.card_model),
+    ...(levels.length ? { reasoning_levels: levels } : {}),
     routes: model.routes.map(normalizeRoute),
   };
 }
@@ -376,6 +380,7 @@ export class GlobalRouterPanel {
       tier: ["auto", "paid", "free"].includes(model?.tier) ? model.tier : "auto",
       note: model?.note ?? "",
       card_model: model?.card_model ?? "",
+      reasoning_levels: Array.isArray(model?.reasoning_levels) ? [...model.reasoning_levels] : [],
       routes: (model?.routes ?? []).map((route) => ({
         provider: route.provider,
         model: route.model,
@@ -490,8 +495,8 @@ export class GlobalRouterPanel {
     const id = String(draft.id || "").trim();
     const name = String(draft.name || "").trim() || id;
     if (!id) this.formError = "Model ID is required.";
-    else if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) {
-      this.formError = "Model ID must be a slug (letters, digits, '.', '_' or '-').";
+    else if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(id)) {
+      this.formError = "Model ID must be a lowercase slug up to 64 chars (a-z, 0-9, '.', '_' or '-').";
     }
     if (!this.formError && config.models.some((model) => model.id === id && model.id !== draft.originalId)) {
       this.formError = `A model with ID ${id} already exists.`;
@@ -518,25 +523,49 @@ export class GlobalRouterPanel {
       cx?.notify?.();
       return Promise.resolve(false);
     }
-    const model = {
+    const kind = draft.kind === "native" ? "native" : "api_pool";
+    const serializeRoute = (route, modelKind) => {
+      const targetId = String(route.provider || "");
+      const modelId = String(route.model || "");
+      const enabled = route.enabled !== false;
+      return modelKind === "native"
+        ? { harness: targetId, model: modelId, enabled }
+        : { provider: targetId, model: modelId, enabled };
+    };
+    const serializeModel = (entry) => {
+      const entryKind = entry.kind === "native" ? "native" : "api_pool";
+      const levels = Array.isArray(entry.reasoning_levels)
+        ? entry.reasoning_levels.filter((level) => typeof level === "string" && level.trim()).map((level) => level.trim())
+        : [];
+      return {
+        id: entry.id,
+        name: entry.name,
+        kind: entryKind,
+        enabled: entry.enabled !== false,
+        strategy: ["", "smallest_first", "largest_first"].includes(entry.strategy) ? entry.strategy : "",
+        tier: ["auto", "paid", "free"].includes(entry.tier) ? entry.tier : "auto",
+        note: String(entry.note || ""),
+        card_model: String(entry.card_model || ""),
+        ...(levels.length ? { reasoning_levels: levels } : {}),
+        routes: (entry.routes ?? []).map((route) => serializeRoute(route, entryKind)),
+      };
+    };
+    const model = serializeModel({
       id,
       name,
-      kind: draft.kind === "native" ? "native" : "api_pool",
+      kind,
       enabled: draft.enabled !== false,
-      strategy: ["", "smallest_first", "largest_first"].includes(draft.strategy) ? draft.strategy : "",
-      tier: ["auto", "paid", "free"].includes(draft.tier) ? draft.tier : "auto",
-      note: String(draft.note || ""),
-      card_model: String(draft.card_model || ""),
-      routes: draft.routes.map((route) => ({
-        provider: String(route.provider || ""),
-        model: String(route.model || ""),
-        enabled: route.enabled !== false,
-      })),
-    };
+      strategy: draft.strategy,
+      tier: draft.tier,
+      note: draft.note,
+      card_model: draft.card_model,
+      reasoning_levels: draft.reasoning_levels,
+      routes: draft.routes,
+    });
     const hasOriginal = Boolean(draft.originalId && config.models.some((row) => row.id === draft.originalId));
     const models = hasOriginal
-      ? config.models.map((row) => row.id === draft.originalId ? model : row)
-      : [...config.models, model];
+      ? config.models.map((row) => row.id === draft.originalId ? model : serializeModel(row))
+      : [...config.models.map(serializeModel), model];
     const revision = draft.revision ?? config.revision;
     const payload = {
       version: config.version,

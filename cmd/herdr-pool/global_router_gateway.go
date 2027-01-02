@@ -37,8 +37,12 @@ type globalRouterGateway struct {
 	attemptTimeoutOverride         time.Duration
 
 	mu             sync.Mutex
-	stickyRouteIdx int
+	stickyRouteKey string
 	stickyKeyID    string
+}
+
+func globalRouterRouteStickyKey(route GlobalRouterRoute) string {
+	return strings.TrimSpace(route.Provider) + "\x00" + normalizeGlobalRouterRawModel(route.Provider, route.Model)
 }
 
 func startGlobalRouterGateway(p Paths, ws WorkspaceResolution, modelID, network string) (baseURL, token string, closeGateway func(), err error) {
@@ -84,7 +88,7 @@ func startGlobalRouterGatewayWithActivity(p Paths, ws WorkspaceResolution, model
 	return startLocalGateway(network, "/v1", func(token string, client *http.Client) http.Handler {
 		return &globalRouterGateway{
 			token: token, paths: p, ws: ws, modelID: modelID,
-			client: client, activity: activity, stickyRouteIdx: -1,
+			client: client, activity: activity,
 		}
 	})
 }
@@ -230,6 +234,7 @@ func globalRouterRewriteBody(body []byte, upstreamModel, reasoningFormat string)
 			if err != nil {
 				return nil, err
 			}
+			delete(obj, "reasoning")
 			obj["reasoning_effort"] = encodedEffort
 		case "openrouter":
 			reasoning := map[string]json.RawMessage{}
@@ -248,6 +253,7 @@ func globalRouterRewriteBody(body []byte, upstreamModel, reasoningFormat string)
 			if err != nil {
 				return nil, err
 			}
+			delete(obj, "reasoning_effort")
 			obj["reasoning"] = encodedReasoning
 		}
 	}
@@ -299,17 +305,19 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	g.mu.Lock()
-	stickyRouteIdx, stickyKeyID := g.stickyRouteIdx, g.stickyKeyID
+	stickyRouteKey, stickyKeyID := g.stickyRouteKey, g.stickyKeyID
 	g.mu.Unlock()
 	start := 0
-	for i, routeIdx := range enabledRoutes {
-		if routeIdx == stickyRouteIdx {
-			start = i
-			break
+	if stickyRouteKey != "" {
+		for i, routeIdx := range enabledRoutes {
+			if globalRouterRouteStickyKey(model.Routes[routeIdx]) == stickyRouteKey {
+				start = i
+				break
+			}
 		}
 	}
 	order := append(append([]int(nil), enabledRoutes[start:]...), enabledRoutes[:start]...)
-	tried := make(map[int]map[string]bool, len(order))
+	tried := make(map[string]map[string]bool, len(order))
 	var earliest apiCooldown
 	sawCredential := false
 	store := apipool.Store{DataDir: g.paths.DataDir}
@@ -326,6 +334,31 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		if !route.Enabled {
 			continue
 		}
+		routeKey := globalRouterRouteStickyKey(route)
+		// Reload global router config before each failover hop so disabling the
+		// model or route mid-request stops further attempts immediately.
+		liveCfg, liveCfgErr := loadGlobalRouterConfig(g.paths)
+		if liveCfgErr != nil {
+			activity.emit("blocked", "", 403, "Global router configuration unavailable", time.Time{})
+			compatibleError(w, http.StatusForbidden, "Global router configuration unavailable")
+			return
+		}
+		liveModel, _, liveModelOK := findGlobalRouterModel(liveCfg, g.modelID)
+		if !liveModelOK || !liveModel.Enabled || liveModel.Kind != "api_pool" {
+			activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
+			compatibleError(w, http.StatusForbidden, "Model is unavailable")
+			return
+		}
+		routeStillEnabled := false
+		for _, candidate := range liveModel.Routes {
+			if candidate.Enabled && globalRouterRouteStickyKey(candidate) == routeKey {
+				routeStillEnabled = true
+				break
+			}
+		}
+		if !routeStillEnabled {
+			continue
+		}
 		// Resolve the registry and route keys on every failover hop so a
 		// revoked key, closed Space, or edited policy is never reused.
 		reg, regErr := loadRegistry(g.paths)
@@ -335,7 +368,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		policy := resolveWorkspacePolicy(reg, nil, g.ws)
-		target, targetErr := resolveGlobalRouterRouteTarget(g.paths, reg, policy, model, route, routeIdx, nil)
+		target, targetErr := resolveGlobalRouterRouteTarget(g.paths, reg, policy, liveModel, route, routeIdx, nil)
 		if targetErr != nil || target.Offline || len(target.CredentialIDs) == 0 {
 			continue
 		}
@@ -346,10 +379,10 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		targetURL := strings.TrimRight(target.BaseURL, "/") + strings.TrimPrefix(r.URL.Path, "/v1")
-		if tried[routeIdx] == nil {
-			tried[routeIdx] = map[string]bool{}
+		if tried[routeKey] == nil {
+			tried[routeKey] = map[string]bool{}
 		}
-		routeTried := tried[routeIdx]
+		routeTried := tried[routeKey]
 		stickyAttempted := false
 		for r.Context().Err() == nil {
 			if !time.Now().Before(activity.deadline) {
@@ -364,7 +397,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				break
 			}
 			freshPolicy := resolveWorkspacePolicy(freshReg, nil, g.ws)
-			freshTarget, freshTargetErr := resolveGlobalRouterRouteTarget(g.paths, freshReg, freshPolicy, model, route, routeIdx, nil)
+			freshTarget, freshTargetErr := resolveGlobalRouterRouteTarget(g.paths, freshReg, freshPolicy, liveModel, route, routeIdx, nil)
 			if freshTargetErr != nil || freshTarget.Offline || len(freshTarget.CredentialIDs) == 0 {
 				break
 			}
@@ -379,7 +412,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 			targetURL = strings.TrimRight(target.BaseURL, "/") + strings.TrimPrefix(r.URL.Path, "/v1")
 			var id string
-			if routeIdx == stickyRouteIdx && stickyKeyID != "" && !stickyAttempted && !routeTried[stickyKeyID] {
+			if routeKey == stickyRouteKey && stickyKeyID != "" && !stickyAttempted && !routeTried[stickyKeyID] {
 				stickyAttempted = true
 				if _, exists := target.Credentials[stickyKeyID]; exists {
 					ctx, cancel := context.WithDeadline(r.Context(), activity.deadline)
@@ -484,7 +517,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			g.mu.Lock()
-			g.stickyRouteIdx = routeIdx
+			g.stickyRouteKey = routeKey
 			g.stickyKeyID = id
 			g.mu.Unlock()
 			defer resp.Body.Close()

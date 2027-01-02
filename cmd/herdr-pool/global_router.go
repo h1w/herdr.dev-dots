@@ -263,8 +263,9 @@ func writeGlobalRouterConfigLocked(p Paths, cfg GlobalRouterConfig) error {
 		return err
 	}
 	_, writeErr := f.Write(data)
+	syncErr := f.Sync()
 	closeErr := f.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return err
 	}
 	return os.Rename(tmp, p.GlobalRouterFile())
@@ -526,9 +527,6 @@ func resolveGlobalRouterRouteTarget(p Paths, reg Registry, policy ResolvedSpaceP
 			if exclude[a.ID] || !slices.Contains(policy.AllowedAccounts, a.ID) || a.ManualOnly || !a.canUseJev() {
 				continue
 			}
-			if isModelIDDisabledOnAccount(policy, a.ID, "opencode", target.FormattedModel, raw) {
-				continue
-			}
 			key, ok := readOpencodeVaultKey(p.VaultPath(a.ID), providerID == "go")
 			if !ok || key == "" {
 				continue
@@ -571,7 +569,7 @@ func resolveGlobalRouterRouteTarget(p Paths, reg Registry, policy ResolvedSpaceP
 			if !apiKeyModeAllows(policy, id, false, k.AllowHerdr, k.ManualOnly) {
 				continue
 			}
-			if !allowsAPIModel(policy, id, ModelInfoSnap{ID: target.FormattedModel}, "") {
+			if !slices.Contains(policy.AllowedAccounts, id) {
 				continue
 			}
 			proxy, ok := validateGlobalRouterProxy(reg, k.ProxyID)
@@ -961,8 +959,9 @@ func ensureGlobalRouterCardAliases(p Paths) {
 		return
 	}
 	_, writeErr := tmp.Write(out)
+	syncErr := tmp.Sync()
 	closeErr := tmp.Close()
-	if errors.Join(writeErr, closeErr) != nil {
+	if errors.Join(writeErr, syncErr, closeErr) != nil {
 		return
 	}
 	_ = os.Rename(tmpName, cardsPath)
@@ -1031,7 +1030,15 @@ func globalRouterNativeRouteEligible(reg Registry, st PoolStatus, snaps map[stri
 func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap, policy ResolvedSpacePolicy, harnessFilter string, exclude map[string]bool) (map[string][]OrchestratorModel, bool) {
 	p := globalRouterPathsForRegistry(reg)
 	cfg, err := loadGlobalRouterConfig(p)
-	if err != nil || !cfg.StrictJEV {
+	if err != nil {
+		// Fail closed if a persisted global-router.json exists but cannot be
+		// read or parsed, rather than silently reverting JEV to legacy checkboxes.
+		if _, statErr := os.Stat(p.GlobalRouterFile()); statErr == nil {
+			return map[string][]OrchestratorModel{}, true
+		}
+		return nil, false
+	}
+	if !cfg.StrictJEV {
 		return nil, false
 	}
 	out := map[string][]OrchestratorModel{}
@@ -1164,6 +1171,11 @@ func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string
 }
 
 func firstGlobalRouterRoute(model GlobalRouterModel) GlobalRouterRoute {
+	for _, route := range model.Routes {
+		if route.Enabled {
+			return route
+		}
+	}
 	if len(model.Routes) > 0 {
 		return model.Routes[0]
 	}

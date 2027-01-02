@@ -492,7 +492,7 @@ test("creates native harness models with smallest_first and largest_first strate
       tier: "paid",
       note: "JEV note",
       card_model: "card-alias",
-      routes: [{ provider: "codex", model: "gpt-5", enabled: true }],
+      routes: [{ harness: "codex", model: "gpt-5", enabled: true }],
     });
   }
 });
