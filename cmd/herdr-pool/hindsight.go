@@ -274,10 +274,53 @@ func profileHindsightBaseURL(harness, profileDir string) (string, error) {
 	return base, nil
 }
 
+// rewriteIsolatedLoopbackMCPServers maps host loopback HTTP MCP URLs
+// (e.g. Unreal Engine MCP at http://127.0.0.1:8000/mcp) to pasta's host
+// loopback gateway (169.254.1.2) when running in isolated network mode.
+func rewriteIsolatedLoopbackMCPServers(groups []map[string]any, netMode string) bool {
+	if netMode != NetModeIsolated {
+		return false
+	}
+	changed := false
+	for _, servers := range groups {
+		for _, entry := range servers {
+			server, _ := entry.(map[string]any)
+			if mcpServerDisabled(server) {
+				continue
+			}
+			for _, field := range []string{"url", "serverUrl", "httpUrl"} {
+				raw, _ := server[field].(string)
+				trimmed := strings.TrimSpace(raw)
+				if trimmed == "" {
+					continue
+				}
+				u, err := url.Parse(trimmed)
+				if err != nil {
+					continue
+				}
+				scheme := strings.ToLower(u.Scheme)
+				if (scheme != "http" && scheme != "https") || !isLoopbackHost(u.Hostname()) {
+					continue
+				}
+				if port := u.Port(); port != "" {
+					u.Host = "169.254.1.2:" + port
+				} else {
+					u.Host = "169.254.1.2"
+				}
+				if next := u.String(); next != raw {
+					server[field] = next
+					changed = true
+				}
+			}
+		}
+	}
+	return changed
+}
+
 // Enabled launches require their staged server to match the bank advertised
 // in the prompt and environment. Disabled launches remove Hindsight outright.
 func (ctx SandboxBuildCtx) stageMCPConfig(harness, path string) error {
-	if ctx.EditProfile || (!ctx.DisableHindsight && ctx.HindsightBankID == "" && harness != "codex") {
+	if ctx.EditProfile || (!ctx.DisableHindsight && ctx.HindsightBankID == "" && ctx.NetworkMode != NetModeIsolated && harness != "codex") {
 		return nil
 	}
 	config, err := readModelConfig(path)
@@ -294,6 +337,9 @@ func (ctx SandboxBuildCtx) stageMCPConfig(harness, path string) error {
 		if base == "" {
 			return fmt.Errorf("Hindsight MCP missing from staged %s config", harness)
 		}
+	}
+	if rewriteIsolatedLoopbackMCPServers(groups, ctx.NetworkMode) {
+		changed = true
 	}
 	if harness == "codex" && injectCodexTrustedProjects(config, ctx.TrustedPaths) {
 		changed = true

@@ -454,3 +454,89 @@ func TestHindsightStagingRequiresScopedCopy(t *testing.T) {
 		t.Fatalf("profile editor must keep its original URL: %v", err)
 	}
 }
+
+func TestStageMCPConfigRewritesIsolatedLoopbackServers(t *testing.T) {
+	cases := []struct {
+		harness string
+		file    string
+		raw     string
+		path    []string
+		wantIso string
+		wantLoc string
+	}{
+		{
+			harness: "agy",
+			file:    "mcp_config.json",
+			raw:     `{"mcpServers":{"unreal-mcp":{"serverUrl":"http://127.0.0.1:8000/mcp"},"remote":{"serverUrl":"https://docs.test/mcp"}}}`,
+			path:    []string{"mcpServers", "unreal-mcp", "serverUrl"},
+			wantIso: "http://169.254.1.2:8000/mcp",
+			wantLoc: "http://127.0.0.1:8000/mcp",
+		},
+		{
+			harness: "codex",
+			file:    "config.toml",
+			raw:     "[mcp_servers.unreal-mcp]\nurl = \"http://localhost:8000/mcp\"\n",
+			path:    []string{"mcp_servers", "unreal-mcp", "url"},
+			wantIso: "http://169.254.1.2:8000/mcp",
+			wantLoc: "http://localhost:8000/mcp",
+		},
+		{
+			harness: "opencode",
+			file:    "opencode.json",
+			raw:     `{"mcp":{"servers":{"unreal-mcp":{"type":"remote","url":"http://127.0.0.1:8000/mcp","oauth":false,"codemode":false}}}}`,
+			path:    []string{"mcp", "servers", "unreal-mcp", "url"},
+			wantIso: "http://169.254.1.2:8000/mcp",
+			wantLoc: "http://127.0.0.1:8000/mcp",
+		},
+	}
+
+	nested := func(m map[string]any, keys []string) string {
+		var cur any = m
+		for _, k := range keys {
+			mm, ok := cur.(map[string]any)
+			if !ok {
+				return ""
+			}
+			cur = mm[k]
+		}
+		s, _ := cur.(string)
+		return s
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.harness+"/isolated", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.file)
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx := SandboxBuildCtx{NetworkMode: NetModeIsolated}
+			if err := ctx.stageMCPConfig(tc.harness, path); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readModelConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v := nested(got, tc.path); v != tc.wantIso {
+				t.Fatalf("staged %v = %q, want %q", tc.path, v, tc.wantIso)
+			}
+		})
+		t.Run(tc.harness+"/host", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.file)
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx := SandboxBuildCtx{NetworkMode: NetModeHost}
+			if err := ctx.stageMCPConfig(tc.harness, path); err != nil {
+				t.Fatal(err)
+			}
+			got, err := readModelConfig(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v := nested(got, tc.path); v != tc.wantLoc {
+				t.Fatalf("staged %v = %q, want %q", tc.path, v, tc.wantLoc)
+			}
+		})
+	}
+}
