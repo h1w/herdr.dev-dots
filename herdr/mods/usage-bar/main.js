@@ -1545,6 +1545,9 @@ export default class UsageBar extends View {
     if (this.view === "settings") {
       this.handle = cx.focus_handle();
       this.settingsTab = p.tab || "accounts";
+      this.globalRouterPanel = null;
+      this.globalRouterPanelLoading = null;
+      this.globalRouterPanelError = "";
       this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0
         ? p.harnesses
         : DEFAULT_HARNESSES;
@@ -1989,6 +1992,7 @@ export default class UsageBar extends View {
             this.refreshJevPriority(cx, "cards");
             this.refreshJevAliases(cx);
           }
+          if (this.settingsTab === "router") this.loadGlobalRouter(cx);
         }
         cx.timer.every(5000, (cx) => {
           if (
@@ -2235,9 +2239,11 @@ export default class UsageBar extends View {
     this.jevCardsPanel?.cancelDrag(cx);
     this.jevRouterPriority?.setTarget(this.target);
     this.jevCardsPriority?.setTarget(this.target);
+    this.globalRouterPanel?.setTarget(this.target);
     this.resetBarData();
     cx.notify();
     this.refreshAll(cx, false, true);
+    if (this.view === "settings" && this.settingsTab === "router") this.loadGlobalRouter(cx);
     return true;
   }
 
@@ -2251,6 +2257,7 @@ export default class UsageBar extends View {
     this.hsPanel?.close();
     this.jevRouterPanel?.close();
     this.jevCardsPanel?.close();
+    this.globalRouterPanel?.close();
     if (this.barScrollHandle) {
       try {
         this.barScrollHandle.release();
@@ -13579,6 +13586,55 @@ export default class UsageBar extends View {
       .child(list);
   }
 
+  loadGlobalRouter(cx) {
+    if (this.globalRouterPanel) {
+      if (this.settingsTab === "router" && selectedMachine(spaces()) === this.target.machine) {
+        return this.globalRouterPanel.refresh(cx);
+      }
+      return Promise.resolve(false);
+    }
+    if (!this.globalRouterPanelLoading) {
+      this.globalRouterPanelError = "";
+      this.globalRouterPanelLoading = import("./global-router-panel.js")
+        .then(({ GlobalRouterPanel }) => {
+          const panel = new GlobalRouterPanel(this.target, {
+            allowChanges: () => !this.busy && this.settingsTab === "router" &&
+              selectedMachine(spaces()) === this.target.machine,
+          });
+          this.globalRouterPanel = panel;
+          return panel;
+        })
+        .catch((error) => {
+          this.globalRouterPanelError = String(error?.message || error);
+          this.globalRouterPanelLoading = null;
+          return null;
+        })
+        .then((panel) => {
+          if (panel && this.settingsTab === "router" &&
+              selectedMachine(spaces()) === this.target.machine) {
+            panel.refresh(cx);
+          }
+          cx?.notify?.();
+          return panel;
+        });
+    }
+    return this.globalRouterPanelLoading;
+  }
+
+  renderGlobalRouterTab(t) {
+    if (this.globalRouterPanelError) {
+      return v_flex().id("router-tab-error").w_full().flex_1().min_h(0).p(10)
+        .child(div().text_size(11).text_color(t.blocked)
+          .child(`Could not load Global Router settings · ${this.globalRouterPanelError}`));
+    }
+    if (!this.globalRouterPanel) {
+      return v_flex().id("router-tab-loading").w_full().flex_1().min_h(0).p(10)
+        .child(div().text_size(11).text_color(t.muted).child("Loading Global Router…"));
+    }
+    return v_flex().id("router-tab-scroll").w_full().flex_1().min_h(0).overflow_y_scroll()
+      .pb(4).child(this.globalRouterPanel.render(t));
+  }
+
   selectSettingsTab(tabKey, cx) {
     if (this.syncBusy) return;
     this.hsPanel.cancelDrag(cx);
@@ -13605,6 +13661,7 @@ export default class UsageBar extends View {
       this.refreshJevPriority(cx, "cards");
       this.refreshJevAliases(cx, { force: true });
     }
+    if (tabKey === "router") this.loadGlobalRouter(cx);
     cx.notify();
   }
 
@@ -14155,6 +14212,7 @@ export default class UsageBar extends View {
               .child(tabBtn("proxies", "Proxy Pools", this.proxies.length))
               .child(tabBtn("profiles", "Profiles", this.profiles.length))
               .child(tabBtn("jev", "JEV Router", this.defaults?.jev_auto_select !== false ? "ON" : "OFF"))
+              .child(tabBtn("router", "Router"))
               .child(tabBtn("credentials", "Model Info"))
               .child(tabBtn("hindsight", "Hindsight", this.hsHealthOk ? "ON" : "OFF"))
           )
@@ -14178,6 +14236,7 @@ export default class UsageBar extends View {
       .when(this.settingsTab === "proxies", (el) => el.child(renderProxiesTab()))
       .when(this.settingsTab === "profiles", (el) => el.child(this.renderProfilesTab(t, actionBtn)))
       .when(this.settingsTab === "jev", (el) => el.child(this.renderJevTab(t, actionBtn)))
+      .when(this.settingsTab === "router", (el) => el.child(this.renderGlobalRouterTab(t)))
       .when(this.settingsTab === "credentials", (el) => el.child(
         this.jevCardsPanel.observeViewport(
           v_flex().id("credentials-tab-scroll").w_full().flex_1().min_h(0).overflow_y_scroll())
@@ -14205,6 +14264,8 @@ export default class UsageBar extends View {
                   ? "Router (:8787) · Hindsight (:8888 MCP / :9999 UI)"
                   : this.settingsTab === "jev"
                   ? "Set account permissions in Accounts. Choose the routing policy for each Space in Space Policy."
+                  : this.settingsTab === "router"
+                  ? "Global Router models apply to new requests · Strict JEV ignores legacy checkboxes"
                   : this.settingsTab === "credentials"
                   ? "Source keys and aliases stay on this machine and are excluded from Sync."
                   : this.settingsTab === "profiles"
