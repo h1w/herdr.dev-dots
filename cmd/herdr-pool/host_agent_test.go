@@ -470,3 +470,94 @@ func TestAsOrchestratorHostProfileLaunch(t *testing.T) {
 		t.Fatalf("rejected launch created a session directory: %v", err)
 	}
 }
+
+func TestProxyEnvIsPassedPrivatelyNotInBwrapArgv(t *testing.T) {
+	if os.Getenv("HERDR_TEST_PROXY_ENV_LAUNCH") == "1" {
+		p, err := resolvePaths()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := runCmd(p, os.Args[3:]); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stub := `#!/bin/sh
+printf 'ARGS\0'
+for a in "$@"; do printf '%s\0' "$a"; done
+if [ -e /proc/self/fd/3 ]; then
+  printf '\nPRIVATE\0'
+  cat <&3
+fi
+`
+	if err := os.WriteFile(filepath.Join(binDir, "bwrap"), []byte(stub), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", root)
+	t.Setenv("HERDR_POOL_CONFIG_DIR", filepath.Join(root, "config"))
+	t.Setenv("HERDR_POOL_DATA_DIR", filepath.Join(root, "data"))
+	p, err := resolvePaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.RegistryFile, []byte(`{
+		"version": 2,
+		"agy_bin": "/bin/true",
+		"base_port": 18731,
+		"poll_interval": "10s",
+		"defaults": {"jev_auto_select": false},
+		"proxies": [{"id": "px", "label": "Fixture", "url": "socks5://alice:secretpass@127.0.0.1:1080"}],
+		"accounts": [{"id": "agy-1", "harness": "agy", "number": 1, "allow_herdr": true, "show_usage": true, "proxy_id": "px"}]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	profileDir := p.ProfileDir("agy", "developer")
+	if err := initAgyProfileDir(profileDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveProfileMeta(profileDir, ProfileMeta{Harness: "agy", Name: "developer", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	space := filepath.Join(root, "space")
+	cwd := filepath.Join(space, "project")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Hold the profile-state lock so this run falls back to its per-run state dir.
+	profileRoot := profileEditStateRoot(p, "space-proxy", space, "agy", "developer")
+	profileLock, locked, err := lockProfileEditState(profileRoot)
+	if err != nil || !locked {
+		t.Fatalf("lock profile state: locked=%t err=%v", locked, err)
+	}
+	defer profileLock.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestProxyEnvIsPassedPrivatelyNotInBwrapArgv$", "--",
+		"--edit-profile", "--profile", "agy/developer", "--account", "agy-1",
+		"--space", space, "--space-id", "space-proxy", "--cwd", cwd, "--session-id", "proxy-env-run")
+	cmd.Env = []string{
+		"HOME=" + root, "PATH=" + binDir + ":/usr/bin:/bin", "HERDR_TEST_PROXY_ENV_LAUNCH=1",
+		"HERDR_POOL_CONFIG_DIR=" + p.ConfigDir, "HERDR_POOL_DATA_DIR=" + p.DataDir,
+		disableHindsightEnv + "=1",
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("proxy env launch failed: %v: %s", err, out)
+	}
+	visible, private, ok := strings.Cut(string(out), "\nPRIVATE\x00")
+	if !ok {
+		t.Fatalf("private bwrap arguments were not supplied on fd 3: %q", out)
+	}
+	_ = visible
+	for _, secret := range []string{"secretpass", "alice:", "socks5://"} {
+		if strings.Contains(visible, secret) {
+			t.Fatalf("proxy secret %q appeared in visible bwrap argv: %q", secret, visible)
+		}
+	}
+	if !strings.Contains(private, "--setenv\x00HTTP_PROXY\x00socks5://alice:secretpass@") {
+		t.Fatalf("proxy env missing from private bwrap arguments: %q", private)
+	}
+}

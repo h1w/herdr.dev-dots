@@ -24,6 +24,28 @@ const (
 	healthPollInterval = 120 * time.Millisecond
 )
 
+// podmanOutputTimeout bounds Podman CLI calls so a wedged storage/conmon lock
+// cannot hang reconciliation indefinitely. Tests may lower these overrides.
+var (
+	podmanOutputTimeout    = 30 * time.Second
+	reconcilePodmanTimeout = podmanOutputTimeout
+	podmanCommandTimeout   = podmanOutputTimeout
+	podmanTimeout          = podmanOutputTimeout
+)
+
+func effectivePodmanTimeout() time.Duration {
+	timeout := podmanOutputTimeout
+	for _, d := range []time.Duration{reconcilePodmanTimeout, podmanCommandTimeout, podmanTimeout} {
+		if d > 0 && (timeout <= 0 || d < timeout) {
+			timeout = d
+		}
+	}
+	if timeout <= 0 {
+		return 30 * time.Second
+	}
+	return timeout
+}
+
 type podmanPSItem struct {
 	Names   []string          `json:"Names"`
 	State   string            `json:"State"`
@@ -50,12 +72,23 @@ func envWithout(env []string, keys ...string) []string {
 }
 
 func podmanOutput(operation string, args ...string) ([]byte, error) {
-	cmd := exec.Command("podman", args...)
+	timeout := effectivePodmanTimeout()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "podman", args...)
+	waitDelay := 2 * time.Second
+	if timeout < waitDelay {
+		waitDelay = timeout
+	}
+	cmd.WaitDelay = waitDelay
 	// Strip hc exec's HC_SCOPE marker so detached containers/conmon/pasta
 	// started during remote reconcile are not killed when hc exec exits.
 	cmd.Env = envWithout(os.Environ(), "HC_SCOPE")
 	out, err := cmd.Output()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, fmt.Errorf("podman %s: timed out after %s: %w", operation, timeout, ctx.Err())
+		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			if detail := strings.TrimSpace(string(exitErr.Stderr)); detail != "" {

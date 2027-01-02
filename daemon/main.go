@@ -391,19 +391,40 @@ func loadSlots() []SlotConfig {
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
 func setCORS(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	// No wildcard Access-Control-Allow-Origin: browser requests are rejected
+	// below, while local non-browser clients (QuickJS/curl/Go) need no CORS.
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 }
 
+func rejectBrowserCSRF(w http.ResponseWriter, r *http.Request) bool {
+	site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if strings.TrimSpace(r.Header.Get("Origin")) != "" || site == "cross-site" || site == "same-site" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin browser requests are not allowed"})
+		return true
+	}
+	return false
+}
+
+func withBrowserCSRFProtection(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rejectBrowserCSRF(w, r) {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func refreshModelsHandler(byID map[string]*SlotMonitor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if rejectBrowserCSRF(w, r) {
+			return
+		}
 		setCORS(w)
 		switch r.Method {
 		case http.MethodOptions:
@@ -481,6 +502,9 @@ func main() {
 	mux.HandleFunc("/models/refresh", refreshModelsHandler(byID))
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		if rejectBrowserCSRF(w, r) {
+			return
+		}
 		setCORS(w)
 		slotInfo := make([]map[string]any, 0, len(monitors))
 		for _, m := range monitors {
@@ -500,6 +524,9 @@ func main() {
 	})
 
 	mux.HandleFunc("/usage", func(w http.ResponseWriter, r *http.Request) {
+		if rejectBrowserCSRF(w, r) {
+			return
+		}
 		setCORS(w)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -551,6 +578,9 @@ func main() {
 	})
 
 	mux.HandleFunc("/auth/start", func(w http.ResponseWriter, r *http.Request) {
+		if rejectBrowserCSRF(w, r) {
+			return
+		}
 		setCORS(w)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -596,6 +626,9 @@ func main() {
 	})
 
 	handleSubmit := func(w http.ResponseWriter, r *http.Request) {
+		if rejectBrowserCSRF(w, r) {
+			return
+		}
 		setCORS(w)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -648,7 +681,9 @@ func main() {
 		}
 		mon.SetSnapshot(snap)
 		if snap.Status == "ok" {
-			go mon.forceRefreshModels(context.Background())
+			go func() {
+				_, _ = mon.forceRefreshModels(ctx)
+			}()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":   "ok",
@@ -659,6 +694,9 @@ func main() {
 	mux.HandleFunc("/auth/code", handleSubmit)
 
 	mux.HandleFunc("/auth/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if rejectBrowserCSRF(w, r) {
+			return
+		}
 		setCORS(w)
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -690,8 +728,11 @@ func main() {
 	addr := envOr("LISTEN_ADDR", ":8080")
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           withBrowserCSRFProtection(mux),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -702,6 +743,7 @@ func main() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
+		closeHTTPProxyBridges()
 	}()
 
 	slotNames := make([]string, 0, len(slots))

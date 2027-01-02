@@ -778,7 +778,7 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		return nil, err
 	}
 	previous := readZcodeRuntimeModel(ctx.OrchestratorStateRoot)
-	stateDir, err := ctx.runtimeStateDir("zcode", "cli/config.json", "v2/credential-secret", "v2/credentials.json", "AGENTS.md")
+	stateDir, err := ctx.runtimeStateDir("zcode", "cli/config.json", "v2/credential-secret", "v2/credentials.json", "v2/provider_config.json", "AGENTS.md")
 	if err != nil {
 		return nil, err
 	}
@@ -869,7 +869,7 @@ func buildZcodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	// Stage v2/provider_config.json (schemaVersion 1) for ZCode v0.18+ Coding Plan API key & model selection
 	profProviderCfg := filepath.Join(ctx.ProfileDir, "provider_config.json")
 	runProviderCfg := filepath.Join(stateDir, "v2", "provider_config.json")
-	if err := stageZcodeV2ProviderConfig(profProviderCfg, ctx.ProfileDir, runProviderCfg, apiKey, baseURL, ctx.Model, ctx.Effort, ctx.AllowedModels, strings.TrimSpace(ctx.Model) != "" && !ctx.EditProfile, previous); err != nil {
+	if err := stageZcodeV2ProviderConfig(profProviderCfg, ctx.ProfileDir, runProviderCfg, apiKey, baseURL, ctx.Model, ctx.Effort, ctx.AllowedModels, !ctx.EditProfile && len(ctx.AllowedModels) > 0, previous); err != nil {
 		return nil, fmt.Errorf("stage zcode v2 provider config: %w", err)
 	}
 	if ctx.EditProfile {
@@ -1818,15 +1818,20 @@ func readKimiProfileModel(profileDir string) (string, string) {
 }
 
 func ensureKimiFileOAuthConfig(configPath string) {
-	raw, _ := os.ReadFile(configPath)
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return
+	}
 	content := string(raw)
-	if strings.Contains(content, "managed:kimi-code") {
+	const header = `[providers."managed:kimi-code".oauth]`
+	const storageLine = `storage = "file"`
+	if strings.Contains(content, header) && strings.Contains(content, storageLine) {
 		return
 	}
 	if len(content) > 0 && !strings.HasSuffix(content, "\n") {
 		content += "\n"
 	}
-	content += "\n[providers.\"managed:kimi-code\".oauth]\nstorage = \"file\"\nkey = \"oauth/kimi-code\"\n"
+	content += "\n" + header + "\n" + storageLine + "\nkey = \"oauth/kimi-code\"\n"
 	_ = os.WriteFile(configPath, []byte(content), 0o600)
 }
 
@@ -1935,6 +1940,14 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 	if hash, modNano, err := stageModelConfig(profCfg, runCfg, "kimi", previousConfig); err != nil {
 		return nil, fmt.Errorf("stage kimi config: %w", err)
 	} else {
+		if isOAuth {
+			// Force file-backed OAuth inside bwrap (no D-Bus keyring available),
+			// including sandboxed --edit-profile sessions.
+			ensureKimiFileOAuthConfig(runCfg)
+			if updatedHash, updatedMod, ok := fileSHA256AndMod(runCfg); ok {
+				hash, modNano = updatedHash, updatedMod
+			}
+		}
 		if ctx.EditProfile {
 			layout.SyncFiles = append(layout.SyncFiles, SyncFileSpec{
 				SandboxPath: runCfg,
@@ -1943,9 +1956,6 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 				OrigHash:    hash,
 				OrigModNano: modNano,
 			})
-		} else if isOAuth {
-			// Force file-backed OAuth inside bwrap (no D-Bus keyring available)
-			ensureKimiFileOAuthConfig(runCfg)
 		}
 	}
 
@@ -1963,7 +1973,7 @@ func buildKimiSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 		} else if err := ctx.stageMCPConfig("kimi", runMCP); err != nil {
 			return nil, err
 		}
-	} else if ctx.HindsightBankID != "" {
+	} else {
 		return nil, fmt.Errorf("stage kimi MCP config: %w", err)
 	}
 

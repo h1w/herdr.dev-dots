@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,5 +151,134 @@ func TestExtractZcodeHandoffSummaryIgnoresSymlinkedTranscript(t *testing.T) {
 	summary, err := extractZcodeHandoffSummary(stateDir, 200)
 	if err != nil || summary != "" {
 		t.Fatalf("symlink transcript summary = %q, err=%v", summary, err)
+	}
+}
+
+func TestZcodeProviderConfigRestageAndModelRestriction(t *testing.T) {
+	root := t.TempDir()
+	profile := filepath.Join(root, "profile")
+	if err := initZcodeProfileDir(profile); err != nil {
+		t.Fatal(err)
+	}
+	vault := filepath.Join(root, "vault")
+	stateRoot := filepath.Join(root, "state")
+	stalePath := filepath.Join(stateRoot, "zcode", "v2", "provider_config.json")
+	if err := os.MkdirAll(filepath.Dir(stalePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stalePath, []byte(`{"stale":"secret"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := SandboxBuildCtx{
+		RealHome:              filepath.Join(root, "home"),
+		ProfileDir:            profile,
+		VaultPath:             vault,
+		SessionDir:            filepath.Join(root, "session"),
+		OrchestratorStateRoot: stateRoot,
+		BinPath:               "/bin/true",
+		AllowedModels:         []string{"GLM-4.5"},
+	}
+	if _, err := buildZcodeSandboxLayout(ctx); err == nil || !strings.Contains(err.Error(), "no native ZCode Coding Plan models") {
+		t.Fatalf("expected restricted model rejection, got %v", err)
+	}
+	if _, err := os.Lstat(stalePath); !os.IsNotExist(err) {
+		t.Fatalf("previous v2/provider_config.json was not cleared on restage: %v", err)
+	}
+	ctx.AllowedModels = []string{"GLM-5.3"}
+	layout, err := buildZcodeSandboxLayout(ctx)
+	if err != nil {
+		t.Fatalf("build zcode layout with allowed models and empty explicit model: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(layout.StateDir, "v2", "provider_config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Config struct {
+			ModelConfigRules struct {
+				ProviderModelRules []map[string]any `json:"providerModelRules"`
+			} `json:"modelConfigRules"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse staged provider_config.json: %v\n%s", err, raw)
+	}
+	if len(doc.Config.ModelConfigRules.ProviderModelRules) == 0 {
+		t.Fatalf("restrictModels gate skipped when Model was empty: %s", raw)
+	}
+	found := false
+	for _, rule := range doc.Config.ModelConfigRules.ProviderModelRules {
+		if rule["modelId"] == "GLM-5.3" {
+			cfg, _ := rule["config"].(map[string]any)
+			if cfg["enabled"] == true {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("allowed GLM-5.3 rule missing from staged provider config: %s", raw)
+	}
+}
+
+func TestKimiEditProfileOAuthAndMCPStagingErrors(t *testing.T) {
+	root := t.TempDir()
+	profile := filepath.Join(root, "profile")
+	if err := initKimiProfileDir(profile); err != nil {
+		t.Fatal(err)
+	}
+	vault := filepath.Join(root, "vault")
+	credPath := filepath.Join(vault, ".kimi-code", "credentials", "kimi-code.json")
+	if err := os.MkdirAll(filepath.Dir(credPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credPath, []byte(`{"access_token":"oauth-token","refresh_token":"refresh-token"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := SandboxBuildCtx{
+		RealHome:    filepath.Join(root, "home"),
+		ProfileDir:  profile,
+		VaultPath:   vault,
+		SessionDir:  filepath.Join(root, "session"),
+		EditProfile: true,
+		BinPath:     "/bin/true",
+	}
+	layout, err := buildKimiSandboxLayout(ctx)
+	if err != nil {
+		t.Fatalf("build kimi edit-profile layout: %v", err)
+	}
+	runCfg := filepath.Join(layout.StateDir, "config.toml")
+	raw, err := os.ReadFile(runCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `[providers."managed:kimi-code".oauth]`) || !strings.Contains(string(raw), `storage = "file"`) {
+		t.Fatalf("edit-profile OAuth config missing file-backed storage: %s", raw)
+	}
+	foundCfg := false
+	for _, sf := range layout.SyncFiles {
+		if sf.TargetPath == filepath.Join(profile, "config.toml") {
+			foundCfg = true
+			hash, mod, ok := fileSHA256AndMod(runCfg)
+			if !ok || sf.OrigHash != hash || sf.OrigModNano != mod {
+				t.Fatalf("config.toml sync hash does not match staged OAuth config: spec=%+v staged=%s/%d", sf, hash, mod)
+			}
+		}
+	}
+	if !foundCfg {
+		t.Fatal("edit-profile config.toml sync spec missing")
+	}
+
+	// Force profMCP staging to fail even without a Hindsight bank; it must not be swallowed.
+	mcpPath := filepath.Join(profile, "mcp.json")
+	if err := os.Remove(mcpPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mcpPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx.EditProfile = false
+	ctx.SessionDir = filepath.Join(root, "session-worker")
+	if _, err := buildKimiSandboxLayout(ctx); err == nil || !strings.Contains(err.Error(), "stage kimi MCP config") {
+		t.Fatalf("expected Kimi MCP staging failure to surface, got %v", err)
 	}
 }

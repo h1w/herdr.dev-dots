@@ -192,6 +192,26 @@ func seedProfileEditStateIfEmpty(p Paths, profileRoot, spaceID, spaceKey, harnes
 	_ = copyDirNonSymlinkSeed(candidates[0].src, profileRoot, dst)
 }
 
+func profileSeedSkipRelPath(rel string) bool {
+	name := filepath.Base(rel)
+	if name == ".lock" || name == "auth.json" || strings.HasPrefix(name, "antigravity-oauth-token") {
+		return true
+	}
+	slashRel := filepath.ToSlash(rel)
+	for _, skip := range []string{
+		"v2/credentials.json",
+		"v2/credential-secret",
+		"v2/provider_config.json",
+		"cli/config.json",
+		"credentials/kimi-code.json",
+	} {
+		if slashRel == skip || strings.HasSuffix(slashRel, "/"+skip) {
+			return true
+		}
+	}
+	return false
+}
+
 func copyDirNonSymlinkSeed(src, parentDir, dst string) error {
 	tmpDir, err := os.MkdirTemp(parentDir, ".seed-tmp-*")
 	if err != nil {
@@ -230,7 +250,7 @@ func copyDirNonSymlinkSeed(src, parentDir, dst string) error {
 			}
 			return os.MkdirAll(filepath.Join(tmpDir, rel), 0o700)
 		}
-		if !d.Type().IsRegular() || name == ".lock" || name == "auth.json" {
+		if !d.Type().IsRegular() || profileSeedSkipRelPath(rel) {
 			return nil
 		}
 		return copySeedRegularFile(path, filepath.Join(tmpDir, rel))
