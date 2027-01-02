@@ -87,8 +87,12 @@ func TestGoogleRoutingFailureNeedsIndependentProjectsAndNoRecovery(t *testing.T)
 				t.Fatalf("unexpected result after %d calls: HTTP %d %q", calls, w.Code, w.Body.String())
 			}
 			s := newActivityMonitor(route).snapshot(nil, nil)
-			if (s.JEVPausedUntilMS > s.NowMS) != tt.pause || s.SharedPause != nil || strings.Contains(w.Body.String(), "JEV") != tt.pause {
+			wantShared := tt.name == "unavailable"
+			if (s.JEVPausedUntilMS > s.NowMS) != tt.pause || (s.SharedPause != nil) != wantShared || strings.Contains(w.Body.String(), "JEV") != tt.pause {
 				t.Fatalf("wrong routing pause: %+v, %q", s, w.Body.String())
+			}
+			if wantShared && (s.SharedPause.Status != http.StatusServiceUnavailable || s.SharedPause.UntilMS <= s.NowMS) {
+				t.Fatalf("503 shared pause not visible: %+v", s.SharedPause)
 			}
 		})
 	}
@@ -152,6 +156,16 @@ func TestGoogleOutageStopsBeforeTryingEveryKey(t *testing.T) {
 				strings.Contains(body, "exhausted") || !strings.Contains(body, "JEV will skip") ||
 				s.JEVPausedUntilMS <= s.NowMS || len(s.Active) != 0 || s.Errors != 3 {
 				t.Fatalf("wrong outage handling: %d attempts, %q, %+v", calls, body, s)
+			}
+			if status == http.StatusServiceUnavailable {
+				// Shared Google 503 visibility pauses the whole model, including
+				// keys this worker did not attempt.
+				for _, row := range s.Accounts {
+					if row.UntilMS <= s.NowMS || !strings.Contains(row.Reason, "503") {
+						t.Fatalf("shared 503 pause missing for %+v", row)
+					}
+				}
+				return
 			}
 			for _, row := range s.Accounts {
 				if row.UntilMS == 0 {

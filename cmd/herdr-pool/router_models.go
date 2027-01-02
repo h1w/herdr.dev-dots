@@ -204,6 +204,7 @@ func validateRouterEntries(current, entries []hindroute.Entry, providers []route
 		catalogs[p.ID] = p.listed
 	}
 	seen := make(map[string]bool, len(entries))
+	pairs := make(map[[2]string]bool, len(entries))
 	for i, entry := range entries {
 		old, existed := prior[entry.ID]
 		if !existed && !validRouterField(entry.ID, 256) {
@@ -213,6 +214,11 @@ func validateRouterEntries(current, entries []hindroute.Entry, providers []route
 			return fmt.Errorf("entry %d has a duplicate id", i+1)
 		}
 		seen[entry.ID] = true
+		pair := [2]string{entry.Provider, entry.Model}
+		if pairs[pair] {
+			return fmt.Errorf("entry %d has a duplicate provider and model", i+1)
+		}
+		pairs[pair] = true
 		if existed && old.Provider == entry.Provider && old.Model == entry.Model && old.Effort == entry.Effort {
 			continue // An existing selection survives disappearing catalogs or credentials.
 		}

@@ -93,6 +93,25 @@ func fetchJevModels(ctx context.Context, client *http.Client, endpoint string, b
 	return models, nil
 }
 
+func fetchJevCatalog(ctx context.Context, backend JevResolvedBackend, endpointFor func(JevResolvedBackend) string) (JevResolvedBackend, []jevCatalogModel, error) {
+	var chosen JevResolvedBackend
+	var models []jevCatalogModel
+	err := tryJevBackends(ctx, backend, func(ctx context.Context, candidate JevResolvedBackend) error {
+		endpoint := endpointFor(candidate)
+		if endpoint == "" {
+			return fmt.Errorf("no model catalog for JEV provider %q", candidate.Provider)
+		}
+		client := makeJevHTTPClient(candidate.proxyURL, 8*time.Second)
+		found, fetchErr := fetchJevModels(ctx, client, endpoint, candidate)
+		if fetchErr != nil {
+			return fetchErr
+		}
+		chosen, models = candidate, found
+		return nil
+	})
+	return chosen, models, err
+}
+
 func refreshJevCatalog(p Paths, reg Registry) {
 	backend, err := resolveJevRoute(p, reg, false)
 	if err != nil {
@@ -100,21 +119,11 @@ func refreshJevCatalog(p Paths, reg Registry) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	for _, candidate := range append([]JevResolvedBackend{backend}, backend.fallbacks...) {
-		endpoint := jevModelsEndpoint(candidate.Provider)
-		if endpoint == "" {
-			fatal("no model catalog for JEV provider %q", candidate.Provider)
-		}
-		client := makeJevHTTPClient(candidate.proxyURL, 8*time.Second)
-		models, fetchErr := fetchJevModels(ctx, client, endpoint, candidate)
-		if fetchErr == nil {
-			printJSON(map[string]any{"provider": candidate.Provider, "models": models})
-			return
-		}
-		err = fetchErr
-		if ctx.Err() != nil || !canRetryJev(err) {
-			break
-		}
+	chosen, models, err := fetchJevCatalog(ctx, backend, func(candidate JevResolvedBackend) string {
+		return jevModelsEndpoint(candidate.Provider)
+	})
+	if err != nil {
+		fatal("refresh JEV models: %v", err)
 	}
-	fatal("refresh JEV models: %v", err)
+	printJSON(map[string]any{"provider": chosen.Provider, "models": models})
 }

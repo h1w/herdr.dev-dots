@@ -21,27 +21,47 @@ func (s Store) TrackResponse(resp *http.Response, key Key, model string) {
 func (s Store) TrackResponseWithProviderError(resp *http.Response, key Key, model string, onError func(int, []Violation)) {
 	stream := apipool.IsEventStream(resp.Header)
 	started := time.Now()
-	s.markAvailable(model, started)
-	quotaRecorded, errorReported := false, false
+	quotaRecorded, unavailableRecorded := false, false
+	errorReported := false
+	failureSeen, markedAvailable := false, false
+	markAvailable := func() {
+		if failureSeen || markedAvailable {
+			return
+		}
+		markedAvailable = true
+		s.markAvailable(model, started)
+	}
 	resp.Body = &usageBody{ReadCloser: resp.Body, stream: stream, record: func(n int64) {
 		// Once streaming has begun the response must remain usable even if
 		// the local volume becomes temporarily unwritable.
 		_ = s.AddTokens(key, model, started, n)
 	}, providerError: func(status int, raw []byte) {
 		// Google may signal an error inside a successful HTTP stream. Keep
-		// the stream intact and never replay this request.
+		// the stream intact and never replay this request. A 503 frame is
+		// outage evidence just like a 429 is quota evidence.
+		failureSeen = true
 		now := time.Now()
 		var violations []Violation
-		if status == 429 && !quotaRecorded {
-			violations = Parse429(now, nil, raw)
-			_ = s.Observe(key, model, now, violations)
-			quotaRecorded = true
+		switch status {
+		case 429:
+			if !quotaRecorded {
+				violations = Parse429(now, nil, raw)
+				_ = s.Observe(key, model, now, violations)
+				quotaRecorded = true
+			}
+		case 503:
+			if !unavailableRecorded {
+				if violation, err := s.ObserveUnavailable(key, model, now, nil, raw); err == nil {
+					violations = []Violation{violation}
+				}
+				unavailableRecorded = true
+			}
 		}
 		if onError != nil && !errorReported {
 			onError(status, violations)
 			errorReported = true
 		}
-	}}
+	}, done: markAvailable}
 }
 
 type usageBody struct {
@@ -52,6 +72,7 @@ type usageBody struct {
 	tokens        int64
 	record        func(int64)
 	providerError func(int, []byte)
+	done          func()
 }
 
 func (b *usageBody) Read(p []byte) (int, error) {
@@ -72,14 +93,31 @@ func (b *usageBody) Read(p []byte) (int, error) {
 		}
 		data = rest
 	}
-	if err == io.EOF && b.record != nil {
-		b.consume()
-		if b.tokens > 0 {
-			b.record(b.tokens)
+	if err == io.EOF {
+		if b.record != nil {
+			b.consume()
+			if b.tokens > 0 {
+				b.record(b.tokens)
+			}
+			b.record = nil
 		}
-		b.record = nil
+		if b.done != nil {
+			done := b.done
+			b.done = nil
+			done()
+		}
 	}
 	return n, err
+}
+
+func (b *usageBody) Close() error {
+	err := b.ReadCloser.Close()
+	if err == nil && b.done != nil {
+		done := b.done
+		b.done = nil
+		done()
+	}
+	return err
 }
 
 func (b *usageBody) consume() {

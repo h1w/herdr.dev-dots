@@ -117,9 +117,13 @@ func (r *requestSession) readLimits(resp *http.Response, now time.Time) {
 			st.Used = st.Limit - n
 		}
 	case Bench:
-		if n, ok := headerNumber(h, "X-Data-Monthly-Remaining"); ok && n <= st.Limit {
+		if n, ok := headerNumber(h, "X-Data-Monthly-Remaining"); ok {
+			// Paid plans can exceed the default 1000/month cap. Grow the
+			// known limit instead of ignoring the provider's remaining count.
+			if n > st.Limit {
+				st.Limit = n
+			}
 			// A higher remaining balance can indicate an anniversary rollover.
-			// Keep our local cap for larger paid plans with unspecified limits.
 			if st.Limit-n < st.Used && resp.StatusCode == 200 {
 				st.Reset = now.Add(31 * 24 * time.Hour)
 			}

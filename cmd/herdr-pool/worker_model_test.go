@@ -303,3 +303,37 @@ func TestRoutedWorkerLaunchBindings(t *testing.T) {
 		})
 	}
 }
+
+func TestAgyThirdPartyPickerQuotaExhaustion(t *testing.T) {
+	reg := defaultRegistry()
+	st := PoolStatus{Accounts: []AccountStatus{{ID: "agy-1", Harness: "agy", Number: 1, Label: "AGY 1", AllowHerdr: true}}}
+	gemini := &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 90, ResetTime: "2026-12-20T00:00:00Z"}}
+	thirdParty := &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 0, ResetTime: "2026-12-21T00:00:00Z"}}
+	snaps := map[string]AccountQuotaSnap{
+		"agy-1": {
+			AccountID: "agy-1", Harness: "agy", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: gemini, Gemini: gemini, ThirdParty: thirdParty},
+			Models: []ModelInfoSnap{
+				{ID: "gemini-4-neon-high", Group: "Gemini"},
+				{ID: "claude-opus-5-5-high", Group: "Claude & GPT"},
+			},
+		},
+	}
+	policy := ResolvedSpacePolicy{
+		AccountStrategy: StrategySmallestFirst, MinQuotaPct: 2, KeepFreeModelAccounts: true,
+		AllowedAccounts: []string{"agy-1"}, AllowedProfiles: []string{"agy/developer"},
+		EffectiveEnabledModels: map[string][]string{"agy-1": {"claude-opus-5-5-high"}},
+	}
+	ranked, exhausted, reset := rankAccountsForHarness(reg, st, snaps, policy, "agy", nil, nil)
+	if len(ranked) != 0 || len(exhausted) != 1 || exhausted[0].Status != "exhausted" ||
+		!strings.Contains(exhausted[0].Reason, "third-party") || exhausted[0].ResetTime != "2026-12-21T00:00:00Z" ||
+		exhausted[0].FiveHourPct != 0 || reset != "2026-12-21T00:00:00Z" {
+		t.Fatalf("only-3P exhausted: ranked=%+v exhausted=%+v reset=%q", ranked, exhausted, reset)
+	}
+	policy.EffectiveEnabledModels["agy-1"] = []string{"gemini-4-neon-high"}
+	ranked, exhausted, reset = rankAccountsForHarness(reg, st, snaps, policy, "agy", nil, nil)
+	if len(ranked) != 1 || ranked[0].AccountID != "agy-1" || len(exhausted) != 0 || reset != "" ||
+		!slices.Equal(ranked[0].AvailableModels, []string{"gemini-4-neon-high"}) {
+		t.Fatalf("Gemini-only Space was affected by third-party exhaustion: ranked=%+v exhausted=%+v reset=%q", ranked, exhausted, reset)
+	}
+}

@@ -285,6 +285,10 @@ func TestRouterSetModelsValidatesChangesButAllowsRetiredSelections(t *testing.T)
 		entries      []hindroute.Entry
 	}{
 		{"duplicate ID", "duplicate", []hindroute.Entry{old, old}},
+		{"duplicate provider and model", "duplicate", []hindroute.Entry{
+			{ID: "dup-a", Provider: "openrouter", Model: "vendor/current", Effort: "high", Enabled: true},
+			{ID: "dup-b", Provider: "openrouter", Model: "vendor/current", Enabled: true},
+		}},
 		{"invalid provider", "provider", []hindroute.Entry{{ID: "invalid", Provider: "typesafe", Model: "x"}}},
 		{"unknown model", "model", []hindroute.Entry{{ID: "invalid", Provider: "openrouter", Model: "vendor/not-listed"}}},
 		{"unsupported effort", "effort", []hindroute.Entry{{ID: "invalid", Provider: "openrouter", Model: "vendor/current", Effort: "medium"}}},
@@ -680,4 +684,21 @@ func TestRouterZcodeRequiresOwnCredentialAndProxy(t *testing.T) {
 	reg.Accounts[0] = a
 	reg.Accounts[0].Provider = "go"
 	check(false)
+}
+
+func TestRouterReadinessHonorsHostOpenRouterEnv(t *testing.T) {
+	p := routerTestPaths(t)
+	t.Setenv("OPENROUTER_API_KEY", "host-env-key")
+	routerTestFile(t, p.RouterSettingsFile(), `{"enable_opencode_go":false,"enable_opencode_zen":false,"enable_openrouter":true}`)
+	rd, err := computeRouterReadiness(p, defaultRegistry(), filepath.Join(p.ConfigDir, "missing.env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rd.CanStart || !rd.OpenRouterReady || rd.OpenRouterSource != "env" || rd.OpenRouterCount != 1 || len(rd.OpenRouterKeys) != 1 {
+		t.Fatalf("host process OPENROUTER_API_KEY ignored: %+v", rd)
+	}
+	raw, _ := json.Marshal(rd)
+	if strings.Contains(string(raw), "host-env-key") {
+		t.Fatalf("readiness leaked host key: %s", raw)
+	}
 }

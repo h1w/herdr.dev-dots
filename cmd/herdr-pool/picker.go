@@ -852,6 +852,25 @@ func sortRankedAccounts(ranked []RankedAccount, accounts []AccountStatus, strate
 	})
 }
 
+// Whether an account advertises any model in a particular AGY quota pool
+// that policy still permits. Quota health is evaluated separately.
+func accountHasEnabledModelForPool(harness, accID string, snap AccountQuotaSnap, policy ResolvedSpacePolicy, match func(ModelInfoSnap) bool) bool {
+	for _, m := range snap.Models {
+		if !match(m) || skipModelInCatalogForAccount(harness, accID, snap, m) {
+			continue
+		}
+		id := formatAccountModelIDForAccount(harness, accID, snap, m)
+		if id == "" || isModelIDDisabledOnAccount(policy, accID, harness, id, m.ID) {
+			continue
+		}
+		if _, allOff := allowedReasoningLevelsForAccount(policy, accID, harness, id, m); allOff {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // Keep explicit-only accounts in the Space permission list for a pinned
 // launch. They contribute neither capacity nor reset times to auto selection.
 func (a AccountStatus) inAutoPool(allowed, excluded map[string]bool, policy ResolvedSpacePolicy) bool {
@@ -961,41 +980,59 @@ func rankAccountsForHarness(
 			p5, pw, pm, minP, isExh = -1, -1, -1, -1, false
 		}
 		freeModelsOnly := false
-		if isExh {
-			// Corner case: AGY has separate Gemini and 3P Claude/GPT quota pools.
-			// If Primary/Gemini is exhausted but 3P still has healthy quota and at least one enabled 3P model, keep it eligible!
-			agyRecoveredVia3P := false
-			if strings.EqualFold(acc.Harness, "agy") && snap.Limits.ThirdParty != nil {
-				tp5, tpw, tpm, tmin, trst, _, tExh := evalQuotaGroup(snap.Limits.ThirdParty, policy.MinQuotaPct)
-				if !tExh {
-					usable3P := extractUsableModelsForAccount(modelHarness, acc.ID, snap, policy, false)
-					if len(usable3P) > 0 {
-						p5, pw, pm, minP, reset = tp5, tpw, tpm, tmin, trst
-						isExh = false
-						agyRecoveredVia3P = true
-					}
+		agyThirdPartyExhausted := false
+		if strings.EqualFold(acc.Harness, "agy") && snap.Limits.ThirdParty != nil {
+			tp5, tpw, tpm, tmin, trst, tUnlock, tExh := evalQuotaGroup(snap.Limits.ThirdParty, policy.MinQuotaPct)
+			has3P := accountHasEnabledModelForPool(modelHarness, acc.ID, snap, policy, isAgyThirdPartyModel)
+			hasOther := accountHasEnabledModelForPool(modelHarness, acc.ID, snap, policy, func(m ModelInfoSnap) bool { return !isAgyThirdPartyModel(m) })
+			if isExh {
+				// AGY has separate Gemini and 3P Claude/GPT quota pools. If
+				// Primary/Gemini is exhausted but 3P has healthy quota and an
+				// enabled 3P model, the account is still usable via 3P.
+				switch {
+				case !tExh && has3P:
+					p5, pw, pm, minP, reset, unlockReset = tp5, tpw, tpm, tmin, trst, tUnlock
+					isExh = false
+				case has3P && !hasOther:
+					p5, pw, pm, minP, reset, unlockReset = tp5, tpw, tpm, tmin, trst, tUnlock
+					isExh = tExh
+					agyThirdPartyExhausted = isExh
+				case has3P && hasOther && tExh:
+					// Both pools are exhausted; recover when either pool recovers.
+					reset = earliestResetISO(reset, trst)
+					unlockReset = earliestResetISO(unlockReset, tUnlock)
 				}
+			} else if tExh && has3P && !hasOther {
+				// Primary/Gemini is healthy, but this Space enables only 3P
+				// models and their own quota pool is exhausted.
+				p5, pw, pm, minP, reset, unlockReset = tp5, tpw, tpm, tmin, trst, tUnlock
+				isExh = true
+				agyThirdPartyExhausted = true
 			}
-			if !agyRecoveredVia3P {
-				earliestReset = earliestResetISO(earliestReset, unlockReset)
-				if policy.KeepFreeModelAccounts && len(freeModels) > 0 {
-					freeModelsOnly = true
-					reset = unlockReset
-				} else {
-					exhausted = append(exhausted, ExhaustedAccount{
-						AccountID:   acc.ID,
-						Label:       acc.Label,
-						Harness:     modelHarness,
-						Status:      "exhausted",
-						Reason:      "quota below threshold",
-						FiveHourPct: p5,
-						WeeklyPct:   pw,
-						MonthlyPct:  pm,
-						ResetTime:   unlockReset,
-						FreeModels:  freeModels,
-					})
-					continue
+		}
+		if isExh {
+			earliestReset = earliestResetISO(earliestReset, unlockReset)
+			if policy.KeepFreeModelAccounts && len(freeModels) > 0 {
+				freeModelsOnly = true
+				reset = unlockReset
+			} else {
+				reason := "quota below threshold"
+				if agyThirdPartyExhausted {
+					reason = "third-party quota below threshold"
 				}
+				exhausted = append(exhausted, ExhaustedAccount{
+					AccountID:   acc.ID,
+					Label:       acc.Label,
+					Harness:     modelHarness,
+					Status:      "exhausted",
+					Reason:      reason,
+					FiveHourPct: p5,
+					WeeklyPct:   pw,
+					MonthlyPct:  pm,
+					ResetTime:   unlockReset,
+					FreeModels:  freeModels,
+				})
+				continue
 			}
 		}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -13,6 +14,44 @@ import (
 	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
 )
+
+type googleUnavailableObservation struct {
+	key    geminiquota.Key
+	model  string
+	at     time.Time
+	header http.Header
+	body   []byte
+}
+
+type googleUnavailableRecord struct {
+	observations []googleUnavailableObservation
+}
+
+type googleUnavailableContextKey struct{}
+
+func (r *googleUnavailableRecord) add(key geminiquota.Key, model string, at time.Time, header http.Header, body []byte) {
+	if r == nil {
+		return
+	}
+	r.observations = append(r.observations, googleUnavailableObservation{
+		key: key, model: model, at: at, header: header, body: body,
+	})
+}
+
+// Flush once the request has chosen how to finish. Deferring keeps the
+// gateway's own same-request key rotation intact while still sharing 503
+// evidence with the Hindsight sidecar through the common quota store.
+func (r *googleUnavailableRecord) flush(dataDir string) {
+	if r == nil || len(r.observations) == 0 {
+		return
+	}
+	observations := r.observations
+	r.observations = nil
+	store := geminiquota.Store{DataDir: dataDir}
+	for _, observation := range observations {
+		_, _ = store.ObserveUnavailable(observation.key, observation.model, observation.at, observation.header, observation.body)
+	}
+}
 
 type apiCooldown struct {
 	status int
@@ -153,7 +192,21 @@ func (a *apiActivity) tryKey(w http.ResponseWriter, r *http.Request, target stri
 	} else {
 		status, headers = resp.StatusCode, resp.Header
 		source = apiResponseSource(resp)
+		var unavailableBody []byte
+		googleUnavailable := g.route.provider.ID == googleStudioKeys.ID && status == http.StatusServiceUnavailable
+		if googleUnavailable {
+			unavailableBody, _ = io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		}
 		_ = resp.Body.Close()
+		if googleUnavailable {
+			if record, _ := r.Context().Value(googleUnavailableContextKey{}).(*googleUnavailableRecord); record != nil {
+				record.add(
+					geminiquota.Key{ID: id, Project: cred.project},
+					workerAPIModelID(g.route.provider, g.route.model.ID),
+					time.Now(), headers.Clone(), unavailableBody,
+				)
+			}
+		}
 	}
 	var block apipool.Block
 	if !shortTail {

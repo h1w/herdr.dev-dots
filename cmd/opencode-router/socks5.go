@@ -188,10 +188,13 @@ func dialViaSocks5(ctx context.Context, proxyURL, targetAddr string) (net.Conn, 
 }
 
 func newHTTPClientForProxy(proxyURL string, timeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		// Disable keep-alives so long-idle SOCKS5/upstream tunnels never yield stale EOFs
-		DisableKeepAlives:   true,
-		TLSHandshakeTimeout: 12 * time.Second,
+		DisableKeepAlives:     true,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   12 * time.Second,
+		ResponseHeaderTimeout: timeout,
 	}
 	px := strings.TrimSpace(proxyURL)
 	if px != "" {
@@ -204,8 +207,7 @@ func newHTTPClientForProxy(proxyURL string, timeout time.Duration) *http.Client 
 			tr.Proxy = http.ProxyURL(parsed)
 		}
 	}
-	return &http.Client{
-		Transport: tr,
-		Timeout:   timeout,
-	}
+	// Do not set Client.Timeout: it includes reading the response body and
+	// would truncate long streaming generations after their headers arrived.
+	return &http.Client{Transport: tr}
 }
