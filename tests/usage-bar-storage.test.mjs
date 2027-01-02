@@ -25,9 +25,9 @@ function makeNode(tag, key = "") {
 
 const gpuiKit = {
   div: () => makeNode("div"),
-  Checkbox: { new: (id) => makeNode("checkbox", id) },
 };
 const gpuiBase = {
+  Checkbox: { new: (id) => makeNode("checkbox", id) },
   h_flex: () => makeNode("h_flex"),
   v_flex: () => makeNode("v_flex"),
 };

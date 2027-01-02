@@ -1,5 +1,5 @@
-import { Checkbox, div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { div } from "gpui-kit";
+import { Checkbox, h_flex, v_flex } from "gpui-base";
 
 export function formatStorageBytes(raw) {
   const bytes = Number(raw);
