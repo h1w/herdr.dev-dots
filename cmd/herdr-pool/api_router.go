@@ -249,6 +249,12 @@ func (g *apiGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.serveOpenAI(w, r)
 }
 
+func apiRandomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 func (a *apiActivity) requestUpstream(r *http.Request, target string, body []byte, cred apiCredential) (*http.Response, error) {
 	g := a.gateway
 	parent := context.WithValue(r.Context(), apiProxyContextKey{}, cred.proxy)
@@ -289,10 +295,31 @@ func (a *apiActivity) requestUpstream(r *http.Request, target string, body []byt
 			if sid := strings.TrimSpace(cred.sessionID); sid != "" {
 				req.Header.Set("CommandCode-Session-Id", sid)
 			}
-		case "go":
-			if r.Header.Get("x-opencode-client") == "" {
-				req.Header.Set("x-opencode-client", "cli")
+			req.Header.Set("User-Agent", "cli")
+		case "go", "zen":
+			sid := strings.TrimSpace(r.Header.Get("x-opencode-session"))
+			if sid == "" {
+				sid = strings.TrimSpace(cred.sessionID)
 			}
+			if sid == "" {
+				sid = "ses_" + apiRandomHex(12)
+			}
+			reqID := strings.TrimSpace(r.Header.Get("x-opencode-request"))
+			if reqID == "" {
+				reqID = "req_" + apiRandomHex(8)
+			}
+			clientHdr := strings.TrimSpace(r.Header.Get("x-opencode-client"))
+			if clientHdr == "" {
+				clientHdr = "cli"
+			}
+			req.Header.Set("x-opencode-session", sid)
+			req.Header.Set("x-opencode-request", reqID)
+			req.Header.Set("x-opencode-client", clientHdr)
+			ua := strings.TrimSpace(r.Header.Get("User-Agent"))
+			if ua == "" {
+				ua = "opencode-cli/1.0"
+			}
+			req.Header.Set("User-Agent", ua)
 		}
 	}
 	if accept := r.Header.Get("Accept"); accept != "" {

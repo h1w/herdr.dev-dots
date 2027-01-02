@@ -558,12 +558,17 @@ func TestGlobalRouterGoZenIgnoresLegacyAccountFlags(t *testing.T) {
 
 func TestGlobalRouterGatewayMixedGoCommandCodeAndZcodeFailover(t *testing.T) {
 	p := globalRouterTestPaths(t)
-	var ccSession, ccAuth string
+	var goSession, goRequest, goClient, goUA string
+	var ccSession, ccAuth, ccUA string
 	var ccBody, zcodeBody map[string]any
 	var goHits, ccHits, zcodeHits atomic.Int32
 
 	goSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		goHits.Add(1)
+		goSession = r.Header.Get("x-opencode-session")
+		goRequest = r.Header.Get("x-opencode-request")
+		goClient = r.Header.Get("x-opencode-client")
+		goUA = r.Header.Get("User-Agent")
 		w.Header().Set("Retry-After", "60")
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
@@ -572,6 +577,7 @@ func TestGlobalRouterGatewayMixedGoCommandCodeAndZcodeFailover(t *testing.T) {
 		n := ccHits.Add(1)
 		ccAuth = r.Header.Get("Authorization")
 		ccSession = r.Header.Get("CommandCode-Session-Id")
+		ccUA = r.Header.Get("User-Agent")
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &ccBody)
 		if n == 1 {
@@ -635,6 +641,7 @@ func TestGlobalRouterGatewayMixedGoCommandCodeAndZcodeFailover(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, base+"/chat/completions",
 		strings.NewReader(`{"model":"herdr-pool/deepseek-v4.1-flash-1214","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("x-opencode-client", "cli")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -647,8 +654,11 @@ func TestGlobalRouterGatewayMixedGoCommandCodeAndZcodeFailover(t *testing.T) {
 	if goHits.Load() != 1 || ccHits.Load() != 1 || zcodeHits.Load() != 1 {
 		t.Fatalf("hits go=%d cc=%d zcode=%d, want 1/1/1", goHits.Load(), ccHits.Load(), zcodeHits.Load())
 	}
-	if ccAuth != "Bearer cc-secret-1" || !strings.HasPrefix(ccSession, "gr_") {
-		t.Fatalf("commandcode headers auth=%q session=%q", ccAuth, ccSession)
+	if !strings.HasPrefix(goSession, "ses_") || !strings.HasPrefix(goRequest, "req_") || goClient != "cli" || goUA == "" {
+		t.Fatalf("opencode-go headers session=%q req=%q client=%q ua=%q", goSession, goRequest, goClient, goUA)
+	}
+	if ccAuth != "Bearer cc-secret-1" || !strings.HasPrefix(ccSession, "ses_") || ccUA != "cli" {
+		t.Fatalf("commandcode headers auth=%q session=%q ua=%q", ccAuth, ccSession, ccUA)
 	}
 	if ccBody["model"] != "deepseek/deepseek-v4.1-flash" || ccBody["reasoning_effort"] != "high" {
 		t.Fatalf("commandcode body = %#v", ccBody)
@@ -843,5 +853,106 @@ func TestGlobalRouterGatewayFailsOverOnRemovedModel404And400(t *testing.T) {
 	}
 	if block := snap.Blocked("fixture-dead404", "", "vendor/dead-1", time.Now()); block.Until.IsZero() || !block.Shared {
 		t.Fatalf("expected shared model-unavailable block for 404 route, got %+v", block)
+	}
+}
+
+func TestGlobalRouterGatewayProvider400FailoverTemperatureStripAndSanitizedDetail(t *testing.T) {
+	// 1. Provider-specific 400 (privacy/region/usage-limit) fails over, and subq-savant strips temperature.
+	p := globalRouterTestPaths(t)
+	var secondBody map[string]any
+	srvPrivacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"This free model trains on request data; enable opt-in"}}`)
+	}))
+	defer srvPrivacy.Close()
+	srvSavant := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &secondBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: savant-ok\n\n")
+	}))
+	defer srvSavant.Close()
+	srvTerminal400 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"malformed tool schema near sec-term-secret"}}`)
+	}))
+	defer srvTerminal400.Close()
+
+	routerTestFile(t, filepath.Join(p.ConfigDir, hindroute.ProvidersFile), `{"providers":[
+		{"id":"fixture-privacy","label":"Privacy","base_url":"`+srvPrivacy.URL+`","reasoning_format":"openai","models":[{"id":"subq-savant-1.4-free","name":"Savant"}]},
+		{"id":"fixture-savant","label":"Savant","base_url":"`+srvSavant.URL+`","reasoning_format":"openai","models":[{"id":"subq-savant-1.4-free","name":"Savant"}]},
+		{"id":"fixture-term400","label":"Term400","base_url":"`+srvTerminal400.URL+`","reasoning_format":"openai","models":[{"id":"vendor/m","name":"M"}]}
+	]}`)
+	for _, item := range []struct{ prov, kid, sec string }{
+		{"fixture-privacy", "k-priv", "sec-priv"},
+		{"fixture-savant", "k-sav", "sec-sav"},
+		{"fixture-term400", "k-term", "sec-term-secret"},
+	} {
+		pr, _ := registeredAPIKeyProvider(p, item.prov)
+		if err := saveAPIKeyConfig(p, pr, APIKeyConfig{ShareModels: boolPtr(false), Keys: []APIKeyEntry{{ID: item.kid, APIKey: item.sec, Enabled: true}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws := setupGlobalRouterGatewayRegistry(t, p)
+	models := []GlobalRouterModel{
+		{
+			ID: "subq-savant-1.4-free", Name: "SubQ Savant 1.4 Free", Kind: "api_pool", Enabled: true,
+			Routes: []GlobalRouterRoute{
+				{Provider: "fixture-privacy", Model: "subq-savant-1.4-free", Enabled: true},
+				{Provider: "fixture-savant", Model: "subq-savant-1.4-free", Enabled: true},
+			},
+		},
+		{
+			ID: "terminal-400", Name: "Terminal 400", Kind: "api_pool", Enabled: true,
+			Routes: []GlobalRouterRoute{
+				{Provider: "fixture-term400", Model: "vendor/m", Enabled: true},
+			},
+		},
+	}
+	if err := saveGlobalRouterConfig(p, GlobalRouterConfig{Version: 1, StrictJEV: true, Models: models}); err != nil {
+		t.Fatal(err)
+	}
+
+	base1, token1, close1, err := startGlobalRouterGateway(p, ws, "subq-savant-1.4-free", NetModeHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer close1()
+	req1, _ := http.NewRequest(http.MethodPost, base1+"/chat/completions",
+		strings.NewReader(`{"model":"herdr-pool/subq-savant-1.4-free","temperature":0.7,"messages":[{"role":"user","content":"hi"}]}`))
+	req1.Header.Set("Authorization", "Bearer "+token1)
+	resp1, err := http.DefaultClient.Do(req1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw1, _ := io.ReadAll(resp1.Body)
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK || string(raw1) != "data: savant-ok\n\n" {
+		t.Fatalf("privacy failover response = %d %q", resp1.StatusCode, raw1)
+	}
+	if _, hasTemp := secondBody["temperature"]; hasTemp {
+		t.Fatalf("expected temperature stripped for subq-savant, got %#v", secondBody)
+	}
+
+	// 2. Genuine client 400 returns sanitized detail and redacts echoed secret.
+	base2, token2, close2, err := startGlobalRouterGateway(p, ws, "terminal-400", NetModeHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer close2()
+	req2, _ := http.NewRequest(http.MethodPost, base2+"/chat/completions",
+		strings.NewReader(`{"model":"herdr-pool/terminal-400","messages":[{"role":"user","content":"hi"}]}`))
+	req2.Header.Set("Authorization", "Bearer "+token2)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadRequest {
+		t.Fatalf("terminal 400 status = %d %q", resp2.StatusCode, raw2)
+	}
+	if !strings.Contains(string(raw2), "malformed tool schema") || strings.Contains(string(raw2), "sec-term-secret") || !strings.Contains(string(raw2), "[redacted]") {
+		t.Fatalf("expected sanitized & redacted 400 body, got %q", raw2)
 	}
 }

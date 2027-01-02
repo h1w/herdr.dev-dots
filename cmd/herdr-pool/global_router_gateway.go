@@ -51,7 +51,7 @@ type globalRouterGateway struct {
 func newGlobalRouterSessionID() string {
 	var b [12]byte
 	_, _ = rand.Read(b[:])
-	return "gr_" + hex.EncodeToString(b[:])
+	return "ses_" + hex.EncodeToString(b[:])
 }
 
 func globalRouterRouteStickyKey(route GlobalRouterRoute) string {
@@ -221,6 +221,75 @@ func globalRouterRecordFailure(store apipool.Store, target globalRouterResolvedR
 	return store.ObserveKeyFailure(target.ProviderID, id, target.Model, now, status, headers)
 }
 
+func isProviderFailoverBadRequest(errBody []byte) bool {
+	if isModelRemovedFailure(http.StatusBadRequest, errBody) {
+		return true
+	}
+	lower := strings.ToLower(string(errBody))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "trains on request data") ||
+		strings.Contains(lower, "outside europe") ||
+		strings.Contains(lower, "select global") ||
+		strings.Contains(lower, "freeusagelimit") ||
+		strings.Contains(lower, "free usage limit") ||
+		strings.Contains(lower, "gousagelimit") ||
+		strings.Contains(lower, "go usage limit") ||
+		strings.Contains(lower, "usage limit") ||
+		strings.Contains(lower, "insufficient balance") ||
+		strings.Contains(lower, "insufficient credits") ||
+		strings.Contains(lower, "x-opencode-") ||
+		strings.Contains(lower, "not supported on") ||
+		strings.Contains(lower, "not available in your") ||
+		strings.Contains(lower, "region") ||
+		strings.Contains(lower, "subscription") ||
+		strings.Contains(lower, "billing")
+}
+
+func sanitizeUpstreamErrorSnippet(errBody []byte, secret string) string {
+	if len(errBody) == 0 {
+		return ""
+	}
+	msg := ""
+	var parsed struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+		Detail  string `json:"detail"`
+	}
+	if json.Unmarshal(errBody, &parsed) == nil {
+		msg = strings.TrimSpace(parsed.Error.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(parsed.Message)
+		}
+		if msg == "" {
+			msg = strings.TrimSpace(parsed.Detail)
+		}
+	}
+	if msg == "" {
+		msg = strings.TrimSpace(string(errBody))
+	}
+	if secret != "" {
+		msg = strings.ReplaceAll(msg, secret, "[redacted]")
+	}
+	msg = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, msg)
+	msg = strings.Join(strings.Fields(msg), " ")
+	if len(msg) > 180 {
+		msg = msg[:180] + "…"
+	}
+	return msg
+}
+
 func isModelRemovedFailure(status int, errBody []byte) bool {
 	if status == http.StatusNotFound || status == http.StatusGone {
 		return true
@@ -287,6 +356,10 @@ func globalRouterRewriteBodyForRoute(
 		return nil, false, err
 	}
 	obj["model"] = encodedModel
+	// Models like subq-savant-1.4-free reject the temperature parameter (capabilities.temperature=false).
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(upstreamModel)), "subq-savant") {
+		delete(obj, "temperature")
+	}
 	requestedEffort := ""
 	if raw, ok := obj["reasoning_effort"]; ok {
 		var value string
@@ -617,7 +690,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			if !exists {
 				continue
 			}
-			if cred.sessionID == "" && target.ProviderID == "commandcode" {
+			if cred.sessionID == "" && (target.ProviderID == "commandcode" || target.ProviderID == "go" || target.ProviderID == "zen") {
 				cred.sessionID = g.sessionID
 			}
 			credURL := targetURL
@@ -686,7 +759,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 						compatibleError(w, http.StatusBadRequest, "Provider returned "+http.StatusText(http.StatusBadRequest))
 						return
 					}
-				} else if isModelRemovedFailure(http.StatusBadRequest, errSnippet) {
+				} else if isProviderFailoverBadRequest(errSnippet) {
 					block, recordErr := store.ObserveModelUnavailable(target.ProviderID, target.Model, time.Now(), http.StatusBadRequest, 15*time.Minute)
 					if recordErr != nil {
 						activity.emit("error", id, 503, "Could not record API cooldown", time.Time{})
@@ -694,11 +767,22 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 						return
 					}
 					earliest.earliest(keyCooldown(block))
-					activity.emitFrom(src, "error", id, http.StatusBadRequest, block.Reason(), block.Until)
+					reason := block.Reason()
+					if detail := sanitizeUpstreamErrorSnippet(errSnippet, cred.secret); detail != "" {
+						reason = detail
+					}
+					activity.emitFrom(src, "error", id, http.StatusBadRequest, reason, block.Until)
 					break
 				} else {
-					activity.emitFrom(src, "error", id, http.StatusBadRequest, apiStatusReason(http.StatusBadRequest), time.Time{})
-					compatibleError(w, http.StatusBadRequest, "Provider returned "+http.StatusText(http.StatusBadRequest))
+					detail := sanitizeUpstreamErrorSnippet(errSnippet, cred.secret)
+					reason := apiStatusReason(http.StatusBadRequest)
+					msg := "Provider returned " + http.StatusText(http.StatusBadRequest)
+					if detail != "" {
+						reason = detail
+						msg += ": " + detail
+					}
+					activity.emitFrom(src, "error", id, http.StatusBadRequest, reason, time.Time{})
+					compatibleError(w, http.StatusBadRequest, msg)
 					return
 				}
 			}
@@ -706,6 +790,10 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				status := resp.StatusCode
 				headers := resp.Header
 				source := apiResponseSource(resp)
+				var errSnippet []byte
+				if status != http.StatusNotFound && status != http.StatusGone && status != http.StatusTooManyRequests && !apipool.IsKeyFailure(status) {
+					errSnippet, _ = io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+				}
 				_ = resp.Body.Close()
 				if status == http.StatusNotFound || status == http.StatusGone {
 					block, recordErr := store.ObserveModelUnavailable(target.ProviderID, target.Model, time.Now(), status, 15*time.Minute)
@@ -736,8 +824,15 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 					}
 					continue
 				}
-				activity.emitFrom(source, "error", id, status, apiStatusReason(status), time.Time{})
-				compatibleError(w, status, "Provider returned "+http.StatusText(status))
+				detail := sanitizeUpstreamErrorSnippet(errSnippet, cred.secret)
+				reason := apiStatusReason(status)
+				msg := "Provider returned " + http.StatusText(status)
+				if detail != "" {
+					reason = detail
+					msg += ": " + detail
+				}
+				activity.emitFrom(source, "error", id, status, reason, time.Time{})
+				compatibleError(w, status, msg)
 				return
 			}
 			g.mu.Lock()
@@ -1544,23 +1639,33 @@ func globalRouterLaunchModelSnapshot(p Paths, model GlobalRouterModel) ModelInfo
 	if err != nil {
 		return snap
 	}
+	var st PoolStatus
+	var snaps map[string]AccountQuotaSnap
+	if computed, stErr := computeCurrentStatus(p, reg); stErr == nil {
+		st = computed
+		snaps = fetchAllQuotaSnapshots(st)
+	}
+	policy := resolveSpacePolicyExact(reg, st.Profiles, "")
 	var infos []ModelInfoSnap
 	var found []bool
 	for i, route := range model.Routes {
 		if !route.Enabled {
 			continue
 		}
-		providerID := strings.TrimSpace(route.Provider)
-		target := globalRouterResolvedRoute{
-			Index: i, Route: route, ProviderID: providerID,
-			Model:          normalizeGlobalRouterRawModel(providerID, route.Model),
-			FormattedModel: formatGlobalRouterModelID(route),
-			Credentials:    map[string]apiCredential{},
+		target, terr := resolveGlobalRouterRouteTarget(p, reg, policy, model, route, i, nil)
+		if terr != nil || target.Model == "" {
+			providerID := strings.TrimSpace(route.Provider)
+			target = globalRouterResolvedRoute{
+				Index: i, Route: route, ProviderID: providerID,
+				Model:          normalizeGlobalRouterRawModel(providerID, route.Model),
+				FormattedModel: formatGlobalRouterModelID(route),
+				Credentials:    map[string]apiCredential{},
+			}
 		}
 		if target.Model == "" {
 			continue
 		}
-		info, ok := globalRouterRouteModelInfo(p, reg, PoolStatus{}, nil, target)
+		info, ok := globalRouterRouteModelInfo(p, reg, st, snaps, target)
 		infos = append(infos, info)
 		found = append(found, ok)
 	}
