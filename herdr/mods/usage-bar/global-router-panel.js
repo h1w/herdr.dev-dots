@@ -183,6 +183,38 @@ function effortPillLabel(effort) {
   return found ? found.label : clean;
 }
 
+const EFFORT_RANK = { off: 0, none: 0, disabled: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 };
+
+function detectNativeRouteEffort(route) {
+  if (typeof route?.effort === "string" && route.effort.trim()) return route.effort.trim().toLowerCase();
+  const model = String(route?.model || "").trim();
+  const dash = model.lastIndexOf("-");
+  if (dash <= 0 || dash === model.length - 1) return "";
+  const suffix = model.slice(dash + 1).toLowerCase();
+  return ["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(suffix) ? suffix : "";
+}
+
+function nativeEffortSummary(model) {
+  if (model?.kind !== "native" || !Array.isArray(model.routes) || model.routes.length < 2) return null;
+  const harnesses = new Set(model.routes.map((r) => String(r.provider || r.harness || "").toLowerCase()));
+  if (harnesses.size !== 1) return null;
+  const seen = new Set();
+  const levels = [];
+  let defaultIndex = -1;
+  for (let i = 0; i < model.routes.length; i++) {
+    const route = model.routes[i];
+    const eff = detectNativeRouteEffort(route);
+    if (!eff) return null;
+    if (route.enabled === false) continue;
+    if (seen.has(eff)) return null;
+    seen.add(eff);
+    levels.push(eff);
+    if (defaultIndex < 0) defaultIndex = i;
+  }
+  levels.sort((a, b) => (EFFORT_RANK[a] ?? 99) - (EFFORT_RANK[b] ?? 99));
+  return { levels, defaultIndex };
+}
+
 function matchesSearchQuery(haystack, query) {
   const tokens = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (!tokens.length) return true;
@@ -1108,6 +1140,7 @@ export class GlobalRouterPanel {
     const readyColor = health?.ready ? t.done : t.working;
     const strategy = strategyLabel(model.strategy);
     const expanded = this.expandedId === model.id;
+    const effortInfo = nativeEffortSummary(model);
     return v_flex().id(`${p}-model-${model.id}`).w_full().flex_shrink_0()
       .border_t(1).border_color(t.border).bg(enabled ? t.background : t.surface)
       .when(!enabled, (el) => el.opacity(0.72))
@@ -1144,6 +1177,11 @@ export class GlobalRouterPanel {
               .child(div().text_size(9.5).text_color(t.muted).child(strategy))
               .when(model.strategy === "", (el) => el.child(div().text_size(9).text_color(t.dim)
                 .child("default"))))
+            .when(Boolean(effortInfo && effortInfo.levels.length), (el) => el.child(
+              div().id(`${p}-efforts-${model.id}`).px(5).py(1).rounded(4)
+                .bg(t.surface).border_1().border_color(t.border).text_size(9.5).text_color(t.accent)
+                .tooltip("Unified model with effort selection; #1 enabled route is used when no effort is passed")
+                .child(`efforts: ${effortInfo.levels.join(" · ")}`)))
             .when(Boolean(model.note), (el) => el.child(div().text_size(9.5).text_color(t.muted)
               .truncate().tooltip(model.note).child(model.note)))))
         .child(h_flex().gap(4).items_center().flex_none()
@@ -1162,16 +1200,23 @@ export class GlobalRouterPanel {
         .pl(32).pr(9).pb(8)
         .when(!model.routes.length, (routes) => routes.child(div().text_size(10.5).text_color(t.muted)
           .child("No routes configured.")))
-        .children(model.routes.map((route, index) => h_flex().gap(6).items_center()
-          .child(div().w(14).text_size(10).text_color(t.muted).child(String(index + 1)))
-          .child(div().text_size(10.5).text_color(t.foreground).tooltip(route.provider)
-            .child(this.sourceLabel(route.provider)))
-          .child(div().text_size(10.5).text_color(t.muted).truncate().tooltip(route.model).child(route.model))
-          .when(Boolean(route.effort), (row) => row.child(div().px(4).py(1).rounded(4).bg(t.surface)
-            .border_1().border_color(t.border).text_size(9).text_color(t.muted)
-            .child(`reasoning: ${route.effort}`)))
-          .child(div().text_size(9.5).text_color(route.enabled !== false ? t.done : t.dim)
-            .child(route.enabled !== false ? "enabled" : "disabled"))))));
+        .children(model.routes.map((route, index) => {
+          const detectedEffort = effortInfo ? detectNativeRouteEffort(route) : "";
+          const isDefaultVariant = Boolean(effortInfo && effortInfo.defaultIndex === index);
+          return h_flex().gap(6).items_center()
+            .child(div().w(14).text_size(10).text_color(t.muted).child(String(index + 1)))
+            .child(div().text_size(10.5).text_color(t.foreground).tooltip(route.provider)
+              .child(this.sourceLabel(route.provider)))
+            .child(div().text_size(10.5).text_color(t.muted).truncate().tooltip(route.model).child(route.model))
+            .when(Boolean(detectedEffort), (row) => row.child(div().px(4).py(1).rounded(4).bg(t.surface)
+              .border_1().border_color(t.border).text_size(9).text_color(t.accent)
+              .child(isDefaultVariant ? `${detectedEffort} · default` : detectedEffort)))
+            .when(!detectedEffort && Boolean(route.effort), (row) => row.child(div().px(4).py(1).rounded(4).bg(t.surface)
+              .border_1().border_color(t.border).text_size(9).text_color(t.muted)
+              .child(`reasoning: ${route.effort}`)))
+            .child(div().text_size(9.5).text_color(route.enabled !== false ? t.done : t.dim)
+              .child(route.enabled !== false ? "enabled" : "disabled"));
+        }))));
   }
 
   render(t) {

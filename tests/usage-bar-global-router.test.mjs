@@ -960,3 +960,35 @@ test("quick search across all providers, auto-slug, mixed commandcode/zcode, and
     { provider: "zcode", model: "GLM-5.3", enabled: true },
   ]);
 });
+
+test("native AGY effort-suffix routes render unified efforts pill and default marker", async () => {
+  const status = baseStatus();
+  status.config.models.push({
+    id: "claude-sonnet-5.5",
+    name: "Claude Sonnet 5.5",
+    kind: "native",
+    enabled: true,
+    strategy: "",
+    tier: "auto",
+    note: "",
+    card_model: "",
+    routes: [
+      { harness: "agy", model: "claude-sonnet-5-5-high", enabled: true },
+      { harness: "agy", model: "claude-sonnet-5-5-low", enabled: true },
+      { harness: "agy", model: "claude-sonnet-5-5-medium", enabled: true },
+    ],
+  });
+  const f = await panelFixture(status);
+  await f.loadFirst();
+  let tree = f.panel.render(theme);
+  const pill = findNode(tree, "gr-efforts-claude-sonnet-5.5");
+  assert.ok(pill);
+  assert.ok(hasText(pill, "efforts: low · medium · high"));
+  await click(f, "gr-expand-claude-sonnet-5.5");
+  tree = f.panel.render(theme);
+  const expanded = findNode(tree, "gr-routes-claude-sonnet-5.5");
+  assert.ok(expanded);
+  assert.ok(containsText(expanded, "high · default"));
+  assert.ok(containsText(expanded, "medium"));
+  assert.ok(containsText(expanded, "low"));
+});

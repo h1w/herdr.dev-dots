@@ -511,6 +511,84 @@ func globalRouterEffectiveStrategy(model GlobalRouterModel, policy ResolvedSpace
 	return StrategySmallestFirst
 }
 
+type globalRouterNativeEffortInfo struct {
+	Harness       string
+	Variants      map[string]GlobalRouterRoute
+	OrderedLevels []string
+	DefaultRoute  GlobalRouterRoute
+}
+
+func splitNativeEffortModel(harness, modelID, explicitEffort string) (baseModel, effort string, ok bool) {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return "", "", false
+	}
+	if eff := strings.ToLower(strings.TrimSpace(explicitEffort)); eff != "" {
+		return trimmed, eff, true
+	}
+	i := strings.LastIndexByte(trimmed, '-')
+	if i <= 0 || i == len(trimmed)-1 {
+		return "", "", false
+	}
+	suffix := strings.ToLower(trimmed[i+1:])
+	switch suffix {
+	case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		return trimmed[:i], suffix, true
+	default:
+		return "", "", false
+	}
+}
+
+func inspectGlobalRouterNativeEffortModel(model GlobalRouterModel) (globalRouterNativeEffortInfo, bool) {
+	if model.Kind != "native" || len(model.Routes) == 0 {
+		return globalRouterNativeEffortInfo{}, false
+	}
+	harness := ""
+	variants := make(map[string]GlobalRouterRoute, len(model.Routes))
+	var rawLevels []string
+	var defaultRoute GlobalRouterRoute
+	hasDefault := false
+	hasExplicitSingle := len(model.Routes) == 1 &&
+		!strings.EqualFold(strings.TrimSpace(model.ID), strings.TrimSpace(model.Routes[0].Model)) &&
+		strings.TrimSpace(model.Routes[0].Effort) != ""
+	if len(model.Routes) < 2 && !hasExplicitSingle {
+		return globalRouterNativeEffortInfo{}, false
+	}
+	for _, route := range model.Routes {
+		h := strings.ToLower(strings.TrimSpace(route.Harness))
+		if h == "" || !globalRouterNativeHarnesses[h] {
+			return globalRouterNativeEffortInfo{}, false
+		}
+		if harness == "" {
+			harness = h
+		} else if harness != h {
+			return globalRouterNativeEffortInfo{}, false
+		}
+		_, eff, ok := splitNativeEffortModel(h, route.Model, route.Effort)
+		if !ok {
+			return globalRouterNativeEffortInfo{}, false
+		}
+		if !route.Enabled {
+			continue
+		}
+		if _, dup := variants[eff]; dup {
+			return globalRouterNativeEffortInfo{}, false
+		}
+		variants[eff] = route
+		rawLevels = append(rawLevels, eff)
+		if !hasDefault {
+			defaultRoute = route
+			hasDefault = true
+		}
+	}
+	return globalRouterNativeEffortInfo{
+		Harness:       harness,
+		Variants:      variants,
+		OrderedLevels: sortGlobalRouterLevels(rawLevels),
+		DefaultRoute:  defaultRoute,
+	}, true
+}
+
 func globalRouterNativeLaunchPolicy(p Paths, harness, model string, policy ResolvedSpacePolicy) ResolvedSpacePolicy {
 	model = strings.TrimSpace(model)
 	if model == "" {
@@ -530,11 +608,96 @@ func globalRouterNativeLaunchPolicy(p Paths, harness, model string, policy Resol
 			}
 			if strings.EqualFold(strings.TrimSpace(route.Model), model) {
 				policy.AccountStrategy = globalRouterEffectiveStrategy(candidate, policy)
+				if cfg.StrictJEV {
+					policy.EffectiveEnabledModels = nil
+					policy.EffectiveDisabledEfforts = nil
+				}
 				return policy
 			}
 		}
 	}
 	return policy
+}
+
+func resolveGlobalRouterNativeLaunch(p Paths, harness, modelQuery, effortQuery string, policy ResolvedSpacePolicy) (resolvedHarness, resolvedModel, resolvedEffort string, resolvedPolicy ResolvedSpacePolicy, matched bool, err error) {
+	modelQuery = strings.TrimSpace(modelQuery)
+	if modelQuery == "" {
+		return "", "", "", policy, false, nil
+	}
+	cfg, loadErr := loadGlobalRouterConfig(p)
+	if loadErr != nil {
+		return "", "", "", policy, false, nil
+	}
+	harness = strings.ToLower(strings.TrimSpace(harness))
+	effortQuery = strings.ToLower(strings.TrimSpace(effortQuery))
+	for _, candidate := range cfg.Models {
+		if candidate.Kind != "native" || !strings.EqualFold(candidate.ID, modelQuery) {
+			continue
+		}
+		if harness != "" {
+			harnessMatches := false
+			for _, route := range candidate.Routes {
+				if strings.EqualFold(route.Harness, harness) {
+					harnessMatches = true
+					break
+				}
+			}
+			if !harnessMatches {
+				continue
+			}
+		}
+		if !candidate.Enabled {
+			return "", "", "", policy, false, fmt.Errorf("global router model %q is disabled", candidate.ID)
+		}
+		outPolicy := policy
+		outPolicy.AccountStrategy = globalRouterEffectiveStrategy(candidate, policy)
+		if cfg.StrictJEV {
+			outPolicy.EffectiveEnabledModels = nil
+			outPolicy.EffectiveDisabledEfforts = nil
+		}
+		if info, isVariant := inspectGlobalRouterNativeEffortModel(candidate); isVariant {
+			if len(info.OrderedLevels) == 0 {
+				return "", "", "", policy, false, fmt.Errorf("global router model %q has no enabled routes", candidate.ID)
+			}
+			chosen := info.DefaultRoute
+			if effortQuery != "" {
+				if direct, ok := info.Variants[effortQuery]; ok {
+					chosen = direct
+				} else if mapped, strip := mapGlobalRouterEffort(effortQuery, "", info.OrderedLevels, true); !strip && mapped != "" {
+					if target, ok := info.Variants[mapped]; ok {
+						chosen = target
+					}
+				}
+			}
+			outEffort := effortQuery
+			if info.Harness == "agy" {
+				// AGY encodes reasoning effort inside the model ID suffix itself.
+				outEffort = ""
+			} else if strings.TrimSpace(chosen.Effort) != "" {
+				outEffort = strings.ToLower(strings.TrimSpace(chosen.Effort))
+			}
+			return info.Harness, strings.TrimSpace(chosen.Model), outEffort, outPolicy, true, nil
+		}
+		for _, route := range candidate.Routes {
+			if !route.Enabled {
+				continue
+			}
+			if harness != "" && !strings.EqualFold(route.Harness, harness) {
+				continue
+			}
+			outEffort := effortQuery
+			if strings.EqualFold(route.Harness, "agy") {
+				if _, _, hasSuffix := splitNativeEffortModel(route.Harness, route.Model, ""); hasSuffix {
+					outEffort = ""
+				}
+			} else if outEffort == "" && strings.TrimSpace(route.Effort) != "" {
+				outEffort = strings.ToLower(strings.TrimSpace(route.Effort))
+			}
+			return strings.ToLower(strings.TrimSpace(route.Harness)), strings.TrimSpace(route.Model), outEffort, outPolicy, true, nil
+		}
+		return "", "", "", policy, false, fmt.Errorf("global router model %q has no enabled routes", candidate.ID)
+	}
+	return "", "", "", policy, false, nil
 }
 
 type globalRouterResolvedRoute struct {
@@ -1407,6 +1570,13 @@ func ensureGlobalRouterCardAliases(p Paths) {
 				needed[target] = source
 			}
 		case "native":
+			if info, isVariant := inspectGlobalRouterNativeEffortModel(model); isVariant && len(info.OrderedLevels) > 0 {
+				target := globalRouterCardRefKey(info.Harness, model.ID)
+				source := globalRouterCardRefKey(info.Harness, globalRouterCardModelForRoute(model, info.DefaultRoute))
+				if target != "" && source != "" && target != source {
+					needed[target] = source
+				}
+			}
 			for _, route := range model.Routes {
 				if !route.Enabled {
 					continue
@@ -1615,6 +1785,81 @@ func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string
 			attachGlobalRouterEntryCards(p, "opencode", &entry, entry.cardModel)
 			out["opencode"] = append(out["opencode"], entry)
 		case "native":
+			if info, isVariant := inspectGlobalRouterNativeEffortModel(model); isVariant {
+				harness := info.Harness
+				if harnessFilter != "" && !strings.EqualFold(harnessFilter, harness) {
+					continue
+				}
+				allowedOverride := normalizeGlobalRouterLevels(model.ReasoningLevels)
+				var eligibleLevels []string
+				entry := OrchestratorModel{
+					ID:        strings.TrimSpace(model.ID),
+					Note:      model.Note,
+					cardModel: globalRouterCardModelForRoute(model, info.DefaultRoute),
+				}
+				anyFree := false
+				for _, level := range info.OrderedLevels {
+					if len(allowedOverride) > 0 && !slices.Contains(allowedOverride, level) {
+						continue
+					}
+					route := info.Variants[level]
+					if !globalRouterNativeRouteEligible(reg, st, snaps, policy, route, exclude) {
+						continue
+					}
+					var matched []ModelInfoSnap
+					for _, acc := range st.Accounts {
+						if acc.Pending || acc.ManualOnly || exclude[acc.ID] || isOpencodeAPIAccount(acc.Harness, acc.Provider) {
+							continue
+						}
+						if !accountSupportsHarnessStatus(acc, harness) || !slices.Contains(policy.AllowedAccounts, acc.ID) {
+							continue
+						}
+						snap, ok := snaps[acc.ID]
+						if !ok || snap.Status != "ok" {
+							continue
+						}
+						for _, raw := range snap.Models {
+							m := normalizeCatalogModelForAccount(harness, acc.ID, snap, raw)
+							if skipModelInCatalogForAccount(harness, acc.ID, snap, m) {
+								continue
+							}
+							fid := formatAccountModelIDForAccount(harness, acc.ID, snap, m)
+							if fid == "" || !strings.EqualFold(fid, route.Model) {
+								if !strings.EqualFold(strings.TrimSpace(m.ID), route.Model) {
+									continue
+								}
+							}
+							matched = append(matched, m)
+							if isModelFree(m) {
+								anyFree = true
+							}
+						}
+					}
+					eligibleLevels = append(eligibleLevels, level)
+					if len(matched) == 0 {
+						entry.addRouteFacts(ModelInfoSnap{ID: route.Model, IsFree: boolPtr(model.Tier == "free")}, []string{level}, false)
+					} else {
+						for _, m := range matched {
+							entry.addRouteFacts(m, []string{level}, false)
+						}
+					}
+				}
+				if len(eligibleLevels) == 0 {
+					continue
+				}
+				entry.ReasoningLevels = eligibleLevels
+				switch model.Tier {
+				case "free":
+					entry.Free = true
+				case "paid":
+					entry.Free = false
+				default:
+					entry.Free = anyFree
+				}
+				attachGlobalRouterEntryCards(p, harness, &entry, entry.cardModel)
+				out[harness] = append(out[harness], entry)
+				continue
+			}
 			for _, route := range model.Routes {
 				if !route.Enabled {
 					continue

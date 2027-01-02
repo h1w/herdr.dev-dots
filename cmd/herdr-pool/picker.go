@@ -2047,8 +2047,21 @@ func cmdPick(p Paths, args []string) {
 
 	var ranked []RankedAccount
 	var earliestReset string
+	effortQuery := strings.TrimSpace(*effortFlag)
+	if modelQuery != "" {
+		if resolvedHarness, resolvedModel, resolvedEffort, resolvedPolicy, ok, rerr := resolveGlobalRouterNativeLaunch(p, harnessArg, modelQuery, effortQuery, policy); rerr != nil {
+			fatal("%v", rerr)
+		} else if ok {
+			if harnessArg == "" {
+				harnessArg = resolvedHarness
+			}
+			modelQuery = resolvedModel
+			effortQuery = resolvedEffort
+			policy = resolvedPolicy
+		}
+	}
 	if modelQuery != "" || roleName != "" {
-		ranked, _, earliestReset = rankCandidatesForModelWithEffort(reg, st, snaps, policy, harnessArg, roleName, modelQuery, strings.TrimSpace(*effortFlag), exclude, leaseCounts)
+		ranked, _, earliestReset = rankCandidatesForModelWithEffort(reg, st, snaps, policy, harnessArg, roleName, modelQuery, effortQuery, exclude, leaseCounts)
 	} else {
 		ranked, _, earliestReset = rankAccountsForHarness(reg, st, snaps, policy, harnessArg, exclude, leaseCounts)
 	}

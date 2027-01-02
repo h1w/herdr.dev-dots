@@ -277,6 +277,100 @@ func TestGlobalRouterStrictJevNativeModelCatalog(t *testing.T) {
 	}
 }
 
+func TestGlobalRouterNativeAgyEffortVariantsCatalogAndLaunch(t *testing.T) {
+	p := globalRouterTestPaths(t)
+	ws := WorkspaceResolution{SpaceKey: filepath.Join(p.ConfigDir, "space"), explicitSpace: true}
+	reg := defaultRegistry()
+	reg.paths = p
+	reg.Accounts = []Account{{
+		ID: "agy-1", Harness: "agy", Number: 1, Label: "AGY 1", AllowHerdr: true, ShowUsage: true,
+	}}
+	policy := ResolvedSpacePolicy{
+		SpaceKey: ws.SpaceKey, JevAutoSelect: true, NetworkMode: NetModeHost,
+		AllowedProfiles:        []string{"agy/developer"},
+		AllowedAccounts:        []string{"agy-1"},
+		EffectiveEnabledModels: map[string][]string{"agy-1": {"other-model"}},
+	}
+	st := PoolStatus{
+		Profiles: []ProfileInfo{{ID: "agy/developer", Harness: "agy", Name: "developer", Enabled: true}},
+		Accounts: []AccountStatus{{ID: "agy-1", Harness: "agy", AllowHerdr: true, Active: true}},
+		Spaces:   map[string]ResolvedSpacePolicy{},
+	}
+	snaps := map[string]AccountQuotaSnap{
+		"agy-1": {AccountID: "agy-1", Harness: "agy", Status: "ok", Models: []ModelInfoSnap{
+			{ID: "claude-sonnet-5-5-high", Name: "Claude Sonnet 5.5 High", ContextWindow: 200000, MaxOutputTokens: 16000},
+			{ID: "claude-sonnet-5-5-medium", Name: "Claude Sonnet 5.5 Medium", ContextWindow: 200000, MaxOutputTokens: 16000},
+			{ID: "claude-sonnet-5-5-low", Name: "Claude Sonnet 5.5 Low", ContextWindow: 200000, MaxOutputTokens: 16000},
+		}},
+	}
+	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{{
+		ID: "claude-sonnet-5.5", Name: "Claude Sonnet 5.5", Kind: "native", Enabled: true,
+		Strategy: StrategyLargestFirst,
+		Routes: []GlobalRouterRoute{
+			{Harness: "agy", Model: "claude-sonnet-5-5-high", Enabled: true},
+			{Harness: "agy", Model: "claude-sonnet-5-5-low", Enabled: true},
+			{Harness: "agy", Model: "claude-sonnet-5-5-medium", Enabled: true},
+		},
+	}}}
+	if err := saveGlobalRouterConfig(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Catalog exposes ONE unified model with efforts [low, medium, high].
+	cat := buildOrchestratorCatalog(reg, st, snaps, policy, "", "", nil, nil)
+	agyModels := cat.ModelsByHarness["agy"]
+	if len(agyModels) != 1 {
+		t.Fatalf("expected 1 unified agy model, got %+v", agyModels)
+	}
+	if agyModels[0].ID != "claude-sonnet-5.5" || strings.Join(agyModels[0].ReasoningLevels, ",") != "low,medium,high" {
+		t.Fatalf("unified agy model = %+v", agyModels[0])
+	}
+
+	// Launch resolution maps effort -> suffixed AGY model and clears effort flag.
+	h, m, eff, rp, ok, err := resolveGlobalRouterNativeLaunch(p, "agy", "claude-sonnet-5.5", "medium", policy)
+	if err != nil || !ok || h != "agy" || m != "claude-sonnet-5-5-medium" || eff != "" {
+		t.Fatalf("resolve medium = (%q, %q, %q, ok=%v, err=%v)", h, m, eff, ok, err)
+	}
+	if rp.AccountStrategy != StrategyLargestFirst || rp.EffectiveEnabledModels != nil {
+		t.Fatalf("resolved policy did not apply strategy / strict override: %+v", rp)
+	}
+
+	// No effort uses #1 enabled route in priority order (high).
+	h, m, eff, _, ok, err = resolveGlobalRouterNativeLaunch(p, "", "claude-sonnet-5.5", "", policy)
+	if err != nil || !ok || h != "agy" || m != "claude-sonnet-5-5-high" || eff != "" {
+		t.Fatalf("resolve default = (%q, %q, %q, ok=%v, err=%v)", h, m, eff, ok, err)
+	}
+
+	// Out-of-range effort (xhigh) clamps cleanly to nearest enabled route (high).
+	h, m, eff, _, ok, err = resolveGlobalRouterNativeLaunch(p, "agy", "claude-sonnet-5.5", "xhigh", policy)
+	if err != nil || !ok || h != "agy" || m != "claude-sonnet-5-5-high" || eff != "" {
+		t.Fatalf("resolve clamped xhigh = (%q, %q, %q, ok=%v, err=%v)", h, m, eff, ok, err)
+	}
+
+	// Disabling the low route removes it from catalog and clamps low -> medium.
+	cfg.Models[0].Routes[1].Enabled = false
+	if err := saveGlobalRouterConfig(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cat = buildOrchestratorCatalog(reg, st, snaps, policy, "", "", nil, nil)
+	if len(cat.ModelsByHarness["agy"]) != 1 || strings.Join(cat.ModelsByHarness["agy"][0].ReasoningLevels, ",") != "medium,high" {
+		t.Fatalf("after disabling low, agy catalog = %+v", cat.ModelsByHarness["agy"])
+	}
+	_, m, _, _, ok, err = resolveGlobalRouterNativeLaunch(p, "agy", "claude-sonnet-5.5", "low", policy)
+	if err != nil || !ok || m != "claude-sonnet-5-5-medium" {
+		t.Fatalf("clamped low after disable = (%q, ok=%v, err=%v)", m, ok, err)
+	}
+
+	// Disabled model rejects launch cleanly.
+	cfg.Models[0].Enabled = false
+	if err := saveGlobalRouterConfig(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, _, err := resolveGlobalRouterNativeLaunch(p, "agy", "claude-sonnet-5.5", "high", policy); err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("expected disabled error, got %v", err)
+	}
+}
+
 func TestGlobalRouterCardModelFactsMatch(t *testing.T) {
 	p, reg, st, snaps, policy := globalRouterStrictFixture(t)
 	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{{

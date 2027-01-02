@@ -1616,6 +1616,24 @@ func runCmd(p Paths, args []string) error {
 			}
 		}
 
+		if !globalVirtual && !*editProfileFlag && modelQuery != "" {
+			if resolvedHarness, resolvedModel, resolvedEffort, resolvedPolicy, ok, rerr := resolveGlobalRouterNativeLaunch(p, harness, modelQuery, effortQuery, policy); rerr != nil {
+				return rerr
+			} else if ok {
+				if harness == "" {
+					harness = resolvedHarness
+					var specOK bool
+					spec, _, specOK = findHarnessSpec(harness)
+					if !specOK {
+						return fmt.Errorf("unsupported harness %q", harness)
+					}
+				}
+				modelQuery = resolvedModel
+				effortQuery = resolvedEffort
+				policy = resolvedPolicy
+			}
+		}
+
 		// If --role was given without --profile, auto-route harness + account by --model and Space quota policy
 		if roleStr != "" && !globalVirtual {
 			if !pinned {
