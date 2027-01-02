@@ -317,7 +317,8 @@ function timelineRow(t, event, accounts, index, events, allEvents, active, now) 
   const note = event.kind === "blocked"
     ? [event.status, event.until_ms ? `until ${deadline(event.until_ms)}` : shortReason(rawReason)].filter(Boolean).join(" · ")
     : [previousLabel && `From ${shortAccount(previousLabel)}`, shortReason(rawReason)].filter(Boolean).join(" · ");
-  const details = [eventText(event), account, previousLabel && `From ${previousLabel}`, reason, event.until_ms && `until ${deadline(event.until_ms)}`].filter(Boolean).join(" · ");
+  const routeTag = [event.provider, event.model].filter(Boolean).join(" · ");
+  const details = [eventText(event), routeTag, account, previousLabel && `From ${previousLabel}`, reason, event.until_ms && `until ${deadline(event.until_ms)}`].filter(Boolean).join(" · ");
   return h_flex().id(`pool-activity-event-${event.request ?? "x"}-${event.kind}-${event.attempt ?? 0}-${event.at_ms ?? "x"}-${index}`).h(27).px(8).gap(8).flex_none().items_center().rounded(5)
     .hover(s => s.bg(t.hover))
     .tooltip(details)
@@ -474,7 +475,10 @@ export default class PoolActivity {
     const last = events.find(item => item.account);
     const activeLabels = [...activeByAccount.keys()].map(id => accountMap.get(id)?.label || id);
     const lastLabel = last ? accountMap.get(last.account)?.label || last.account : "None yet";
-    const accountLabel = activeLabels.length > 1 ? activeLabels.map(shortAccount).join(", ") : activeLabels[0] || lastLabel;
+    const route = data.current_route;
+    const routeText = route ? [route.provider, route.model].filter(Boolean).join(" · ") : "";
+    const routeFull = route ? [route.provider, route.model, route.account && route.account !== route.provider ? `(${route.account})` : ""].filter(Boolean).join(" · ") : "";
+    const accountLabel = routeText || (activeLabels.length > 1 ? activeLabels.map(shortAccount).join(", ") : activeLabels[0] || lastLabel);
     const signal = activityStatus(this.state, active, data.events || [], accountMap, now, data.shared_pause, this.error);
     const statusColor = t[signal.tone] ?? t.muted;
     const activeKeys = activeByAccount.size;
@@ -520,12 +524,12 @@ export default class PoolActivity {
           .child(div().truncate().text_size(12).tooltip(this.model).child(this.model))
           .when(Boolean(this.session.previous_model), el => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.muted)
             .tooltip(`Handed off from ${this.session.previous_model}`).child(`Handed off from ${this.session.previous_model}`))))
-        .child(v_flex().flex_none().max_w(190).gap(3)
+        .child(v_flex().flex_none().max_w(240).gap(3)
           .child(div().text_size(10).text_color(t.muted).child(legacy ? "ACTIVE ACCOUNT"
             : active.length && !this.session?.pinned && activeEligibleKeys === 0 ? "ACTIVE · OUTSIDE POOL"
               : active.length ? "ACTIVE NOW" : "LAST USED"))
           .child(div().min_w(0).truncate().text_size(12).text_color(active.length ? t.accent : t.fg)
-            .tooltip(legacy ? "Earlier launches do not report the active account." : activeLabels.join(", ") || lastLabel)
+            .tooltip(legacy ? "Earlier launches do not report the active account." : routeFull || activeLabels.join(", ") || lastLabel)
             .child(legacy ? "Unknown" : accountLabel))))
       .child(legacy
         ? v_flex().h(54).px(16).justify_center().gap(2).flex_none().border_b(1).border_color(t.border)

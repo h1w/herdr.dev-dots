@@ -135,6 +135,31 @@ type globalRouterActivity struct {
 	deadline       time.Time
 	attemptStarted time.Time
 	attempt        int
+	provider       string
+	model          string
+	accountLabel   string
+}
+
+func globalRouterProviderDisplayLabel(providerID, fallbackLabel string) string {
+	switch strings.TrimSpace(providerID) {
+	case "go":
+		return "OpenCode Go"
+	case "zen":
+		return "OpenCode Zen"
+	case "commandcode":
+		return "Command Code"
+	case "zcode":
+		return "ZCode"
+	case googleStudioKeys.ID:
+		return "Google AI Studio"
+	case openRouterKeys.ID:
+		return "OpenRouter"
+	default:
+		if lbl := strings.TrimSpace(fallbackLabel); lbl != "" && lbl != providerID {
+			return lbl
+		}
+		return strings.TrimSpace(providerID)
+	}
 }
 
 func (g *globalRouterGateway) newRequestActivity() *globalRouterActivity {
@@ -145,9 +170,12 @@ func (g *globalRouterGateway) newRequestActivity() *globalRouterActivity {
 	}
 }
 
-func (a *globalRouterActivity) beginAttempt(account string) {
+func (a *globalRouterActivity) beginAttempt(account, provider, model, accountLabel string) {
 	a.attempt++
 	a.attemptStarted = time.Now()
+	a.provider = strings.TrimSpace(provider)
+	a.model = strings.TrimSpace(model)
+	a.accountLabel = strings.TrimSpace(accountLabel)
 	a.emit("attempt", account, 0, "", time.Time{})
 }
 
@@ -164,7 +192,8 @@ func (a *globalRouterActivity) emitFrom(source, kind, account string, status int
 	}
 	e := apiEvent{
 		AtMS: time.Now().UnixMilli(), Request: a.request, Attempt: a.attempt,
-		Kind: kind, Account: account, Status: status, Reason: reason, Source: source,
+		Kind: kind, Account: account, AccountLabel: a.accountLabel, Provider: a.provider, Model: a.model,
+		Status: status, Reason: reason, Source: source,
 	}
 	if !until.IsZero() {
 		e.UntilMS = until.UnixMilli()
@@ -697,7 +726,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			if strings.TrimSpace(cred.baseURL) != "" {
 				credURL = strings.TrimRight(strings.TrimSpace(cred.baseURL), "/") + strings.TrimPrefix(r.URL.Path, "/v1")
 			}
-			activity.beginAttempt(id)
+			activity.beginAttempt(id, globalRouterProviderDisplayLabel(target.ProviderID, target.Provider.Label), target.Model, firstSidebarValue(historyPlainText(cred.label, 128), id))
 			attemptGateway := &apiGateway{
 				route:  apiRoute{provider: target.Provider, paths: g.paths, ws: g.ws},
 				client: g.httpClient(),
@@ -1018,11 +1047,24 @@ func (g *globalRouterGoogleGateway) ServeHTTP(w http.ResponseWriter, r *http.Req
 		googleError(w, http.StatusRequestEntityTooLarge, "Could not read Gemini request (maximum 32 MiB)")
 		return
 	}
+	googleActivity := g.activity
+	if googleActivity != nil {
+		orig := googleActivity
+		googleActivity = func(e apiEvent) {
+			if e.Provider == "" {
+				e.Provider = "Google AI Studio"
+			}
+			if e.Model == "" {
+				e.Model = modelRaw
+			}
+			orig(e)
+		}
+	}
 	attemptGateway := &apiGateway{
 		route: apiRoute{
 			provider: googleStudioKeys, paths: g.paths, ws: g.ws,
 			model:    ModelInfoSnap{ID: googleOpencodeProvider + "/" + modelRaw},
-			activity: g.activity,
+			activity: googleActivity,
 		},
 		client: g.httpClient(),
 	}
@@ -1300,10 +1342,11 @@ type globalRouterActivityMonitor struct {
 	ws      WorkspaceResolution
 	modelID string
 
-	mu      sync.Mutex
-	changed chan struct{}
-	active  map[uint64]apiEvent
-	summary activitySnapshot
+	mu           sync.Mutex
+	changed      chan struct{}
+	active       map[uint64]apiEvent
+	currentRoute *activityRoute
+	summary      activitySnapshot
 }
 
 func newGlobalRouterActivityMonitor(p Paths, ws WorkspaceResolution, modelID string) *globalRouterActivityMonitor {
@@ -1334,12 +1377,31 @@ func (m *globalRouterActivityMonitor) record(event apiEvent) {
 				s.Retries++
 			}
 		}
+		if event.Provider != "" || event.Model != "" || event.Account != "" {
+			m.currentRoute = &activityRoute{
+				Provider: event.Provider,
+				Model:    event.Model,
+				Account:  firstSidebarValue(event.AccountLabel, event.Account),
+				State:    event.Kind,
+			}
+		}
 	default:
 		delete(m.active, event.Request)
 		if event.Kind == "error" {
 			s.Errors++
 		} else if event.Kind == "blocked" && event.Attempt == 0 {
 			s.Blocked++
+		}
+		if event.Kind == "success" && (event.Provider != "" || event.Model != "" || event.Account != "") {
+			m.currentRoute = &activityRoute{
+				Provider: event.Provider,
+				Model:    event.Model,
+				Account:  firstSidebarValue(event.AccountLabel, event.Account),
+				State:    "success",
+			}
+		} else if event.Kind == "error" && m.currentRoute != nil && m.currentRoute.Model == event.Model &&
+			(m.currentRoute.Account == event.Account || (event.AccountLabel != "" && m.currentRoute.Account == event.AccountLabel)) {
+			m.currentRoute.State = "error"
 		}
 	}
 	if len(s.Events) == activityHistory {
@@ -1351,6 +1413,16 @@ func (m *globalRouterActivityMonitor) record(event apiEvent) {
 		close(m.changed)
 		m.changed = nil
 	}
+}
+
+func (m *globalRouterActivityMonitor) currentRouteSnapshot() *activityRoute {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.currentRoute == nil {
+		return nil
+	}
+	cp := *m.currentRoute
+	return &cp
 }
 
 func (m *globalRouterActivityMonitor) snapshot(after *uint64, done <-chan struct{}) activitySnapshot {
@@ -1374,6 +1446,10 @@ func (m *globalRouterActivityMonitor) snapshot(after *uint64, done <-chan struct
 	s.Active = make([]apiEvent, 0, len(m.active))
 	for _, current := range m.active {
 		s.Active = append(s.Active, current)
+	}
+	if m.currentRoute != nil {
+		cp := *m.currentRoute
+		s.CurrentRoute = &cp
 	}
 	m.mu.Unlock()
 	slicesSortActive(s.Active)
@@ -1437,7 +1513,13 @@ func (m *globalRouterActivityMonitor) readAccounts(s *activitySnapshot, now time
 			}
 			seen[key] = true
 			cred := target.Credentials[id]
-			row := activityAccount{ID: id, Label: firstSidebarValue(historyPlainText(cred.label, 128), id)}
+			provLabel := globalRouterProviderDisplayLabel(target.ProviderID, target.Provider.Label)
+			baseLabel := firstSidebarValue(historyPlainText(cred.label, 128), id)
+			rowLabel := baseLabel
+			if provLabel != "" && !strings.HasPrefix(strings.ToLower(baseLabel), strings.ToLower(provLabel)) {
+				rowLabel = provLabel + " · " + baseLabel
+			}
+			row := activityAccount{ID: id, Label: rowLabel}
 			if target.ProviderID == googleStudioKeys.ID {
 				if googleErr != nil || loadErr != nil {
 					row.Reason = "Quota state unavailable"
@@ -1499,6 +1581,13 @@ func (m *globalRouterActivityMonitor) listen(sessionDir string, meta SessionMeta
 				_ = conn.SetDeadline(time.Now().Add(activityRefresh + 2*time.Second))
 				var q activityQuery
 				if json.NewDecoder(io.LimitReader(conn, 4096)).Decode(&q) != nil || !q.matches(meta) {
+					return
+				}
+				if q.SummaryOnly {
+					_ = json.NewEncoder(conn).Encode(activitySnapshot{
+						State:        "live",
+						CurrentRoute: m.currentRouteSnapshot(),
+					})
 					return
 				}
 				_ = json.NewEncoder(conn).Encode(m.snapshot(q.After, done))

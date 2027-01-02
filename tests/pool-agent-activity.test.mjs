@@ -259,3 +259,50 @@ test("compact rail right-click opens a machine-bound monitor for an eligible ter
   assert.equal(opened[0].props.session.machine, "vps");
   assert.equal(opened[0].props.session.id, "work519");
 });
+
+test("sidebar displays live Global Router upstream route line under the session metadata", async () => {
+  poolReads.length = 0;
+  currentSpaces = [{ active: true, machine: "vps" }];
+  currentTerminals = [terminal];
+  poolReply = JSON.stringify({
+    work519: {
+      harness: "opencode",
+      profile: "Orchestrator",
+      account: "Global Router",
+      model: "herdr-pool/deepseek-v4.1-flash-1214",
+      model_label: "DeepSeek V4.1 Flash 1214",
+      activity,
+      active_route: {
+        provider: "OpenCode Go",
+        model: "deepseek-v4.1-flash",
+        account: "OC 1",
+        state: "streaming",
+      },
+    },
+  });
+  const jobs = [];
+  const cx = { timer: { every() {} }, notify() {}, spawn(fn) { jobs.push(fn(cx)); } };
+  const list = new AgentList(cx, true);
+  await Promise.all(jobs);
+
+  const data = list.poolDetails.get("vps");
+  assert.equal(data.routes.get("work519")?.text, "→ OpenCode Go · deepseek-v4.1-flash (OC 1)");
+  assert.equal(data.routes.get("work519")?.active, true);
+
+  list.changed[agent.address] = { at: 1 };
+  const rendered = list.row(
+    theme, agent, { label: "Lead", detail: "Lead" }, data.labels.get("work519"),
+    [], 2, true, false, false, data.activity.get("work519"), data.routes.get("work519"),
+  );
+  const textNodes = [];
+  const collectText = node => {
+    if (typeof node === "string") textNodes.push(node);
+    else if (Array.isArray(node?.items)) for (const c of node.items) collectText(c);
+  };
+  collectText(rendered);
+  assert.ok(textNodes.includes("→ OpenCode Go · deepseek-v4.1-flash (OC 1)"), `missing live route in ${JSON.stringify(textNodes)}`);
+  assert.ok(textNodes.includes("OPENCODE · Orchestrator (Global Router) · DeepSeek V4.1 Flash 1214"), `missing session label in ${JSON.stringify(textNodes)}`);
+
+  currentSpaces = [];
+  poolReply = "{}";
+});

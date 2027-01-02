@@ -327,3 +327,88 @@ func TestCollectSidebarSessionsRFC3339TimezoneComparison(t *testing.T) {
 		t.Errorf("fallback model = %q, want fb-earlier-model (parsed time comparison)", details["t-fb"].Model)
 	}
 }
+
+func TestCollectSidebarSessionsGlobalRouterActiveRoute(t *testing.T) {
+	dir := t.TempDir()
+	p := Paths{
+		ConfigDir:    filepath.Join(dir, "config"),
+		DataDir:      filepath.Join(dir, "data"),
+		SessionsDir:  filepath.Join(dir, "data", "sessions"),
+		RegistryFile: filepath.Join(dir, "config", "accounts.json"),
+	}
+	if err := os.MkdirAll(p.ConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveRegistry(p, defaultRegistry()); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveGlobalRouterConfig(p, GlobalRouterConfig{
+		Version: 1, StrictJEV: true,
+		Models: []GlobalRouterModel{{
+			ID: "deepseek-v4.1-flash-1214", Name: "DeepSeek V4.1 Flash 1214", Kind: "api_pool", Enabled: true,
+			Routes: []GlobalRouterRoute{{Provider: "go", Model: "deepseek-v4.1-flash", Enabled: true}},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	runID := "run-20270102-120000-abcdef"
+	meta := SessionMeta{
+		RunID:               runID,
+		TerminalID:          "t-gr",
+		Harness:             "opencode",
+		Profile:             "orchestrator/opencode",
+		Orchestrator:        true,
+		AccountID:           globalRouterProviderID,
+		APIPoolProvider:     globalRouterProviderID,
+		APIActivityProvider: globalRouterProviderID,
+		Model:               "herdr-pool/deepseek-v4.1-flash-1214",
+		NetworkMode:         NetModeHost,
+		StartedAt:           stamp.Format(time.RFC3339),
+	}
+	if err := saveSessionMeta(p.SessionDir(runID), meta); err != nil {
+		t.Fatal(err)
+	}
+	monitor := newGlobalRouterActivityMonitor(p, WorkspaceResolution{SpaceKey: "/repo", explicitSpace: true}, "deepseek-v4.1-flash-1214")
+	monitor.record(apiEvent{
+		AtMS: time.Now().UnixMilli(), Request: 1, Attempt: 1, Kind: "streaming",
+		Account: "opencode-1", AccountLabel: "OC 1", Provider: "OpenCode Go", Model: "deepseek-v4.1-flash",
+	})
+	stop, err := monitor.listen(p.SessionDir(runID), meta)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer stop()
+
+	details := collectSidebarSessions(p, []sidebarTerminal{
+		{ID: "t-gr", CreatedMS: stamp.UnixMilli(), Orchestrator: "opencode"},
+	})
+	got, ok := details["t-gr"]
+	if !ok {
+		t.Fatalf("expected t-gr in sidebar details, got %#v", details)
+	}
+	if got.Account != "Global Router" || got.ModelLabel != "DeepSeek V4.1 Flash 1214" {
+		t.Fatalf("label = %q / %q, want Global Router / DeepSeek V4.1 Flash 1214", got.Account, got.ModelLabel)
+	}
+	if got.ActiveRoute == nil || got.ActiveRoute.Provider != "OpenCode Go" ||
+		got.ActiveRoute.Model != "deepseek-v4.1-flash" || got.ActiveRoute.Account != "OC 1" ||
+		got.ActiveRoute.State != "streaming" {
+		t.Fatalf("active_route = %#v", got.ActiveRoute)
+	}
+	if got.Activity == nil || got.Activity.Provider != "Global Router" {
+		t.Fatalf("activity = %#v", got.Activity)
+	}
+
+	// After failover to Command Code, sidebar reflects the new upstream route immediately.
+	monitor.record(apiEvent{
+		AtMS: time.Now().UnixMilli(), Request: 2, Attempt: 2, Kind: "success",
+		Account: "commandcode-1", AccountLabel: "CC 1", Provider: "Command Code", Model: "deepseek/deepseek-v4.1-flash",
+	})
+	details2 := collectSidebarSessions(p, []sidebarTerminal{
+		{ID: "t-gr", CreatedMS: stamp.UnixMilli(), Orchestrator: "opencode"},
+	})
+	got2 := details2["t-gr"].ActiveRoute
+	if got2 == nil || got2.Provider != "Command Code" || got2.Model != "deepseek/deepseek-v4.1-flash" || got2.Account != "CC 1" || got2.State != "success" {
+		t.Fatalf("after failover active_route = %#v", got2)
+	}
+}

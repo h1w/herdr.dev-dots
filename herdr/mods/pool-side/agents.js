@@ -48,6 +48,20 @@ function sessionLabel(session) {
     .filter(Boolean).join(" · ");
 }
 
+function formatActiveRoute(route) {
+  if (!route || typeof route !== "object") return null;
+  const provider = String(route.provider ?? "").trim();
+  const model = String(route.model ?? "").trim();
+  const account = String(route.account ?? "").trim();
+  if (!provider && !model && !account) return null;
+  const active = route.state === "attempt" || route.state === "streaming";
+  const failed = route.state === "error";
+  const prefix = active ? "→" : failed ? "!" : "↳";
+  const head = [provider, model].filter(Boolean).join(" · ");
+  const suffix = head && account && account.toLowerCase() !== provider.toLowerCase() ? ` (${account})` : "";
+  return { text: `${prefix} ${head || account}${suffix}`, active, failed };
+}
+
 function openActivityMonitor(address, activity, agentName, machine) {
   const terminal = terminals().find(item => item.address === address);
   if (!terminal || terminal.state !== "live") return;
@@ -197,15 +211,17 @@ export class AgentList {
       try {
         const reply = await readPoolSessions(machine, args, 5000);
         if (reply.code !== 0 || reply.stdout === this.poolDetails.get(machine)?.raw) return;
-        const labels = new Map(), browser = new Set(), activity = new Map();
+        const labels = new Map(), routes = new Map(), browser = new Set(), activity = new Map();
         for (const [id, session] of Object.entries(JSON.parse(reply.stdout))) {
           labels.set(id, sessionLabel(session));
+          const route = formatActiveRoute(session.active_route);
+          if (route) routes.set(id, route);
           if (session.browser === true) browser.add(id);
           if (session.activity?.run_id && session.activity.started_at) {
             activity.set(id, { ...session.activity, model: session.model_label || session.model });
           }
         }
-        this.poolDetails.set(machine, { raw: reply.stdout, labels, browser, activity });
+        this.poolDetails.set(machine, { raw: reply.stdout, labels, routes, browser, activity });
         if (selectedMachine(spaces()) === machine) cx.notify();
       } catch {
         // A missing/unreachable Pool should not affect the native agent list.
@@ -307,7 +323,7 @@ export class AgentList {
     if (this.persist) localStorage.setItem("agents.changed", JSON.stringify(this.changed));
   }
 
-  row(t, a, { label, detail }, metadata, members, now, byPriority, folded, forced, activity) {
+  row(t, a, { label, detail }, metadata, members, now, byPriority, folded, forced, activity, route = null) {
     const toggle = (_e, cx) => {
       cx.stop_propagation();
       saveHelperChoices({ ...helperChoices(), [a.address]: !folded });
@@ -322,10 +338,12 @@ export class AgentList {
     const helperStatus = members.reduce((top, kid) => urgency(kid.status) > urgency(top) ? kid.status : top, null);
     const monitor = activity && (() => openActivityMonitor(a.address, activity, title, machine));
     const browser = !machine && this.poolDetails.get(machine)?.browser?.has(a.address) && browserAction(a);
-    return h_flex().id(`agent-${a.address}`).h(metadata ? 42 : 30).px(8).gap(7).rounded(7).flex_none().items_center()
+    const rowHeight = metadata && route ? 56 : metadata || route ? 42 : 30;
+    const routeColor = route?.failed ? t.blocked : route?.active ? (t.accent ?? t.working ?? t.dim) : (t.muted ?? t.dim);
+    return h_flex().id(`agent-${a.address}`).h(rowHeight).px(8).gap(7).rounded(7).flex_none().items_center()
       .when(a.focused, el => el.bg(t.selected))
       .hover(s => s.bg(t.hover)).cursor_pointer()
-      .tooltip([a.space_name, generatedOrchestratorTab ? null : detail, metadata, machine, activity && "Right-click to monitor pool activity"].filter(Boolean).join(" · "))
+      .tooltip([a.space_name, generatedOrchestratorTab ? null : detail, metadata, route?.text, machine, activity && "Right-click to monitor pool activity"].filter(Boolean).join(" · "))
       .when(Boolean(monitor), el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); monitor(); }))
       .on_hover((over, cx) => {
         const next = over ? a.address : this.hovered === a.address ? null : this.hovered;
@@ -341,7 +359,8 @@ export class AgentList {
           .child(div().min_w(0).truncate().text_color(a.status === "idle" && !a.focused ? t.muted : t.foreground)
             .when(!metadata || (full && detail && !generatedOrchestratorTab), el => el.max_w(full && detail ? 112 : 200)).child(title))
           .when(full && Boolean(detail) && !generatedOrchestratorTab, el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`· ${detail}`))))
-        .when(Boolean(metadata), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(metadata))))
+        .when(Boolean(metadata), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(metadata)))
+        .when(Boolean(route), el => el.child(div().min_w(0).truncate().text_size(10.5).text_color(routeColor).child(route.text))))
       .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
       .when(members.length > 0, el => el.child(h_flex().id(`helper-fold-${a.address}`).gap(2).flex_none().items_center()
         .text_size(11.5).text_color(folded ? t[helperStatus] ?? t.dim : t.dim)
@@ -367,23 +386,26 @@ export class AgentList {
       .child(mark(t, a.status, byPriority && !a.pinned));
   }
 
-  subRow(t, parent, { terminal: k, status, lines }, metadata, shown, listed, byPriority, activity) {
+  subRow(t, parent, { terminal: k, status, lines }, metadata, shown, listed, byPriority, activity, route = null) {
     const pic = appIcon(k.program, 14, t);
     const title = k.name || k.template || k.program?.name || k.address;
     const machine = k.address.includes("/") ? k.address.slice(0, k.address.indexOf("/")) : null;
     const monitor = activity && (() => openActivityMonitor(k.address, activity, title, machine));
-    return h_flex().id(`helper-${parent}-${k.address}`).h(metadata ? 38 : 26).pl(28).pr(8).rounded(7).flex_none().items_center()
+    const rowHeight = metadata && route ? 52 : metadata || route ? 38 : 26;
+    const routeColor = route?.failed ? t.blocked : route?.active ? (t.accent ?? t.working ?? t.dim) : (t.muted ?? t.dim);
+    return h_flex().id(`helper-${parent}-${k.address}`).h(rowHeight).pl(28).pr(8).rounded(7).flex_none().items_center()
       .when(k.address === shown, el => el.bg(t.selected)).hover(s => s.bg(t.hover)).cursor_pointer()
-      .when(Boolean(metadata || monitor), el => el.tooltip([title, metadata, monitor && "Right-click to monitor pool activity"].filter(Boolean).join(" · ")))
+      .when(Boolean(metadata || route || monitor), el => el.tooltip([title, metadata, route?.text, monitor && "Right-click to monitor pool activity"].filter(Boolean).join(" · ")))
       .when(Boolean(monitor), el => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); monitor(); }))
       .on_click(() => run(listed.has(k.address) ? "pane.focus" : "terminal.peek", { terminal: k.address }))
-      .children(lines.map(line => div().self_start().mt(-4).w(9).h(metadata ? 23 : 17).mr(4).flex_none()
+      .children(lines.map(line => div().self_start().mt(-4).w(9).h(metadata && route ? 30 : metadata || route ? 23 : 17).mr(4).flex_none()
         .when(Boolean(line), el => el.border_l(1.5).border_color(t.input))
         .when(line === "└" || line === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
       .child(div().flex_1().min_w(0).flex().flex_col()
         .child(div().min_w(0).truncate().text_color(k.address === shown ? t.foreground : t.muted).child(title))
-        .when(Boolean(metadata), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(metadata))))
+        .when(Boolean(metadata), el => el.child(div().min_w(0).truncate().text_size(11).text_color(t.dim).child(metadata)))
+        .when(Boolean(route), el => el.child(div().min_w(0).truncate().text_size(10.5).text_color(routeColor).child(route.text))))
       .when(Boolean(monitor), el => el.child(poolEntry(t, k.address, monitor)))
       .child(mark(t, status, byPriority));
   }
@@ -392,6 +414,8 @@ export class AgentList {
     const all = terminals();
     const labels = this.poolDetails.get(machine)?.labels;
     const metadata = address => labels?.get(address.slice(address.indexOf("/") + 1));
+    const routes = this.poolDetails.get(machine)?.routes;
+    const routeFor = address => routes?.get(address.slice(address.indexOf("/") + 1)) ?? null;
     const activities = this.poolDetails.get(machine)?.activity;
     const activityFor = address => activities?.get(address.slice(address.indexOf("/") + 1));
     if (this.persist) this.restorePins(all);
@@ -488,8 +512,8 @@ export class AgentList {
         const forced = kids.some(k => k.status === "blocked");
         // Until the person chooses, the layout's option decides; a helper that needs you always shows.
         const folded = (choices[a.address] ?? foldByDefault) && !forced;
-        return [this.row(t, a, titles.get(a.address), metadata(a.address), kids, now, byPriority, folded, forced, activityFor(a.address)),
-          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, metadata(k.terminal.address), shown, listed, byPriority, activityFor(k.terminal.address))))];
+        return [this.row(t, a, titles.get(a.address), metadata(a.address), kids, now, byPriority, folded, forced, activityFor(a.address), routeFor(a.address)),
+          ...(folded ? [] : kids.map(k => this.subRow(t, a.address, k, metadata(k.terminal.address), shown, listed, byPriority, activityFor(k.terminal.address), routeFor(k.terminal.address))))];
       }) : [])];
     });
   }

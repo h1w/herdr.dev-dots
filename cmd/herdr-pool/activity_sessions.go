@@ -18,6 +18,7 @@ type activityQuery struct {
 	CreatedMS    int64   `json:"created_ms"`
 	After        *uint64 `json:"after,omitempty"`
 	ClientStatus bool    `json:"client_status,omitempty"`
+	SummaryOnly  bool    `json:"summary_only,omitempty"`
 }
 
 func (q activityQuery) matches(meta SessionMeta) bool {
@@ -121,6 +122,48 @@ func sessionActivity(p Paths, q activityQuery) activitySnapshot {
 		snapshot.ClientRetry = readOpenCodeRetry(q, snapshot.NowMS)
 	}
 	return snapshot
+}
+
+// sessionActiveRoute performs a fast local socket probe (summary_only) to fetch
+// the currently active or last-used upstream route for a live Global Router
+// gateway without loading quota stores or waiting for events.
+func sessionActiveRoute(p Paths, meta SessionMeta, terminal sidebarTerminal) *activityRoute {
+	if meta.APIActivityProvider == "" || !validRunID(meta.RunID) || meta.TerminalID == "" || meta.StartedAt == "" {
+		return nil
+	}
+	q := activityQuery{
+		RunID:       meta.RunID,
+		StartedAt:   meta.StartedAt,
+		ID:          meta.TerminalID,
+		CreatedMS:   terminal.CreatedMS,
+		SummaryOnly: true,
+	}
+	if !q.matches(meta) {
+		return nil
+	}
+	dir, err := os.Open(p.SessionDir(meta.RunID))
+	if err != nil {
+		return nil
+	}
+	defer dir.Close()
+	conn, err := net.DialTimeout("unix", activitySocket(dir), 150*time.Millisecond)
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(200 * time.Millisecond))
+	var snapshot activitySnapshot
+	if json.NewEncoder(conn).Encode(q) != nil || json.NewDecoder(io.LimitReader(conn, 1<<18)).Decode(&snapshot) != nil {
+		return nil
+	}
+	if snapshot.State != "live" || snapshot.CurrentRoute == nil {
+		return nil
+	}
+	r := *snapshot.CurrentRoute
+	if r.Provider == "" && r.Model == "" && r.Account == "" {
+		return nil
+	}
+	return &r
 }
 
 // Older gateways have no event stream. Shared observations under today's Space

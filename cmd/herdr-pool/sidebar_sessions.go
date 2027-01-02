@@ -20,14 +20,15 @@ type sidebarTerminal struct {
 // Keep this projection separate from session listings, which also contain task
 // prompts, paths and other data the sidebar does not need.
 type sidebarSession struct {
-	Harness    string           `json:"harness"`
-	Profile    string           `json:"profile"`
-	Account    string           `json:"account,omitempty"`
-	Model      string           `json:"model,omitempty"`
-	ModelLabel string           `json:"model_label,omitempty"`
-	Effort     string           `json:"effort,omitempty"`
-	Activity   *sidebarActivity `json:"activity,omitempty"`
-	Browser    bool             `json:"browser,omitempty"`
+	Harness     string           `json:"harness"`
+	Profile     string           `json:"profile"`
+	Account     string           `json:"account,omitempty"`
+	Model       string           `json:"model,omitempty"`
+	ModelLabel  string           `json:"model_label,omitempty"`
+	Effort      string           `json:"effort,omitempty"`
+	Activity    *sidebarActivity `json:"activity,omitempty"`
+	ActiveRoute *activityRoute   `json:"active_route,omitempty"`
+	Browser     bool             `json:"browser,omitempty"`
 }
 
 type sidebarActivity struct {
@@ -213,6 +214,26 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 			row.Account = "gai-pool"
 		case openRouterKeys.ID:
 			row.Account = "or-pool"
+		case globalRouterProviderID:
+			row.Account = "Global Router"
+			slug := strings.TrimPrefix(model, globalRouterProviderID+"/")
+			row.ModelLabel = slug
+			if cfg, cfgErr := loadGlobalRouterConfig(p); cfgErr == nil {
+				if grModel, _, ok := findGlobalRouterModel(cfg, slug); ok && strings.TrimSpace(grModel.Name) != "" {
+					row.ModelLabel = strings.TrimSpace(grModel.Name)
+				}
+			}
+			if row.Activity != nil {
+				row.Activity.Provider = "Global Router"
+			}
+			if activeRoute := sessionActiveRoute(p, meta, terminal); activeRoute != nil {
+				if activeRoute.Account != "" {
+					if lbl := strings.TrimSpace(labels[activeRoute.Account]); lbl != "" {
+						activeRoute.Account = lbl
+					}
+				}
+				row.ActiveRoute = activeRoute
+			}
 		default:
 			// A provider may have been removed since launch. Never display
 			// an unrecognized marker or a generated registration ID as its name.

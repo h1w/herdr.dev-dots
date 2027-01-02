@@ -23,7 +23,10 @@ type apiEvent struct {
 	Request    uint64 `json:"request"`
 	Attempt    int    `json:"attempt"`
 	Kind       string `json:"kind"`
-	Account    string `json:"account,omitempty"`
+	Account      string `json:"account,omitempty"`
+	AccountLabel string `json:"account_label,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Model        string `json:"model,omitempty"`
 	Status     int    `json:"status,omitempty"`
 	Source     string `json:"source,omitempty"`
 	Reason     string `json:"reason,omitempty"`

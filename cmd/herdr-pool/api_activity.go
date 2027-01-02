@@ -40,6 +40,7 @@ type activitySnapshot struct {
 	Active           []apiEvent        `json:"active"`
 	Events           []apiEvent        `json:"events"`
 	Accounts         []activityAccount `json:"accounts"`
+	CurrentRoute     *activityRoute    `json:"current_route,omitempty"`
 	SharedPause      *activityPause    `json:"shared_pause,omitempty"`
 	JEVPausedUntilMS int64             `json:"jev_paused_until_ms,omitempty"`
 	ClientRetry      *activityRetry    `json:"client_retry,omitempty"`
@@ -54,6 +55,13 @@ type activitySnapshot struct {
 	ConnectTimeoutMS int64 `json:"connect_timeout_ms,omitempty"`
 	InitialTimeoutMS int64 `json:"initial_timeout_ms,omitempty"`
 	AttemptTimeoutMS int64 `json:"attempt_timeout_ms,omitempty"`
+}
+
+type activityRoute struct {
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Account  string `json:"account,omitempty"`
+	State    string `json:"state,omitempty"`
 }
 
 type activityPause struct {
