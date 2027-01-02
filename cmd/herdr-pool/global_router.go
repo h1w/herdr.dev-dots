@@ -628,6 +628,7 @@ func globalRouterNativeLaunchPolicy(p Paths, harness, model string, policy Resol
 				policy.AccountStrategy = globalRouterEffectiveStrategy(candidate, policy)
 				if cfg.StrictJEV {
 					policy.EffectiveEnabledModels = nil
+					policy.EffectiveDisabledModels = nil
 					policy.EffectiveDisabledEfforts = nil
 				}
 				return policy
@@ -671,6 +672,7 @@ func resolveGlobalRouterNativeLaunch(p Paths, harness, modelQuery, effortQuery s
 		outPolicy.AccountStrategy = globalRouterEffectiveStrategy(candidate, policy)
 		if cfg.StrictJEV {
 			outPolicy.EffectiveEnabledModels = nil
+			outPolicy.EffectiveDisabledModels = nil
 			outPolicy.EffectiveDisabledEfforts = nil
 		}
 		if info, isVariant := inspectGlobalRouterNativeEffortModel(candidate); isVariant {
@@ -1732,27 +1734,29 @@ func globalRouterCardModelForRoute(model GlobalRouterModel, route GlobalRouterRo
 	return model.ID
 }
 
-func globalRouterNativeRouteEligible(reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap, policy ResolvedSpacePolicy, route GlobalRouterRoute, exclude map[string]bool) bool {
+func globalRouterNativeRouteCandidates(reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap, policy ResolvedSpacePolicy, route GlobalRouterRoute, exclude map[string]bool) ([]RankedAccount, []ExhaustedAccount) {
 	harness := strings.ToLower(strings.TrimSpace(route.Harness))
-	if !globalRouterNativeHarnesses[harness] {
-		return false
+	model := strings.TrimSpace(route.Model)
+	if !globalRouterNativeHarnesses[harness] || model == "" {
+		return nil, nil
 	}
-	for _, acc := range st.Accounts {
-		if acc.Pending || acc.ManualOnly || exclude[acc.ID] {
-			continue
+	rankPolicy := policy
+	rankPolicy.EffectiveEnabledModels = nil
+	rankPolicy.EffectiveDisabledModels = nil
+	rankPolicy.EffectiveDisabledEfforts = nil
+	effort := strings.ToLower(strings.TrimSpace(route.Effort))
+	if harness == "agy" {
+		if _, _, hasSuffix := splitNativeEffortModel(harness, model, ""); hasSuffix {
+			effort = ""
 		}
-		if !accountSupportsHarnessStatus(acc, harness) {
-			continue
-		}
-		if isOpencodeAPIAccount(acc.Harness, acc.Provider) {
-			continue
-		}
-		if !slices.Contains(policy.AllowedAccounts, acc.ID) {
-			continue
-		}
-		return true
 	}
-	return false
+	ranked, exhausted, _ := rankCandidatesForModelWithEffort(reg, st, snaps, rankPolicy, harness, "", model, effort, exclude, nil)
+	return ranked, exhausted
+}
+
+func globalRouterNativeRouteEligible(reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap, policy ResolvedSpacePolicy, route GlobalRouterRoute, exclude map[string]bool) bool {
+	ranked, _ := globalRouterNativeRouteCandidates(reg, st, snaps, policy, route, exclude)
+	return len(ranked) > 0
 }
 
 func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap, policy ResolvedSpacePolicy, harnessFilter string, exclude map[string]bool) (map[string][]OrchestratorModel, bool) {
@@ -2116,7 +2120,8 @@ func buildGlobalRouterStatusForConfig(p Paths, ws WorkspaceResolution, cfg Globa
 					rs.Missing = true
 					ms.MissingRoutes++
 				}
-				if globalRouterNativeRouteEligible(reg, st, snaps, policy, route, nil) {
+				ranked, exhausted := globalRouterNativeRouteCandidates(reg, st, snaps, policy, route, nil)
+				if len(ranked) > 0 {
 					rs.Ready = true
 					if rs.Missing {
 						rs.Reason = "not in harness catalog"
@@ -2126,6 +2131,12 @@ func buildGlobalRouterStatusForConfig(p Paths, ws WorkspaceResolution, cfg Globa
 					}
 				} else {
 					rs.Reason = "no eligible account"
+					for _, ex := range exhausted {
+						if ex.Status == "exhausted" {
+							rs.Reason = "quota exhausted"
+							break
+						}
+					}
 				}
 				ms.RouteStatus[i] = rs
 			}

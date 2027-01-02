@@ -252,7 +252,11 @@ func TestGlobalRouterStrictJevNativeModelCatalog(t *testing.T) {
 		Spaces:   map[string]ResolvedSpacePolicy{},
 	}
 	snaps := map[string]AccountQuotaSnap{
-		"codex-1": {AccountID: "codex-1", Harness: "codex", Status: "ok", Models: []ModelInfoSnap{{ID: "gpt-5", Name: "GPT 5", ReasoningLevels: []string{"low", "high"}}}},
+		"codex-1": {
+			AccountID: "codex-1", Harness: "codex", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{Primary: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 80}, Weekly: &QuotaBucketSnap{RemainingPercent: 90}}},
+			Models: []ModelInfoSnap{{ID: "gpt-5", Name: "GPT 5", ReasoningLevels: []string{"low", "high"}}},
+		},
 	}
 	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{{
 		ID: "native-codex", Name: "Native Codex", Kind: "native", Enabled: true,
@@ -297,11 +301,19 @@ func TestGlobalRouterNativeAgyEffortVariantsCatalogAndLaunch(t *testing.T) {
 		Spaces:   map[string]ResolvedSpacePolicy{},
 	}
 	snaps := map[string]AccountQuotaSnap{
-		"agy-1": {AccountID: "agy-1", Harness: "agy", Status: "ok", Models: []ModelInfoSnap{
-			{ID: "claude-sonnet-5-5-high", Name: "Claude Sonnet 5.5 High", ContextWindow: 200000, MaxOutputTokens: 16000},
-			{ID: "claude-sonnet-5-5-medium", Name: "Claude Sonnet 5.5 Medium", ContextWindow: 200000, MaxOutputTokens: 16000},
-			{ID: "claude-sonnet-5-5-low", Name: "Claude Sonnet 5.5 Low", ContextWindow: 200000, MaxOutputTokens: 16000},
-		}},
+		"agy-1": {
+			AccountID: "agy-1", Harness: "agy", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{
+				Primary:    &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 85}, Weekly: &QuotaBucketSnap{RemainingPercent: 90}},
+				Gemini:     &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 85}, Weekly: &QuotaBucketSnap{RemainingPercent: 90}},
+				ThirdParty: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 75}, Weekly: &QuotaBucketSnap{RemainingPercent: 80}},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "claude-sonnet-5-5-high", Name: "Claude Sonnet 5.5 High", ContextWindow: 200000, MaxOutputTokens: 16000},
+				{ID: "claude-sonnet-5-5-medium", Name: "Claude Sonnet 5.5 Medium", ContextWindow: 200000, MaxOutputTokens: 16000},
+				{ID: "claude-sonnet-5-5-low", Name: "Claude Sonnet 5.5 Low", ContextWindow: 200000, MaxOutputTokens: 16000},
+			},
+		},
 	}
 	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{{
 		ID: "claude-sonnet-5.5", Name: "Claude Sonnet 5.5", Kind: "native", Enabled: true,
@@ -368,6 +380,73 @@ func TestGlobalRouterNativeAgyEffortVariantsCatalogAndLaunch(t *testing.T) {
 	}
 	if _, _, _, _, _, err := resolveGlobalRouterNativeLaunch(p, "agy", "claude-sonnet-5.5", "high", policy); err == nil || !strings.Contains(err.Error(), "disabled") {
 		t.Fatalf("expected disabled error, got %v", err)
+	}
+}
+
+func TestGlobalRouterNativeExcludesExhaustedQuotaGroupFromJEV(t *testing.T) {
+	p := globalRouterTestPaths(t)
+	reg := defaultRegistry()
+	reg.paths = p
+	reg.Accounts = []Account{{ID: "agy-1", Harness: "agy", Number: 1, Label: "AGY 1", AllowHerdr: true}}
+	policy := ResolvedSpacePolicy{
+		AllowedProfiles:         []string{"agy/developer"},
+		AllowedAccounts:         []string{"agy-1"},
+		MinQuotaPct:             1,
+		EffectiveDisabledModels: map[string][]string{"agy-1": {"gemini-helium-low", "gemini-helium-medium", "gemini-helium-high"}},
+	}
+	st := PoolStatus{
+		Profiles: []ProfileInfo{{ID: "agy/developer", Harness: "agy", Name: "developer", Enabled: true}},
+		Accounts: []AccountStatus{{ID: "agy-1", Harness: "agy", AllowHerdr: true, Active: true}},
+		Spaces:   map[string]ResolvedSpacePolicy{},
+	}
+	// Gemini quota is healthy (80%), but ThirdParty (Claude) weekly quota is 0%!
+	snaps := map[string]AccountQuotaSnap{
+		"agy-1": {
+			AccountID: "agy-1", Harness: "agy", Status: "ok",
+			Limits: AccountQuotaLimitsSnap{
+				Primary:    &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 80}, Weekly: &QuotaBucketSnap{RemainingPercent: 80}},
+				Gemini:     &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 80}, Weekly: &QuotaBucketSnap{RemainingPercent: 80}},
+				ThirdParty: &QuotaGroupSnap{FiveHour: &QuotaBucketSnap{RemainingPercent: 100}, Weekly: &QuotaBucketSnap{RemainingPercent: 0, ResetTime: "2027-01-05T08:00:00Z"}},
+			},
+			Models: []ModelInfoSnap{
+				{ID: "claude-opus-5-5-high", Name: "Claude Opus 5.5 High"},
+				{ID: "claude-sonnet-5-5-high", Name: "Claude Sonnet 5.5 High"},
+				{ID: "gemini-helium-low", Name: "Gemini Helium Low"},
+				{ID: "gemini-helium-medium", Name: "Gemini Helium Medium"},
+				{ID: "gemini-helium-high", Name: "Gemini Helium High"},
+			},
+		},
+	}
+	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{
+		{
+			ID: "claude-opus-5-5", Name: "Claude Opus 5.5", Kind: "native", Enabled: true,
+			Routes: []GlobalRouterRoute{{Harness: "agy", Model: "claude-opus-5-5-high", Enabled: true}},
+		},
+		{
+			ID: "claude-sonnet-5.5", Name: "Claude Sonnet 5.5", Kind: "native", Enabled: true,
+			Routes: []GlobalRouterRoute{{Harness: "agy", Model: "claude-sonnet-5-5-high", Enabled: true}},
+		},
+		{
+			ID: "gemini-4-helium", Name: "Gemini 4 Helium", Kind: "native", Enabled: true,
+			Routes: []GlobalRouterRoute{
+				{Harness: "agy", Model: "gemini-helium-low", Enabled: true},
+				{Harness: "agy", Model: "gemini-helium-medium", Enabled: true},
+				{Harness: "agy", Model: "gemini-helium-high", Enabled: true},
+			},
+		},
+	}}
+	if err := saveGlobalRouterConfig(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cat := buildOrchestratorCatalog(reg, st, snaps, policy, "", "", nil, nil)
+	models := cat.ModelsByHarness["agy"]
+	if len(models) != 1 || models[0].ID != "gemini-4-helium" {
+		t.Fatalf("expected only gemini-4-helium when Claude third_party weekly quota=0%%, got %+v", models)
+	}
+	// Launch resolution for gemini-4-helium also clears EffectiveDisabledModels in strict JEV mode.
+	_, resolvedModel, _, resolvedPolicy, ok, err := resolveGlobalRouterNativeLaunch(p, "agy", "gemini-4-helium", "high", policy)
+	if err != nil || !ok || resolvedModel != "gemini-helium-high" || resolvedPolicy.EffectiveDisabledModels != nil {
+		t.Fatalf("resolve launch = model=%q ok=%v err=%v disabled=%v", resolvedModel, ok, err, resolvedPolicy.EffectiveDisabledModels)
 	}
 }
 
