@@ -166,7 +166,7 @@ function routeProtocol(provider, modelId) {
   return "openai";
 }
 
-const MODEL_LIST_PAGE_SIZE = 20;
+const MODEL_LIST_PAGE_SIZE = 50;
 
 const ROUTE_EFFORT_OPTIONS = [
   { value: "", label: "Auto" },
@@ -1233,7 +1233,14 @@ export class GlobalRouterPanel {
   }
 
   filteredModels() {
-    const models = this.config?.models ?? [];
+    const models = [...(this.config?.models ?? [])];
+    models.sort((a, b) => {
+      const nameA = String(a.name || a.id || "");
+      const nameB = String(b.name || b.id || "");
+      const cmp = nameA.localeCompare(nameB, undefined, { sensitivity: "base", numeric: true });
+      if (cmp !== 0) return cmp;
+      return String(a.id || "").localeCompare(String(b.id || ""), undefined, { sensitivity: "base", numeric: true });
+    });
     const query = String(this.listQuery || "").trim();
     if (!query) return models;
     return models.filter((model) => {

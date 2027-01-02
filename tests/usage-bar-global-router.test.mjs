@@ -993,32 +993,38 @@ test("native AGY effort-suffix routes render unified efforts pill and default ma
   assert.ok(containsText(expanded, "low"));
 });
 
-test("paginates and filters large model lists so render stays bounded", async () => {
+test("sorts alphabetically, paginates at 50 per page, and filters large model lists", async () => {
   const status = baseStatus();
-  status.config.models = Array.from({ length: 45 }, (_, idx) => ({
-    id: `model-${String(idx + 1).padStart(2, "0")}`,
-    name: `Model ${idx + 1}`,
-    kind: "api_pool",
-    enabled: true,
-    strategy: "",
-    tier: "auto",
-    note: "",
-    card_model: "",
-    routes: [{ provider: "go", model: `m-${idx + 1}`, enabled: true }],
-  }));
+  status.config.models = Array.from({ length: 65 }, (_, idx) => {
+    const num = 65 - idx;
+    return {
+      id: `model-${String(num).padStart(2, "0")}`,
+      name: `Model ${String(num).padStart(2, "0")}`,
+      kind: "api_pool",
+      enabled: true,
+      strategy: "",
+      tier: "auto",
+      note: "",
+      card_model: "",
+      routes: [{ provider: "go", model: `m-${num}`, enabled: true }],
+    };
+  });
   const f = await panelFixture(status);
   await f.loadFirst();
   let tree = f.panel.render(theme);
+  const listNode = findNode(tree, "gr-model-list");
+  assert.ok(listNode);
+  assert.equal(listNode.items[0].key, "gr-model-model-01", "models are sorted alphabetically");
+  assert.equal(listNode.items[49].key, "gr-model-model-50", "page 1 renders up to 50 models");
   assert.ok(findNode(tree, "gr-list-tools"));
-  assert.ok(findNode(tree, "gr-model-model-01"));
-  assert.ok(findNode(tree, "gr-model-model-20"));
-  assert.equal(findNode(tree, "gr-model-model-21"), undefined, "page 1 caps rendered rows at 20");
+  assert.equal(findNode(tree, "gr-model-model-51"), undefined, "page 1 caps rendered rows at 50");
   await click(f, "gr-page-next");
   tree = f.panel.render(theme);
-  assert.equal(findNode(tree, "gr-model-model-20"), undefined);
-  assert.ok(findNode(tree, "gr-model-model-21"));
-  setInput(f.panel, f.panel.listSearchInput, "model-45", f.cx);
+  assert.equal(findNode(tree, "gr-model-model-50"), undefined);
+  assert.ok(findNode(tree, "gr-model-model-51"));
+  assert.ok(findNode(tree, "gr-model-model-65"));
+  setInput(f.panel, f.panel.listSearchInput, "model-65", f.cx);
   tree = f.panel.render(theme);
-  assert.ok(findNode(tree, "gr-model-model-45"));
-  assert.equal(findNode(tree, "gr-model-model-21"), undefined);
+  assert.ok(findNode(tree, "gr-model-model-65"));
+  assert.equal(findNode(tree, "gr-model-model-51"), undefined);
 });
