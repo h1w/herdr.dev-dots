@@ -548,8 +548,8 @@ export class SpaceList {
         mod: "usage-bar",
         kind: "dialog",
         modal: false,
-        width: 780,
-        height: 660,
+        width: 0.75,
+        height: 0.75,
         props: {
           view: "space-policy",
           machine: w.machine ?? null,

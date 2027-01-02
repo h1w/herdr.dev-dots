@@ -96,7 +96,7 @@ function shortReason(reason) {
 function shortAccount(label) {
   const compact = (label || "—").replace(/^Google AI Studio (\d+)$/i, "GAI $1").replace(/^OpenRouter (\d+)$/i, "OR $1");
   const chars = [...compact];
-  return chars.length <= 12 ? compact : chars.slice(0, 6).join("") + "…" + chars.slice(-4).join("");
+  return chars.length <= 26 ? compact : chars.slice(0, 18).join("") + "…" + chars.slice(-6).join("");
 }
 
 // Timeline events are newest first. Keep the latest state of each attempt,
@@ -323,10 +323,10 @@ function timelineRow(t, event, accounts, index, events, allEvents, active, now) 
     .hover(s => s.bg(t.hover))
     .tooltip(details)
     .child(div().w(60).flex_none().text_size(11).text_color(t.muted).child(time(event.at_ms)))
-    .child(div().w(86).flex_none().truncate().text_size(11.5).text_color(attempt ? t.accent : t.muted).child(request + attempt))
-    .child(div().w(114).flex_none().truncate().text_size(11.5).font_medium().text_color(failed ? t.bad : event.kind === "success" ? t.good : t.fg).child(status))
-    .child(div().w(86).flex_none().truncate().text_size(11.5).text_color(t.fg).child(shortAccount(account)))
-    .child(div().w(52).flex_none().truncate().text_size(11).text_color(t.muted).child(duration))
+    .child(div().w(96).flex_none().truncate().text_size(11.5).text_color(attempt ? t.accent : t.muted).child(request + attempt))
+    .child(div().w(130).flex_none().truncate().text_size(11.5).font_medium().text_color(failed ? t.bad : event.kind === "success" ? t.good : t.fg).child(status))
+    .child(div().w(190).flex_none().truncate().text_size(11.5).text_color(t.fg).child(shortAccount(account)))
+    .child(div().w(58).flex_none().truncate().text_size(11).text_color(t.muted).child(duration))
     .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(previousLabel ? t.accent : t.muted).child(note));
 }
 
@@ -508,7 +508,7 @@ export default class PoolActivity {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(() => this.close())
       .child(svg("mods/workspace-chrome/x.svg").size(13));
     const retry = this.error || this.state === "unavailable";
-    return v_flex().id("pool-activity-window").w(620).h(570).min_w(480).min_h(420).overflow_hidden()
+    return v_flex().id("pool-activity-window").size_full().min_w(480).min_h(420).overflow_hidden()
       .bg(t.bg).text_color(t.fg).border(1).border_color(t.border).rounded(9)
       .child(h_flex().h(48).px(16).gap(12).flex_none().items_center().border_b(1).border_color(t.border)
         .child(v_flex().flex_1().min_w(0).gap(2)
@@ -524,7 +524,7 @@ export default class PoolActivity {
           .child(div().truncate().text_size(12).tooltip(this.model).child(this.model))
           .when(Boolean(this.session.previous_model), el => el.child(div().min_w(0).truncate().text_size(10.5).text_color(t.muted)
             .tooltip(`Handed off from ${this.session.previous_model}`).child(`Handed off from ${this.session.previous_model}`))))
-        .child(v_flex().flex_none().max_w(240).gap(3)
+        .child(v_flex().flex_none().max_w(420).gap(3)
           .child(div().text_size(10).text_color(t.muted).child(legacy ? "ACTIVE ACCOUNT"
             : active.length && !this.session?.pinned && activeEligibleKeys === 0 ? "ACTIVE · OUTSIDE POOL"
               : active.length ? "ACTIVE NOW" : "LAST USED"))
@@ -560,7 +560,7 @@ export default class PoolActivity {
             .child([counts, activeOutsidePoolKeys > 0 && `${activeOutsidePoolKeys} active outside pool`, excluded].filter(Boolean).join(" · "))))
         .child(v_flex().id("pool-activity-accounts").min_h(0).gap(2)
           .when(legacy, el => el.flex_1())
-          .when(!legacy, el => el.flex_none().h(Math.min(5, Math.max(accounts.length, 1)) * 33))
+          .when(!legacy, el => el.flex_none().h(Math.min(8, Math.max(accounts.length, 1)) * 33))
           .overflow_y_scrollbar().mode("hover")
           .children(orderedAccounts.length ? orderedAccounts.map(account => accountRow(t, account, now, activeByAccount.get(account.id)))
             : [div().px(9).py(6).text_size(11.5).text_color(t.muted).child(

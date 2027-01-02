@@ -2378,8 +2378,8 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      width: 760,
-      height: 620,
+      width: 0.75,
+      height: 0.75,
       props: {
         view: "limits",
         machine: this.target.machine,
@@ -2399,8 +2399,8 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      width: 660,
-      height: 540,
+      width: 0.75,
+      height: 0.75,
       props: {
         view: "orchestrator-launcher",
         machine: this.target.machine,
@@ -2775,8 +2775,8 @@ export default class UsageBar extends View {
       mod: "usage-bar",
       kind: "dialog",
       modal: true,
-      width: 780,
-      height: 660,
+      width: 0.75,
+      height: 0.75,
       props: {
         view: "profile-edit",
         machine: this.target.machine,
@@ -3505,8 +3505,8 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      width: 724,
-      height: 704,
+      width: 0.75,
+      height: 0.75,
       props: {
         view: "model-info",
         machine: this.target.machine,
