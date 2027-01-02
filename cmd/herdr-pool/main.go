@@ -1572,6 +1572,7 @@ Usage:
   herdr-pool status [--reconcile]
   herdr-pool reconcile [--container NAME]
   herdr-pool add <%s> [--label NAME] [--show-usage=true] [--allow-herdr=true]
+  herdr-pool sync-account <source> ...
   herdr-pool import <%s> (--file <path> | --stdin) [--label NAME] [--show-usage=true] [--allow-herdr=true]
   herdr-pool set-auth <account-id> (--file <path> | --stdin)
   herdr-pool remove <account-id>
@@ -1624,6 +1625,7 @@ Usage:
   herdr-pool sessions [--active]
   herdr-pool sessions --sidebar <terminals-json> | --activity <launch-json> | --artifact <link-json>
   herdr-pool dedupe-cache [--apply]
+  herdr-pool gc [--max-age 14d] [--keep-meta] [--apply] [--json]
   herdr-pool handoff <run-id> [--format json|markdown]
   herdr-pool sync-templates
   herdr-pool migrate-volume <podman-volume> <%s> [--label NAME]
@@ -1694,6 +1696,8 @@ func main() {
 		cmdSessions(p, os.Args[2:])
 	case "dedupe-cache":
 		cmdDedupeCache(p, os.Args[2:])
+	case "gc":
+		cmdGC(p, os.Args[2:])
 	case "handoff":
 		cmdHandoff(p, os.Args[2:])
 	case "sync-templates":

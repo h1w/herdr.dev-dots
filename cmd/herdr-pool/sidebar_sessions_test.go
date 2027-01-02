@@ -192,3 +192,138 @@ func TestCollectSidebarSessionsPoolLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectSidebarSessionsLeasedFastPath(t *testing.T) {
+	dir := t.TempDir()
+	p := Paths{
+		DataDir:      dir,
+		SessionsDir:  filepath.Join(dir, "sessions"),
+		LeasesDir:    filepath.Join(dir, "leases"),
+		RegistryFile: filepath.Join(dir, "accounts.json"),
+	}
+	if err := os.MkdirAll(p.LeasesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.RegistryFile, []byte(`{"accounts":[{"id":"codex-1","label":"CODEX 1","harness":"codex"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	save := func(id string, offset time.Duration, meta SessionMeta) {
+		t.Helper()
+		meta.RunID = id
+		meta.StartedAt = stamp.Add(offset).Format(time.RFC3339)
+		if err := saveSessionMeta(p.SessionDir(id), meta); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	save("leased-worker", 2*time.Second, SessionMeta{
+		TerminalID: "t-leased", Harness: "codex", Profile: "codex/developer",
+		AccountID: "codex-1", Model: "gpt-6.2-sol",
+	})
+	lease, err := writeLease(p, LeaseEntry{
+		RunID: "leased-worker", PID: os.Getpid(), AccountID: "codex-1",
+		Harness: "codex", Profile: "codex/developer", SpaceKey: "/repo",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lease.Close() })
+
+	// Unleased non-orchestrator worker must NOT be loaded via full SessionsDir scan.
+	save("unleased-worker", 3*time.Second, SessionMeta{
+		TerminalID: "t-unleased", Harness: "codex", Profile: "codex/reviewer",
+		AccountID: "codex-1", Model: "should-not-scan",
+	})
+
+	// When no legacy orchestrator terminals are unmatched, only leased sessions are read.
+	details := collectSidebarSessions(p, []sidebarTerminal{
+		{ID: "t-leased", CreatedMS: stamp.UnixMilli()},
+		{ID: "t-unleased", CreatedMS: stamp.UnixMilli()},
+		{ID: "t-plain-shell", CreatedMS: stamp.UnixMilli()},
+	})
+	if len(details) != 1 {
+		t.Fatalf("got %#v, want only t-leased", details)
+	}
+	if details["t-leased"].Model != "gpt-6.2-sol" {
+		t.Errorf("t-leased = %#v, want gpt-6.2-sol", details["t-leased"])
+	}
+	if _, found := details["t-unleased"]; found {
+		t.Errorf("expected unleased worker to be skipped on leased fast path")
+	}
+
+	// Now add an unmatched legacy orchestrator terminal; fallback scan should resolve it.
+	save("legacy-orch-fallback", 5*time.Second, SessionMeta{
+		Harness: "codex", Profile: "orchestrator/codex", Cwd: "/repo",
+		Orchestrator: true, AccountID: "codex-1", SpaceKey: "/repo", Model: "legacy-model",
+	})
+	details = collectSidebarSessions(p, []sidebarTerminal{
+		{ID: "t-leased", CreatedMS: stamp.UnixMilli()},
+		{ID: "t-legacy", CreatedMS: stamp.UnixMilli(), Orchestrator: "codex", Cwd: "/repo"},
+	})
+	if details["t-leased"].Model != "gpt-6.2-sol" {
+		t.Errorf("t-leased = %#v, want gpt-6.2-sol", details["t-leased"])
+	}
+	if details["t-legacy"].Model != "legacy-model" {
+		t.Errorf("t-legacy = %#v, want legacy-model", details["t-legacy"])
+	}
+}
+
+func TestCollectSidebarSessionsRFC3339TimezoneComparison(t *testing.T) {
+	dir := t.TempDir()
+	p := Paths{
+		DataDir:      dir,
+		SessionsDir:  filepath.Join(dir, "sessions"),
+		RegistryFile: filepath.Join(dir, "accounts.json"),
+	}
+	if err := os.WriteFile(p.RegistryFile, []byte(`{"accounts":[{"id":"codex-1","label":"CODEX 1","harness":"codex"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plus2 := time.FixedZone("UTC+2", 2*3600)
+	baseUTC := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+
+	// String "2026-12-11T14:00:01+02:00" > "2026-12-11T12:00:05Z",
+	// but in real time 12:00:05Z is 4 seconds AFTER 14:00:01+02:00 (12:00:01Z).
+	earlierTZ := baseUTC.Add(1 * time.Second).In(plus2).Format(time.RFC3339)
+	laterUTC := baseUTC.Add(5 * time.Second).Format(time.RFC3339)
+
+	// Exact match: later instant wins.
+	if err := saveSessionMeta(p.SessionDir("exact-earlier"), SessionMeta{
+		RunID: "exact-earlier", TerminalID: "t-exact", Harness: "codex",
+		Profile: "codex/developer", AccountID: "codex-1", Model: "earlier-model", StartedAt: earlierTZ,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSessionMeta(p.SessionDir("exact-later"), SessionMeta{
+		RunID: "exact-later", TerminalID: "t-exact", Harness: "codex",
+		Profile: "codex/developer", AccountID: "codex-1", Model: "later-model", StartedAt: laterUTC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy fallback match: earliest instant wins.
+	if err := saveSessionMeta(p.SessionDir("fb-later"), SessionMeta{
+		RunID: "fb-later", Harness: "codex", Profile: "orchestrator/codex", Cwd: "/repo",
+		Orchestrator: true, AccountID: "codex-1", SpaceKey: "/repo", Model: "fb-later-model", StartedAt: laterUTC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSessionMeta(p.SessionDir("fb-earlier"), SessionMeta{
+		RunID: "fb-earlier", Harness: "codex", Profile: "orchestrator/codex", Cwd: "/repo",
+		Orchestrator: true, AccountID: "codex-1", SpaceKey: "/repo", Model: "fb-earlier-model", StartedAt: earlierTZ,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	details := collectSidebarSessions(p, []sidebarTerminal{
+		{ID: "t-exact", CreatedMS: baseUTC.UnixMilli()},
+		{ID: "t-fb", CreatedMS: baseUTC.UnixMilli(), Orchestrator: "codex", Cwd: "/repo"},
+	})
+	if details["t-exact"].Model != "later-model" {
+		t.Errorf("exact model = %q, want later-model (parsed time comparison)", details["t-exact"].Model)
+	}
+	if details["t-fb"].Model != "fb-earlier-model" {
+		t.Errorf("fallback model = %q, want fb-earlier-model (parsed time comparison)", details["t-fb"].Model)
+	}
+}

@@ -6,7 +6,11 @@ set -euo pipefail
 unset HC_SCOPE
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+if [[ -n "${HERDR_HINDSIGHT_REPO_DIR:-}" ]]; then
+  REPO_DIR="$HERDR_HINDSIGHT_REPO_DIR"
+else
+  REPO_DIR="$(cd "$(dirname "$SCRIPT_PATH")/.." && pwd)"
+fi
 COMPOSE_FILE="${REPO_DIR}/compose/hindsight/podman-compose.yml"
 ENV_FILE="${REPO_DIR}/compose/hindsight/.env"
 POOL_BIN="${HOME}/.local/bin/herdr-pool"
@@ -28,7 +32,7 @@ check_llm_gate() {
   fi
   local json
   json="$("$POOL_BIN" router status --env-file "$ENV_FILE")"
-  if echo "$json" | grep -q '"can_start"[[:space:]]*:[[:space:]]*true'; then
+  if printf '%s' "$json" | python3 -c 'import json, sys; data = json.load(sys.stdin); sys.exit(0 if isinstance(data, dict) and data.get("can_start") is True else 1)' 2>/dev/null; then
     # Only the quota directory is writable by the router.
     mkdir -p -m 700 "${HOME}/.local/share/herdr-pool/quotas"
     return 0
@@ -80,7 +84,7 @@ case "$cmd" in
   status)
     router_state="$(podman inspect --format '{{.State.Status}}' hindsight-opencode-router 2>/dev/null || echo 'stopped')"
     hs_state="$(podman inspect --format '{{.State.Status}}' hindsight-memory 2>/dev/null || echo 'stopped')"
-    printf '{"compose_file":"%s","env_file":"%s","router_container":"%s","hindsight_container":"%s"}\n' \
+    python3 -c 'import json, sys; print(json.dumps({"compose_file": sys.argv[1], "env_file": sys.argv[2], "router_container": sys.argv[3], "hindsight_container": sys.argv[4]}))' \
       "$COMPOSE_FILE" "$ENV_FILE" "$router_state" "$hs_state"
     ;;
   *)

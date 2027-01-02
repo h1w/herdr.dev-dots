@@ -44,6 +44,24 @@ function terminalFolders(space) {
   return { folder, cwd: current?.cwd || folder };
 }
 
+async function withPrivateTempFile(filename, content, errMsg, fn) {
+  const temp = await exec("mktemp", ["-d"], { timeout: 5000 });
+  const dir = (temp.stdout || "").trim();
+  if (temp.code !== 0 || !dir.startsWith("/")) {
+    throw new Error(errMsg);
+  }
+  const path = `${dir}/${filename}`;
+  try {
+    // exec has no stdin. Stage the secret in the 0700 directory made by
+    // mktemp so it never appears in process arguments.
+    await writeTextFile(path, content, null);
+    return await fn(path);
+  } finally {
+    await exec("rm", ["-f", "--", path], { timeout: 5000 }).catch(() => {});
+    await exec("rmdir", ["--", dir], { timeout: 5000 }).catch(() => {});
+  }
+}
+
 function hasLaunchModel(key, enabled, disabled) {
   const selected = makeDisabledModelSet(enabled);
   const blocked = makeDisabledModelSet(disabled);
@@ -3370,17 +3388,10 @@ export default class UsageBar extends View {
     this.jevCardsNotice = "";
     cx.notify();
     cx.spawn(async (cx) => {
-      let dir = "";
       try {
-        const temp = await exec("mktemp", ["-d"], { timeout: 5000 });
-        const candidate = (temp.stdout || "").trim();
-        if (temp.code !== 0 || !candidate.startsWith("/")) throw new Error("Could not create a private model source key file.");
-        dir = candidate;
-        const path = `${dir}/key`;
-        // exec has no stdin. Stage the secret in the 0700 directory made by
-        // mktemp so it never appears in process arguments.
-        await writeTextFile(path, raw, null);
-        const cards = await this.target.pool(["jev", "cards", "set-key", id, "--file", path]);
+        const cards = await withPrivateTempFile("key", raw, "Could not create a private model source key file.", (path) =>
+          this.target.pool(["jev", "cards", "set-key", id, "--file", path])
+        );
         if (seq !== this.jevCardsDataSeq) return;
         this.applyJevCards(cards, cx);
         input.set_value("");
@@ -3388,10 +3399,6 @@ export default class UsageBar extends View {
       } catch (err) {
         if (seq === this.jevCardsDataSeq) this.jevCardsError = this.jevCardsErrorMessage(err, raw);
       } finally {
-        if (dir) {
-          await exec("rm", ["-f", "--", `${dir}/key`], { timeout: 5000 }).catch(() => {});
-          await exec("rmdir", ["--", dir], { timeout: 5000 }).catch(() => {});
-        }
         if (action === this.jevCardsAction) {
           this.jevCardsBusy = false;
           cx.notify();
@@ -5206,15 +5213,8 @@ export default class UsageBar extends View {
       cx.notify();
       return;
     }
-    this.updateAPIKeys(cx, provider, async () => {
-      const temp = await exec("mktemp", ["-d"], { timeout: 5000 });
-      const dir = (temp.stdout || "").trim();
-      if (temp.code !== 0 || !dir.startsWith("/")) throw new Error("Could not create a private API key input file.");
-      const path = `${dir}/key`;
-      try {
-        // exec does not support stdin. Stage the secret in a 0700 directory
-        // made by mktemp so it never appears in process arguments.
-        await writeTextFile(path, raw, null);
+    this.updateAPIKeys(cx, provider, () =>
+      withPrivateTempFile("key", raw, "Could not create a private API key input file.", async (path) => {
         const args = ["api-keys", provider, "add", "--file", path];
         if (supportsMode) args.push(`--pool-mode=${mode}`);
         if (scope === "override") args.push("--override");
@@ -5225,11 +5225,7 @@ export default class UsageBar extends View {
         const cfg = await this.target.pool(args);
         form.input.set_value("");
         return cfg;
-      } finally {
-        await exec("rm", ["-f", "--", path], { timeout: 5000 }).catch(() => {});
-        await exec("rmdir", ["--", dir], { timeout: 5000 }).catch(() => {});
-      }
-    }, {
+      }), {
       onSuccess: () => {
         if (supportsMode && (this.apiKeyPoolFilters[provider] ?? "all") !== "all") {
           this.apiKeyPoolFilters[provider] = "all";
@@ -6170,7 +6166,7 @@ export default class UsageBar extends View {
     } catch (_e) {
       cx.spawn(async (cx) => {
         try {
-          await exec("wl-copy", [text]);
+          await exec("wl-copy", ["--", text]);
           this.copiedErrorId = accId;
           cx.notify();
           cx.timer.after(2000, (cx) => {
@@ -6505,7 +6501,7 @@ export default class UsageBar extends View {
     if (!this.authUrl) return;
     cx.spawn(async (cx) => {
       try {
-        await exec("wl-copy", [this.authUrl]);
+        await exec("wl-copy", ["--", this.authUrl]);
         this.copied = true;
         cx.notify();
         cx.timer.after(2000, (cx) => {
@@ -6581,9 +6577,7 @@ export default class UsageBar extends View {
     cx.notify();
 
     cx.spawn(async (cx) => {
-      let tempDir = "";
       try {
-        let sourcePath = filePath;
         if (rawJson && !isCommandCode) {
           // Validate JSON client-side for immediate feedback before writing temp file.
           let parsed;
@@ -6596,21 +6590,16 @@ export default class UsageBar extends View {
             throw new Error("OAuth content must be a JSON object.");
           }
         }
-        if (rawJson) {
-          const temp = await exec("mktemp", ["-d"], { timeout: 5000 });
-          const dir = (temp.stdout || "").trim();
-          if (temp.code !== 0 || !dir.startsWith("/")) throw new Error("Could not create a private import directory.");
-          tempDir = dir;
-          sourcePath = `${tempDir}/auth`;
-          await writeTextFile(sourcePath, rawJson, null);
-        }
-
-        const args = this.targetAccount
-          ? ["set-auth", this.targetAccount.id, "--file", sourcePath]
-          : ["import", this.importHarness, "--file", sourcePath];
-        if (tempDir) args.push("--delete-source");
-
-        const res = await this.target.pool(args);
+        const runImport = (sourcePath, deleteSource) => {
+          const args = this.targetAccount
+            ? ["set-auth", this.targetAccount.id, "--file", sourcePath]
+            : ["import", this.importHarness, "--file", sourcePath];
+          if (deleteSource) args.push("--delete-source");
+          return this.target.pool(args);
+        };
+        const res = rawJson
+          ? await withPrivateTempFile("auth", rawJson, "Could not create a private import directory.", (path) => runImport(path, true))
+          : await runImport(filePath, false);
         run("usage-bar.sync");
 
         const acc = this.targetAccount ? res.account || this.targetAccount : res.added;
@@ -6625,10 +6614,6 @@ export default class UsageBar extends View {
       } catch (err) {
         this.importError = String(err?.message || err);
       } finally {
-        if (tempDir) {
-          await exec("rm", ["-f", "--", `${tempDir}/auth`], { timeout: 5000 }).catch(() => {});
-          await exec("rmdir", ["--", tempDir], { timeout: 5000 }).catch(() => {});
-        }
         this.importBusy = false;
         cx.notify();
       }
