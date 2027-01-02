@@ -1601,7 +1601,7 @@ func runCmd(p Paths, args []string) error {
 			if modelCfg.Kind != "api_pool" {
 				return fmt.Errorf("global router model %q is not an api_pool model", virtualID)
 			}
-			if !modelCfg.Enabled {
+			if !globalRouterModelEnabledForPolicy(modelCfg, policy) {
 				return fmt.Errorf("global router model %q is disabled", virtualID)
 			}
 			globalVirtual, globalModelID, globalModelCfg = true, virtualID, modelCfg

@@ -5629,6 +5629,9 @@ export default class UsageBar extends View {
   applySpacePolicyResponse(res, cx = null) {
     if (res.workspace) this.workspace = res.workspace;
     if (res.policy) this.policy = res.policy;
+    if (res.global_router && typeof res.global_router === "object" && res.global_router.config) {
+      this.spGlobalRouter = res.global_router;
+    }
     // `space set` may return fresh accounts alongside policy. Keep global
     // mode and pause badges aligned with successful policy saves.
     if (Array.isArray(res.accounts)) this.accounts = res.accounts;
@@ -12169,6 +12172,141 @@ export default class UsageBar extends View {
                   )
                 )
             )
+            .when(Boolean(this.spGlobalRouter?.config?.models?.length), (el) => {
+              const grCfg = this.spGlobalRouter.config;
+              const grStatusMap = this.spGlobalRouter.model_status ?? {};
+              const grOverrides = this.policy?.effective_global_router_overrides ?? raw.global_router_model_overrides ?? {};
+              const overrideKeys = Object.keys(grOverrides);
+              const grModels = [...grCfg.models].sort((a, b) =>
+                String(a.name || a.id || "").localeCompare(String(b.name || b.id || ""), undefined, { sensitivity: "base", numeric: true })
+              );
+              const enabledInSpace = grModels.filter((m) =>
+                Object.hasOwn(grOverrides, m.id) ? Boolean(grOverrides[m.id]) : m.enabled !== false
+              ).length;
+              return el.child(
+                v_flex()
+                  .id("sp-global-router-card")
+                  .w_full()
+                  .flex_shrink_0()
+                  .p(10)
+                  .gap(7)
+                  .rounded(7)
+                  .bg(t.surface)
+                  .border_1()
+                  .border_color(t.border)
+                  .child(
+                    h_flex()
+                      .w_full()
+                      .items_center()
+                      .justify_between()
+                      .gap(8)
+                      .child(
+                        h_flex()
+                          .gap(6)
+                          .items_center()
+                          .flex_wrap()
+                          .child(div().text_size(12).font_semibold().child("Global Router Models"))
+                          .child(div().text_size(10.5).text_color(t.muted).child(`${enabledInSpace}/${grModels.length} enabled in this Space`))
+                          .when(grCfg.strict_jev === true, (row) => row.child(
+                            div().px(5).py(1).rounded(4).bg(t.selected).border_1().border_color(t.accent)
+                              .text_size(9.5).text_color(t.accent).child("Strict JEV")
+                          ))
+                      )
+                      .when(overrideKeys.length > 0, (row) => row.child(
+                        h_flex()
+                          .id("sp-global-router-reset")
+                          .h(22)
+                          .px(7)
+                          .items_center()
+                          .rounded(4)
+                          .border_1()
+                          .border_color(t.border)
+                          .bg(t.raised)
+                          .text_size(10)
+                          .text_color(t.muted)
+                          .cursor_pointer()
+                          .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                          .on_click((_e, cx) => this.saveSpacePolicy(cx, ["--reset-global-router-models"]))
+                          .child(`Reset overrides (${overrideKeys.length})`)
+                      ))
+                  )
+                  .child(
+                    div()
+                      .text_size(10.5)
+                      .text_color(t.dim)
+                      .child("Toggle which Global Router models are available in this Space. Add or edit routes in Settings → Router.")
+                  )
+                  .child(
+                    v_flex()
+                      .id("sp-global-router-list")
+                      .w_full()
+                      .gap(4)
+                      .children(grModels.map((model) => {
+                        const globalOn = model.enabled !== false;
+                        const hasOverride = Object.hasOwn(grOverrides, model.id);
+                        const effectiveOn = hasOverride ? Boolean(grOverrides[model.id]) : globalOn;
+                        const ms = grStatusMap[model.id];
+                        const nextOn = !effectiveOn;
+                        const nextArg = nextOn === globalOn ? "inherit" : (nextOn ? "enabled" : "disabled");
+                        return h_flex()
+                          .id(`sp-gr-model-${model.id}`)
+                          .w_full()
+                          .gap(6)
+                          .items_center()
+                          .px(7)
+                          .py(5)
+                          .rounded(5)
+                          .bg(t.background)
+                          .border_1()
+                          .border_color(hasOverride ? t.accent : t.border)
+                          .child(
+                            this.renderCheckbox(
+                              t,
+                              `sp-gr-toggle-${model.id}`,
+                              effectiveOn,
+                              model.name || model.id,
+                              hasOverride
+                                ? `Overridden for this Space (global default: ${globalOn ? "enabled" : "disabled"})`
+                                : `Inherited from Global Router (${globalOn ? "enabled" : "disabled"})`,
+                              this.spBusy,
+                              (_e, cx) => this.saveSpacePolicy(cx, [`--global-router-model=${model.id}=${nextArg}`])
+                            )
+                          )
+                          .child(div().flex_1().min_w(0))
+                          .child(
+                            div().px(5).py(1).rounded(4).bg(t.surface).border_1().border_color(t.border)
+                              .text_size(9).font_semibold().text_color(model.kind === "native" ? t.accent : t.muted)
+                              .child(model.kind === "native" ? "NATIVE" : "API POOL")
+                          )
+                          .when(Boolean(ms && ms.healthy_routes != null && ms.total_routes != null), (row) => row.child(
+                            div().text_size(9.5).text_color(ms.ready ? t.done : t.working)
+                              .child(`${ms.healthy_routes}/${ms.total_routes} ready`)
+                          ))
+                          .when(Boolean(ms?.missing_routes > 0), (row) => row.child(
+                            div().px(4).py(1).rounded(4).bg(t.surface).border_1().border_color(t.working)
+                              .text_size(9).text_color(t.working).child(`${ms.missing_routes} missing`)
+                          ))
+                          .when(hasOverride, (row) => row.child(
+                            h_flex()
+                              .id(`sp-gr-reset-${model.id}`)
+                              .h(20)
+                              .px(6)
+                              .items_center()
+                              .rounded(4)
+                              .bg(t.selected)
+                              .border_1()
+                              .border_color(t.border)
+                              .text_size(9.5)
+                              .text_color(t.accent)
+                              .cursor_pointer()
+                              .tooltip("Reset this model to inherit the Global Router setting")
+                              .on_click((_e, cx) => this.saveSpacePolicy(cx, [`--global-router-model=${model.id}=inherit`]))
+                              .child("Reset")
+                          ));
+                      }))
+                  )
+              );
+            })
             .child(
               v_flex()
                 .p(10)

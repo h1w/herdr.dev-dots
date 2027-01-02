@@ -71,14 +71,19 @@ func startGlobalRouterGatewayWithActivity(p Paths, ws WorkspaceResolution, model
 	if !ok {
 		return "", "", nil, fmt.Errorf("global router model %q not found", modelID)
 	}
-	if !model.Enabled {
-		return "", "", nil, fmt.Errorf("global router model %q is disabled", modelID)
-	}
 	if model.Kind != "api_pool" {
 		return "", "", nil, fmt.Errorf("global router model %q is not an api_pool model", modelID)
 	}
 	if protocol := globalRouterModelProtocol(model); protocol != globalRouterProtocolOpenAI {
 		return "", "", nil, fmt.Errorf("global router model %q uses the %s protocol; launch it through its native gateway", modelID, protocol)
+	}
+	if reg, regErr := loadRegistry(p); regErr == nil {
+		policy := resolveWorkspacePolicy(reg, nil, ws)
+		if !globalRouterModelEnabledForPolicy(model, policy) {
+			return "", "", nil, fmt.Errorf("global router model %q is disabled", modelID)
+		}
+	} else if !model.Enabled {
+		return "", "", nil, fmt.Errorf("global router model %q is disabled", modelID)
 	}
 	if network != NetModeOffline {
 		reg, err := loadRegistry(p)
@@ -214,6 +219,29 @@ func globalRouterRecordFailure(store apipool.Store, target globalRouterResolvedR
 		return store.Observe(target.ProviderID, id, target.Model, now, status, headers)
 	}
 	return store.ObserveKeyFailure(target.ProviderID, id, target.Model, now, status, headers)
+}
+
+func isModelRemovedFailure(status int, errBody []byte) bool {
+	if status == http.StatusNotFound || status == http.StatusGone {
+		return true
+	}
+	if status != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(string(errBody))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "unknown model") ||
+		strings.Contains(lower, "model not found") ||
+		strings.Contains(lower, "model_not_found") ||
+		strings.Contains(lower, "does not exist") ||
+		strings.Contains(lower, "deprecated") ||
+		strings.Contains(lower, "no longer available") ||
+		strings.Contains(lower, "invalid model") ||
+		strings.Contains(lower, "isn't included") ||
+		strings.Contains(lower, "model is not supported") ||
+		strings.Contains(lower, "model unavailable")
 }
 
 func isReasoningParamRejection(errBody []byte) bool {
@@ -401,7 +429,18 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	model, _, ok := findGlobalRouterModel(cfg, g.modelID)
-	if !ok || !model.Enabled || model.Kind != "api_pool" {
+	if !ok || model.Kind != "api_pool" {
+		activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
+		compatibleError(w, http.StatusForbidden, "Model is unavailable")
+		return
+	}
+	if initReg, initRegErr := loadRegistry(g.paths); initRegErr == nil {
+		if !globalRouterModelEnabledForPolicy(model, resolveWorkspacePolicy(initReg, nil, g.ws)) {
+			activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
+			compatibleError(w, http.StatusForbidden, "Model is unavailable")
+			return
+		}
+	} else if !model.Enabled {
 		activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
 		compatibleError(w, http.StatusForbidden, "Model is unavailable")
 		return
@@ -457,7 +496,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		liveModel, _, liveModelOK := findGlobalRouterModel(liveCfg, g.modelID)
-		if !liveModelOK || !liveModel.Enabled || liveModel.Kind != "api_pool" {
+		if !liveModelOK || liveModel.Kind != "api_pool" {
 			activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
 			compatibleError(w, http.StatusForbidden, "Model is unavailable")
 			return
@@ -483,6 +522,11 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		policy := resolveWorkspacePolicy(reg, nil, g.ws)
+		if !globalRouterModelEnabledForPolicy(liveModel, policy) {
+			activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
+			compatibleError(w, http.StatusForbidden, "Model is unavailable")
+			return
+		}
 		target, targetErr := resolveGlobalRouterRouteTarget(g.paths, reg, policy, liveModel, liveRoute, routeIdx, nil)
 		if targetErr != nil || target.Offline || len(target.CredentialIDs) == 0 {
 			continue
@@ -617,10 +661,11 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			if resp == nil {
 				return
 			}
-			if resp.StatusCode == http.StatusBadRequest && sentReasoning {
+			if resp.StatusCode == http.StatusBadRequest {
 				errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+				src := apiResponseSource(resp)
 				_ = resp.Body.Close()
-				if isReasoningParamRejection(errSnippet) {
+				if sentReasoning && isReasoningParamRejection(errSnippet) {
 					strippedBody, _, stripErr := globalRouterRewriteBodyForRoute(
 						body, target.Model, target.ReasoningFormat, liveRoute.Effort, supportedLevels, knownCatalog, true,
 					)
@@ -641,8 +686,18 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 						compatibleError(w, http.StatusBadRequest, "Provider returned "+http.StatusText(http.StatusBadRequest))
 						return
 					}
+				} else if isModelRemovedFailure(http.StatusBadRequest, errSnippet) {
+					block, recordErr := store.ObserveModelUnavailable(target.ProviderID, target.Model, time.Now(), http.StatusBadRequest, 15*time.Minute)
+					if recordErr != nil {
+						activity.emit("error", id, 503, "Could not record API cooldown", time.Time{})
+						compatibleError(w, http.StatusServiceUnavailable, "Could not record API cooldown")
+						return
+					}
+					earliest.earliest(keyCooldown(block))
+					activity.emitFrom(src, "error", id, http.StatusBadRequest, block.Reason(), block.Until)
+					break
 				} else {
-					activity.emitFrom(apiResponseSource(resp), "error", id, http.StatusBadRequest, apiStatusReason(http.StatusBadRequest), time.Time{})
+					activity.emitFrom(src, "error", id, http.StatusBadRequest, apiStatusReason(http.StatusBadRequest), time.Time{})
 					compatibleError(w, http.StatusBadRequest, "Provider returned "+http.StatusText(http.StatusBadRequest))
 					return
 				}
@@ -652,6 +707,17 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				headers := resp.Header
 				source := apiResponseSource(resp)
 				_ = resp.Body.Close()
+				if status == http.StatusNotFound || status == http.StatusGone {
+					block, recordErr := store.ObserveModelUnavailable(target.ProviderID, target.Model, time.Now(), status, 15*time.Minute)
+					if recordErr != nil {
+						activity.emit("error", id, 503, "Could not record API cooldown", time.Time{})
+						compatibleError(w, http.StatusServiceUnavailable, "Could not record API cooldown")
+						return
+					}
+					earliest.earliest(keyCooldown(block))
+					activity.emitFrom(source, "error", id, status, block.Reason(), block.Until)
+					break
+				}
 				if status == http.StatusTooManyRequests || apipool.IsKeyFailure(status) {
 					block, recordErr := globalRouterRecordFailure(store, target, id, status, headers)
 					if recordErr != nil {
@@ -757,14 +823,18 @@ func startGlobalRouterGoogleGatewayWithActivity(p Paths, ws WorkspaceResolution,
 	if !ok {
 		return "", "", nil, fmt.Errorf("global router model %q not found", modelID)
 	}
-	if !model.Enabled {
-		return "", "", nil, fmt.Errorf("global router model %q is disabled", modelID)
-	}
 	if model.Kind != "api_pool" {
 		return "", "", nil, fmt.Errorf("global router model %q is not an api_pool model", modelID)
 	}
 	if globalRouterModelProtocol(model) != globalRouterProtocolGemini {
 		return "", "", nil, fmt.Errorf("global router model %q is not a google-ai-studio route", modelID)
+	}
+	if reg, regErr := loadRegistry(p); regErr == nil {
+		if !globalRouterModelEnabledForPolicy(model, resolveWorkspacePolicy(reg, nil, ws)) {
+			return "", "", nil, fmt.Errorf("global router model %q is disabled", modelID)
+		}
+	} else if !model.Enabled {
+		return "", "", nil, fmt.Errorf("global router model %q is disabled", modelID)
 	}
 	if network != NetModeOffline {
 		reg, err := loadRegistry(p)
@@ -813,7 +883,16 @@ func (g *globalRouterGoogleGateway) ServeHTTP(w http.ResponseWriter, r *http.Req
 		return
 	}
 	model, _, ok := findGlobalRouterModel(cfg, g.modelID)
-	if !ok || !model.Enabled || model.Kind != "api_pool" {
+	if !ok || model.Kind != "api_pool" {
+		googleError(w, http.StatusForbidden, "Model is unavailable")
+		return
+	}
+	if initReg, initRegErr := loadRegistry(g.paths); initRegErr == nil {
+		if !globalRouterModelEnabledForPolicy(model, resolveWorkspacePolicy(initReg, nil, g.ws)) {
+			googleError(w, http.StatusForbidden, "Model is unavailable")
+			return
+		}
+	} else if !model.Enabled {
 		googleError(w, http.StatusForbidden, "Model is unavailable")
 		return
 	}

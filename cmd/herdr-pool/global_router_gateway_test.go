@@ -765,3 +765,83 @@ func TestGlobalRouterGatewayReasoningMismatchClampingAnd400Fallback(t *testing.T
 		t.Fatalf("provider B retry still had reasoning_effort: %#v", secondAttempts[1])
 	}
 }
+
+func TestGlobalRouterGatewayFailsOverOnRemovedModel404And400(t *testing.T) {
+	p := globalRouterTestPaths(t)
+	var hits404, hits400, hitsOK atomic.Int32
+
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits404.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = io.WriteString(w, `{"error":{"message":"model not found"}}`)
+	}))
+	defer srv404.Close()
+	srv400 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits400.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"Unknown model: vendor/dead-2"}}`)
+	}))
+	defer srv400.Close()
+	srvOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitsOK.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: healthy-route-ok\n\n")
+	}))
+	defer srvOK.Close()
+
+	routerTestFile(t, filepath.Join(p.ConfigDir, hindroute.ProvidersFile), `{"providers":[
+		{"id":"fixture-dead404","label":"Dead404","base_url":"`+srv404.URL+`","reasoning_format":"openai","models":[{"id":"vendor/dead-1","name":"Dead1"}]},
+		{"id":"fixture-dead400","label":"Dead400","base_url":"`+srv400.URL+`","reasoning_format":"openai","models":[{"id":"vendor/dead-2","name":"Dead2"}]},
+		{"id":"fixture-live","label":"Live","base_url":"`+srvOK.URL+`","reasoning_format":"openai","models":[{"id":"vendor/live","name":"Live"}]}
+	]}`)
+	for _, item := range []struct{ prov, kid string }{
+		{"fixture-dead404", "k-404"}, {"fixture-dead400", "k-400"}, {"fixture-live", "k-live"},
+	} {
+		pr, _ := registeredAPIKeyProvider(p, item.prov)
+		if err := saveAPIKeyConfig(p, pr, APIKeyConfig{ShareModels: boolPtr(false), Keys: []APIKeyEntry{{ID: item.kid, APIKey: "sec-" + item.kid, Enabled: true}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws := setupGlobalRouterGatewayRegistry(t, p)
+	model := GlobalRouterModel{
+		ID: "removed-failover", Name: "Removed Failover", Kind: "api_pool", Enabled: true,
+		Routes: []GlobalRouterRoute{
+			{Provider: "fixture-dead404", Model: "vendor/dead-1", Enabled: true},
+			{Provider: "fixture-dead400", Model: "vendor/dead-2", Enabled: true},
+			{Provider: "fixture-live", Model: "vendor/live", Enabled: true},
+		},
+	}
+	if err := saveGlobalRouterConfig(p, GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{model}}); err != nil {
+		t.Fatal(err)
+	}
+	base, token, closeGateway, err := startGlobalRouterGateway(p, ws, model.ID, NetModeHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeGateway()
+
+	for reqNum := 1; reqNum <= 2; reqNum++ {
+		req, _ := http.NewRequest(http.MethodPost, base+"/chat/completions",
+			strings.NewReader(`{"model":"herdr-pool/removed-failover","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(raw) != "data: healthy-route-ok\n\n" {
+			t.Fatalf("request %d = %d %q", reqNum, resp.StatusCode, raw)
+		}
+	}
+	if hits404.Load() != 1 || hits400.Load() != 1 || hitsOK.Load() != 2 {
+		t.Fatalf("hits 404=%d 400=%d ok=%d, want 1/1/2 (dead routes cached after first failure)", hits404.Load(), hits400.Load(), hitsOK.Load())
+	}
+	snap, err := (apipool.Store{DataDir: p.DataDir}).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if block := snap.Blocked("fixture-dead404", "", "vendor/dead-1", time.Now()); block.Until.IsZero() || !block.Shared {
+		t.Fatalf("expected shared model-unavailable block for 404 route, got %+v", block)
+	}
+}

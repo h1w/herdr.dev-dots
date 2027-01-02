@@ -89,8 +89,9 @@ type SpacePolicy struct {
 	APIKeyModes             map[string]string             `json:"api_key_modes,omitempty"`              // per-key overrides: pool | separate | off
 	APIPoolHerdrEnabled     map[string]bool               `json:"api_pool_herdr_enabled,omitempty"`     // provider -> local Pool Herdr access; absent means enabled
 	APISeparateHerdrEnabled map[string]bool               `json:"api_separate_herdr_enabled,omitempty"` // account -> local Separate Herdr access; absent means enabled
-	AccountModelOverrides   map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`    // per-account model enable/disable overrides
-	APIModelSharing         map[string]bool               `json:"api_model_sharing,omitempty"`          // provider -> shared/separate; absent inherits
+	AccountModelOverrides      map[string]AccountModelPolicy `json:"account_model_overrides,omitempty"`      // per-account model enable/disable overrides
+	GlobalRouterModelOverrides map[string]bool               `json:"global_router_model_overrides,omitempty"` // per-Space Global Router model enable/disable overrides; absent inherits global
+	APIModelSharing            map[string]bool               `json:"api_model_sharing,omitempty"`            // provider -> shared/separate; absent inherits
 	APIModelOverrides       map[string]AccountModelPolicy `json:"api_model_overrides,omitempty"`        // provider model overrides in shared mode
 	ModelNotes              map[string]string             `json:"model_notes,omitempty"`                // per-Space model routing notes (<harness>:<model-id> -> note or "__clear__")
 	ExtraROPaths            []string                      `json:"extra_ro_paths,omitempty"`
@@ -137,10 +138,11 @@ type ResolvedSpacePolicy struct {
 	AllowedAccounts            []string                       `json:"allowed_accounts"`
 	ConfiguredAPIKeyModes      map[string]string              `json:"configured_api_key_modes"`
 	EffectiveAPIKeyModes       map[string]string              `json:"effective_api_key_modes"`
-	EffectiveEnabledModels     map[string][]string            `json:"effective_enabled_models,omitempty"`
-	EffectiveDisabledModels    map[string][]string            `json:"effective_disabled_models,omitempty"`
-	EffectiveDisabledEfforts   map[string]map[string][]string `json:"effective_disabled_efforts,omitempty"`
-	GlobalAPIModelSharing      map[string]bool                `json:"global_api_model_sharing"`
+	EffectiveEnabledModels         map[string][]string            `json:"effective_enabled_models,omitempty"`
+	EffectiveDisabledModels        map[string][]string            `json:"effective_disabled_models,omitempty"`
+	EffectiveDisabledEfforts       map[string]map[string][]string `json:"effective_disabled_efforts,omitempty"`
+	EffectiveGlobalRouterOverrides map[string]bool                `json:"effective_global_router_overrides,omitempty"`
+	GlobalAPIModelSharing          map[string]bool                `json:"global_api_model_sharing"`
 	EffectiveAPIModelSharing   map[string]bool                `json:"effective_api_model_sharing"`
 	EffectiveAPIModelOverrides map[string]AccountModelPolicy  `json:"effective_api_model_overrides,omitempty"`
 	EffectiveModelNotes        map[string]string              `json:"effective_model_notes,omitempty"`
@@ -660,6 +662,9 @@ func spacePolicyHasOverrides(sp SpacePolicy) bool {
 		}
 	}
 	if len(sp.APIModelSharing) > 0 || len(sp.APIModelOverrides) > 0 {
+		return true
+	}
+	if len(sp.GlobalRouterModelOverrides) > 0 {
 		return true
 	}
 	if len(sp.APIKeyModes) > 0 {
@@ -1191,38 +1196,43 @@ func resolveSpacePolicyEntry(reg Registry, profiles []ProfileInfo, registryKey, 
 	}
 	effDisabledEfforts := resolveEffectiveDisabledEfforts(allAccounts, sp.AccountModelOverrides)
 	effModelNotes := resolveEffectiveModelNotes(defs.ModelNotes, sp.ModelNotes)
+	var effGlobalRouterOverrides map[string]bool
+	if len(sp.GlobalRouterModelOverrides) > 0 {
+		effGlobalRouterOverrides = maps.Clone(sp.GlobalRouterModelOverrides)
+	}
 
 	return ResolvedSpacePolicy{
-		SpaceKey:                   spaceKey,
-		SpaceID:                    spaceID,
-		Folder:                     sp.Folder,
-		GPUAccess:                  gpuAccess,
-		InheritedFrom:              inheritedFrom,
-		Label:                      sp.Label,
-		HasOverrides:               exists && spacePolicyHasOverrides(sp),
-		AccountStrategy:            effStrategy,
-		NetworkMode:                effNet,
-		SandboxProxy:               effProxy,
-		EffectiveProfileProxies:    effProfileProxies,
-		MinQuotaPct:                defs.MinQuotaPct,
-		KeepFreeModelAccounts:      effKeepFree,
-		JevAutoSelect:              effJevAuto,
-		UseDefaultProfiles:         sp.UseDefaultProfiles,
-		AllowedProfiles:            allowedProfiles,
-		UseDefaultAccounts:         sp.UseDefaultAccounts,
-		AllowedAccounts:            allowedAccounts,
-		ConfiguredAPIKeyModes:      configuredAPIKeyModes,
-		EffectiveAPIKeyModes:       effectiveAPIKeyModes,
-		EffectiveEnabledModels:     effectiveEnabledModels,
-		EffectiveDisabledModels:    effDisabledModels,
-		EffectiveDisabledEfforts:   effDisabledEfforts,
-		GlobalAPIModelSharing:      globalAPISharing,
-		EffectiveAPIModelSharing:   effAPISharing,
-		EffectiveAPIModelOverrides: sharedAPIOverrides,
-		EffectiveModelNotes:        effModelNotes,
-		ExtraROPaths:               extraRO,
-		ExtraRWPaths:               extraRW,
-		RawPolicy:                  sp,
+		SpaceKey:                       spaceKey,
+		SpaceID:                        spaceID,
+		Folder:                         sp.Folder,
+		GPUAccess:                      gpuAccess,
+		InheritedFrom:                  inheritedFrom,
+		Label:                          sp.Label,
+		HasOverrides:                   exists && spacePolicyHasOverrides(sp),
+		AccountStrategy:                effStrategy,
+		NetworkMode:                    effNet,
+		SandboxProxy:                   effProxy,
+		EffectiveProfileProxies:        effProfileProxies,
+		MinQuotaPct:                    defs.MinQuotaPct,
+		KeepFreeModelAccounts:          effKeepFree,
+		JevAutoSelect:                  effJevAuto,
+		UseDefaultProfiles:             sp.UseDefaultProfiles,
+		AllowedProfiles:                allowedProfiles,
+		UseDefaultAccounts:             sp.UseDefaultAccounts,
+		AllowedAccounts:                allowedAccounts,
+		ConfiguredAPIKeyModes:          configuredAPIKeyModes,
+		EffectiveAPIKeyModes:           effectiveAPIKeyModes,
+		EffectiveEnabledModels:         effectiveEnabledModels,
+		EffectiveDisabledModels:        effDisabledModels,
+		EffectiveDisabledEfforts:       effDisabledEfforts,
+		EffectiveGlobalRouterOverrides: effGlobalRouterOverrides,
+		GlobalAPIModelSharing:          globalAPISharing,
+		EffectiveAPIModelSharing:       effAPISharing,
+		EffectiveAPIModelOverrides:     sharedAPIOverrides,
+		EffectiveModelNotes:            effModelNotes,
+		ExtraROPaths:                   extraRO,
+		ExtraRWPaths:                   extraRW,
+		RawPolicy:                      sp,
 	}
 }
 
@@ -1703,14 +1713,27 @@ func cmdSpaceGet(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	printJSON(map[string]any{
-		"workspace":  ws,
-		"policy":     resolved,
-		"defaults":   st.Defaults,
-		"profiles":   st.Profiles,
-		"accounts":   st.Accounts,
-		"proxies":    st.Proxies,
-		"containers": st.Containers,
+		"workspace":     ws,
+		"policy":        resolved,
+		"global_router": spaceGlobalRouterPayload(p, ws),
+		"defaults":      st.Defaults,
+		"profiles":      st.Profiles,
+		"accounts":      st.Accounts,
+		"proxies":       st.Proxies,
+		"containers":    st.Containers,
 	})
+}
+
+func spaceGlobalRouterPayload(p Paths, ws WorkspaceResolution) any {
+	cfg, err := loadGlobalRouterConfig(p)
+	if err != nil || len(cfg.Models) == 0 {
+		return nil
+	}
+	status, err := buildGlobalRouterStatusForConfig(p, ws, cfg)
+	if err != nil {
+		return map[string]any{"config": cfg}
+	}
+	return status
 }
 
 func cmdSpaceSet(p Paths, args []string) {
@@ -1741,6 +1764,8 @@ func cmdSpaceSet(p Paths, args []string) {
 	apiPoolHerdrFlag := fs.String("api-pool-herdr", "", "per-Space Pool Herdr access: <provider-id>=<true|false|inherit>")
 	apiSeparateHerdrFlag := fs.String("api-separate-herdr", "", "per-Space Separate Herdr access: <account-id>=<true|false|inherit>")
 	accountEffortFlag := fs.String("account-effort", "", "comma-separated per-account reasoning effort overrides: <account-id>:<model-id>:<effort>=<inherit|enabled|disabled>")
+	globalRouterModelFlag := fs.String("global-router-model", "", "comma-separated per-Space Global Router model overrides: <model-id>=<inherit|enabled|disabled>")
+	resetGlobalRouterModelsFlag := fs.Bool("reset-global-router-models", false, "clear all per-Space Global Router model overrides")
 	resetAccountModelsFlag := fs.String("reset-account-models", "", "comma-separated account IDs whose per-Space model/effort overrides to reset (or 'all')")
 	useDefProfStr := fs.String("use-default-profiles", "", "true or false")
 	allowedProfStr := fs.String("allowed-profiles", "", "comma-separated profile IDs (or 'none')")
@@ -1824,6 +1849,7 @@ func cmdSpaceSet(p Paths, args []string) {
 			sp.APIPoolHerdrEnabled = maps.Clone(sp.APIPoolHerdrEnabled)
 			sp.DormantAPIPoolHerdrEnabled = maps.Clone(sp.DormantAPIPoolHerdrEnabled)
 			sp.APISeparateHerdrEnabled = maps.Clone(sp.APISeparateHerdrEnabled)
+			sp.GlobalRouterModelOverrides = maps.Clone(sp.GlobalRouterModelOverrides)
 		}
 		if spaceID != "" {
 			if !keepContextFolder {
@@ -2076,6 +2102,51 @@ func cmdSpaceSet(p Paths, args []string) {
 				}
 			}
 		}
+		if *resetGlobalRouterModelsFlag {
+			sp.GlobalRouterModelOverrides = nil
+		}
+		if strings.TrimSpace(*globalRouterModelFlag) != "" {
+			if sp.GlobalRouterModelOverrides == nil {
+				sp.GlobalRouterModelOverrides = map[string]bool{}
+			}
+			grCfg, grErr := loadGlobalRouterConfig(p)
+			if grErr != nil {
+				return grErr
+			}
+			for _, item := range splitCSV(*globalRouterModelFlag) {
+				eq := strings.LastIndexByte(item, '=')
+				if eq <= 0 || eq >= len(item)-1 {
+					return fmt.Errorf("invalid --global-router-model %q (expected <model-id>=<inherit|enabled|disabled>)", item)
+				}
+				mid := strings.TrimSpace(item[:eq])
+				val := strings.ToLower(strings.TrimSpace(item[eq+1:]))
+				if !globalRouterSlugPattern.MatchString(mid) {
+					return fmt.Errorf("invalid Global Router model id %q", mid)
+				}
+				gModel, _, exists := findGlobalRouterModel(grCfg, mid)
+				switch val {
+				case "inherit", "default":
+					delete(sp.GlobalRouterModelOverrides, mid)
+				case "enabled", "enable", "true", "1", "on":
+					if exists && gModel.Enabled {
+						delete(sp.GlobalRouterModelOverrides, mid)
+					} else {
+						sp.GlobalRouterModelOverrides[mid] = true
+					}
+				case "disabled", "disable", "false", "0", "off":
+					if exists && !gModel.Enabled {
+						delete(sp.GlobalRouterModelOverrides, mid)
+					} else {
+						sp.GlobalRouterModelOverrides[mid] = false
+					}
+				default:
+					return fmt.Errorf("invalid --global-router-model state %q (expected inherit, enabled, or disabled)", val)
+				}
+			}
+			if len(sp.GlobalRouterModelOverrides) == 0 {
+				sp.GlobalRouterModelOverrides = nil
+			}
+		}
 		if *useDefProfStr != "" {
 			v, err := strconv.ParseBool(*useDefProfStr)
 			if err != nil {
@@ -2164,11 +2235,12 @@ func cmdSpaceSet(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	printJSON(map[string]any{
-		"workspace": ws,
-		"policy":    resolved,
-		"spaces":    st.Spaces,
-		"defaults":  st.Defaults,
-		"accounts":  st.Accounts,
+		"workspace":     ws,
+		"policy":        resolved,
+		"global_router": spaceGlobalRouterPayload(p, ws),
+		"spaces":        st.Spaces,
+		"defaults":      st.Defaults,
+		"accounts":      st.Accounts,
 	})
 }
 
@@ -2219,11 +2291,12 @@ func cmdSpaceReset(p Paths, args []string) {
 		fatal("%v", err)
 	}
 	printJSON(map[string]any{
-		"workspace": ws,
-		"policy":    resolved,
-		"spaces":    st.Spaces,
-		"defaults":  st.Defaults,
-		"accounts":  st.Accounts,
+		"workspace":     ws,
+		"policy":        resolved,
+		"global_router": spaceGlobalRouterPayload(p, ws),
+		"spaces":        st.Spaces,
+		"defaults":      st.Defaults,
+		"accounts":      st.Accounts,
 	})
 }
 

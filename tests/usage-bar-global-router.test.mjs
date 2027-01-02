@@ -1028,3 +1028,30 @@ test("sorts alphabetically, paginates at 50 per page, and filters large model li
   assert.ok(findNode(tree, "gr-model-model-65"));
   assert.equal(findNode(tree, "gr-model-model-51"), undefined);
 });
+
+test("displays missing-from-catalog warning badge and per-route status in Expand", async () => {
+  const status = baseStatus();
+  status.model_status["deepseek-v4.1-flash-1214"] = {
+    ready: true,
+    healthy_routes: 2,
+    total_routes: 3,
+    missing_routes: 1,
+    reason: "",
+    route_status: [
+      { ready: true, missing: false, reason: "" },
+      { ready: false, missing: true, reason: "not in provider catalog" },
+      { ready: true, missing: false, reason: "" },
+    ],
+  };
+  const f = await panelFixture(status);
+  await f.loadFirst();
+  let tree = f.panel.render(theme);
+  const miss = findNode(tree, "gr-missing-deepseek-v4.1-flash-1214");
+  assert.ok(miss);
+  assert.ok(hasText(miss, "1 missing"));
+  await click(f, "gr-expand-deepseek-v4.1-flash-1214");
+  tree = f.panel.render(theme);
+  const expanded = findNode(tree, "gr-routes-deepseek-v4.1-flash-1214");
+  assert.ok(containsText(expanded, "missing from catalog"));
+  assert.ok(containsText(expanded, "ready"));
+});

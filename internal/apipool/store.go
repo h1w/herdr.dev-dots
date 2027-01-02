@@ -63,6 +63,8 @@ func (b Block) Reason() string {
 		return "provider connection failed (502)"
 	case http.StatusGatewayTimeout:
 		return "provider response timed out (504)"
+	case http.StatusNotFound, http.StatusGone, http.StatusBadRequest:
+		return "provider removed or rejected model (" + strconv.Itoa(b.Status) + ")"
 	default:
 		return "provider temporarily unavailable (" + strconv.Itoa(b.Status) + ")"
 	}
@@ -82,9 +84,10 @@ type accountState struct {
 }
 
 type providerState struct {
-	Accounts map[string]*accountState `json:"accounts,omitempty"`
-	Models   map[string]cooldown      `json:"models,omitempty"`
-	Free     *cooldown                `json:"free,omitempty"`
+	Accounts      map[string]*accountState `json:"accounts,omitempty"`
+	Models        map[string]cooldown      `json:"models,omitempty"`
+	ModelFailures map[string]cooldown      `json:"model_failures,omitempty"`
+	Free          *cooldown                `json:"free,omitempty"`
 }
 
 type diskState struct {
@@ -198,6 +201,43 @@ func IsKeyFailure(status int) bool {
 	return status == http.StatusUnauthorized || status == http.StatusPaymentRequired ||
 		status == http.StatusForbidden || status == http.StatusRequestTimeout ||
 		(status >= 500 && status <= 599)
+}
+
+// IsModelUnavailableStatus identifies provider-level HTTP statuses indicating
+// a configured model was removed, deprecated, or rejected by that provider.
+func IsModelUnavailableStatus(status int) bool {
+	return status == http.StatusNotFound || status == http.StatusGone || status == http.StatusBadRequest
+}
+
+// ObserveModelUnavailable pauses a (provider, model) route across all keys on
+// that provider for ttl so multi-provider gateways immediately fail over to
+// healthy sibling providers instead of repeating 404/410 requests.
+func (s Store) ObserveModelUnavailable(provider, model string, at time.Time, status int, ttl time.Duration) (Block, error) {
+	if err := validScope(provider, model); err != nil {
+		return Block{}, err
+	}
+	if !IsModelUnavailableStatus(status) {
+		return Block{}, errors.New("invalid model unavailable status")
+	}
+	if ttl <= 0 || ttl > maxLifetime {
+		ttl = 15 * time.Minute
+	}
+	at = at.UTC()
+	until := at.Add(ttl)
+	var result Block
+	err := s.update(at, func(state *diskState) bool {
+		p := ensureProvider(state, provider)
+		if p.ModelFailures == nil {
+			p.ModelFailures = make(map[string]cooldown)
+		}
+		extend := until.After(p.ModelFailures[model].Until)
+		if extend {
+			p.ModelFailures[model] = cooldown{Status: status, Until: until}
+		}
+		result = lookupBlock(p, nil, model, at)
+		return extend
+	})
+	return result, err
 }
 
 // ObserveKeyFailure pauses only the failing credential for this model. A
@@ -401,6 +441,11 @@ func validateState(s *diskState) error {
 				return errors.New("bad cooldown")
 			}
 		}
+		for model, c := range p.ModelFailures {
+			if validIdentifier(model) != nil || !IsModelUnavailableStatus(c.Status) || c.Until.IsZero() {
+				return errors.New("bad model failure")
+			}
+		}
 		if p.Free != nil && !validCooldown(*p.Free) {
 			return errors.New("bad cooldown")
 		}
@@ -461,6 +506,7 @@ func lookupBlock(p *providerState, a *accountState, model string, now time.Time)
 		consider(a.Failures[model], false)
 	}
 	consider(p.Models[model], true)
+	consider(p.ModelFailures[model], true)
 	if isFreeModel(model) && p.Free != nil {
 		consider(*p.Free, true)
 	}
@@ -473,6 +519,11 @@ func prune(s *diskState, now time.Time) {
 		for model, c := range p.Models {
 			if !c.Until.After(now) {
 				delete(p.Models, model)
+			}
+		}
+		for model, c := range p.ModelFailures {
+			if !c.Until.After(now) {
+				delete(p.ModelFailures, model)
 			}
 		}
 		if p.Free != nil && !p.Free.Until.After(now) {

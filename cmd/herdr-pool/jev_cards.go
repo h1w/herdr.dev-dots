@@ -131,6 +131,113 @@ func refreshCardRoutes(st PoolStatus, snaps map[string]AccountQuotaSnap, global 
 	return enabledCardRoutes(st, snaps)
 }
 
+// When Global Router Strict JEV is active, Model Info only collects benchmark
+// cards for models actually enabled in the Global Router (or enabled via a
+// Space's Global Router override) instead of crawling legacy per-account lists.
+func globalRouterCardRoutes(p Paths, reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap, global ResolvedSpacePolicy) ([]modelcards.Route, bool) {
+	cfg, err := loadGlobalRouterConfig(p)
+	if err != nil || !cfg.StrictJEV {
+		return nil, false
+	}
+	unique := map[string]modelcards.Route{}
+	addRoute := func(harness, modelID string, levels []string) {
+		harness = strings.ToLower(strings.TrimSpace(harness))
+		modelID = strings.TrimSpace(modelID)
+		if harness == "" || modelID == "" {
+			return
+		}
+		key := harness + "::" + modelID
+		r := unique[key]
+		r.Harness = harness
+		r.Model = modelID
+		r.Levels = mergeReasoningLevels(r.Levels, levels)
+		slices.Sort(r.Levels)
+		unique[key] = r
+	}
+	modelEnabledAnywhere := func(m GlobalRouterModel) bool {
+		if m.Enabled {
+			return true
+		}
+		for _, sp := range reg.Spaces {
+			if ov, ok := sp.GlobalRouterModelOverrides[m.ID]; ok && ov {
+				return true
+			}
+		}
+		return false
+	}
+	for _, model := range cfg.Models {
+		if !modelEnabledAnywhere(model) {
+			continue
+		}
+		switch model.Kind {
+		case "api_pool":
+			var infos []ModelInfoSnap
+			var found []bool
+			for i, route := range model.Routes {
+				if !route.Enabled {
+					continue
+				}
+				target, terr := resolveGlobalRouterRouteTarget(p, reg, global, model, route, i, nil)
+				if terr != nil {
+					continue
+				}
+				info, ok := globalRouterRouteModelInfo(p, reg, st, snaps, target)
+				infos = append(infos, info)
+				found = append(found, ok)
+			}
+			_, levels, _ := compileGlobalRouterVirtualModel(model, infos, found)
+			cardModel := globalRouterCardModelForRoute(model, firstGlobalRouterRoute(model))
+			addRoute("opencode", cardModel, levels)
+		case "native":
+			if info, isVariant := inspectGlobalRouterNativeEffortModel(model); isVariant {
+				if len(info.OrderedLevels) == 0 {
+					continue
+				}
+				cardModel := globalRouterCardModelForRoute(model, info.DefaultRoute)
+				addRoute(info.Harness, cardModel, info.OrderedLevels)
+				continue
+			}
+			for _, route := range model.Routes {
+				if !route.Enabled {
+					continue
+				}
+				h := strings.ToLower(strings.TrimSpace(route.Harness))
+				levels := normalizeGlobalRouterLevels(model.ReasoningLevels)
+				if len(levels) == 0 {
+					for _, acc := range st.Accounts {
+						if !accountSupportsHarnessStatus(acc, h) {
+							continue
+						}
+						snap, ok := snaps[acc.ID]
+						if !ok || snap.Status != "ok" {
+							continue
+						}
+						for _, raw := range snap.Models {
+							m := normalizeCatalogModelForAccount(h, acc.ID, snap, raw)
+							fid := formatAccountModelIDForAccount(h, acc.ID, snap, m)
+							if strings.EqualFold(fid, route.Model) || strings.EqualFold(strings.TrimSpace(m.ID), route.Model) {
+								levels = mergeReasoningLevels(levels, m.ReasoningLevels)
+							}
+						}
+					}
+				}
+				addRoute(h, globalRouterCardModelForRoute(model, route), levels)
+			}
+		}
+	}
+	routes := make([]modelcards.Route, 0, len(unique))
+	for _, r := range unique {
+		routes = append(routes, r)
+	}
+	slices.SortFunc(routes, func(a, b modelcards.Route) int {
+		if a.Harness != b.Harness {
+			return strings.Compare(a.Harness, b.Harness)
+		}
+		return strings.Compare(a.Model, b.Model)
+	})
+	return routes, true
+}
+
 func discoverCardRoutes(p Paths) ([]modelcards.Route, error) {
 	expiry := openRouterRedirectExpiry(p)
 	reg, err := loadRegistry(p)
@@ -161,7 +268,13 @@ func discoverCardRoutes(p Paths) ([]modelcards.Route, error) {
 		st.Spaces[key] = resolveWorkspacePolicy(reg, st.Profiles, WorkspaceResolution{SpaceKey: meta.SpaceKey, SpaceID: meta.SpaceID, explicitSpace: true})
 	}
 	global := resolveSpacePolicyExact(reg, st.Profiles, "")
-	routes := refreshCardRoutes(st, fetchAllQuotaSnapshots(st), global)
+	snaps := fetchAllQuotaSnapshots(st)
+	var routes []modelcards.Route
+	if grRoutes, strict := globalRouterCardRoutes(p, reg, st, snaps, global); strict {
+		routes = grRoutes
+	} else {
+		routes = refreshCardRoutes(st, snaps, global)
+	}
 	for i := range routes {
 		if routes[i].Redirect != "" {
 			routes[i].RedirectUntil = expiry
@@ -208,6 +321,8 @@ func cardInputsChanged(args []string) bool {
 		return len(args) > 1 && args[1] == "set-priority" && (slices.Contains(args, "--scope=cards") || slices.Contains(args, "cards"))
 	case "sync-api-keys":
 		return len(args) > 1 && args[1] == "import"
+	case "global-router":
+		return len(args) > 1 && slices.Contains([]string{"save", "toggle", "set-strict", "remove", "seed"}, args[1])
 	case "space", "spaces", "config", "profile", "profiles":
 		return len(args) > 1 && slices.Contains([]string{"set", "reset", "delete", "remove", "rm", "create", "add", "update", "copy"}, args[1])
 	case "api-keys":

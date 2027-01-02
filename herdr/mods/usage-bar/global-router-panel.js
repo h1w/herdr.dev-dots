@@ -95,11 +95,18 @@ function normalizeModelStatus(raw) {
   for (const [id, value] of Object.entries(raw)) {
     if (!isObject(value)) continue;
     const count = (number) => typeof number === "number" && Number.isFinite(number) ? number : null;
+    const routeStatus = Array.isArray(value.route_status)
+      ? value.route_status.map((item) => isObject(item)
+        ? { ready: item.ready === true, missing: item.missing === true, reason: text(item.reason) }
+        : { ready: false, missing: false, reason: "" })
+      : [];
     result[id] = {
       ready: value.ready === true,
       healthy_routes: count(value.healthy_routes),
       total_routes: count(value.total_routes),
+      missing_routes: count(value.missing_routes) ?? 0,
       reason: text(value.reason),
+      route_status: routeStatus,
     };
   }
   return result;
@@ -1186,6 +1193,11 @@ export class GlobalRouterPanel {
                 .child(readinessText)))
               .when(Boolean(health?.reason), (el) => el.child(div().text_size(9.5).text_color(readyColor)
                 .child(health.reason))))
+            .when(Boolean(health?.missing_routes > 0), (el) => el.child(
+              div().id(`${p}-missing-${model.id}`).px(5).py(1).rounded(4)
+                .bg(t.surface).border_1().border_color(t.working).text_size(9.5).text_color(t.working)
+                .tooltip("One or more routes were not found in the provider's current catalog — may have been removed or renamed")
+                .child(`${health.missing_routes} missing`)))
             .child(h_flex().id(`${p}-strategy-${model.id}`).gap(4).items_center()
               .child(div().text_size(9.5).text_color(t.muted).child(strategy))
               .when(model.strategy === "", (el) => el.child(div().text_size(9).text_color(t.dim)
@@ -1216,6 +1228,24 @@ export class GlobalRouterPanel {
         .children(model.routes.map((route, index) => {
           const detectedEffort = effortInfo ? detectNativeRouteEffort(route) : "";
           const isDefaultVariant = Boolean(effortInfo && effortInfo.defaultIndex === index);
+          const rs = health?.route_status?.[index];
+          let routeBadge = route.enabled !== false ? "enabled" : "disabled";
+          let routeBadgeColor = route.enabled !== false ? t.done : t.dim;
+          if (route.enabled !== false && rs) {
+            if (rs.missing) {
+              routeBadge = "missing from catalog";
+              routeBadgeColor = t.working;
+            } else if (rs.ready) {
+              routeBadge = "ready";
+              routeBadgeColor = t.done;
+            } else if (rs.reason) {
+              routeBadge = rs.reason;
+              routeBadgeColor = t.working;
+            } else {
+              routeBadge = "unavailable";
+              routeBadgeColor = t.working;
+            }
+          }
           return h_flex().gap(6).items_center()
             .child(div().w(14).text_size(10).text_color(t.muted).child(String(index + 1)))
             .child(div().text_size(10.5).text_color(t.foreground).tooltip(route.provider)
@@ -1227,8 +1257,7 @@ export class GlobalRouterPanel {
             .when(!detectedEffort && Boolean(route.effort), (row) => row.child(div().px(4).py(1).rounded(4).bg(t.surface)
               .border_1().border_color(t.border).text_size(9).text_color(t.muted)
               .child(`reasoning: ${route.effort}`)))
-            .child(div().text_size(9.5).text_color(route.enabled !== false ? t.done : t.dim)
-              .child(route.enabled !== false ? "enabled" : "disabled"));
+            .child(div().text_size(9.5).text_color(routeBadgeColor).child(routeBadge));
         }))));
   }
 

@@ -371,6 +371,61 @@ func TestGlobalRouterNativeAgyEffortVariantsCatalogAndLaunch(t *testing.T) {
 	}
 }
 
+func TestGlobalRouterSpacePolicyOverridesModelInfoScopeAndMissingCatalog(t *testing.T) {
+	p, reg, st, snaps, policy := globalRouterStrictFixture(t)
+	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{
+		{
+			ID: "model-on", Name: "Model On", Kind: "api_pool", Enabled: true,
+			Routes: []GlobalRouterRoute{
+				{Provider: "fixture-a", Model: "vendor/m", Enabled: true},
+				{Provider: "fixture-b", Model: "vendor/removed-model", Enabled: true},
+			},
+		},
+		{
+			ID: "model-off", Name: "Model Off", Kind: "api_pool", Enabled: false,
+			Routes: []GlobalRouterRoute{{Provider: "fixture-b", Model: "vendor/m", Enabled: true}},
+		},
+	}}
+	if err := saveGlobalRouterConfig(p, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Per-Space override disables model-on and enables model-off in this Space.
+	spacePol := policy
+	spacePol.EffectiveGlobalRouterOverrides = map[string]bool{
+		"model-on":  false,
+		"model-off": true,
+	}
+	cat := buildOrchestratorCatalog(reg, st, snaps, spacePol, "", "", nil, nil)
+	if len(cat.ModelsByHarness["opencode"]) != 1 || cat.ModelsByHarness["opencode"][0].ID != "herdr-pool/model-off" {
+		t.Fatalf("space override catalog = %+v, want only herdr-pool/model-off", cat.ModelsByHarness["opencode"])
+	}
+
+	// Status detects missing route ("vendor/removed-model" not in fixture-b catalog).
+	ws := WorkspaceResolution{SpaceKey: policy.SpaceKey, explicitSpace: true}
+	status, err := buildGlobalRouterStatus(p, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := status.ModelStatus["model-on"]
+	if ms.MissingRoutes != 1 || len(ms.RouteStatus) != 2 || ms.RouteStatus[0].Missing || !ms.RouteStatus[1].Missing {
+		t.Fatalf("expected 1 missing route in status, got %+v", ms)
+	}
+
+	// Model Info card discovery in Strict JEV mode scopes strictly to Global Router models
+	// (including models enabled via Space overrides), ignoring unrelated legacy models.
+	reg.Spaces[policy.SpaceKey] = SpacePolicy{
+		Label:                      "override-space",
+		UseDefaultProfiles:         true,
+		UseDefaultAccounts:         true,
+		GlobalRouterModelOverrides: map[string]bool{"model-off": true},
+	}
+	cardRoutes, strict := globalRouterCardRoutes(p, reg, st, snaps, policy)
+	if !strict || len(cardRoutes) != 2 {
+		t.Fatalf("strict globalRouterCardRoutes = %+v strict=%v, want 2 routes", cardRoutes, strict)
+	}
+}
+
 func TestGlobalRouterCardModelFactsMatch(t *testing.T) {
 	p, reg, st, snaps, policy := globalRouterStrictFixture(t)
 	cfg := GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{{

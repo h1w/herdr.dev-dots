@@ -68,11 +68,19 @@ type GlobalRouterRoute struct {
 	Enabled  bool   `json:"enabled"`
 }
 
+type globalRouterRouteStatus struct {
+	Ready   bool   `json:"ready"`
+	Missing bool   `json:"missing,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
 type globalRouterModelStatus struct {
-	Ready         bool   `json:"ready"`
-	HealthyRoutes int    `json:"healthy_routes"`
-	TotalRoutes   int    `json:"total_routes"`
-	Reason        string `json:"reason"`
+	Ready         bool                      `json:"ready"`
+	HealthyRoutes int                       `json:"healthy_routes"`
+	TotalRoutes   int                       `json:"total_routes"`
+	MissingRoutes int                       `json:"missing_routes,omitempty"`
+	Reason        string                    `json:"reason"`
+	RouteStatus   []globalRouterRouteStatus `json:"route_status,omitempty"`
 }
 
 type globalRouterSourceModel struct {
@@ -589,6 +597,16 @@ func inspectGlobalRouterNativeEffortModel(model GlobalRouterModel) (globalRouter
 	}, true
 }
 
+func globalRouterModelEnabledForPolicy(model GlobalRouterModel, policy ResolvedSpacePolicy) bool {
+	if override, ok := policy.EffectiveGlobalRouterOverrides[model.ID]; ok {
+		return override
+	}
+	if override, ok := policy.RawPolicy.GlobalRouterModelOverrides[model.ID]; ok {
+		return override
+	}
+	return model.Enabled
+}
+
 func globalRouterNativeLaunchPolicy(p Paths, harness, model string, policy ResolvedSpacePolicy) ResolvedSpacePolicy {
 	model = strings.TrimSpace(model)
 	if model == "" {
@@ -599,7 +617,7 @@ func globalRouterNativeLaunchPolicy(p Paths, harness, model string, policy Resol
 		return policy
 	}
 	for _, candidate := range cfg.Models {
-		if !candidate.Enabled || candidate.Kind != "native" {
+		if !globalRouterModelEnabledForPolicy(candidate, policy) || candidate.Kind != "native" {
 			continue
 		}
 		for _, route := range candidate.Routes {
@@ -646,7 +664,7 @@ func resolveGlobalRouterNativeLaunch(p Paths, harness, modelQuery, effortQuery s
 				continue
 			}
 		}
-		if !candidate.Enabled {
+		if !globalRouterModelEnabledForPolicy(candidate, policy) {
 			return "", "", "", policy, false, fmt.Errorf("global router model %q is disabled", candidate.ID)
 		}
 		outPolicy := policy
@@ -1559,9 +1577,6 @@ func ensureGlobalRouterCardAliases(p Paths) {
 	}
 	needed := map[string]string{}
 	for _, model := range cfg.Models {
-		if !model.Enabled {
-			continue
-		}
 		switch model.Kind {
 		case "api_pool":
 			target := globalRouterCardRefKey("opencode", globalRouterProviderID+"/"+model.ID)
@@ -1729,6 +1744,11 @@ func globalRouterNativeRouteEligible(reg Registry, st PoolStatus, snaps map[stri
 }
 
 func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap, policy ResolvedSpacePolicy, harnessFilter string, exclude map[string]bool) (map[string][]OrchestratorModel, bool) {
+	// An in-memory Registry with no config directory (used by isolated unit tests)
+	// must not accidentally inherit the host user's ~/.config/herdr-pool/global-router.json.
+	if reg.paths.ConfigDir == "" && strings.TrimSpace(os.Getenv("HERDR_POOL_CONFIG_DIR")) == "" {
+		return nil, false
+	}
 	p := globalRouterPathsForRegistry(reg)
 	cfg, err := loadGlobalRouterConfig(p)
 	if err != nil {
@@ -1748,7 +1768,7 @@ func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string
 	googleSnapshot, googleErr := geminiquota.Store{DataDir: p.DataDir}.Load()
 	now := time.Now()
 	for _, model := range cfg.Models {
-		if !model.Enabled {
+		if !globalRouterModelEnabledForPolicy(model, policy) {
 			continue
 		}
 		switch model.Kind {
@@ -1987,41 +2007,126 @@ func buildGlobalRouterStatusForConfig(p Paths, ws WorkspaceResolution, cfg Globa
 	snapshot, snapshotErr := apipool.Store{DataDir: p.DataDir}.Load()
 	googleSnapshot, googleErr := geminiquota.Store{DataDir: p.DataDir}.Load()
 	now := time.Now()
+	apiCatalogIndex := make(map[string]map[string]bool, len(status.Sources.APIProviders))
+	for _, prov := range status.Sources.APIProviders {
+		if len(prov.Models) == 0 {
+			continue
+		}
+		set := make(map[string]bool, len(prov.Models))
+		for _, m := range prov.Models {
+			set[strings.ToLower(strings.TrimSpace(m.ID))] = true
+		}
+		apiCatalogIndex[prov.ID] = set
+	}
+	nativeCatalogIndex := make(map[string]map[string]bool, len(status.Sources.NativeHarnesses))
+	for _, h := range status.Sources.NativeHarnesses {
+		if len(h.Models) == 0 {
+			continue
+		}
+		set := make(map[string]bool, len(h.Models))
+		for _, m := range h.Models {
+			set[strings.ToLower(strings.TrimSpace(m.ID))] = true
+		}
+		nativeCatalogIndex[strings.ToLower(strings.TrimSpace(h.Harness))] = set
+	}
 	for _, model := range cfg.Models {
-		ms := globalRouterModelStatus{TotalRoutes: len(model.Routes)}
-		if !model.Enabled {
-			ms.Reason = "model disabled"
-		} else if model.Kind == "api_pool" {
+		ms := globalRouterModelStatus{
+			TotalRoutes: len(model.Routes),
+			RouteStatus: make([]globalRouterRouteStatus, len(model.Routes)),
+		}
+		effectiveEnabled := globalRouterModelEnabledForPolicy(model, policy)
+		if !effectiveEnabled {
+			if model.Enabled {
+				ms.Reason = "disabled in this Space"
+			} else {
+				ms.Reason = "model disabled"
+			}
+		}
+		if model.Kind == "api_pool" {
 			for i, route := range model.Routes {
+				rs := globalRouterRouteStatus{}
 				if !route.Enabled {
+					rs.Reason = "disabled"
+					ms.RouteStatus[i] = rs
 					continue
+				}
+				provID := strings.TrimSpace(route.Provider)
+				normID := strings.ToLower(normalizeGlobalRouterRawModel(provID, route.Model))
+				if catSet, hasCatalog := apiCatalogIndex[provID]; hasCatalog && normID != "" && !catSet[normID] {
+					rs.Missing = true
+					ms.MissingRoutes++
 				}
 				target, terr := resolveGlobalRouterRouteTarget(p, reg, policy, model, route, i, nil)
 				if terr == nil && globalRouterRouteHealthy(p, policy, target, snaps, snapshot, snapshotErr, googleSnapshot, googleErr, now) {
-					ms.HealthyRoutes++
+					rs.Ready = true
+					if rs.Missing {
+						rs.Reason = "not in provider catalog"
+					}
+					if effectiveEnabled {
+						ms.HealthyRoutes++
+					}
+				} else if rs.Missing {
+					rs.Reason = "not in provider catalog"
+				} else if target.Offline {
+					rs.Reason = "offline Space"
+				} else if len(target.CredentialIDs) == 0 {
+					rs.Reason = "no credentials"
+				} else if block := snapshot.Blocked(target.ProviderID, "", target.Model, now); snapshotErr == nil && !block.Until.IsZero() {
+					rs.Reason = block.Reason()
+				} else if provID == "zcode" || provID == "commandcode" {
+					rs.Reason = "no quota or offline"
+				} else {
+					rs.Reason = "cooldown"
 				}
+				ms.RouteStatus[i] = rs
 			}
-			if ms.HealthyRoutes > 0 {
-				ms.Ready = true
-			} else if len(model.Routes) == 0 {
-				ms.Reason = "no routes configured"
-			} else {
-				ms.Reason = "no enabled route has an available upstream credential"
+			if effectiveEnabled {
+				if ms.HealthyRoutes > 0 {
+					ms.Ready = true
+				} else if len(model.Routes) == 0 {
+					ms.Reason = "no routes configured"
+				} else if ms.MissingRoutes == len(model.Routes) {
+					ms.Reason = "routes missing from provider catalogs"
+				} else {
+					ms.Reason = "no enabled route has an available upstream credential"
+				}
 			}
 		} else if model.Kind == "native" {
-			for _, route := range model.Routes {
-				if route.Enabled && globalRouterNativeRouteEligible(reg, st, snaps, policy, route, nil) {
-					ms.HealthyRoutes++
+			for i, route := range model.Routes {
+				rs := globalRouterRouteStatus{}
+				if !route.Enabled {
+					rs.Reason = "disabled"
+					ms.RouteStatus[i] = rs
+					continue
+				}
+				h := strings.ToLower(strings.TrimSpace(route.Harness))
+				if catSet, hasCatalog := nativeCatalogIndex[h]; hasCatalog && !catSet[strings.ToLower(strings.TrimSpace(route.Model))] {
+					rs.Missing = true
+					ms.MissingRoutes++
+				}
+				if globalRouterNativeRouteEligible(reg, st, snaps, policy, route, nil) {
+					rs.Ready = true
+					if rs.Missing {
+						rs.Reason = "not in harness catalog"
+					}
+					if effectiveEnabled {
+						ms.HealthyRoutes++
+					}
+				} else {
+					rs.Reason = "no eligible account"
+				}
+				ms.RouteStatus[i] = rs
+			}
+			if effectiveEnabled {
+				if ms.HealthyRoutes > 0 {
+					ms.Ready = true
+				} else if len(model.Routes) == 0 {
+					ms.Reason = "no routes configured"
+				} else {
+					ms.Reason = "no eligible account is available for the configured harness"
 				}
 			}
-			if ms.HealthyRoutes > 0 {
-				ms.Ready = true
-			} else if len(model.Routes) == 0 {
-				ms.Reason = "no routes configured"
-			} else {
-				ms.Reason = "no eligible account is available for the configured harness"
-			}
-		} else {
+		} else if effectiveEnabled {
 			ms.Reason = "unsupported model kind"
 		}
 		status.ModelStatus[model.ID] = ms
