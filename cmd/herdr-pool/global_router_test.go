@@ -182,8 +182,8 @@ func TestGlobalRouterStrictJevVirtualModelCatalog(t *testing.T) {
 	if m.ID != "herdr-pool/virtual-model" || m.Note != "prefer this" || !m.Free {
 		t.Fatalf("virtual model = %+v", m)
 	}
-	if strings.Join(m.ReasoningLevels, ",") != "high" {
-		t.Fatalf("intersection reasoning levels = %v", m.ReasoningLevels)
+	if strings.Join(m.ReasoningLevels, ",") != "low,high,max" {
+		t.Fatalf("union reasoning levels = %v, want [low high max]", m.ReasoningLevels)
 	}
 	facts := m.localFacts["high"]
 	if facts.ctx != 64000 || facts.out != 8000 || facts.image != "0" {
@@ -396,15 +396,31 @@ func TestGlobalRouterProtocolValidationAllowsCoveredProviders(t *testing.T) {
 			{Provider: "openrouter", Model: "vendor/m", Enabled: true},
 			{Provider: "fixture-a", Model: "vendor/m", Enabled: true},
 		}},
+		{ID: "openai-with-commandcode-zcode", Name: "Mixed Chat", Kind: "api_pool", Strategy: StrategySmallestFirst, Routes: []GlobalRouterRoute{
+			{Provider: "go", Model: "deepseek-v4.1-flash", Enabled: true},
+			{Provider: "commandcode", Model: "deepseek/deepseek-v4.1-flash", Enabled: true},
+			{Provider: "zcode", Model: "GLM-5.3", Enabled: true},
+			{Provider: "fixture-a", Model: "deepseek/deepseek-v4.1-flash-1214", Enabled: true},
+		}},
 		{ID: "google-only", Name: "Google", Kind: "api_pool", Routes: []GlobalRouterRoute{{Provider: googleStudioKeys.ID, Model: "gemini-2.5-flash", Enabled: true}}},
 		{ID: "zcode-only", Name: "ZCode", Kind: "api_pool", Routes: []GlobalRouterRoute{{Provider: "zcode", Model: "GLM-5.3", Enabled: true}}},
 		{ID: "commandcode-only", Name: "Command Code", Kind: "api_pool", Routes: []GlobalRouterRoute{{Provider: "commandcode", Model: "vendor/model", Enabled: true}}},
+		{ID: "commandcode-claude-only", Name: "Command Code Claude", Kind: "api_pool", Routes: []GlobalRouterRoute{{Provider: "commandcode", Model: "claude-sonnet-5-5", Enabled: true}}},
 	}
 	for _, model := range valid {
 		cfg := GlobalRouterConfig{Version: 1, Models: []GlobalRouterModel{model}}
 		if err := validateGlobalRouterConfig(&cfg); err != nil {
 			t.Fatalf("valid model %s rejected: %v", model.ID, err)
 		}
+	}
+	if got := globalRouterModelProtocol(valid[1]); got != globalRouterProtocolOpenAI {
+		t.Fatalf("mixed go+commandcode+zcode protocol = %s, want %s", got, globalRouterProtocolOpenAI)
+	}
+	if got := globalRouterModelProtocol(valid[3]); got != globalRouterProtocolAnthropic {
+		t.Fatalf("pure zcode protocol = %s, want %s", got, globalRouterProtocolAnthropic)
+	}
+	if got := globalRouterModelProtocol(valid[4]); got != globalRouterProtocolAnthropic {
+		t.Fatalf("pure commandcode protocol = %s, want %s", got, globalRouterProtocolAnthropic)
 	}
 
 	mixed := []GlobalRouterModel{
@@ -416,13 +432,9 @@ func TestGlobalRouterProtocolValidationAllowsCoveredProviders(t *testing.T) {
 			{Provider: "zcode", Model: "GLM-5.3", Enabled: true},
 			{Provider: googleStudioKeys.ID, Model: "gemini-2.5-flash", Enabled: true},
 		}},
-		{ID: "zcode-mixed", Name: "ZCode mixed", Kind: "api_pool", Routes: []GlobalRouterRoute{
-			{Provider: "zcode", Model: "GLM-5.3", Enabled: true},
-			{Provider: "go", Model: "glm-5", Enabled: true},
-		}},
-		{ID: "commandcode-mixed", Name: "Command Code mixed", Kind: "api_pool", Routes: []GlobalRouterRoute{
-			{Provider: "commandcode", Model: "vendor/model", Enabled: true},
-			{Provider: "fixture-a", Model: "vendor/model", Enabled: true},
+		{ID: "commandcode-claude-mixed", Name: "Command Code Claude mixed", Kind: "api_pool", Routes: []GlobalRouterRoute{
+			{Provider: "commandcode", Model: "claude-sonnet-5-5", Enabled: true},
+			{Provider: "openrouter", Model: "anthropic/claude-sonnet-5-5", Enabled: true},
 		}},
 	}
 	for _, model := range mixed {

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -73,6 +74,7 @@ func newAPIRoute(p Paths, ws WorkspaceResolution, reg Registry, policy ResolvedS
 
 type apiCredential struct {
 	secret, project, label string
+	baseURL, sessionID     string
 	proxy                  *url.URL
 }
 
@@ -279,9 +281,18 @@ func (a *apiActivity) requestUpstream(r *http.Request, target string, body []byt
 		req.Header.Set("x-goog-api-key", cred.secret)
 	} else {
 		req.Header.Set("Authorization", "Bearer "+cred.secret)
-		if g.route.provider.ID == openRouterKeys.ID {
+		switch g.route.provider.ID {
+		case openRouterKeys.ID:
 			req.Header.Set("HTTP-Referer", "https://herdr.dev")
 			req.Header.Set("X-Title", "Herdr Pool")
+		case "commandcode":
+			if sid := strings.TrimSpace(cred.sessionID); sid != "" {
+				req.Header.Set("CommandCode-Session-Id", sid)
+			}
+		case "go":
+			if r.Header.Get("x-opencode-client") == "" {
+				req.Header.Set("x-opencode-client", "cli")
+			}
 		}
 	}
 	if accept := r.Header.Get("Accept"); accept != "" {

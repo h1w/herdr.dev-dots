@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,19 +24,21 @@ import (
 	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/hindroute"
 	"herdr-pool/shared/commandcode"
+	"herdr-pool/shared/zcodecatalog"
 )
 
 // The worker only sees this loopback gateway and an ephemeral launch token.
 // Provider credentials, account proxies, cooldowns and sticky selection stay
 // inside the host gateway process.
 type globalRouterGateway struct {
-	token    string
-	paths    Paths
-	ws       WorkspaceResolution
-	modelID  string
-	client   *http.Client
-	requests atomic.Uint64
-	activity func(apiEvent)
+	token     string
+	sessionID string
+	paths     Paths
+	ws        WorkspaceResolution
+	modelID   string
+	client    *http.Client
+	requests  atomic.Uint64
+	activity  func(apiEvent)
 
 	initialResponseTimeoutOverride time.Duration
 	attemptTimeoutOverride         time.Duration
@@ -42,6 +46,12 @@ type globalRouterGateway struct {
 	mu             sync.Mutex
 	stickyRouteKey string
 	stickyKeyID    string
+}
+
+func newGlobalRouterSessionID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return "gr_" + hex.EncodeToString(b[:])
 }
 
 func globalRouterRouteStickyKey(route GlobalRouterRoute) string {
@@ -93,7 +103,7 @@ func startGlobalRouterGatewayWithActivity(p Paths, ws WorkspaceResolution, model
 	}
 	return startLocalGateway(network, "/v1", func(token string, client *http.Client) http.Handler {
 		return &globalRouterGateway{
-			token: token, paths: p, ws: ws, modelID: modelID,
+			token: token, sessionID: newGlobalRouterSessionID(), paths: p, ws: ws, modelID: modelID,
 			client: client, activity: activity,
 		}
 	})
@@ -206,42 +216,125 @@ func globalRouterRecordFailure(store apipool.Store, target globalRouterResolvedR
 	return store.ObserveKeyFailure(target.ProviderID, id, target.Model, now, status, headers)
 }
 
+func isReasoningParamRejection(errBody []byte) bool {
+	lower := strings.ToLower(string(errBody))
+	if lower == "" {
+		return false
+	}
+	hasReasoningWord := strings.Contains(lower, "reasoning_effort") ||
+		strings.Contains(lower, "\"reasoning\"") ||
+		strings.Contains(lower, "'reasoning'") ||
+		strings.Contains(lower, "reasoning") ||
+		strings.Contains(lower, "thinking") ||
+		strings.Contains(lower, "effort")
+	if !hasReasoningWord {
+		return false
+	}
+	return strings.Contains(lower, "unsupported") ||
+		strings.Contains(lower, "unrecognized") ||
+		strings.Contains(lower, "unknown") ||
+		strings.Contains(lower, "invalid") ||
+		strings.Contains(lower, "not allowed") ||
+		strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "extra_forbidden") ||
+		strings.Contains(lower, "does not support") ||
+		strings.Contains(lower, "cannot be used")
+}
+
 func globalRouterRewriteBody(body []byte, upstreamModel, reasoningFormat string) ([]byte, error) {
+	out, _, err := globalRouterRewriteBodyForRoute(body, upstreamModel, reasoningFormat, "", nil, false, false)
+	return out, err
+}
+
+func globalRouterRewriteBodyForRoute(
+	body []byte, upstreamModel, reasoningFormat, routeEffort string,
+	supportedLevels []string, knownCatalog bool, forceStripReasoning bool,
+) ([]byte, bool, error) {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
-		return nil, errors.New("invalid JSON request body")
+		return nil, false, errors.New("invalid JSON request body")
 	}
 	encodedModel, err := json.Marshal(upstreamModel)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	obj["model"] = encodedModel
-	effort := ""
+	requestedEffort := ""
 	if raw, ok := obj["reasoning_effort"]; ok {
 		var value string
 		if json.Unmarshal(raw, &value) == nil {
-			effort = strings.TrimSpace(value)
+			requestedEffort = strings.TrimSpace(value)
 		}
 	}
-	if effort == "" {
+	if requestedEffort == "" {
 		if raw, ok := obj["reasoning"]; ok {
 			var reasoning struct {
 				Effort string `json:"effort"`
 			}
 			if json.Unmarshal(raw, &reasoning) == nil {
-				effort = strings.TrimSpace(reasoning.Effort)
+				requestedEffort = strings.TrimSpace(reasoning.Effort)
 			}
 		}
 	}
-	if effort != "" && !strings.EqualFold(effort, "default") {
-		switch reasoningFormat {
+	effectiveEffort, strip := mapGlobalRouterEffort(requestedEffort, routeEffort, supportedLevels, knownCatalog)
+	if forceStripReasoning || strings.EqualFold(strings.TrimSpace(reasoningFormat), "none") {
+		strip = true
+		effectiveEffort = ""
+	}
+	stripAll := func() {
+		delete(obj, "reasoning_effort")
+		delete(obj, "reasoning")
+		delete(obj, "output_config")
+		if reasoningFormat == "zcode" && !forceStripReasoning {
+			obj["thinking"] = json.RawMessage(`{"type":"disabled"}`)
+		} else {
+			delete(obj, "thinking")
+		}
+	}
+	sentReasoning := false
+	if strip {
+		stripAll()
+	} else if effectiveEffort != "" {
+		format := strings.ToLower(strings.TrimSpace(reasoningFormat))
+		if format == "" {
+			format = "openai"
+		}
+		switch format {
 		case "openai":
-			encodedEffort, err := json.Marshal(effort)
+			encodedEffort, err := json.Marshal(effectiveEffort)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			delete(obj, "reasoning")
+			delete(obj, "thinking")
+			delete(obj, "output_config")
 			obj["reasoning_effort"] = encodedEffort
+			sentReasoning = true
+		case "commandcode":
+			encodedEffort, err := json.Marshal(effectiveEffort)
+			if err != nil {
+				return nil, false, err
+			}
+			delete(obj, "reasoning")
+			delete(obj, "thinking")
+			delete(obj, "output_config")
+			obj["reasoning_effort"] = encodedEffort
+			sentReasoning = true
+		case "zcode":
+			delete(obj, "reasoning")
+			delete(obj, "output_config")
+			if zcodecatalog.NormalizeEffort(effectiveEffort) == "disabled" {
+				obj["thinking"] = json.RawMessage(`{"type":"disabled"}`)
+				delete(obj, "reasoning_effort")
+			} else {
+				encodedEffort, err := json.Marshal(effectiveEffort)
+				if err != nil {
+					return nil, false, err
+				}
+				obj["thinking"] = json.RawMessage(`{"type":"enabled"}`)
+				obj["reasoning_effort"] = encodedEffort
+				sentReasoning = true
+			}
 		case "openrouter":
 			reasoning := map[string]json.RawMessage{}
 			if raw, ok := obj["reasoning"]; ok {
@@ -250,20 +343,34 @@ func globalRouterRewriteBody(body []byte, upstreamModel, reasoningFormat string)
 					reasoning = existing
 				}
 			}
-			encodedEffort, err := json.Marshal(effort)
+			encodedEffort, err := json.Marshal(effectiveEffort)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			reasoning["effort"] = encodedEffort
 			encodedReasoning, err := json.Marshal(reasoning)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			delete(obj, "reasoning_effort")
+			delete(obj, "thinking")
+			delete(obj, "output_config")
 			obj["reasoning"] = encodedReasoning
+			sentReasoning = true
 		}
+	} else if reasoningFormat == "zcode" {
+		delete(obj, "reasoning")
+		delete(obj, "output_config")
+		delete(obj, "thinking")
+		delete(obj, "reasoning_effort")
+	} else {
+		_, hasRE := obj["reasoning_effort"]
+		_, hasR := obj["reasoning"]
+		_, hasT := obj["thinking"]
+		sentReasoning = hasRE || hasR || hasT
 	}
-	return json.Marshal(obj)
+	encoded, err := json.Marshal(obj)
+	return encoded, sentReasoning, err
 }
 
 func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -355,9 +462,11 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			compatibleError(w, http.StatusForbidden, "Model is unavailable")
 			return
 		}
+		liveRoute := route
 		routeStillEnabled := false
 		for _, candidate := range liveModel.Routes {
 			if candidate.Enabled && globalRouterRouteStickyKey(candidate) == routeKey {
+				liveRoute = candidate
 				routeStillEnabled = true
 				break
 			}
@@ -374,12 +483,15 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		policy := resolveWorkspacePolicy(reg, nil, g.ws)
-		target, targetErr := resolveGlobalRouterRouteTarget(g.paths, reg, policy, liveModel, route, routeIdx, nil)
+		target, targetErr := resolveGlobalRouterRouteTarget(g.paths, reg, policy, liveModel, liveRoute, routeIdx, nil)
 		if targetErr != nil || target.Offline || len(target.CredentialIDs) == 0 {
 			continue
 		}
 		sawCredential = true
-		upstreamBody, rewriteErr := globalRouterRewriteBody(body, target.Model, target.ReasoningFormat)
+		supportedLevels, knownCatalog := resolveGlobalRouterRouteCapabilities(g.paths, reg, target)
+		upstreamBody, sentReasoning, rewriteErr := globalRouterRewriteBodyForRoute(
+			body, target.Model, target.ReasoningFormat, liveRoute.Effort, supportedLevels, knownCatalog, false,
+		)
 		if rewriteErr != nil {
 			compatibleError(w, http.StatusBadRequest, "Invalid JSON request body")
 			return
@@ -403,7 +515,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				break
 			}
 			freshPolicy := resolveWorkspacePolicy(freshReg, nil, g.ws)
-			freshTarget, freshTargetErr := resolveGlobalRouterRouteTarget(g.paths, freshReg, freshPolicy, liveModel, route, routeIdx, nil)
+			freshTarget, freshTargetErr := resolveGlobalRouterRouteTarget(g.paths, freshReg, freshPolicy, liveModel, liveRoute, routeIdx, nil)
 			if freshTargetErr != nil || freshTarget.Offline || len(freshTarget.CredentialIDs) == 0 {
 				break
 			}
@@ -411,7 +523,10 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				break
 			}
 			target = freshTarget
-			upstreamBody, rewriteErr = globalRouterRewriteBody(body, target.Model, target.ReasoningFormat)
+			supportedLevels, knownCatalog = resolveGlobalRouterRouteCapabilities(g.paths, freshReg, target)
+			upstreamBody, sentReasoning, rewriteErr = globalRouterRewriteBodyForRoute(
+				body, target.Model, target.ReasoningFormat, liveRoute.Effort, supportedLevels, knownCatalog, false,
+			)
 			if rewriteErr != nil {
 				compatibleError(w, http.StatusBadRequest, "Invalid JSON request body")
 				return
@@ -458,6 +573,13 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			if !exists {
 				continue
 			}
+			if cred.sessionID == "" && target.ProviderID == "commandcode" {
+				cred.sessionID = g.sessionID
+			}
+			credURL := targetURL
+			if strings.TrimSpace(cred.baseURL) != "" {
+				credURL = strings.TrimRight(strings.TrimSpace(cred.baseURL), "/") + strings.TrimPrefix(r.URL.Path, "/v1")
+			}
 			activity.beginAttempt(id)
 			attemptGateway := &apiGateway{
 				route:  apiRoute{provider: target.Provider, paths: g.paths, ws: g.ws},
@@ -468,7 +590,7 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				deadline: activity.deadline, attemptStarted: activity.attemptStarted,
 				attemptDeadline: activity.deadline,
 			}
-			resp, requestErr := helper.requestUpstream(r, targetURL, upstreamBody, cred)
+			resp, requestErr := helper.requestUpstream(r, credURL, upstreamBody, cred)
 			if requestErr != nil {
 				if r.Context().Err() != nil {
 					activity.emit("canceled", id, 0, "Request canceled", time.Time{})
@@ -494,6 +616,36 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 			if resp == nil {
 				return
+			}
+			if resp.StatusCode == http.StatusBadRequest && sentReasoning {
+				errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+				_ = resp.Body.Close()
+				if isReasoningParamRejection(errSnippet) {
+					strippedBody, _, stripErr := globalRouterRewriteBodyForRoute(
+						body, target.Model, target.ReasoningFormat, liveRoute.Effort, supportedLevels, knownCatalog, true,
+					)
+					if stripErr == nil && time.Now().Before(activity.deadline) {
+						retryResp, retryErr := helper.requestUpstream(r, credURL, strippedBody, cred)
+						if retryErr == nil && retryResp != nil {
+							resp = retryResp
+						} else if r.Context().Err() != nil {
+							activity.emit("canceled", id, 0, "Request canceled", time.Time{})
+							return
+						} else {
+							activity.emitFrom("upstream", "error", id, http.StatusBadRequest, apiStatusReason(http.StatusBadRequest), time.Time{})
+							compatibleError(w, http.StatusBadRequest, "Provider returned "+http.StatusText(http.StatusBadRequest))
+							return
+						}
+					} else {
+						activity.emitFrom("upstream", "error", id, http.StatusBadRequest, apiStatusReason(http.StatusBadRequest), time.Time{})
+						compatibleError(w, http.StatusBadRequest, "Provider returned "+http.StatusText(http.StatusBadRequest))
+						return
+					}
+				} else {
+					activity.emitFrom(apiResponseSource(resp), "error", id, http.StatusBadRequest, apiStatusReason(http.StatusBadRequest), time.Time{})
+					compatibleError(w, http.StatusBadRequest, "Provider returned "+http.StatusText(http.StatusBadRequest))
+					return
+				}
 			}
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				status := resp.StatusCode

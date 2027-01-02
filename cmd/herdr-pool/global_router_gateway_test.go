@@ -555,3 +555,213 @@ func TestGlobalRouterGoZenIgnoresLegacyAccountFlags(t *testing.T) {
 		t.Fatalf("go route ignored legacy account flags incorrectly: %+v, %v", target, err)
 	}
 }
+
+func TestGlobalRouterGatewayMixedGoCommandCodeAndZcodeFailover(t *testing.T) {
+	p := globalRouterTestPaths(t)
+	var ccSession, ccAuth string
+	var ccBody, zcodeBody map[string]any
+	var goHits, ccHits, zcodeHits atomic.Int32
+
+	goSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		goHits.Add(1)
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer goSrv.Close()
+	ccSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := ccHits.Add(1)
+		ccAuth = r.Header.Get("Authorization")
+		ccSession = r.Header.Get("CommandCode-Session-Id")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &ccBody)
+		if n == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: cc-ok\n\n")
+	}))
+	defer ccSrv.Close()
+	zcodeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		zcodeHits.Add(1)
+		if r.URL.Path != "/chat/completions" || r.Header.Get("Authorization") != "Bearer zcode-secret-1" {
+			t.Errorf("unexpected zcode request path=%s auth=%q", r.URL.Path, r.Header.Get("Authorization"))
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &zcodeBody)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: zcode-ok\n\n")
+	}))
+	defer zcodeSrv.Close()
+
+	t.Setenv("OPENCODE_GO_BASE_URL", goSrv.URL)
+	t.Setenv("COMMANDCODE_BASE_URL", ccSrv.URL)
+
+	reg := defaultRegistry()
+	reg.Spaces = map[string]SpacePolicy{}
+	reg.Accounts = []Account{
+		{ID: "opencode-1", Harness: "opencode", Number: 1, Label: "OC 1", AllowHerdr: true, ShowUsage: true},
+		{ID: "commandcode-1", Harness: "opencode", AuthProvider: "commandcode", Number: 1, Label: "CC 1", AllowHerdr: true, ShowUsage: true},
+		{ID: "zcode-1", Harness: "zcode", Number: 1, Label: "ZCode 1", AllowHerdr: true, ShowUsage: true},
+	}
+	if err := saveRegistry(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	routerTestFile(t, filepath.Join(p.VaultPath("opencode-1"), ".local", "share", "opencode", "auth.json"),
+		`{"opencode-go":{"type":"api","key":"go-secret-1"}}`)
+	routerTestFile(t, filepath.Join(p.VaultPath("commandcode-1"), ".commandcode", "auth.json"),
+		`{"apiKey":"cc-secret-1"}`)
+	routerTestFile(t, filepath.Join(p.VaultPath("zcode-1"), ".zcode", "cli", "config.json"),
+		`{"provider":{"zai":{"options":{"apiKey":"zcode-secret-1","baseURL":"`+zcodeSrv.URL+`"}}}}`)
+
+	ws := WorkspaceResolution{SpaceKey: t.TempDir(), explicitSpace: true}
+	model := GlobalRouterModel{
+		ID: "deepseek-v4.1-flash-1214", Name: "DeepSeek V4.1 Flash 1214", Kind: "api_pool", Enabled: true,
+		Routes: []GlobalRouterRoute{
+			{Provider: "go", Model: "deepseek-v4.1-flash", Enabled: true},
+			{Provider: "commandcode", Model: "deepseek/deepseek-v4.1-flash", Enabled: true},
+			{Provider: "zcode", Model: "GLM-5.3", Enabled: true},
+		},
+	}
+	if err := saveGlobalRouterConfig(p, GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{model}}); err != nil {
+		t.Fatal(err)
+	}
+	base, token, closeGateway, err := startGlobalRouterGateway(p, ws, model.ID, NetModeHost)
+	if err != nil {
+		t.Fatalf("start mixed gateway: %v", err)
+	}
+	defer closeGateway()
+
+	req, _ := http.NewRequest(http.MethodPost, base+"/chat/completions",
+		strings.NewReader(`{"model":"herdr-pool/deepseek-v4.1-flash-1214","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(raw) != "data: zcode-ok\n\n" {
+		t.Fatalf("failover response = %d %q", resp.StatusCode, raw)
+	}
+	if goHits.Load() != 1 || ccHits.Load() != 1 || zcodeHits.Load() != 1 {
+		t.Fatalf("hits go=%d cc=%d zcode=%d, want 1/1/1", goHits.Load(), ccHits.Load(), zcodeHits.Load())
+	}
+	if ccAuth != "Bearer cc-secret-1" || !strings.HasPrefix(ccSession, "gr_") {
+		t.Fatalf("commandcode headers auth=%q session=%q", ccAuth, ccSession)
+	}
+	if ccBody["model"] != "deepseek/deepseek-v4.1-flash" || ccBody["reasoning_effort"] != "high" {
+		t.Fatalf("commandcode body = %#v", ccBody)
+	}
+	if zcodeBody["model"] != "GLM-5.3" || zcodeBody["reasoning_effort"] != "high" {
+		t.Fatalf("zcode body = %#v", zcodeBody)
+	}
+	if thinking, _ := zcodeBody["thinking"].(map[string]any); thinking["type"] != "enabled" {
+		t.Fatalf("zcode thinking = %#v", zcodeBody["thinking"])
+	}
+}
+
+func TestGlobalRouterGatewayReasoningMismatchClampingAnd400Fallback(t *testing.T) {
+	// Unit-test mapGlobalRouterEffort clamping & overrides first.
+	if eff, strip := mapGlobalRouterEffort("max", "", []string{"low", "high"}, true); eff != "high" || strip {
+		t.Fatalf("clamp max->high = %q strip=%v", eff, strip)
+	}
+	if eff, strip := mapGlobalRouterEffort("high", "low", []string{"low", "medium", "high"}, true); eff != "low" || strip {
+		t.Fatalf("override high->low = %q strip=%v", eff, strip)
+	}
+	if eff, strip := mapGlobalRouterEffort("high", "off", []string{"low", "high"}, true); eff != "" || !strip {
+		t.Fatalf("override off = %q strip=%v", eff, strip)
+	}
+	if eff, strip := mapGlobalRouterEffort("high", "", nil, true); eff != "" || !strip {
+		t.Fatalf("known non-reasoning catalog = %q strip=%v", eff, strip)
+	}
+
+	p := globalRouterTestPaths(t)
+	var firstReqBody map[string]any
+	var secondAttempts []map[string]any
+	var mu sync.Mutex
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		_ = json.Unmarshal(raw, &firstReqBody)
+		mu.Unlock()
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srvA.Close()
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(raw, &parsed)
+		mu.Lock()
+		secondAttempts = append(secondAttempts, parsed)
+		mu.Unlock()
+		if _, hasEffort := parsed["reasoning_effort"]; hasEffort {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"Unsupported parameter: reasoning_effort"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: fallback-no-reasoning-ok\n\n")
+	}))
+	defer srvB.Close()
+
+	routerTestFile(t, filepath.Join(p.ConfigDir, hindroute.ProvidersFile), `{"providers":[
+		{"id":"fixture-clamped","label":"Clamped","base_url":"`+srvA.URL+`","reasoning_format":"openai","models":[{"id":"vendor/m","name":"M","reasoning_levels":["low","high"]}]},
+		{"id":"fixture-strict400","label":"Strict400","base_url":"`+srvB.URL+`","reasoning_format":"openai","models":[{"id":"vendor/m","name":"M"}]}
+	]}`)
+	provA, _ := registeredAPIKeyProvider(p, "fixture-clamped")
+	provB, _ := registeredAPIKeyProvider(p, "fixture-strict400")
+	if err := saveAPIKeyConfig(p, provA, APIKeyConfig{ShareModels: boolPtr(false), Keys: []APIKeyEntry{{ID: "k-a", APIKey: "sec-a", Enabled: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAPIKeyConfig(p, provB, APIKeyConfig{ShareModels: boolPtr(false), Keys: []APIKeyEntry{{ID: "k-b", APIKey: "sec-b", Enabled: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	ws := setupGlobalRouterGatewayRegistry(t, p)
+	model := GlobalRouterModel{
+		ID: "mixed-reasoning", Name: "Mixed Reasoning", Kind: "api_pool", Enabled: true,
+		Routes: []GlobalRouterRoute{
+			{Provider: "fixture-clamped", Model: "vendor/m", Enabled: true},
+			{Provider: "fixture-strict400", Model: "vendor/m", Enabled: true},
+		},
+	}
+	if err := saveGlobalRouterConfig(p, GlobalRouterConfig{Version: 1, StrictJEV: true, Models: []GlobalRouterModel{model}}); err != nil {
+		t.Fatal(err)
+	}
+	base, token, closeGateway, err := startGlobalRouterGateway(p, ws, model.ID, NetModeHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeGateway()
+
+	// Caller asks for "max": Provider A only supports ["low","high"] -> clamped to "high",
+	// returns 429 -> Provider B rejects reasoning_effort with 400 -> gateway strips reasoning & retries -> 200 OK!
+	req, _ := http.NewRequest(http.MethodPost, base+"/chat/completions",
+		strings.NewReader(`{"model":"herdr-pool/mixed-reasoning","reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(raw) != "data: fallback-no-reasoning-ok\n\n" {
+		t.Fatalf("response = %d %q", resp.StatusCode, raw)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if firstReqBody["reasoning_effort"] != "high" {
+		t.Fatalf("provider A reasoning_effort = %#v, want clamped \"high\"", firstReqBody["reasoning_effort"])
+	}
+	if len(secondAttempts) != 2 {
+		t.Fatalf("provider B attempts = %d, want 2 (initial + stripped retry)", len(secondAttempts))
+	}
+	if secondAttempts[0]["reasoning_effort"] != "max" {
+		t.Fatalf("provider B first attempt = %#v", secondAttempts[0])
+	}
+	if _, stillHas := secondAttempts[1]["reasoning_effort"]; stillHas {
+		t.Fatalf("provider B retry still had reasoning_effort: %#v", secondAttempts[1])
+	}
+}

@@ -13658,8 +13658,8 @@ export default class UsageBar extends View {
       return v_flex().id("router-tab-loading").w_full().flex_1().min_h(0).p(10)
         .child(div().text_size(11).text_color(t.muted).child("Loading Global Router…"));
     }
-    return v_flex().id("router-tab-scroll").w_full().flex_1().min_h(0).overflow_y_scroll()
-      .pb(4).child(this.globalRouterPanel.render(t));
+    return div().id("router-tab-scroll").w_full().flex_1().min_h(0).overflow_y_scroll()
+      .child(v_flex().w_full().pb(8).child(this.globalRouterPanel.render(t)));
   }
 
   selectSettingsTab(tabKey, cx) {
@@ -14185,6 +14185,13 @@ export default class UsageBar extends View {
             this.addHarnessMenu = null;
             this.apiKeyProxyPickerId = null;
             cx.notify();
+          } else if (this.settingsTab === "router" && this.globalRouterPanel?.draft) {
+            if (this.globalRouterPanel.draft.picker) {
+              this.globalRouterPanel.draft.picker = "";
+              cx.notify();
+            } else if (!this.globalRouterPanel.busy) {
+              this.globalRouterPanel.dismissEditor(cx);
+            }
           } else if (this.editingAPIProviderId) {
             if (!this.apiKeyBusy) this.cancelEditAPIProvider(cx);
           } else if (this.editingProxyId) {

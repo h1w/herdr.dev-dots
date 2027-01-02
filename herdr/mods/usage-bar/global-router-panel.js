@@ -23,7 +23,13 @@ function normalizeRoute(route) {
   if (!isObject(route) || !provider || typeof route.model !== "string" || !route.model) {
     throw new Error("Invalid Global Router route from Herdr Pool.");
   }
-  return { provider, model: route.model, enabled: route.enabled !== false };
+  const effort = typeof route.effort === "string" ? route.effort.trim().toLowerCase() : "";
+  return {
+    provider,
+    model: route.model,
+    ...(effort ? { effort } : {}),
+    enabled: route.enabled !== false,
+  };
 }
 
 function normalizeModel(model, index) {
@@ -61,7 +67,13 @@ function normalizeModels(models) {
 function normalizeSources(raw) {
   const normalizeModels = (models) => Array.isArray(models)
     ? models.filter((model) => isObject(model) && typeof model.id === "string" && model.id)
-      .map((model) => ({ id: model.id, name: text(model.name) || model.id }))
+      .map((model) => ({
+        id: model.id,
+        name: text(model.name) || model.id,
+        reasoning_levels: Array.isArray(model.reasoning_levels)
+          ? model.reasoning_levels.filter((level) => typeof level === "string" && level.trim()).map((level) => level.trim().toLowerCase())
+          : [],
+      }))
     : [];
   const apiProviders = Array.isArray(raw?.api_providers) ? raw.api_providers : [];
   const nativeHarnesses = Array.isArray(raw?.native_harnesses) ? raw.native_harnesses : [];
@@ -134,6 +146,50 @@ function strategyLabel(strategy) {
     strategy === "smallest_first" ? "smallest_first" : "smallest_first";
 }
 
+function slugifyModelName(name) {
+  const cleaned = String(name || "").toLowerCase().trim()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[._-]+/, "")
+    .replace(/-+/g, "-");
+  return cleaned.slice(0, 64);
+}
+
+function isCommandCodeAnthropicOnly(modelId) {
+  const raw = String(modelId || "").trim().toLowerCase().replace(/^commandcode\//, "");
+  return raw.startsWith("claude-") || raw.startsWith("anthropic/claude");
+}
+
+function routeProtocol(provider, modelId) {
+  const p = String(provider || "").trim();
+  if (p === "google-ai-studio") return "gemini";
+  if (p === "commandcode" && isCommandCodeAnthropicOnly(modelId)) return "anthropic";
+  return "openai";
+}
+
+const ROUTE_EFFORT_OPTIONS = [
+  { value: "", label: "Auto" },
+  { value: "off", label: "Off" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "XHigh" },
+  { value: "max", label: "Max" },
+];
+
+function effortPillLabel(effort) {
+  const clean = String(effort || "").trim().toLowerCase();
+  if (!clean) return "Auto";
+  const found = ROUTE_EFFORT_OPTIONS.find((item) => item.value === clean);
+  return found ? found.label : clean;
+}
+
+function matchesSearchQuery(haystack, query) {
+  const tokens = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+  const target = String(haystack || "").toLowerCase();
+  return tokens.every((token) => target.includes(token));
+}
+
 export class GlobalRouterPanel {
   constructor(target, {
     allowChanges = () => true,
@@ -156,19 +212,33 @@ export class GlobalRouterPanel {
     this.generation = 0;
 
     this.idInput = InputState.new({ placeholder: "Model ID (slug, e.g. deepseek-v4.1-flash-1214)" });
-    this.nameInput = InputState.new({ placeholder: "Display name" });
+    this.nameInput = InputState.new({ placeholder: "Display name (e.g. DeepSeek V4.1 Flash 1214)" });
     this.noteInput = InputState.new({ placeholder: "Optional JEV note" });
     this.cardModelInput = InputState.new({ placeholder: "Optional model-card alias" });
-    this.customModelInput = InputState.new({ placeholder: "Custom model ID (optional)" });
+    this.customModelInput = InputState.new({ placeholder: "Custom model ID (optional, if not in list)" });
+    this.modelSearchInput = InputState.new({ placeholder: "Search models (e.g. deepseek)…" });
+    this.quickSearchInput = InputState.new({ placeholder: "Quick add: search across ALL providers (e.g. deepseek 1214)…" });
     this.inputs = [
-      this.idInput, this.nameInput, this.noteInput, this.cardModelInput, this.customModelInput,
+      this.idInput, this.nameInput, this.noteInput, this.cardModelInput,
+      this.customModelInput, this.modelSearchInput, this.quickSearchInput,
     ];
     this.idInput.on("change", (_event, cx) => {
-      if (this.draft) this.draft.id = this.idInput.value();
+      if (this.draft) {
+        this.draft.id = this.idInput.value();
+        this.draft.idTouched = true;
+      }
       cx?.notify?.();
     });
     this.nameInput.on("change", (_event, cx) => {
-      if (this.draft) this.draft.name = this.nameInput.value();
+      if (this.draft) {
+        const nextName = this.nameInput.value();
+        this.draft.name = nextName;
+        if (!this.draft.originalId && !this.draft.idTouched) {
+          const slug = slugifyModelName(nextName);
+          this.draft.id = slug;
+          this.idInput.set_value(slug);
+        }
+      }
       cx?.notify?.();
     });
     this.noteInput.on("change", (_event, cx) => {
@@ -184,6 +254,14 @@ export class GlobalRouterPanel {
       cx?.notify?.();
     });
     this.customModelInput.on("submit", (_event, cx) => this.addRoute(cx));
+    this.modelSearchInput.on("change", (_event, cx) => {
+      if (this.draft) this.draft.modelQuery = this.modelSearchInput.value();
+      cx?.notify?.();
+    });
+    this.quickSearchInput.on("change", (_event, cx) => {
+      if (this.draft) this.draft.quickQuery = this.quickSearchInput.value();
+      cx?.notify?.();
+    });
   }
 
   get remote() {
@@ -327,11 +405,11 @@ export class GlobalRouterPanel {
   protocolHint(sourceId) {
     switch (sourceId) {
       case "google-ai-studio":
-        return "All enabled Google AI Studio keys auto-rotate with quota_project";
+        return "All enabled Google AI Studio keys auto-rotate with quota_project (cannot be mixed with other providers)";
       case "zcode":
-        return "ZCode uses Anthropic Messages; all enabled ZCode accounts auto-rotate";
+        return "All enabled ZCode accounts auto-rotate (can be combined with OpenAI-compatible providers)";
       case "commandcode":
-        return "Command Code uses Anthropic Messages; all enabled Command Code accounts auto-rotate";
+        return "All enabled Command Code accounts auto-rotate (chat models like DeepSeek/GLM/Qwen combine with OpenAI-compatible providers; Claude uses Anthropic Messages)";
       default:
         return "";
     }
@@ -399,6 +477,7 @@ export class GlobalRouterPanel {
       originalId: model?.id ?? null,
       revision: config.revision,
       id: model?.id ?? "",
+      idTouched: Boolean(model?.id),
       name: model?.name ?? "",
       kind: model?.kind === "native" ? "native" : "api_pool",
       enabled: model?.enabled !== false,
@@ -410,17 +489,23 @@ export class GlobalRouterPanel {
       routes: (model?.routes ?? []).map((route) => ({
         provider: route.provider,
         model: route.model,
+        ...(typeof route.effort === "string" && route.effort.trim() ? { effort: route.effort.trim().toLowerCase() } : {}),
         enabled: route.enabled !== false,
       })),
       source: "",
       model: "",
+      modelQuery: "",
+      quickQuery: "",
       picker: "",
+      showAdvanced: Boolean(model?.note || model?.card_model),
     };
     this.idInput.set_value(this.draft.id);
     this.nameInput.set_value(this.draft.name);
     this.noteInput.set_value(this.draft.note);
     this.cardModelInput.set_value(this.draft.card_model);
     this.customModelInput.set_value("");
+    this.modelSearchInput.set_value("");
+    this.quickSearchInput.set_value("");
     cx?.notify?.();
   }
 
@@ -462,6 +547,73 @@ export class GlobalRouterPanel {
     return id;
   }
 
+  sourceModelMeta(sourceId, modelId) {
+    const source = this.sourceOptions().find((item) => item.id === sourceId);
+    if (!source) return null;
+    return (source.models ?? []).find((item) => item.id === modelId) ?? null;
+  }
+
+  compatibilityError(sourceId, modelId) {
+    const draft = this.draft;
+    if (!draft || draft.kind !== "api_pool" || !draft.routes.length) return "";
+    const nextProto = routeProtocol(sourceId, modelId);
+    const existingProto = routeProtocol(draft.routes[0].provider, draft.routes[0].model);
+    if (nextProto === existingProto) return "";
+    return nextProto === "gemini" || existingProto === "gemini"
+      ? "Google AI Studio keys already auto-rotate together and cannot be mixed with other providers."
+      : "Anthropic-only Command Code Claude models cannot be mixed with OpenAI-compatible providers.";
+  }
+
+  addRouteEntry(sourceId, modelId, displayName, cx) {
+    const draft = this.draft;
+    if (!draft || !this.canEdit) return false;
+    this.formError = "";
+    if (!sourceId || !modelId) return false;
+    if (draft.routes.some((route) => route.provider === sourceId && route.model === modelId)) {
+      this.formError = "That route is already in the list.";
+      cx?.notify?.();
+      return false;
+    }
+    const compatErr = this.compatibilityError(sourceId, modelId);
+    if (compatErr) {
+      this.formError = compatErr;
+      cx?.notify?.();
+      return false;
+    }
+    draft.routes.push({ provider: sourceId, model: modelId, enabled: true });
+    if (!draft.originalId && !String(draft.name || "").trim() && !String(draft.id || "").trim()) {
+      const suggestedName = String(displayName || modelId).trim();
+      const baseSlug = slugifyModelName(modelId.includes("/") ? modelId.split("/").at(-1) : modelId);
+      draft.name = suggestedName;
+      draft.id = baseSlug;
+      this.nameInput.set_value(suggestedName);
+      this.idInput.set_value(baseSlug);
+    }
+    cx?.notify?.();
+    return true;
+  }
+
+  quickSearchMatches() {
+    const draft = this.draft;
+    const query = String(draft?.quickQuery || "").trim();
+    if (!draft || !query) return [];
+    const results = [];
+    for (const source of this.sourceOptions()) {
+      for (const model of source.models ?? []) {
+        const hay = `${source.label} ${source.id} ${model.name} ${model.id}`;
+        if (!matchesSearchQuery(hay, query)) continue;
+        results.push({
+          sourceId: source.id,
+          sourceLabel: source.label,
+          modelId: model.id,
+          modelName: model.name,
+          reasoningLevels: model.reasoning_levels ?? [],
+        });
+      }
+    }
+    return results;
+  }
+
   addRoute(cx) {
     const draft = this.draft;
     if (!draft || !this.canEdit) return;
@@ -483,14 +635,12 @@ export class GlobalRouterPanel {
       cx?.notify?.();
       return;
     }
-    if (draft.routes.some((route) => route.provider === sourceId && route.model === modelId)) {
-      this.formError = "That route is already in the list.";
-      cx?.notify?.();
-      return;
-    }
-    draft.routes.push({ provider: sourceId, model: modelId, enabled: true });
+    const meta = (source.models ?? []).find((item) => item.id === modelId);
+    if (!this.addRouteEntry(sourceId, modelId, meta?.name || modelId, cx)) return;
     draft.model = "";
+    draft.modelQuery = "";
     this.customModelInput.set_value("");
+    this.modelSearchInput.set_value("");
     draft.picker = "";
     cx?.notify?.();
   }
@@ -553,10 +703,12 @@ export class GlobalRouterPanel {
     const serializeRoute = (route, modelKind) => {
       const targetId = String(route.provider || "");
       const modelId = String(route.model || "");
+      const effort = String(route.effort || "").trim().toLowerCase();
       const enabled = route.enabled !== false;
-      return modelKind === "native"
+      const base = modelKind === "native"
         ? { harness: targetId, model: modelId, enabled }
         : { provider: targetId, model: modelId, enabled };
+      return effort ? { ...base, effort } : base;
     };
     const serializeModel = (entry) => {
       const entryKind = entry.kind === "native" ? "native" : "api_pool";
@@ -619,7 +771,7 @@ export class GlobalRouterPanel {
     const p = this.idPrefix;
     const strict = this.config?.strict_jev === true;
     const disabled = !this.canEdit;
-    return h_flex().id(`${p}-strict-banner`).w_full().gap(8).items_center().p(9)
+    return h_flex().id(`${p}-strict-banner`).w_full().flex_shrink_0().gap(8).items_center().p(9)
       .border_t(1).border_color(t.border).bg(strict ? t.selected : t.background)
       .child(Checkbox.new(`${p}-strict-toggle`).tab_index(0).checked(strict).disabled(disabled)
         .accessibility_label("Strict Global Router for JEV (ignore legacy per-account checkboxes)")
@@ -645,43 +797,75 @@ export class GlobalRouterPanel {
       .disabled(disabled);
   }
 
-  renderSelector(t, label, key, value, options, onPick, disabled) {
+  renderSelector(t, label, key, value, options, onPick, disabled, {
+    placeholder = "Select…",
+    searchable = false,
+    searchInput = null,
+    searchQuery = "",
+    maxVisible = 60,
+  } = {}) {
     const p = this.idPrefix;
     const draft = this.draft;
     const open = draft.picker === key;
-    const current = options.find((option) => option.value === value) ?? { label: value };
+    const current = options.find((option) => option.value === value);
+    const displayLabel = current ? current.label : (value || placeholder);
+    const isPlaceholder = !current && !value;
+    const filtered = searchable && searchQuery
+      ? options.filter((option) => matchesSearchQuery(`${option.label} ${option.value}`, searchQuery))
+      : options;
+    const visible = filtered.slice(0, maxVisible);
     const trigger = Button.new(`${p}-${key}`).tab_index(0).disabled(disabled)
-      .accessibility_label(`${label}: ${current.label}`).tooltip(current.label)
+      .accessibility_label(`${label}: ${displayLabel}`).tooltip(displayLabel)
       .w_full().h(28).px(7).gap(4).items_center().rounded(5).border_1()
       .border_color(open ? t.accent : t.input).bg(t.background)
-      .text_size(11).text_color(t.foreground)
+      .text_size(11).text_color(isPlaceholder ? t.dim : t.foreground)
       .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
       .on_click((_event, cx) => {
         if (disabled) return;
         draft.picker = open ? "" : key;
+        if (searchable && draft.picker === key) {
+          draft.modelQuery = "";
+          searchInput?.set_value?.("");
+          cx?.timer?.after?.(30, () => {
+            if (this.draft?.picker === key) searchInput?.focus?.();
+          });
+        }
         cx.notify();
       })
-      .child(div().flex_1().min_w(0).truncate().child(current.label))
-      .child(div().flex_none().text_color(t.muted).child("⌄"));
+      .child(div().flex_1().min_w(0).truncate().child(displayLabel))
+      .child(div().flex_none().text_color(t.muted).child(open ? "⌃" : "⌄"));
     return v_flex().flex_1().min_w(120).gap(3)
       .child(fieldLabel(t, label))
       .child(trigger)
-      .when(open, (el) => el.child(v_flex().id(`${p}-${key}-options`).w_full().gap(3).p(5)
+      .when(open, (el) => el.child(v_flex().id(`${p}-${key}-options`).w_full().flex_shrink_0().gap(3).p(5)
         .rounded(5).bg(t.popover ?? t.surface).border_1().border_color(t.border)
-        .children(options.map((option) => Button.new(`${p}-${key}-${option.key}`).tab_index(0)
-          .disabled(disabled).selected(option.value === value)
-          .accessibility_label(option.label).tooltip(option.label)
-          .h(24).w_full().px(7).gap(6).items_center().rounded(4)
-          .bg(option.value === value ? t.selected : t.background)
-          .text_size(11).text_color(t.foreground)
-          .when(!disabled, (child) => child.cursor_pointer().hover((s) => s.bg(t.hover)))
-          .on_click((_event, cx) => {
-            if (disabled) return;
-            onPick(option.value);
-            draft.picker = "";
-            cx.notify();
-          })
-          .child(div().flex_1().min_w(0).truncate().child(option.label))))));
+        .when(searchable && Boolean(searchInput), (box) => box
+          .child(Input.new(searchInput).id(`${p}-${key}-search`).w_full().h(26).px(7).rounded(4).border_1()
+            .border_color(t.input).bg(t.background).text_color(t.foreground).text_size(11)
+            .disabled(disabled))
+          .child(div().text_size(9.5).text_color(t.muted).child(
+            filtered.length === 0
+              ? "No matching models · enter a custom ID below"
+              : filtered.length > maxVisible
+                ? `Showing ${visible.length} of ${filtered.length} models · type to filter`
+                : `${filtered.length} model${filtered.length === 1 ? "" : "s"}`)))
+        .child(v_flex().id(`${p}-${key}-scroll`).w_full().max_h(185).overflow_y_scroll().gap(2)
+          .children(visible.map((option) => Button.new(`${p}-${key}-${option.key}`).tab_index(0)
+            .disabled(disabled).selected(option.value === value)
+            .accessibility_label(option.label).tooltip(option.tooltip ?? option.label)
+            .h(24).w_full().flex_none().px(7).gap(6).items_center().rounded(4)
+            .bg(option.value === value ? t.selected : t.background)
+            .text_size(11).text_color(t.foreground)
+            .when(!disabled, (child) => child.cursor_pointer().hover((s) => s.bg(t.hover)))
+            .on_click((_event, cx) => {
+              if (disabled) return;
+              onPick(option.value);
+              draft.picker = "";
+              cx.notify();
+            })
+            .child(div().flex_1().min_w(0).truncate().child(option.label))
+            .when(Boolean(option.badge), (child) => child.child(
+              div().flex_none().text_size(9.5).text_color(t.dim).child(option.badge))))))));
   }
 
   renderEditor(t) {
@@ -706,27 +890,49 @@ export class GlobalRouterPanel {
       { key: "paid", value: "paid", label: "paid" },
       { key: "free", value: "free", label: "free" },
     ];
-    const sourceOptions = sources.map((item) => ({ key: item.id, value: item.id, label: item.label }));
+    const sourceOptions = sources.map((item) => ({
+      key: item.id,
+      value: item.id,
+      label: item.label,
+      badge: item.models?.length ? String(item.models.length) : "",
+    }));
     const modelOptions = (source?.models ?? []).map((model) => ({
-      key: model.id, value: model.id, label: model.name && model.name !== model.id ? `${model.name} · ${model.id}` : model.id,
+      key: model.id,
+      value: model.id,
+      label: model.name && model.name !== model.id ? `${model.name} · ${model.id}` : model.id,
+      tooltip: model.id,
     }));
     const field = (label, child) => v_flex().flex_1().min_w(120).gap(3)
       .child(fieldLabel(t, label)).child(child);
 
-    return v_flex().id(`${p}-editor`).w_full().gap(8).p(10)
+    const quickMatches = this.quickSearchMatches();
+    const quickVisible = quickMatches.slice(0, 40);
+    const hasQuickQuery = Boolean(String(draft.quickQuery || "").trim());
+
+    return v_flex().id(`${p}-editor`).w_full().flex_shrink_0().gap(7).p(9)
       .border_t(1).border_color(t.border).bg(t.selected)
-      .child(div().text_size(12).font_semibold().text_color(t.foreground)
-        .child(draft.originalId ? "Edit Global Router model" : "Add Global Router model"))
-      .child(h_flex().w_full().gap(7).flex_wrap()
-        .child(field("ID (slug)", this.renderInput(t, this.idInput, `${p}-id`, disabled)))
-        .child(field("Display Name", this.renderInput(t, this.nameInput, `${p}-name`, disabled))))
-      .child(h_flex().w_full().gap(7).flex_wrap()
+      .child(h_flex().w_full().flex_shrink_0().items_center().justify_between().gap(8)
+        .child(div().text_size(12).font_semibold().text_color(t.foreground)
+          .child(draft.originalId ? "Edit Global Router model" : "Add Global Router model"))
+        .child(button(t, `${p}-advanced-toggle`, draft.showAdvanced ? "▾ Optional fields" : "▸ Optional fields",
+          (_event, cx) => {
+            draft.showAdvanced = !draft.showAdvanced;
+            cx?.notify?.();
+          }, { description: "Toggle optional JEV note and model-card alias fields" })))
+      .child(h_flex().w_full().flex_shrink_0().gap(7).flex_wrap()
+        .child(field("Display Name", this.renderInput(t, this.nameInput, `${p}-name`, disabled)))
+        .child(field("ID (slug)", this.renderInput(t, this.idInput, `${p}-id`, disabled))))
+      .child(h_flex().w_full().flex_shrink_0().gap(7).flex_wrap()
         .child(this.renderSelector(t, "Kind", "kind", draft.kind,
           kindOptions.map((option) => ({ ...option, key: `${option.key}` })), (value) => {
             if (draft.kind === value) return;
             draft.kind = value;
             draft.source = "";
             draft.model = "";
+            draft.modelQuery = "";
+            draft.quickQuery = "";
+            this.modelSearchInput.set_value("");
+            this.quickSearchInput.set_value("");
             draft.picker = "";
           }, disabled))
         .child(this.renderSelector(t, "Strategy", "strategy", draft.strategy, strategyOptions, (value) => {
@@ -735,58 +941,150 @@ export class GlobalRouterPanel {
         .child(this.renderSelector(t, "Tier", "tier", draft.tier, tierOptions, (value) => {
           draft.tier = value;
         }, disabled)))
-      .child(h_flex().w_full().gap(7).flex_wrap()
+      .when(Boolean(draft.showAdvanced), (el) => el.child(h_flex().w_full().flex_shrink_0().gap(7).flex_wrap()
         .child(field("JEV Note (optional)", this.renderInput(t, this.noteInput, `${p}-note`, disabled)))
-        .child(field("Card Model alias (optional)", this.renderInput(t, this.cardModelInput, `${p}-card-model`, disabled))))
-      .child(v_flex().w_full().gap(6).p(8).rounded(6).bg(t.background).border_1().border_color(t.border)
-        .child(div().text_size(11).font_medium().text_color(t.foreground).child("Routes"))
-        .child(h_flex().w_full().gap(7).flex_wrap()
+        .child(field("Card Model alias (optional)", this.renderInput(t, this.cardModelInput, `${p}-card-model`, disabled)))))
+      .child(v_flex().w_full().flex_shrink_0().gap(6).p(8).rounded(6).bg(t.background).border_1().border_color(t.border)
+        .child(h_flex().w_full().flex_shrink_0().items_center().justify_between().gap(6)
+          .child(div().text_size(11).font_medium().text_color(t.foreground)
+            .child(`Routes (${draft.routes.length})`))
+          .child(div().text_size(9.5).text_color(t.muted)
+            .child("Top to bottom · sticky per session · auto-adapts reasoning")))
+        .child(h_flex().w_full().flex_shrink_0().gap(6).items_center()
+          .child(this.renderInput(t, this.quickSearchInput, `${p}-quick-search`, disabled).flex_1().min_w(0))
+          .when(hasQuickQuery, (el) => el.child(button(t, `${p}-quick-clear`, "Clear", (_event, cx) => {
+            draft.quickQuery = "";
+            this.quickSearchInput.set_value("");
+            cx?.notify?.();
+          }, { description: "Clear quick search" }))))
+        .when(hasQuickQuery, (el) => el.child(v_flex().id(`${p}-quick-results`).w_full().flex_shrink_0()
+          .gap(3).p(5).rounded(5).bg(t.surface).border_1().border_color(t.border)
+          .child(div().text_size(9.5).text_color(t.muted).child(
+            quickMatches.length === 0
+              ? "No catalog matches across providers · pick a provider or enter a custom model ID below"
+              : quickMatches.length > quickVisible.length
+                ? `Showing ${quickVisible.length} of ${quickMatches.length} matches across all providers · type more to narrow`
+                : `${quickMatches.length} match${quickMatches.length === 1 ? "" : "es"} across providers · click + Add`))
+          .when(quickVisible.length > 0, (box) => box.child(
+            v_flex().id(`${p}-quick-scroll`).w_full().max_h(170).overflow_y_scroll().gap(2)
+              .children(quickVisible.map((item) => {
+                const alreadyAdded = draft.routes.some((r) => r.provider === item.sourceId && r.model === item.modelId);
+                const incompat = !alreadyAdded ? this.compatibilityError(item.sourceId, item.modelId) : "";
+                const reasoningBadge = item.reasoningLevels.length ? item.reasoningLevels.join("·") : "";
+                return h_flex().id(`${p}-quick-item-${item.sourceId}-${item.modelId}`)
+                  .w_full().flex_none().gap(6).items_center().px(5).py(3).rounded(4).bg(t.background)
+                  .child(div().flex_none().px(5).py(1).rounded(4).bg(t.surface).border_1().border_color(t.border)
+                    .text_size(9.5).font_medium().text_color(t.foreground).child(item.sourceLabel))
+                  .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.foreground).truncate()
+                    .tooltip(`${item.modelName} (${item.modelId})`).child(item.modelId))
+                  .when(Boolean(reasoningBadge), (row) => row.child(
+                    div().flex_none().text_size(9).text_color(t.dim).tooltip(`Reasoning: ${reasoningBadge}`)
+                      .child(reasoningBadge)))
+                  .child(button(t, `${p}-quick-add-${item.sourceId}-${item.modelId}`,
+                    alreadyAdded ? "✓ Added" : incompat ? "Separate" : "+ Add",
+                    (_event, cx) => this.addRouteEntry(item.sourceId, item.modelId, item.modelName, cx),
+                    {
+                      primary: !alreadyAdded && !incompat,
+                      disabled: disabled || alreadyAdded || Boolean(incompat),
+                      description: incompat || (alreadyAdded ? "Already added" : `Add ${item.sourceLabel} · ${item.modelId}`),
+                    }));
+              }))))))
+        .child(h_flex().w_full().flex_shrink_0().gap(7).flex_wrap()
           .child(this.renderSelector(t, sourceKind, "route-source", draft.source, sourceOptions, (value) => {
             draft.source = value;
             draft.model = "";
-          }, disabled || !sourceOptions.length))
+            draft.modelQuery = "";
+            this.modelSearchInput.set_value("");
+          }, disabled || !sourceOptions.length, {
+            placeholder: draft.kind === "native" ? "Choose harness…" : "Choose provider…",
+          }))
           .child(this.renderSelector(t, "Model", "route-model", draft.model, modelOptions, (value) => {
             draft.model = value;
-          }, disabled || !source)))
+          }, disabled || !source, {
+            placeholder: !source
+              ? `Choose ${sourceKind.toLowerCase()} first…`
+              : modelOptions.length ? "Search or select model…" : "Enter custom ID below…",
+            searchable: true,
+            searchInput: this.modelSearchInput,
+            searchQuery: draft.modelQuery,
+          })))
         .when(Boolean(protocolHint), (el) => el.child(div().id(`${p}-protocol-hint`)
-          .w_full().px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.border)
+          .w_full().flex_shrink_0().px(7).py(4).rounded(5).bg(t.surface).border_1().border_color(t.border)
           .text_size(10).text_color(t.muted).child(protocolHint)))
-        .child(h_flex().w_full().gap(6).items_center()
+        .child(h_flex().w_full().flex_shrink_0().gap(6).items_center()
           .child(this.renderInput(t, this.customModelInput, `${p}-route-custom`, disabled).flex_1().min_w(0))
           .child(button(t, `${p}-route-add`, "Add route", (_event, cx) => this.addRoute(cx), {
             primary: true, disabled, description: "Add route",
           })))
         .when(!draft.routes.length, (el) => el.child(div().text_size(10.5).text_color(t.muted)
-          .child("No routes yet. Choose a provider or harness and model to add one.")))
-        .children(draft.routes.map((route, index) => h_flex().id(`${p}-route-row-${index}`)
-          .w_full().gap(6).items_center()
-          .child(div().w(14).flex_none().text_size(10).text_color(t.muted).child(String(index + 1)))
-          .child(v_flex().flex_1().min_w(0).gap(1)
-            .child(div().text_size(11).text_color(t.foreground).child(route.provider))
-            .child(div().text_size(10.5).text_color(t.muted).truncate().tooltip(route.model).child(route.model)))
-          .child(Checkbox.new(`${p}-route-enable-${index}`).tab_index(0)
-            .checked(route.enabled !== false).disabled(disabled)
-            .accessibility_label(`Enable route ${route.provider} ${route.model}`)
-            .on_change((enabled, cx) => {
-              route.enabled = enabled;
-              cx?.notify?.();
-            })
-            .child(div().size(15).flex().items_center().justify_center().rounded(3).border_1()
-              .border_color(route.enabled !== false ? t.accent : t.input)
-              .bg(route.enabled !== false ? t.accent : t.surface)
-              .text_color(t.solid_foreground).text_size(11).child(route.enabled !== false ? "✓" : "")))
-          .child(button(t, `${p}-route-up-${index}`, "↑", (_event, cx) => this.moveRoute(index, -1, cx), {
-            disabled: disabled || index === 0, description: `Move route ${route.model} up`,
-          }))
-          .child(button(t, `${p}-route-down-${index}`, "↓", (_event, cx) => this.moveRoute(index, 1, cx), {
-            disabled: disabled || index === draft.routes.length - 1, description: `Move route ${route.model} down`,
-          }))
-          .child(button(t, `${p}-route-remove-${index}`, "Remove", (_event, cx) => this.removeRoute(index, cx), {
-            disabled, description: `Remove route ${route.model}`,
-          })))))
+          .child("No routes yet. Search across all providers above, or pick a provider & model.")))
+        .children(draft.routes.map((route, index) => {
+          const effortPickerKey = `route-effort-${index}`;
+          const effortOpen = draft.picker === effortPickerKey;
+          const meta = this.sourceModelMeta(route.provider, route.model);
+          const supportedLevels = meta?.reasoning_levels ?? [];
+          return v_flex().id(`${p}-route-row-${index}`).w_full().flex_shrink_0().gap(4).py(2)
+            .child(h_flex().w_full().flex_shrink_0().gap(6).items_center()
+              .child(div().w(14).flex_none().text_size(10).text_color(t.muted).child(String(index + 1)))
+              .child(div().flex_none().px(5).py(1).rounded(4).bg(t.surface).border_1().border_color(t.border)
+                .text_size(10).font_medium().text_color(t.foreground).tooltip(route.provider)
+                .child(this.sourceLabel(route.provider)))
+              .child(div().flex_1().min_w(0).text_size(10.5).text_color(t.muted).truncate()
+                .tooltip(route.model).child(route.model))
+              .when(draft.kind === "api_pool", (row) => row.child(button(
+                t, `${p}-route-effort-${index}`, `Reasoning: ${effortPillLabel(route.effort)} ⌄`,
+                (_event, cx) => {
+                  draft.picker = effortOpen ? "" : effortPickerKey;
+                  cx?.notify?.();
+                },
+                {
+                  disabled,
+                  description: supportedLevels.length
+                    ? `Reasoning override for this route (Auto adapts to: ${supportedLevels.join(", ")})`
+                    : "Reasoning override for this route (Auto adapts or strips if unsupported)",
+                },
+              )))
+              .child(Checkbox.new(`${p}-route-enable-${index}`).tab_index(0)
+                .checked(route.enabled !== false).disabled(disabled)
+                .accessibility_label(`Enable route ${route.provider} ${route.model}`)
+                .on_change((enabled, cx) => {
+                  route.enabled = enabled;
+                  cx?.notify?.();
+                })
+                .child(div().size(15).flex().items_center().justify_center().rounded(3).border_1()
+                  .border_color(route.enabled !== false ? t.accent : t.input)
+                  .bg(route.enabled !== false ? t.accent : t.surface)
+                  .text_color(t.solid_foreground).text_size(11).child(route.enabled !== false ? "✓" : "")))
+              .child(button(t, `${p}-route-up-${index}`, "↑", (_event, cx) => this.moveRoute(index, -1, cx), {
+                disabled: disabled || index === 0, description: `Move route ${route.model} up`,
+              }))
+              .child(button(t, `${p}-route-down-${index}`, "↓", (_event, cx) => this.moveRoute(index, 1, cx), {
+                disabled: disabled || index === draft.routes.length - 1, description: `Move route ${route.model} down`,
+              }))
+              .child(button(t, `${p}-route-remove-${index}`, "Remove", (_event, cx) => this.removeRoute(index, cx), {
+                disabled, description: `Remove route ${route.model}`,
+              })))
+            .when(effortOpen, (row) => row.child(v_flex().id(`${p}-route-effort-options-${index}`)
+              .w_full().flex_shrink_0().gap(4).pl(20).p(6).rounded(5).bg(t.surface).border_1().border_color(t.border)
+              .child(div().text_size(9.5).text_color(t.muted).child(
+                supportedLevels.length
+                  ? `Provider catalog supports: ${supportedLevels.join(", ")} · Auto maps requested reasoning to closest level`
+                  : "Auto sends requested reasoning and retries cleanly without it if the provider rejects it"))
+              .child(h_flex().w_full().gap(4).flex_wrap()
+                .children(ROUTE_EFFORT_OPTIONS.map((opt) => button(
+                  t, `${p}-route-effort-${index}-${opt.value || "auto"}`, opt.label,
+                  (_event, cx) => {
+                    if (opt.value) route.effort = opt.value;
+                    else delete route.effort;
+                    draft.picker = "";
+                    cx?.notify?.();
+                  },
+                  { primary: (route.effort || "") === opt.value, disabled, description: `Set reasoning to ${opt.label}` },
+                ))))));
+        })))
       .when(Boolean(this.formError), (el) => el.child(div().id(`${p}-form-error`)
-        .text_size(10.5).text_color(t.blocked).child(this.formError)))
-      .child(h_flex().w_full().gap(6).items_center()
+        .flex_shrink_0().text_size(10.5).text_color(t.blocked).child(this.formError)))
+      .child(h_flex().w_full().flex_shrink_0().gap(6).items_center()
         .child(div().flex_1())
         .child(button(t, `${p}-cancel`, "Cancel", (_event, cx) => this.dismissEditor(cx), {
           disabled: this.busy, description: "Cancel model edit",
@@ -866,8 +1164,12 @@ export class GlobalRouterPanel {
           .child("No routes configured.")))
         .children(model.routes.map((route, index) => h_flex().gap(6).items_center()
           .child(div().w(14).text_size(10).text_color(t.muted).child(String(index + 1)))
-          .child(div().text_size(10.5).text_color(t.foreground).child(route.provider))
+          .child(div().text_size(10.5).text_color(t.foreground).tooltip(route.provider)
+            .child(this.sourceLabel(route.provider)))
           .child(div().text_size(10.5).text_color(t.muted).truncate().tooltip(route.model).child(route.model))
+          .when(Boolean(route.effort), (row) => row.child(div().px(4).py(1).rounded(4).bg(t.surface)
+            .border_1().border_color(t.border).text_size(9).text_color(t.muted)
+            .child(`reasoning: ${route.effort}`)))
           .child(div().text_size(9.5).text_color(route.enabled !== false ? t.done : t.dim)
             .child(route.enabled !== false ? "enabled" : "disabled"))))));
   }
@@ -879,7 +1181,7 @@ export class GlobalRouterPanel {
     const enabledCount = models.filter((model) => model.enabled !== false).length;
     return v_flex().id(`${p}-panel`).w_full().flex_shrink_0()
       .rounded(7).bg(t.surface).border_1().border_color(t.border).overflow_hidden()
-      .child(h_flex().w_full().gap(8).items_center().justify_between().p(9)
+      .child(h_flex().w_full().flex_shrink_0().gap(8).items_center().justify_between().p(9)
         .child(v_flex().flex_1().min_w(0).gap(2)
           .child(h_flex().gap(6).items_center().flex_wrap()
             .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Global Router"))
@@ -893,20 +1195,20 @@ export class GlobalRouterPanel {
             { disabled: this.loading || this.busy, description: "Refresh Global Router status" }))
           .child(button(t, `${p}-add-model`, "+ Add model", (_event, cx) => this.beginEdit(null, cx),
             { primary: true, disabled: !this.canEdit || Boolean(this.draft), description: "Add Global Router model" }))))
-      .when(this.remote, (el) => el.child(div().id(`${p}-remote-note`).border_t(1).border_color(t.border)
+      .when(this.remote, (el) => el.child(div().id(`${p}-remote-note`).flex_shrink_0().border_t(1).border_color(t.border)
         .px(9).py(6).text_size(10.5).text_color(t.muted)
         .child("Global Router settings can only be edited on this computer. Open Router on the local machine to make changes.")))
       .child(this.renderStrictBanner(t))
-      .when(Boolean(this.error), (el) => el.child(div().id(`${p}-error`).border_t(1).border_color(t.border)
+      .when(Boolean(this.error), (el) => el.child(div().id(`${p}-error`).flex_shrink_0().border_t(1).border_color(t.border)
         .px(9).py(6).text_size(10.5).text_color(t.blocked).child(this.error)))
-      .when(Boolean(this.notice), (el) => el.child(div().id(`${p}-notice`).border_t(1).border_color(t.border)
+      .when(Boolean(this.notice), (el) => el.child(div().id(`${p}-notice`).flex_shrink_0().border_t(1).border_color(t.border)
         .px(9).py(6).text_size(10.5).text_color(t.done).child(this.notice)))
-      .when(!this.status && !this.error, (el) => el.child(div().id(`${p}-loading`).border_t(1)
+      .when(!this.status && !this.error, (el) => el.child(div().id(`${p}-loading`).flex_shrink_0().border_t(1)
         .border_color(t.border).px(9).py(12).text_size(11).text_color(t.muted)
         .child(this.loading ? "Loading Global Router…" : "Global Router status not loaded.")))
       .when(Boolean(this.draft), (el) => el.child(this.renderEditor(t)))
       .when(Boolean(this.status), (el) => el
-        .child(h_flex().gap(7).px(9).h(24).items_center().border_t(1).border_color(t.border)
+        .child(h_flex().flex_shrink_0().gap(7).px(9).h(24).items_center().border_t(1).border_color(t.border)
           .child(div().w(23).flex_none())
           .child(div().flex_1().min_w(0).child(fieldLabel(t, "Model")))
           .child(div().flex_none().child(fieldLabel(t, "Status & routing"))))
@@ -914,7 +1216,7 @@ export class GlobalRouterPanel {
           .when(!models.length, (list) => list.child(div().id(`${p}-empty`).px(9).py(12)
             .text_size(10.5).text_color(t.muted).child("No Global Router models configured. Add a model to route requests.")))
           .children(models.map((model) => this.renderModelRow(t, model)))))
-      .child(h_flex().w_full().gap(6).justify_between().items_center().flex_wrap()
+      .child(h_flex().w_full().flex_shrink_0().gap(6).justify_between().items_center().flex_wrap()
         .border_t(1).border_color(t.border).px(9).py(6)
         .child(div().text_size(10.5).text_color(t.muted)
           .child(this.remote ? "Read only · Remote machine" : "Changes apply to new requests"))

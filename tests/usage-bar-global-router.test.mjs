@@ -816,11 +816,11 @@ test("creates Google AI Studio, ZCode, and Command Code routes with protocol hin
     },
     {
       provider: "zcode", model: "GLM-5.3", prefix: "ZCode",
-      hint: "ZCode uses Anthropic Messages",
+      hint: "All enabled ZCode accounts auto-rotate",
     },
     {
       provider: "commandcode", model: "vendor/Model", prefix: "Command Code",
-      hint: "Command Code uses Anthropic Messages",
+      hint: "All enabled Command Code accounts auto-rotate",
     },
   ];
   for (const item of cases) {
@@ -892,4 +892,71 @@ test("Accounts tab shows Global Router badge and hides legacy Pool/Separate cont
   const legacyCard = f.view.renderAPIKeyCard(theme, actionBtn, "openrouter", "shared");
   assert.ok(findNode(legacyCard, "openrouter-pool-filters"));
   assert.ok(findNode(legacyCard, "api-key-pool-seg-openrouter-or-1"));
+});
+
+test("quick search across all providers, auto-slug, mixed commandcode/zcode, and per-route reasoning override", async () => {
+  const initial = providerStatus();
+  initial.config.revision = 40;
+  initial.sources.api_providers.find((p) => p.id === "commandcode").models.push(
+    { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash", reasoning_levels: ["low", "high", "max"] },
+    { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+  );
+  initial.sources.api_providers.find((p) => p.id === "go").models[0].reasoning_levels = ["low", "medium", "high"];
+  const f = await panelFixture(initial);
+  await f.loadFirst();
+
+  await click(f, "gr-add-model");
+  setInput(f.panel, f.panel.quickSearchInput, "deepseek 1214", f.cx);
+  let tree = f.panel.render(theme);
+  assert.ok(findNode(tree, "gr-quick-results"));
+  assert.ok(findNode(tree, "gr-quick-add-go-deepseek-v4.1-flash-1214"));
+  assert.ok(findNode(tree, "gr-quick-add-commandcode-deepseek/deepseek-v4.1-flash-1214"));
+
+  // Adding first route from quick search auto-fills Display Name and ID slug.
+  await click(f, "gr-quick-add-go-deepseek-v4.1-flash-1214");
+  assert.equal(f.panel.draft.id, "deepseek-v4.1-flash-1214");
+  assert.equal(f.panel.draft.name, "DeepSeek V4.1 Flash 1214");
+
+  // Mixing Command Code chat model + ZCode works smoothly.
+  await click(f, "gr-quick-add-commandcode-deepseek/deepseek-v4.1-flash-1214");
+  setInput(f.panel, f.panel.quickSearchInput, "GLM-5.3", f.cx);
+  await click(f, "gr-quick-add-zcode-GLM-5.3");
+  assert.equal(f.panel.draft.routes.length, 3);
+
+  // Mixing Google AI Studio or Anthropic-only Command Code Claude is blocked upfront.
+  setInput(f.panel, f.panel.quickSearchInput, "gemini-2.5-flash", f.cx);
+  tree = f.panel.render(theme);
+  assert.equal(findNode(tree, "gr-quick-add-google-ai-studio-gemini-2.5-flash").disabled, true);
+  setInput(f.panel, f.panel.quickSearchInput, "claude-sonnet-5-5", f.cx);
+  tree = f.panel.render(theme);
+  assert.equal(findNode(tree, "gr-quick-add-commandcode-claude-sonnet-5-5").disabled, true);
+
+  // Set per-route reasoning override on route 1 (Command Code -> off) and keep route 0 as Auto.
+  await click(f, "gr-route-effort-1");
+  tree = f.panel.render(theme);
+  assert.ok(findNode(tree, "gr-route-effort-options-1"));
+  assert.ok(containsText(tree, "low, high, max"));
+  await click(f, "gr-route-effort-1-off");
+  assert.equal(f.panel.draft.routes[1].effort, "off");
+
+  // Update slug to avoid colliding with baseStatus existing ID.
+  setInput(f.panel, f.panel.idInput, "deepseek-mixed-1214", f.cx);
+  let saved = null;
+  f.stubs.pool = async (args) => {
+    if (args[1] === "save") {
+      const path = args.find((arg) => arg.startsWith("--file=")).slice("--file=".length);
+      saved = JSON.parse(f.tempFiles.get(path));
+      const status = providerStatus();
+      status.config = { ...saved, revision: saved.revision + 1 };
+      return status;
+    }
+    return initial;
+  };
+  await click(f, "gr-save");
+  assert.ok(saved);
+  assert.deepEqual(saved.models.at(-1).routes, [
+    { provider: "go", model: "deepseek-v4.1-flash-1214", enabled: true },
+    { provider: "commandcode", model: "deepseek/deepseek-v4.1-flash-1214", effort: "off", enabled: true },
+    { provider: "zcode", model: "GLM-5.3", enabled: true },
+  ]);
 });
