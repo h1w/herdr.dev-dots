@@ -1,0 +1,864 @@
+import { div } from "gpui-kit";
+import { Button, Checkbox, Input, InputState, h_flex, v_flex } from "gpui-base";
+import { exec, writeTextFile } from "herdr";
+
+const isObject = (value) => value != null && typeof value === "object" && !Array.isArray(value);
+const text = (value, fallback = "") => typeof value === "string" ? value : fallback;
+
+function button(t, id, label, onClick, { primary = false, disabled = false, description = label } = {}) {
+  return Button.new(id).tab_index(0).disabled(disabled).accessibility_label(description).tooltip(description)
+    .h(26).px(7).flex_none().items_center().justify_center().rounded(5).border_1()
+    .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
+    .text_color(primary ? t.solid_foreground : t.foreground).text_size(11)
+    .when(disabled, (el) => el.opacity(0.5))
+    .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.82)))
+    .on_click(onClick).child(label);
+}
+
+const fieldLabel = (t, label) => div().text_size(10).text_color(t.muted).child(label);
+
+function normalizeRoute(route) {
+  const provider = typeof route?.provider === "string" && route.provider ? route.provider :
+    typeof route?.harness === "string" && route.harness ? route.harness : "";
+  if (!isObject(route) || !provider || typeof route.model !== "string" || !route.model) {
+    throw new Error("Invalid Global Router route from Herdr Pool.");
+  }
+  return { provider, model: route.model, enabled: route.enabled !== false };
+}
+
+function normalizeModel(model, index) {
+  if (!isObject(model) || typeof model.id !== "string" || !model.id || !Array.isArray(model.routes)) {
+    throw new Error(`Invalid Global Router model at position ${index + 1}.`);
+  }
+  return {
+    id: model.id,
+    name: text(model.name) || model.id,
+    kind: model.kind === "native" ? "native" : "api_pool",
+    enabled: model.enabled !== false,
+    strategy: ["", "smallest_first", "largest_first"].includes(model.strategy) ? model.strategy : "",
+    tier: ["auto", "paid", "free"].includes(model.tier) ? model.tier : "auto",
+    note: text(model.note),
+    card_model: text(model.card_model),
+    routes: model.routes.map(normalizeRoute),
+  };
+}
+
+function normalizeModels(models) {
+  if (!Array.isArray(models)) throw new Error("Invalid Global Router models from Herdr Pool.");
+  const seen = new Set();
+  return models.map((model, index) => {
+    const normalized = normalizeModel(model, index);
+    if (seen.has(normalized.id)) throw new Error("Duplicate Global Router model ID from Herdr Pool.");
+    seen.add(normalized.id);
+    return normalized;
+  });
+}
+
+function normalizeSources(raw) {
+  const normalizeModels = (models) => Array.isArray(models)
+    ? models.filter((model) => isObject(model) && typeof model.id === "string" && model.id)
+      .map((model) => ({ id: model.id, name: text(model.name) || model.id }))
+    : [];
+  const apiProviders = Array.isArray(raw?.api_providers) ? raw.api_providers : [];
+  const nativeHarnesses = Array.isArray(raw?.native_harnesses) ? raw.native_harnesses : [];
+  return {
+    api_providers: apiProviders.filter(isObject).map((provider) => {
+      const id = text(provider.id);
+      return { id, label: text(provider.label) || id, models: normalizeModels(provider.models) };
+    }).filter((provider) => provider.id),
+    native_harnesses: nativeHarnesses.filter(isObject).map((harness) => {
+      const id = text(harness.harness) || text(harness.id);
+      return { harness: id, label: text(harness.label) || id, models: normalizeModels(harness.models) };
+    }).filter((harness) => harness.harness),
+  };
+}
+
+function normalizeModelStatus(raw) {
+  const result = {};
+  if (!isObject(raw)) return result;
+  for (const [id, value] of Object.entries(raw)) {
+    if (!isObject(value)) continue;
+    const count = (number) => typeof number === "number" && Number.isFinite(number) ? number : null;
+    result[id] = {
+      ready: value.ready === true,
+      healthy_routes: count(value.healthy_routes),
+      total_routes: count(value.total_routes),
+      reason: text(value.reason),
+    };
+  }
+  return result;
+}
+
+function normalizeStatus(data) {
+  if (!isObject(data) || !isObject(data.config)) {
+    throw new Error("Invalid Global Router response from Herdr Pool.");
+  }
+  const config = data.config;
+  if (!Number.isSafeInteger(config.revision) || config.revision < 0) {
+    throw new Error("Invalid Global Router revision from Herdr Pool.");
+  }
+  return {
+    config: {
+      version: Number.isSafeInteger(config.version) ? config.version : 1,
+      revision: config.revision,
+      strict_jev: config.strict_jev === true,
+      models: normalizeModels(config.models),
+    },
+    model_status: normalizeModelStatus(data.model_status),
+    sources: normalizeSources(data.sources),
+  };
+}
+
+async function defaultWithPrivateTempFile(filename, content, errMsg, fn) {
+  const temp = await exec("mktemp", ["-d"], { timeout: 5000 });
+  const dir = (temp.stdout || "").trim();
+  if (temp.code !== 0 || !dir.startsWith("/")) {
+    throw new Error(errMsg);
+  }
+  const path = `${dir}/${filename}`;
+  try {
+    await writeTextFile(path, content, null);
+    return await fn(path);
+  } finally {
+    await exec("rm", ["-f", "--", path], { timeout: 5000 }).catch(() => {});
+    await exec("rmdir", ["--", dir], { timeout: 5000 }).catch(() => {});
+  }
+}
+
+function strategyLabel(strategy) {
+  return strategy === "largest_first" ? "largest_first" :
+    strategy === "smallest_first" ? "smallest_first" : "smallest_first";
+}
+
+export class GlobalRouterPanel {
+  constructor(target, {
+    allowChanges = () => true,
+    withPrivateTempFile = defaultWithPrivateTempFile,
+    idPrefix = "gr",
+  } = {}) {
+    this.target = target;
+    this.allowChanges = allowChanges;
+    this.withPrivateTempFile = withPrivateTempFile;
+    this.idPrefix = idPrefix;
+    this.status = null;
+    this.loading = false;
+    this.loaded = false;
+    this.busy = false;
+    this.error = "";
+    this.notice = "";
+    this.formError = "";
+    this.draft = null;
+    this.expandedId = null;
+    this.generation = 0;
+
+    this.idInput = InputState.new({ placeholder: "Model ID (slug, e.g. deepseek-v4.1-flash-1214)" });
+    this.nameInput = InputState.new({ placeholder: "Display name" });
+    this.noteInput = InputState.new({ placeholder: "Optional JEV note" });
+    this.cardModelInput = InputState.new({ placeholder: "Optional model-card alias" });
+    this.customModelInput = InputState.new({ placeholder: "Custom model ID (optional)" });
+    this.inputs = [
+      this.idInput, this.nameInput, this.noteInput, this.cardModelInput, this.customModelInput,
+    ];
+    this.idInput.on("change", (_event, cx) => {
+      if (this.draft) this.draft.id = this.idInput.value();
+      cx?.notify?.();
+    });
+    this.nameInput.on("change", (_event, cx) => {
+      if (this.draft) this.draft.name = this.nameInput.value();
+      cx?.notify?.();
+    });
+    this.noteInput.on("change", (_event, cx) => {
+      if (this.draft) this.draft.note = this.noteInput.value();
+      cx?.notify?.();
+    });
+    this.cardModelInput.on("change", (_event, cx) => {
+      if (this.draft) this.draft.card_model = this.cardModelInput.value();
+      cx?.notify?.();
+    });
+    this.customModelInput.on("change", (_event, cx) => {
+      if (this.formError) this.formError = "";
+      cx?.notify?.();
+    });
+    this.customModelInput.on("submit", (_event, cx) => this.addRoute(cx));
+  }
+
+  get remote() {
+    return Boolean(this.target?.machine);
+  }
+
+  get canEdit() {
+    return !this.remote && !this.busy && Boolean(this.status) && this.allowChanges();
+  }
+
+  get config() {
+    return this.status?.config ?? null;
+  }
+
+  _spawn(cx, work) {
+    if (cx && typeof cx.spawn === "function") {
+      return cx.spawn(async (spawnedCx) => work(spawnedCx ?? cx));
+    }
+    const fallback = cx ?? { notify() {} };
+    return Promise.resolve().then(() => work(fallback));
+  }
+
+  setTarget(target) {
+    if (this.target === target) return;
+    this.target = target;
+    this.generation++;
+    this.status = null;
+    this.loading = false;
+    this.loaded = false;
+    this.busy = false;
+    this.error = "";
+    this.notice = "";
+    this.formError = "";
+    this.draft = null;
+    this.expandedId = null;
+  }
+
+  close() {
+    this.generation++;
+    this.draft = null;
+    this.busy = false;
+    for (const input of this.inputs) {
+      try { input?.release?.(); } catch (_error) {}
+    }
+  }
+
+  acceptStatus(data) {
+    const next = normalizeStatus(data);
+    this.status = next;
+    this.loaded = true;
+    return next;
+  }
+
+  refresh(cx) {
+    if (this.busy) return Promise.resolve(false);
+    const generation = ++this.generation;
+    const target = this.target;
+    this.loading = true;
+    this.error = "";
+    cx?.notify?.();
+    return this._spawn(cx, async (spawnedCx) => {
+      try {
+        const data = await target.pool(["global-router", "status"]);
+        if (generation !== this.generation || target !== this.target) return false;
+        this.acceptStatus(data);
+        return true;
+      } catch (error) {
+        if (generation !== this.generation || target !== this.target) return false;
+        this.error = `Could not load Global Router · ${String(error?.message || error)}`;
+        this.loaded = true;
+        return false;
+      } finally {
+        if (generation === this.generation && target === this.target) {
+          this.loading = false;
+          spawnedCx?.notify?.();
+        }
+      }
+    });
+  }
+
+  _write(cx, { prefix, run, onSuccess = null, reloadOnError = true }) {
+    if (this.busy) return Promise.resolve(false);
+    const target = this.target;
+    const generation = this.generation;
+    this.busy = true;
+    this.error = "";
+    this.notice = "";
+    cx?.notify?.();
+    return this._spawn(cx, async (spawnedCx) => {
+      try {
+        const data = await run(target);
+        if (generation !== this.generation || target !== this.target) return false;
+        this.acceptStatus(data);
+        onSuccess?.(spawnedCx);
+        return true;
+      } catch (error) {
+        if (generation !== this.generation || target !== this.target) return false;
+        const message = String(error?.message || error);
+        const conflict = /revision conflict|expected \d+, current \d+|stale revision|revision mismatch/i.test(message);
+        this.error = prefix ? `${prefix} · ${message}` : message;
+        let latest = null;
+        if (reloadOnError) {
+          try {
+            const data = await target.pool(["global-router", "status"]);
+            if (generation === this.generation && target === this.target) {
+              latest = this.acceptStatus(data);
+            }
+          } catch (_error) {
+            // Keep the write error visible even if the recovery read also fails.
+          }
+        }
+        if (latest && this.draft && latest.config.revision !== this.draft.revision) {
+          this.draft.revision = latest.config.revision;
+        }
+        if (conflict && latest) {
+          this.notice = "Reloaded the latest Global Router settings after a revision conflict.";
+        }
+        return false;
+      } finally {
+        if (generation === this.generation && target === this.target) {
+          this.busy = false;
+          spawnedCx?.notify?.();
+        }
+      }
+    });
+  }
+
+  toggleStrict(enabled, cx) {
+    const config = this.config;
+    if (!this.canEdit || !config || (config.strict_jev === true) === enabled) return Promise.resolve(false);
+    const revision = config.revision;
+    return this._write(cx, {
+      prefix: "Could not update Strict Global Router mode",
+      run: (target) => target.pool([
+        "global-router", "set-strict", `--enabled=${enabled ? "true" : "false"}`, `--revision=${revision}`,
+      ]),
+      onSuccess: () => {
+        this.notice = enabled ? "Strict Global Router enabled." : "Strict Global Router disabled.";
+      },
+    });
+  }
+
+  toggleModel(model, enabled, cx) {
+    const config = this.config;
+    if (!this.canEdit || !config || (model.enabled !== false) === enabled) return Promise.resolve(false);
+    const revision = config.revision;
+    const label = model.name || model.id;
+    return this._write(cx, {
+      prefix: `Could not update ${label}`,
+      run: (target) => target.pool([
+        "global-router", "toggle", `--id=${model.id}`, `--enabled=${enabled ? "true" : "false"}`, `--revision=${revision}`,
+      ]),
+      onSuccess: () => {
+        this.notice = `${label} ${enabled ? "enabled" : "disabled"}.`;
+      },
+    });
+  }
+
+  deleteModel(model, cx) {
+    const config = this.config;
+    if (!this.canEdit || !config) return Promise.resolve(false);
+    const revision = config.revision;
+    const label = model.name || model.id;
+    return this._write(cx, {
+      prefix: `Could not delete ${label}`,
+      run: (target) => target.pool([
+        "global-router", "remove", `--id=${model.id}`, `--revision=${revision}`,
+      ]),
+      onSuccess: () => {
+        if (this.expandedId === model.id) this.expandedId = null;
+        if (this.draft?.originalId === model.id) {
+          this.draft = null;
+          this.formError = "";
+        }
+        this.notice = `Deleted Global Router model ${label}.`;
+      },
+    });
+  }
+
+  beginEdit(model, cx) {
+    const config = this.config;
+    if (!this.canEdit || !config) return;
+    this.error = "";
+    this.notice = "";
+    this.formError = "";
+    this.draft = {
+      originalId: model?.id ?? null,
+      revision: config.revision,
+      id: model?.id ?? "",
+      name: model?.name ?? "",
+      kind: model?.kind === "native" ? "native" : "api_pool",
+      enabled: model?.enabled !== false,
+      strategy: ["", "smallest_first", "largest_first"].includes(model?.strategy) ? model.strategy : "",
+      tier: ["auto", "paid", "free"].includes(model?.tier) ? model.tier : "auto",
+      note: model?.note ?? "",
+      card_model: model?.card_model ?? "",
+      routes: (model?.routes ?? []).map((route) => ({
+        provider: route.provider,
+        model: route.model,
+        enabled: route.enabled !== false,
+      })),
+      source: "",
+      model: "",
+      picker: "",
+    };
+    this.idInput.set_value(this.draft.id);
+    this.nameInput.set_value(this.draft.name);
+    this.noteInput.set_value(this.draft.note);
+    this.cardModelInput.set_value(this.draft.card_model);
+    this.customModelInput.set_value("");
+    cx?.notify?.();
+  }
+
+  dismissEditor(cx) {
+    this.draft = null;
+    this.formError = "";
+    cx?.notify?.();
+  }
+
+  syncDraftFromInputs() {
+    if (!this.draft) return;
+    this.draft.id = this.idInput.value();
+    this.draft.name = this.nameInput.value();
+    this.draft.note = this.noteInput.value();
+    this.draft.card_model = this.cardModelInput.value();
+  }
+
+  sourceOptions() {
+    const sources = this.status?.sources;
+    if (this.draft?.kind === "native") {
+      return (sources?.native_harnesses ?? []).map((harness) => ({
+        id: harness.harness,
+        label: harness.label || harness.harness,
+        models: harness.models,
+      }));
+    }
+    return (sources?.api_providers ?? []).map((provider) => ({
+      id: provider.id,
+      label: provider.label || provider.id,
+      models: provider.models,
+    }));
+  }
+
+  sourceLabel(id) {
+    const api = this.status?.sources?.api_providers?.find((provider) => provider.id === id);
+    if (api) return api.label || api.id;
+    const native = this.status?.sources?.native_harnesses?.find((harness) => harness.harness === id);
+    if (native) return native.label || native.harness;
+    return id;
+  }
+
+  addRoute(cx) {
+    const draft = this.draft;
+    if (!draft || !this.canEdit) return;
+    this.formError = "";
+    const sourceId = draft.source;
+    const sources = this.sourceOptions();
+    const source = sources.find((item) => item.id === sourceId);
+    if (!source) {
+      this.formError = draft.kind === "native"
+        ? "Choose a harness before adding a route."
+        : "Choose a provider before adding a route.";
+      cx?.notify?.();
+      return;
+    }
+    const custom = String(this.customModelInput.value() || "").trim();
+    const modelId = custom || String(draft.model || "").trim();
+    if (!modelId) {
+      this.formError = "Choose a model or enter a custom model ID.";
+      cx?.notify?.();
+      return;
+    }
+    if (draft.routes.some((route) => route.provider === sourceId && route.model === modelId)) {
+      this.formError = "That route is already in the list.";
+      cx?.notify?.();
+      return;
+    }
+    draft.routes.push({ provider: sourceId, model: modelId, enabled: true });
+    draft.model = "";
+    this.customModelInput.set_value("");
+    draft.picker = "";
+    cx?.notify?.();
+  }
+
+  moveRoute(index, offset, cx) {
+    const draft = this.draft;
+    if (!draft || !this.canEdit) return;
+    const target = index + offset;
+    if (index < 0 || index >= draft.routes.length || target < 0 || target >= draft.routes.length) return;
+    const [route] = draft.routes.splice(index, 1);
+    draft.routes.splice(target, 0, route);
+    cx?.notify?.();
+  }
+
+  removeRoute(index, cx) {
+    const draft = this.draft;
+    if (!draft || !this.canEdit || index < 0 || index >= draft.routes.length) return;
+    draft.routes.splice(index, 1);
+    cx?.notify?.();
+  }
+
+  saveDraft(cx) {
+    const draft = this.draft;
+    const config = this.config;
+    if (!draft || !config || !this.canEdit) return Promise.resolve(false);
+    this.syncDraftFromInputs();
+    this.formError = "";
+    const id = String(draft.id || "").trim();
+    const name = String(draft.name || "").trim() || id;
+    if (!id) this.formError = "Model ID is required.";
+    else if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)) {
+      this.formError = "Model ID must be a slug (letters, digits, '.', '_' or '-').";
+    }
+    if (!this.formError && config.models.some((model) => model.id === id && model.id !== draft.originalId)) {
+      this.formError = `A model with ID ${id} already exists.`;
+    }
+    if (!this.formError && !draft.routes.length) this.formError = "Add at least one route.";
+    if (!this.formError) {
+      const seen = new Set();
+      for (const route of draft.routes) {
+        const provider = String(route.provider || "").trim();
+        const model = String(route.model || "").trim();
+        if (!provider || !model) {
+          this.formError = "Every route needs a provider or harness and a model.";
+          break;
+        }
+        const key = `${provider}\u0000${model}`;
+        if (seen.has(key)) {
+          this.formError = `Duplicate route ${provider} · ${model}.`;
+          break;
+        }
+        seen.add(key);
+      }
+    }
+    if (this.formError) {
+      cx?.notify?.();
+      return Promise.resolve(false);
+    }
+    const model = {
+      id,
+      name,
+      kind: draft.kind === "native" ? "native" : "api_pool",
+      enabled: draft.enabled !== false,
+      strategy: ["", "smallest_first", "largest_first"].includes(draft.strategy) ? draft.strategy : "",
+      tier: ["auto", "paid", "free"].includes(draft.tier) ? draft.tier : "auto",
+      note: String(draft.note || ""),
+      card_model: String(draft.card_model || ""),
+      routes: draft.routes.map((route) => ({
+        provider: String(route.provider || ""),
+        model: String(route.model || ""),
+        enabled: route.enabled !== false,
+      })),
+    };
+    const hasOriginal = Boolean(draft.originalId && config.models.some((row) => row.id === draft.originalId));
+    const models = hasOriginal
+      ? config.models.map((row) => row.id === draft.originalId ? model : row)
+      : [...config.models, model];
+    const revision = draft.revision ?? config.revision;
+    const payload = {
+      version: config.version,
+      revision,
+      strict_jev: config.strict_jev,
+      models,
+    };
+    return this._write(cx, {
+      prefix: "Could not save Global Router model",
+      run: (target) => this.withPrivateTempFile(
+        "global-router.json",
+        JSON.stringify(payload, null, 2),
+        "Could not create a private Global Router config file.",
+        (path) => target.pool(["global-router", "save", `--revision=${revision}`, `--file=${path}`]),
+      ),
+      onSuccess: () => {
+        this.draft = null;
+        this.formError = "";
+        this.notice = `Saved Global Router model ${name}.`;
+      },
+    });
+  }
+
+  renderStrictBanner(t) {
+    const p = this.idPrefix;
+    const strict = this.config?.strict_jev === true;
+    const disabled = !this.canEdit;
+    return h_flex().id(`${p}-strict-banner`).w_full().gap(8).items_center().p(9)
+      .border_t(1).border_color(t.border).bg(strict ? t.selected : t.background)
+      .child(Checkbox.new(`${p}-strict-toggle`).tab_index(0).checked(strict).disabled(disabled)
+        .accessibility_label("Strict Global Router for JEV (ignore legacy per-account checkboxes)")
+        .on_change((enabled, cx) => {
+          if (enabled === strict) return;
+          this.toggleStrict(enabled, cx);
+        })
+        .child(div().size(15).flex().items_center().justify_center().rounded(3).border_1()
+          .border_color(strict ? t.accent : t.input).bg(strict ? t.accent : t.surface)
+          .text_color(t.solid_foreground).text_size(11).child(strict ? "✓" : "")))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().text_size(11.5).font_medium().text_color(t.foreground)
+          .child("Strict Global Router for JEV (ignore legacy per-account checkboxes)"))
+        .child(div().text_size(10).text_color(t.muted)
+          .child(strict
+            ? "Enabled · JEV uses only Global Router models"
+            : "Disabled · legacy per-account JEV checkboxes still apply")));
+  }
+
+  renderInput(t, input, id, disabled) {
+    return Input.new(input).id(id).w_full().h(28).px(7).rounded(5).border_1()
+      .border_color(t.input).bg(t.background).text_color(t.foreground).text_size(11)
+      .disabled(disabled);
+  }
+
+  renderSelector(t, label, key, value, options, onPick, disabled) {
+    const p = this.idPrefix;
+    const draft = this.draft;
+    const open = draft.picker === key;
+    const current = options.find((option) => option.value === value) ?? { label: value };
+    const trigger = Button.new(`${p}-${key}`).tab_index(0).disabled(disabled)
+      .accessibility_label(`${label}: ${current.label}`).tooltip(current.label)
+      .w_full().h(28).px(7).gap(4).items_center().rounded(5).border_1()
+      .border_color(open ? t.accent : t.input).bg(t.background)
+      .text_size(11).text_color(t.foreground)
+      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)))
+      .on_click((_event, cx) => {
+        if (disabled) return;
+        draft.picker = open ? "" : key;
+        cx.notify();
+      })
+      .child(div().flex_1().min_w(0).truncate().child(current.label))
+      .child(div().flex_none().text_color(t.muted).child("⌄"));
+    return v_flex().flex_1().min_w(120).gap(3)
+      .child(fieldLabel(t, label))
+      .child(trigger)
+      .when(open, (el) => el.child(v_flex().id(`${p}-${key}-options`).w_full().gap(3).p(5)
+        .rounded(5).bg(t.popover ?? t.surface).border_1().border_color(t.border)
+        .children(options.map((option) => Button.new(`${p}-${key}-${option.key}`).tab_index(0)
+          .disabled(disabled).selected(option.value === value)
+          .accessibility_label(option.label).tooltip(option.label)
+          .h(24).w_full().px(7).gap(6).items_center().rounded(4)
+          .bg(option.value === value ? t.selected : t.background)
+          .text_size(11).text_color(t.foreground)
+          .when(!disabled, (child) => child.cursor_pointer().hover((s) => s.bg(t.hover)))
+          .on_click((_event, cx) => {
+            if (disabled) return;
+            onPick(option.value);
+            draft.picker = "";
+            cx.notify();
+          })
+          .child(div().flex_1().min_w(0).truncate().child(option.label))))));
+  }
+
+  renderEditor(t) {
+    const p = this.idPrefix;
+    const draft = this.draft;
+    const disabled = !this.canEdit;
+    const sources = this.sourceOptions();
+    const source = sources.find((item) => item.id === draft.source);
+    const sourceKind = draft.kind === "native" ? "Harness" : "Provider";
+    const strategyOptions = [
+      { key: "inherit", value: "", label: "Inherit (smallest_first)" },
+      { key: "smallest_first", value: "smallest_first", label: "smallest_first" },
+      { key: "largest_first", value: "largest_first", label: "largest_first" },
+    ];
+    const kindOptions = [
+      { key: "api_pool", value: "api_pool", label: "api_pool" },
+      { key: "native", value: "native", label: "native" },
+    ];
+    const tierOptions = [
+      { key: "auto", value: "auto", label: "auto" },
+      { key: "paid", value: "paid", label: "paid" },
+      { key: "free", value: "free", label: "free" },
+    ];
+    const sourceOptions = sources.map((item) => ({ key: item.id, value: item.id, label: item.label }));
+    const modelOptions = (source?.models ?? []).map((model) => ({
+      key: model.id, value: model.id, label: model.name && model.name !== model.id ? `${model.name} · ${model.id}` : model.id,
+    }));
+    const field = (label, child) => v_flex().flex_1().min_w(120).gap(3)
+      .child(fieldLabel(t, label)).child(child);
+
+    return v_flex().id(`${p}-editor`).w_full().gap(8).p(10)
+      .border_t(1).border_color(t.border).bg(t.selected)
+      .child(div().text_size(12).font_semibold().text_color(t.foreground)
+        .child(draft.originalId ? "Edit Global Router model" : "Add Global Router model"))
+      .child(h_flex().w_full().gap(7).flex_wrap()
+        .child(field("ID (slug)", this.renderInput(t, this.idInput, `${p}-id`, disabled)))
+        .child(field("Display Name", this.renderInput(t, this.nameInput, `${p}-name`, disabled))))
+      .child(h_flex().w_full().gap(7).flex_wrap()
+        .child(this.renderSelector(t, "Kind", "kind", draft.kind,
+          kindOptions.map((option) => ({ ...option, key: `${option.key}` })), (value) => {
+            if (draft.kind === value) return;
+            draft.kind = value;
+            draft.source = "";
+            draft.model = "";
+            draft.picker = "";
+          }, disabled))
+        .child(this.renderSelector(t, "Strategy", "strategy", draft.strategy, strategyOptions, (value) => {
+          draft.strategy = value;
+        }, disabled))
+        .child(this.renderSelector(t, "Tier", "tier", draft.tier, tierOptions, (value) => {
+          draft.tier = value;
+        }, disabled)))
+      .child(h_flex().w_full().gap(7).flex_wrap()
+        .child(field("JEV Note (optional)", this.renderInput(t, this.noteInput, `${p}-note`, disabled)))
+        .child(field("Card Model alias (optional)", this.renderInput(t, this.cardModelInput, `${p}-card-model`, disabled))))
+      .child(v_flex().w_full().gap(6).p(8).rounded(6).bg(t.background).border_1().border_color(t.border)
+        .child(div().text_size(11).font_medium().text_color(t.foreground).child("Routes"))
+        .child(h_flex().w_full().gap(7).flex_wrap()
+          .child(this.renderSelector(t, sourceKind, "route-source", draft.source, sourceOptions, (value) => {
+            draft.source = value;
+            draft.model = "";
+          }, disabled || !sourceOptions.length))
+          .child(this.renderSelector(t, "Model", "route-model", draft.model, modelOptions, (value) => {
+            draft.model = value;
+          }, disabled || !source)))
+        .child(h_flex().w_full().gap(6).items_center()
+          .child(this.renderInput(t, this.customModelInput, `${p}-route-custom`, disabled).flex_1().min_w(0))
+          .child(button(t, `${p}-route-add`, "Add route", (_event, cx) => this.addRoute(cx), {
+            primary: true, disabled, description: "Add route",
+          })))
+        .when(!draft.routes.length, (el) => el.child(div().text_size(10.5).text_color(t.muted)
+          .child("No routes yet. Choose a provider or harness and model to add one.")))
+        .children(draft.routes.map((route, index) => h_flex().id(`${p}-route-row-${index}`)
+          .w_full().gap(6).items_center()
+          .child(div().w(14).flex_none().text_size(10).text_color(t.muted).child(String(index + 1)))
+          .child(v_flex().flex_1().min_w(0).gap(1)
+            .child(div().text_size(11).text_color(t.foreground).child(route.provider))
+            .child(div().text_size(10.5).text_color(t.muted).truncate().tooltip(route.model).child(route.model)))
+          .child(Checkbox.new(`${p}-route-enable-${index}`).tab_index(0)
+            .checked(route.enabled !== false).disabled(disabled)
+            .accessibility_label(`Enable route ${route.provider} ${route.model}`)
+            .on_change((enabled, cx) => {
+              route.enabled = enabled;
+              cx?.notify?.();
+            })
+            .child(div().size(15).flex().items_center().justify_center().rounded(3).border_1()
+              .border_color(route.enabled !== false ? t.accent : t.input)
+              .bg(route.enabled !== false ? t.accent : t.surface)
+              .text_color(t.solid_foreground).text_size(11).child(route.enabled !== false ? "✓" : "")))
+          .child(button(t, `${p}-route-up-${index}`, "↑", (_event, cx) => this.moveRoute(index, -1, cx), {
+            disabled: disabled || index === 0, description: `Move route ${route.model} up`,
+          }))
+          .child(button(t, `${p}-route-down-${index}`, "↓", (_event, cx) => this.moveRoute(index, 1, cx), {
+            disabled: disabled || index === draft.routes.length - 1, description: `Move route ${route.model} down`,
+          }))
+          .child(button(t, `${p}-route-remove-${index}`, "Remove", (_event, cx) => this.removeRoute(index, cx), {
+            disabled, description: `Remove route ${route.model}`,
+          })))))
+      .when(Boolean(this.formError), (el) => el.child(div().id(`${p}-form-error`)
+        .text_size(10.5).text_color(t.blocked).child(this.formError)))
+      .child(h_flex().w_full().gap(6).items_center()
+        .child(div().flex_1())
+        .child(button(t, `${p}-cancel`, "Cancel", (_event, cx) => this.dismissEditor(cx), {
+          disabled: this.busy, description: "Cancel model edit",
+        }))
+        .child(button(t, `${p}-save`, "Save", (_event, cx) => this.saveDraft(cx), {
+          primary: true, disabled, description: "Save Global Router model",
+        })));
+  }
+
+  renderModelRow(t, model) {
+    const p = this.idPrefix;
+    const enabled = model.enabled !== false;
+    const disabled = !this.canEdit;
+    const health = this.status?.model_status?.[model.id];
+    let readinessText = "";
+    if (health && health.healthy_routes != null && health.total_routes != null) {
+      readinessText = `${health.healthy_routes}/${health.total_routes} routes ready`;
+    } else if (health) {
+      readinessText = health.ready ? "Ready" : "Not ready";
+    }
+    const readyColor = health?.ready ? t.done : t.working;
+    const strategy = strategyLabel(model.strategy);
+    const expanded = this.expandedId === model.id;
+    return v_flex().id(`${p}-model-${model.id}`).w_full().flex_shrink_0()
+      .border_t(1).border_color(t.border).bg(enabled ? t.background : t.surface)
+      .when(!enabled, (el) => el.opacity(0.72))
+      .child(h_flex().w_full().gap(8).items_center().px(9).py(7)
+        .child(Checkbox.new(`${p}-toggle-${model.id}`).tab_index(0).checked(enabled).disabled(disabled)
+          .accessibility_label(`Enable Global Router model ${model.name || model.id}`)
+          .on_change((next, cx) => {
+            if (next === enabled) return;
+            this.toggleModel(model, next, cx);
+          })
+          .child(div().size(15).flex().items_center().justify_center().rounded(3).border_1()
+            .border_color(enabled ? t.accent : t.input).bg(enabled ? t.accent : t.surface)
+            .text_color(t.solid_foreground).text_size(11).child(enabled ? "✓" : "")))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(h_flex().gap(6).items_center().flex_wrap()
+            .child(div().text_size(12).font_medium().text_color(t.foreground).truncate()
+              .tooltip(model.id).child(model.name || model.id))
+            .when(Boolean(model.name && model.name !== model.id), (el) => el.child(
+              div().text_size(10).text_color(t.dim).truncate().tooltip(model.id).child(model.id)))
+            .child(div().id(`${p}-kind-${model.id}`).px(5).py(1).rounded(4)
+              .bg(t.surface).border_1().border_color(t.border).text_size(9).font_semibold()
+              .text_color(model.kind === "native" ? t.accent : t.muted)
+              .child(model.kind === "native" ? "NATIVE" : "API POOL"))
+            .when(!enabled, (el) => el.child(div().id(`${p}-disabled-${model.id}`).px(5).py(1)
+              .rounded(4).bg(t.background).border_1().border_color(t.border).text_size(9)
+              .text_color(t.dim).opacity(0.75).child("Disabled")))
+            .child(h_flex().id(`${p}-readiness-${model.id}`).gap(4).px(5).py(1).rounded(4)
+              .bg(t.surface).border_1().border_color(t.border)
+              .when(Boolean(readinessText), (el) => el.child(div().text_size(9.5).text_color(readyColor)
+                .child(readinessText)))
+              .when(Boolean(health?.reason), (el) => el.child(div().text_size(9.5).text_color(readyColor)
+                .child(health.reason))))
+            .child(h_flex().id(`${p}-strategy-${model.id}`).gap(4).items_center()
+              .child(div().text_size(9.5).text_color(t.muted).child(strategy))
+              .when(model.strategy === "", (el) => el.child(div().text_size(9).text_color(t.dim)
+                .child("default"))))
+            .when(Boolean(model.note), (el) => el.child(div().text_size(9.5).text_color(t.muted)
+              .truncate().tooltip(model.note).child(model.note)))))
+        .child(h_flex().gap(4).items_center().flex_none()
+          .child(button(t, `${p}-expand-${model.id}`, expanded ? "Collapse" : "Expand",
+            (_event, cx) => {
+              this.expandedId = expanded ? null : model.id;
+              cx?.notify?.();
+            }, { description: `Expand routes for ${model.name || model.id}` }))
+          .child(button(t, `${p}-edit-${model.id}`, "Edit",
+            (_event, cx) => this.beginEdit(model, cx),
+            { disabled: disabled || Boolean(this.draft), description: `Edit ${model.name || model.id}` }))
+          .child(button(t, `${p}-delete-${model.id}`, "Delete",
+            (_event, cx) => this.deleteModel(model, cx),
+            { disabled, description: `Delete ${model.name || model.id}` }))))
+      .when(expanded, (el) => el.child(v_flex().id(`${p}-routes-${model.id}`).w_full().gap(3)
+        .pl(32).pr(9).pb(8)
+        .when(!model.routes.length, (routes) => routes.child(div().text_size(10.5).text_color(t.muted)
+          .child("No routes configured.")))
+        .children(model.routes.map((route, index) => h_flex().gap(6).items_center()
+          .child(div().w(14).text_size(10).text_color(t.muted).child(String(index + 1)))
+          .child(div().text_size(10.5).text_color(t.foreground).child(route.provider))
+          .child(div().text_size(10.5).text_color(t.muted).truncate().tooltip(route.model).child(route.model))
+          .child(div().text_size(9.5).text_color(route.enabled !== false ? t.done : t.dim)
+            .child(route.enabled !== false ? "enabled" : "disabled"))))));
+  }
+
+  render(t) {
+    const p = this.idPrefix;
+    const config = this.config;
+    const models = config?.models ?? [];
+    const enabledCount = models.filter((model) => model.enabled !== false).length;
+    return v_flex().id(`${p}-panel`).w_full().flex_shrink_0()
+      .rounded(7).bg(t.surface).border_1().border_color(t.border).overflow_hidden()
+      .child(h_flex().w_full().gap(8).items_center().justify_between().p(9)
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(h_flex().gap(6).items_center().flex_wrap()
+            .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Global Router"))
+            .when(Boolean(config), (el) => el.child(fieldLabel(t, `v${config.revision}`)))
+            .when(Boolean(config), (el) => el.child(fieldLabel(t, `${enabledCount} enabled`))))
+          .child(fieldLabel(t, "Model routing for JEV and agent spawning")))
+        .child(h_flex().gap(6).items_center()
+          .child(button(t, `${p}-refresh`, this.loading ? "Loading…" : "Refresh", (_event, cx) => this.refresh(cx),
+            { disabled: this.loading || this.busy, description: "Refresh Global Router status" }))
+          .child(button(t, `${p}-add-model`, "+ Add model", (_event, cx) => this.beginEdit(null, cx),
+            { primary: true, disabled: !this.canEdit || Boolean(this.draft), description: "Add Global Router model" }))))
+      .when(this.remote, (el) => el.child(div().id(`${p}-remote-note`).border_t(1).border_color(t.border)
+        .px(9).py(6).text_size(10.5).text_color(t.muted)
+        .child("Global Router settings can only be edited on this computer. Open Router on the local machine to make changes.")))
+      .child(this.renderStrictBanner(t))
+      .when(Boolean(this.error), (el) => el.child(div().id(`${p}-error`).border_t(1).border_color(t.border)
+        .px(9).py(6).text_size(10.5).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.notice), (el) => el.child(div().id(`${p}-notice`).border_t(1).border_color(t.border)
+        .px(9).py(6).text_size(10.5).text_color(t.done).child(this.notice)))
+      .when(!this.status && !this.error, (el) => el.child(div().id(`${p}-loading`).border_t(1)
+        .border_color(t.border).px(9).py(12).text_size(11).text_color(t.muted)
+        .child(this.loading ? "Loading Global Router…" : "Global Router status not loaded.")))
+      .when(Boolean(this.draft), (el) => el.child(this.renderEditor(t)))
+      .when(Boolean(this.status), (el) => el
+        .child(h_flex().gap(7).px(9).h(24).items_center().border_t(1).border_color(t.border)
+          .child(div().w(23).flex_none())
+          .child(div().flex_1().min_w(0).child(fieldLabel(t, "Model")))
+          .child(div().flex_none().child(fieldLabel(t, "Status & routing"))))
+        .child(v_flex().id(`${p}-model-list`).w_full().flex_shrink_0()
+          .when(!models.length, (list) => list.child(div().id(`${p}-empty`).px(9).py(12)
+            .text_size(10.5).text_color(t.muted).child("No Global Router models configured. Add a model to route requests.")))
+          .children(models.map((model) => this.renderModelRow(t, model)))))
+      .child(h_flex().w_full().gap(6).justify_between().items_center().flex_wrap()
+        .border_t(1).border_color(t.border).px(9).py(6)
+        .child(div().text_size(10.5).text_color(t.muted)
+          .child(this.remote ? "Read only · Remote machine" : "Changes apply to new requests"))
+        .child(fieldLabel(t, "Global Router")));
+  }
+}
+
+export default GlobalRouterPanel;
