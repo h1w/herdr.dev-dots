@@ -611,8 +611,8 @@ func setupGlobalRouterGoogleFixture(t *testing.T) (Paths, Registry, ResolvedSpac
 	}
 	cfg := APIKeyConfig{ShareModels: boolPtr(false), Keys: []APIKeyEntry{
 		{ID: "gai-1", Label: "Google One", APIKey: "google-secret-1", Enabled: true, AllowHerdr: false, ManualOnly: true, PoolMode: "off", EnabledModels: []string{"google/other"}, QuotaProject: "project-a"},
-		{ID: "gai-2", Label: "Google Two", APIKey: "google-secret-2", Enabled: true, AllowHerdr: true, EnabledModels: []string{}, QuotaProject: "project-b"},
-		{ID: "gai-off", Label: "Google Off", APIKey: "google-secret-off", Enabled: false, AllowHerdr: true},
+		{ID: "gai-2", Label: "Google Two", APIKey: "google-secret-2", Enabled: false, AllowHerdr: true, EnabledModels: []string{}, QuotaProject: "project-b"},
+		{ID: "gai-off", Label: "Google Off", APIKey: "google-secret-off", Enabled: false, AllowHerdr: false, PoolMode: "off"},
 	}}
 	if err := saveAPIKeyConfig(p, googleStudioKeys, cfg); err != nil {
 		t.Fatal(err)

@@ -779,6 +779,18 @@ func globalRouterSpaceAllowsAccount(policy ResolvedSpacePolicy, id string) bool 
 	return slices.Contains(policy.AllowedAccounts, id)
 }
 
+// globalRouterAPIKeyEnabled reports whether an API key entry is active for
+// Global Router routing. On OpenCode API providers (Google AI Studio,
+// OpenRouter, and custom OpenAI-compatible providers), k.Enabled is the
+// independent Hindsight checkbox while k.AllowHerdr / k.PoolMode controls
+// Herdr access. A key is excluded only when both Hindsight and Herdr are off.
+func globalRouterAPIKeyEnabled(k APIKeyEntry) bool {
+	if !validAPIKey(k.APIKey) {
+		return false
+	}
+	return k.Enabled || k.AllowHerdr || k.configuredPoolMode() != "off"
+}
+
 func globalRouterEffectiveAPIKeys(p Paths, provider apiKeyProvider) []APIKeyEntry {
 	cfg, err := loadAPIKeyConfig(p, provider, "")
 	if err != nil {
@@ -850,7 +862,7 @@ func resolveGlobalRouterRouteTarget(p Paths, reg Registry, policy ResolvedSpaceP
 	}
 	addKey := func(id string, k APIKeyEntry) {
 		id = strings.TrimSpace(id)
-		if id == "" || exclude[id] || !k.Enabled || !validAPIKey(k.APIKey) || !globalRouterSpaceAllowsAccount(policy, id) {
+		if id == "" || exclude[id] || !globalRouterAPIKeyEnabled(k) || !globalRouterSpaceAllowsAccount(policy, id) {
 			return
 		}
 		proxy, ok := validateGlobalRouterProxy(reg, k.ProxyID)
@@ -2540,7 +2552,7 @@ func buildGlobalRouterSeedSources(p Paths, reg Registry, st PoolStatus, snaps ma
 		keys := globalRouterEffectiveAPIKeys(p, provider)
 		enabledKeys := make([]APIKeyEntry, 0, len(keys))
 		for _, k := range keys {
-			if k.Enabled && validAPIKey(k.APIKey) {
+			if globalRouterAPIKeyEnabled(k) {
 				enabledKeys = append(enabledKeys, k)
 			}
 		}
