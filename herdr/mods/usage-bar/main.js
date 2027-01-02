@@ -1548,6 +1548,9 @@ export default class UsageBar extends View {
       this.globalRouterPanel = null;
       this.globalRouterPanelLoading = null;
       this.globalRouterPanelError = "";
+      this.storagePanel = null;
+      this.storagePanelLoading = null;
+      this.storagePanelError = "";
       this.globalRouterStrictJev = p.globalRouterStrictJev === true;
       this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0
         ? p.harnesses
@@ -1994,6 +1997,7 @@ export default class UsageBar extends View {
             this.refreshJevAliases(cx);
           }
           if (this.settingsTab === "router") this.loadGlobalRouter(cx);
+          if (this.settingsTab === "storage") this.loadStoragePanel(cx);
           if (this.settingsTab === "accounts") this.loadGlobalRouterStrictStatus(cx);
         }
         cx.timer.every(5000, (cx) => {
@@ -2001,6 +2005,7 @@ export default class UsageBar extends View {
             window()?.visible === false ||
             this.busy ||
             this.hsBusy ||
+            this.storagePanel?.cleaning ||
             this.jevTesting ||
             this.jevCardTesting ||
             this.jevRouterPriority?.saving ||
@@ -13924,6 +13929,55 @@ export default class UsageBar extends View {
       .child(v_flex().w_full().pb(8).child(this.globalRouterPanel.render(t)));
   }
 
+  loadStoragePanel(cx) {
+    if (this.storagePanel) {
+      if (this.settingsTab === "storage" && selectedMachine(spaces()) === this.target.machine) {
+        return this.storagePanel.refresh(cx);
+      }
+      return Promise.resolve(false);
+    }
+    if (!this.storagePanelLoading) {
+      this.storagePanelError = "";
+      this.storagePanelLoading = import("./storage-panel.js")
+        .then(({ StoragePanel }) => {
+          const panel = new StoragePanel(this.target, {
+            allowChanges: () => !this.busy && this.settingsTab === "storage" &&
+              selectedMachine(spaces()) === this.target.machine,
+          });
+          this.storagePanel = panel;
+          return panel;
+        })
+        .catch((error) => {
+          this.storagePanelError = String(error?.message || error);
+          this.storagePanelLoading = null;
+          return null;
+        })
+        .then((panel) => {
+          if (panel && this.settingsTab === "storage" &&
+              selectedMachine(spaces()) === this.target.machine) {
+            panel.refresh(cx);
+          }
+          cx?.notify?.();
+          return panel;
+        });
+    }
+    return this.storagePanelLoading;
+  }
+
+  renderStorageTab(t) {
+    if (this.storagePanelError) {
+      return v_flex().id("storage-tab-error").w_full().flex_1().min_h(0).p(10)
+        .child(div().text_size(11).text_color(t.blocked)
+          .child(`Could not load Storage panel · ${this.storagePanelError}`));
+    }
+    if (!this.storagePanel) {
+      return v_flex().id("storage-tab-loading").w_full().flex_1().min_h(0).p(10)
+        .child(div().text_size(11).text_color(t.muted).child("Loading Storage…"));
+    }
+    return div().id("storage-tab-scroll").w_full().flex_1().min_h(0).overflow_y_scroll()
+      .child(v_flex().w_full().pb(8).child(this.storagePanel.render(t)));
+  }
+
   selectSettingsTab(tabKey, cx) {
     if (this.syncBusy) return;
     this.hsPanel.cancelDrag(cx);
@@ -13952,6 +14006,7 @@ export default class UsageBar extends View {
       this.refreshJevAliases(cx, { force: true });
     }
     if (tabKey === "router") this.loadGlobalRouter(cx);
+    if (tabKey === "storage") this.loadStoragePanel(cx);
     cx.notify();
   }
 
@@ -14447,6 +14502,9 @@ export default class UsageBar extends View {
             this.addHarnessMenu = null;
             this.apiKeyProxyPickerId = null;
             cx.notify();
+          } else if (this.settingsTab === "storage" && this.storagePanel?.confirmDays != null) {
+            this.storagePanel.confirmDays = null;
+            cx.notify();
           } else if (this.settingsTab === "router" && this.globalRouterPanel?.draft) {
             if (this.globalRouterPanel.draft.picker) {
               this.globalRouterPanel.draft.picker = "";
@@ -14530,6 +14588,7 @@ export default class UsageBar extends View {
               .child(tabBtn("router", "Router"))
               .child(tabBtn("credentials", "Model Info"))
               .child(tabBtn("hindsight", "Hindsight", this.hsHealthOk ? "ON" : "OFF"))
+              .child(tabBtn("storage", "Storage"))
           )
       )
       .when(Boolean(this.settingsError), (el) =>
@@ -14561,6 +14620,7 @@ export default class UsageBar extends View {
           .child(this.renderJevAliases(t, actionBtn))
       ))
       .when(this.settingsTab === "hindsight", (el) => el.child(this.renderHindsightTab(t, actionBtn)))
+      .when(this.settingsTab === "storage", (el) => el.child(this.renderStorageTab(t)))
       .child(
         h_flex()
           .pt(8)
@@ -14581,6 +14641,8 @@ export default class UsageBar extends View {
                   ? "Set account permissions in Accounts. Choose the routing policy for each Space in Space Policy."
                   : this.settingsTab === "router"
                   ? "Global Router models apply to new requests · Strict JEV ignores legacy checkboxes"
+                  : this.settingsTab === "storage"
+                  ? "Cleanup skips active sessions and never touches OAuth vaults or API keys"
                   : this.settingsTab === "credentials"
                   ? "Source keys and aliases stay on this machine and are excluded from Sync."
                   : this.settingsTab === "profiles"

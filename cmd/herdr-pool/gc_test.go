@@ -258,3 +258,158 @@ func TestGCKeepMetaAndEditProfilePreservation(t *testing.T) {
 		t.Errorf("expected newest unseeded edit-profile state/ to be preserved: %v", err)
 	}
 }
+
+func TestGCStorageSummaryAndExtraScopesCleanup(t *testing.T) {
+	p := gcTestPaths(t)
+	cacheDir := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheDir)
+
+	now := time.Date(2027, 1, 2, 12, 0, 0, 0, time.UTC)
+	d20 := now.Add(-20 * 24 * time.Hour)
+	d5 := now.Add(-5 * 24 * time.Hour)
+	d2 := now.Add(-2 * 24 * time.Hour)
+	h6 := now.Add(-6 * time.Hour)
+
+	// Worker sessions at different ages: 20d, 5d, 2d, 6h (and one active lease).
+	gcCreateSession(t, p, SessionMeta{
+		RunID: "w-20d", Harness: "opencode", Profile: "opencode/developer",
+		SpaceID: "sp-a", SpaceKey: "/repo/alpha", StartedAt: d20.Format(time.RFC3339), EndedAt: d20.Format(time.RFC3339),
+	}, 4000, 1000)
+	gcCreateSession(t, p, SessionMeta{
+		RunID: "w-5d", Harness: "opencode", Profile: "opencode/developer",
+		SpaceID: "sp-a", SpaceKey: "/repo/alpha", StartedAt: d5.Format(time.RFC3339), EndedAt: d5.Format(time.RFC3339),
+	}, 2000, 0)
+	gcCreateSession(t, p, SessionMeta{
+		RunID: "w-2d", Harness: "codex", Profile: "codex/developer",
+		SpaceID: "sp-b", SpaceKey: "/repo/beta", StartedAt: d2.Format(time.RFC3339), EndedAt: d2.Format(time.RFC3339),
+	}, 1000, 0)
+	gcCreateSession(t, p, SessionMeta{
+		RunID: "w-active", Harness: "codex", Profile: "orchestrator/codex", Orchestrator: true,
+		SpaceID: "sp-a", SpaceKey: "/repo/alpha", StartedAt: h6.Format(time.RFC3339),
+	}, 500, 0)
+	lease, err := writeLease(p, LeaseEntry{
+		RunID: "w-active", PID: os.Getpid(), AccountID: "codex-1",
+		Harness: "codex", Profile: "orchestrator/codex", SpaceKey: "/repo/alpha",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lease.Close() })
+
+	// Active orchestrator root with both old (20d) and recent (6h) artifacts.
+	activeOrch := orchestratorStateRoot(p, "sp-a", "/repo/alpha", "codex")
+	if err := os.MkdirAll(filepath.Join(activeOrch, "artifacts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldArt := filepath.Join(activeOrch, "artifacts", "old-video.mp4")
+	newArt := filepath.Join(activeOrch, "artifacts", "new-video.mp4")
+	chatFile := filepath.Join(activeOrch, "chat.jsonl")
+	for _, f := range []struct {
+		path string
+		size int
+		mt   time.Time
+	}{
+		{oldArt, 8000, d20},
+		{newArt, 3000, h6},
+		{chatFile, 1500, h6},
+	} {
+		if err := os.WriteFile(f.path, make([]byte, f.size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(f.path, f.mt, f.mt)
+	}
+
+	// Inactive old orchestrator root (20d old).
+	oldOrch := orchestratorStateRoot(p, "sp-old", "/repo/old", "codex")
+	if err := os.MkdirAll(filepath.Join(oldOrch, "artifacts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldOrchChat := filepath.Join(oldOrch, "chat.jsonl")
+	oldOrchArt := filepath.Join(oldOrch, "artifacts", "old-clip.mp4")
+	for _, f := range []struct {
+		path string
+		size int
+	}{{oldOrchChat, 6000}, {oldOrchArt, 4000}} {
+		if err := os.WriteFile(f.path, make([]byte, f.size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(f.path, d20, d20)
+	}
+	_ = os.Chtimes(filepath.Join(oldOrch, "artifacts"), d20, d20)
+	_ = os.Chtimes(oldOrch, d20, d20)
+
+	// Old preview cache entry.
+	prevDir := filepath.Join(cacheDir, "herdr-pool", "previews", "abc123")
+	if err := os.MkdirAll(prevDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prevFile := filepath.Join(prevDir, "video.mp4")
+	if err := os.WriteFile(prevFile, make([]byte, 2500), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(prevFile, d20, d20)
+	_ = os.Chtimes(prevDir, d20, d20)
+
+	summary, err := collectGCStorageSummary(p, now)
+	if err != nil {
+		t.Fatalf("collectGCStorageSummary: %v", err)
+	}
+	if summary.WorkerSessions.Count != 4 || summary.WorkerSessions.ActiveCount != 1 {
+		t.Fatalf("worker stats = %+v", summary.WorkerSessions)
+	}
+	if summary.OrchestratorState.Count != 2 || summary.OrchestratorState.ActiveCount != 1 {
+		t.Fatalf("orch stats = %+v", summary.OrchestratorState)
+	}
+	if summary.OrchestratorState.ArtifactsBytes != 8000+3000+4000 {
+		t.Fatalf("orch artifacts bytes = %d, want 15000", summary.OrchestratorState.ArtifactsBytes)
+	}
+	if summary.PreviewCache.Count != 1 || summary.PreviewCache.Bytes != 2500 {
+		t.Fatalf("preview stats = %+v", summary.PreviewCache)
+	}
+	// Check 7d bucket: w-20d (eligible), oldArt (8000) + oldOrchArt (4000), oldOrch (10000), prevFile (2500).
+	var b7 *gcRetentionBucket
+	for i := range summary.Buckets {
+		if summary.Buckets[i].Days == 7 {
+			b7 = &summary.Buckets[i]
+		}
+	}
+	if b7 == nil || b7.WorkerEligible != 1 || b7.OrchArtifactsBytes != 12000 ||
+		b7.OrchArtifactsInKeptSpacesBytes != 8000 || b7.OrchSpacesEligible != 1 ||
+		b7.OrchSpacesBytes != 10000 || b7.PreviewBytes != 2500 {
+		t.Fatalf("7d bucket = %+v", b7)
+	}
+
+	// Apply cleanup for 3d with workers + artifacts + orchestrators + previews.
+	workersOn := true
+	report, err := runGC(p, gcOptions{
+		MaxAge:               3 * 24 * time.Hour,
+		Apply:                true,
+		Now:                  now,
+		IncludeWorkers:       &workersOn,
+		IncludeArtifacts:     true,
+		IncludeOrchestrators: true,
+		IncludePreviews:      true,
+	})
+	if err != nil {
+		t.Fatalf("runGC apply: %v", err)
+	}
+	// w-20d and w-5d removed; w-2d and w-active kept.
+	if report.Removed != 2 || report.OrchSpacesRemoved != 1 || report.OrchArtifactsRemoved != 1 || report.PreviewsRemoved != 1 {
+		t.Fatalf("apply report = %+v", report)
+	}
+	if _, err := os.Stat(oldArt); !os.IsNotExist(err) {
+		t.Errorf("expected old artifact in active space to be removed")
+	}
+	if _, err := os.Stat(newArt); err != nil {
+		t.Errorf("expected recent artifact in active space to remain: %v", err)
+	}
+	if _, err := os.Stat(chatFile); err != nil {
+		t.Errorf("expected active orchestrator chat to remain: %v", err)
+	}
+	if _, err := os.Stat(oldOrch); !os.IsNotExist(err) {
+		t.Errorf("expected inactive old orchestrator dir to be removed")
+	}
+	if _, err := os.Stat(prevDir); !os.IsNotExist(err) {
+		t.Errorf("expected old preview cache dir to be removed")
+	}
+}

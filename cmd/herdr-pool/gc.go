@@ -15,23 +15,36 @@ import (
 )
 
 type gcReport struct {
-	Applied          bool     `json:"applied"`
-	MaxAge           string   `json:"max_age"`
-	KeepMeta         bool     `json:"keep_meta"`
-	Scanned          int      `json:"scanned"`
-	SkippedActive    int      `json:"skipped_active"`
-	SkippedProtected int      `json:"skipped_protected"`
-	Eligible         int      `json:"eligible"`
-	Removed          int      `json:"removed"`
-	ReclaimedBytes   int64    `json:"reclaimed_bytes"`
-	Errors           []string `json:"errors,omitempty"`
+	Applied                     bool     `json:"applied"`
+	MaxAge                      string   `json:"max_age"`
+	KeepMeta                    bool     `json:"keep_meta"`
+	Scanned                     int      `json:"scanned"`
+	SkippedActive               int      `json:"skipped_active"`
+	SkippedProtected            int      `json:"skipped_protected"`
+	Eligible                    int      `json:"eligible"`
+	Removed                     int      `json:"removed"`
+	ReclaimedBytes              int64    `json:"reclaimed_bytes"`
+	OrchArtifactsRemoved        int      `json:"orch_artifacts_removed,omitempty"`
+	OrchArtifactsReclaimedBytes int64    `json:"orch_artifacts_reclaimed_bytes,omitempty"`
+	OrchSpacesRemoved           int      `json:"orch_spaces_removed,omitempty"`
+	OrchSpacesReclaimedBytes    int64    `json:"orch_spaces_reclaimed_bytes,omitempty"`
+	ProfileStateRemoved         int      `json:"profile_state_removed,omitempty"`
+	ProfileStateReclaimedBytes  int64    `json:"profile_state_reclaimed_bytes,omitempty"`
+	PreviewsRemoved             int      `json:"previews_removed,omitempty"`
+	PreviewsReclaimedBytes      int64    `json:"previews_reclaimed_bytes,omitempty"`
+	Errors                      []string `json:"errors,omitempty"`
 }
 
 type gcOptions struct {
-	MaxAge   time.Duration
-	KeepMeta bool
-	Apply    bool
-	Now      time.Time
+	MaxAge               time.Duration
+	KeepMeta             bool
+	Apply                bool
+	Now                  time.Time
+	IncludeWorkers       *bool // nil defaults to true
+	IncludeArtifacts     bool
+	IncludeOrchestrators bool
+	IncludeProfileState  bool
+	IncludePreviews      bool
 }
 
 func parseGCMaxAge(raw string) (time.Duration, error) {
@@ -72,15 +85,13 @@ func runGC(p Paths, opts gcOptions) (gcReport, error) {
 		MaxAge:   opts.MaxAge.String(),
 		KeepMeta: opts.KeepMeta,
 	}
-	if strings.TrimSpace(p.SessionsDir) == "" {
-		return report, nil
-	}
-	entries, err := os.ReadDir(p.SessionsDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return report, nil
+	var entries []os.DirEntry
+	if strings.TrimSpace(p.SessionsDir) != "" {
+		var err error
+		entries, err = os.ReadDir(p.SessionsDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return report, err
 		}
-		return report, err
 	}
 
 	activeLeases := make(map[string]struct{})
@@ -168,7 +179,9 @@ func runGC(p Paths, opts gcOptions) (gcReport, error) {
 	}
 
 	cutoff := now.Add(-opts.MaxAge)
-	for _, c := range candidates {
+	pruneWorkers := opts.IncludeWorkers == nil || *opts.IncludeWorkers
+	if pruneWorkers {
+		for _, c := range candidates {
 		if c.editRoot != "" {
 			if keep, ok := newestUnseededEdit[c.editRoot]; ok && keep.name == c.name {
 				report.SkippedProtected++
@@ -259,6 +272,9 @@ func runGC(p Paths, opts gcOptions) (gcReport, error) {
 			report.ReclaimedBytes += bytes
 		}
 	}
+	}
+
+	runGCExtraScopes(p, opts, activeLeases, cutoff, &report)
 
 	return report, nil
 }
@@ -324,23 +340,43 @@ func gcDirSize(root string) int64 {
 
 func cmdGC(p Paths, args []string) {
 	fs := flag.NewFlagSet("gc", flag.ExitOnError)
+	summaryFlag := fs.Bool("summary", false, "report saved sessions and cache disk usage breakdown as JSON")
 	maxAgeStr := fs.String("max-age", "14d", "minimum age for eligible sessions (e.g. 14d, 72h, 2w)")
 	keepMeta := fs.Bool("keep-meta", false, "prune state/ and artifacts/ while keeping meta.json (default: remove full session directory)")
+	includeWorkers := fs.Bool("include-workers", true, "include stopped worker sessions older than --max-age")
+	includeArtifacts := fs.Bool("include-artifacts", false, "also prune old files inside orchestrator-state/*/*/artifacts/")
+	includeOrchestrators := fs.Bool("include-orchestrators", false, "also remove inactive orchestrator-state directories older than --max-age")
+	includeProfileState := fs.Bool("include-profile-state", false, "also remove old profile-state directories older than --max-age")
+	includePreviews := fs.Bool("include-previews", false, "also remove old preview cache entries")
 	apply := fs.Bool("apply", false, "delete eligible sessions (default: read-only dry-run preview)")
 	jsonOut := fs.Bool("json", false, "print report as JSON")
 	_ = fs.Parse(args)
 	if fs.NArg() != 0 {
-		fatal("usage: herdr-pool gc [--max-age 14d] [--keep-meta] [--apply] [--json]")
+		fatal("usage: herdr-pool gc [--summary] [--max-age 14d] [--keep-meta] [--include-workers] [--include-artifacts] [--include-orchestrators] [--include-profile-state] [--include-previews] [--apply] [--json]")
+	}
+	if *summaryFlag {
+		summary, err := collectGCStorageSummary(p, time.Now().UTC())
+		if err != nil {
+			fatal("gc summary: %v", err)
+		}
+		printJSON(summary)
+		return
 	}
 	maxAge, err := parseGCMaxAge(*maxAgeStr)
 	if err != nil {
 		fatal("%v", err)
 	}
+	workers := *includeWorkers
 	report, err := runGC(p, gcOptions{
-		MaxAge:   maxAge,
-		KeepMeta: *keepMeta,
-		Apply:    *apply,
-		Now:      time.Now().UTC(),
+		MaxAge:               maxAge,
+		KeepMeta:             *keepMeta,
+		Apply:                *apply,
+		Now:                  time.Now().UTC(),
+		IncludeWorkers:       &workers,
+		IncludeArtifacts:     *includeArtifacts,
+		IncludeOrchestrators: *includeOrchestrators,
+		IncludeProfileState:  *includeProfileState,
+		IncludePreviews:      *includePreviews,
 	})
 	if err != nil {
 		fatal("gc: %v", err)
