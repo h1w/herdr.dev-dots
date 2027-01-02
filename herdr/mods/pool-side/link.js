@@ -1,4 +1,4 @@
-import { exec, home, notify, spaces, terminals } from "herdr";
+import { exec, home, notify, openOverlay, spaces, terminals } from "herdr";
 
 function failed(body, title = "Sandbox file") {
   notify({ title, body, level: "error" });
@@ -28,14 +28,25 @@ export async function handleLink({ link, source }) {
       return "pass";
     }
   }
-  // A printed sandbox: URI arrives as an unresolved /mnt/data/... file.
+  // A printed sandbox: URI arrives as an unresolved /mnt/data/... (or workspace) file.
   const query = { ...owner, raw: link.raw };
   try {
     const result = await exec(`${home()}/.local/bin/herdr-pool`,
-      ["sessions", "--artifact", JSON.stringify(query)], { timeout: 15000 });
+      ["sessions", "--artifact", JSON.stringify(query)], { timeout: 30000 });
     if (result.code !== 0) return failed("Could not check the file with Herdr Pool.");
-    const { state, path } = JSON.parse(result.stdout);
+    const { state, path, choices } = JSON.parse(result.stdout);
     if (state === "pass") return "pass";
+    if (state === "choices" && Array.isArray(choices) && choices.length > 0 && typeof openOverlay === "function") {
+      openOverlay({
+        mod: "pool-side",
+        kind: "popup",
+        at: "pointer",
+        width: 340,
+        height: Math.min(360, 44 + choices.length * 30),
+        props: { artifactChooser: { owner, choices } },
+      });
+      return "handled";
+    }
     if (state === "missing") return failed("This file is missing from the sandbox.");
     if (state !== "ready" || !path?.startsWith("/")) return failed("This sandbox file cannot be previewed.");
     const opened = await exec("xdg-open", [path], { timeout: 10000 });

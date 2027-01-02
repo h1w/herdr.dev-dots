@@ -13,12 +13,13 @@ const click = {
 };
 
 async function fixture(reply, openCode = 0, activeSpace = { id: "space-a", active: true, machine: null }) {
-  const calls = [], notices = [];
+  const calls = [], notices = [], overlays = [];
   const api = {
     home: () => "/home/test",
     terminals: () => [terminal],
     spaces: () => [activeSpace],
     notify: notice => notices.push(notice),
+    openOverlay: spec => overlays.push(spec),
     exec: async (cmd, args) => {
       calls.push([cmd, ...args]);
       if (cmd === "xdg-open") return { code: openCode };
@@ -34,7 +35,7 @@ async function fixture(reply, openCode = 0, activeSpace = { id: "space-a", activ
     }, { context: ctx });
   });
   await mod.evaluate();
-  return { calls, notices, handle: mod.namespace.handleLink };
+  return { calls, notices, overlays, handle: mod.namespace.handleLink };
 }
 
 test("main layout handles sandbox downloads and leaves ordinary paths and web links alone", async () => {
@@ -45,6 +46,7 @@ test("main layout handles sandbox downloads and leaves ordinary paths and web li
     && new RegExp(rule.pattern.replace(/^\(\?i\)/, ""), rule.pattern.startsWith("(?i)") ? "i" : "").test(raw));
   assert.ok(matches("file", click.link.raw));
   assert.ok(matches("url", "sandbox:/mnt/data/catalog.json"));
+  assert.ok(matches("url", "sandbox:/project/renders/clip.mp4"));
   assert.ok(matches("url", "https://example.org"));
   assert.ok(matches("url", "http://example.org"));
   assert.ok(!matches("file", "/home/user/mnt/data/catalog.json"));
@@ -111,4 +113,18 @@ test("a missing or blocked file, invalid response or failed opener shows an erro
     assert.equal(notices[0].level, "error");
     assert.equal(calls.length, reply?.path === "/file" ? 2 : 1);
   }
+});
+
+test("ambiguous wrapped sandbox link opens a pointer chooser popup", async () => {
+  const choices = [
+    { name: "TestSim-33-BankShoulder.mp4", raw: "sandbox:/mnt/data/TestSim-33-BankShoulder.mp4" },
+    { name: "TestSim-33-SideBySide.mp4", raw: "sandbox:/mnt/data/TestSim-33-SideBySide.mp4" },
+  ];
+  const { handle, overlays, notices } = await fixture({ state: "choices", choices });
+  assert.equal(await handle({ source: click.source, link: { kind: "url", raw: "sandbox:/mnt/data/TestSim-33-" } }), "handled");
+  assert.equal(notices.length, 0);
+  assert.equal(overlays.length, 1);
+  assert.equal(overlays[0].kind, "popup");
+  assert.equal(overlays[0].at, "pointer");
+  assert.equal(JSON.stringify(overlays[0].props.artifactChooser.choices), JSON.stringify(choices));
 });

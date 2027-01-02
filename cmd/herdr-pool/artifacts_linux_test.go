@@ -157,7 +157,7 @@ func TestArtifactPreviewUsesOnlyClickedSession(t *testing.T) {
 	if b, err := os.ReadFile(got.Path); err != nil || string(b) != "right file" {
 		t.Fatalf("preview followed changing source: %q, %v", b, err)
 	}
-	if next := sessionArtifact(p, q); next != got {
+	if next := sessionArtifact(p, q); next.State != got.State || next.Path != got.Path {
 		t.Fatalf("reopened as %+v", next)
 	}
 	if b, err := os.ReadFile(got.Path); err != nil || string(b) != "updated" {
@@ -256,5 +256,71 @@ func TestArtifactBwrapWritesSurviveExit(t *testing.T) {
 	got := sessionArtifact(p, q)
 	if data, err := os.ReadFile(got.Path); err != nil || string(data) != "saved" {
 		t.Fatalf("after exit got %+v: %q, %v", got, data, err)
+	}
+}
+
+func TestArtifactPreviewWrappedPrefixPunctuationAndWorkspace(t *testing.T) {
+	p, meta, q := artifactFixture(t)
+	wsDir := t.TempDir()
+	meta.Cwd = wsDir
+	meta.SpaceKey = wsDir
+	if err := saveSessionMeta(p.SessionDir(meta.RunID), meta); err != nil {
+		t.Fatal(err)
+	}
+	if err := mountArtifacts(p, meta, &SandboxLayout{}); err != nil {
+		t.Fatal(err)
+	}
+	dir := artifactDir(p, meta)
+	for _, name := range []string{
+		"TestSim-33-BankShoulder.mp4",
+		"TestSim-33-SideBySide.mp4",
+		"TestSim-34-LoadedLip.mp4",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Symlink matching the prefix must never appear in choices.
+	if err := os.Symlink("/etc/hostname", filepath.Join(dir, "TestSim-33-Symlink.mp4")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Trailing parenthesis / punctuation on sandbox: URI resolves cleanly.
+	q.Raw = "sandbox:/mnt/data/TestSim-34-LoadedLip.mp4)"
+	if got := sessionArtifact(p, q); got.State != "ready" || filepath.Base(got.Path) != "TestSim-34-LoadedLip.mp4" {
+		t.Fatalf("trailing paren sandbox URI = %+v", got)
+	}
+
+	// 2. Unique wrapped prefix resolves immediately to ready.
+	q.Raw = "sandbox:/mnt/data/TestSim-34-"
+	if got := sessionArtifact(p, q); got.State != "ready" || filepath.Base(got.Path) != "TestSim-34-LoadedLip.mp4" {
+		t.Fatalf("unique wrapped prefix = %+v", got)
+	}
+
+	// 3. Ambiguous wrapped prefix returns regular-file choices (excluding symlinks).
+	q.Raw = "sandbox:/mnt/data/TestSim-33-"
+	got := sessionArtifact(p, q)
+	if got.State != "choices" || len(got.Choices) != 2 ||
+		got.Choices[0].Name != "TestSim-33-BankShoulder.mp4" ||
+		got.Choices[1].Name != "TestSim-33-SideBySide.mp4" ||
+		got.Choices[0].Raw != "sandbox:/mnt/data/TestSim-33-BankShoulder.mp4" {
+		t.Fatalf("ambiguous wrapped prefix = %+v", got)
+	}
+
+	// 4. sandbox:/<workspace-path> resolves files inside the session workspace, never outside.
+	if err := os.MkdirAll(filepath.Join(wsDir, "renders"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wsFile := filepath.Join(wsDir, "renders", "clip.mp4")
+	if err := os.WriteFile(wsFile, []byte("clip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	q.Raw = "sandbox:" + wsFile
+	if wsGot := sessionArtifact(p, q); wsGot.State != "ready" || filepath.Base(wsGot.Path) != "clip.mp4" {
+		t.Fatalf("workspace sandbox URI = %+v", wsGot)
+	}
+	q.Raw = "sandbox:/etc/passwd"
+	if outside := sessionArtifact(p, q); outside.State != "invalid" || outside.Path != "" {
+		t.Fatalf("outside workspace sandbox URI = %+v, want invalid", outside)
 	}
 }

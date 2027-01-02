@@ -1,6 +1,6 @@
 import { View, div, image } from "gpui-kit";
 import { h_flex, v_flex, ScrollHandle } from "gpui-base";
-import { agents, checking, keys, layout, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
+import { agents, checking, closeOverlay, exec, home, keys, layout, notify, openOverlay, props, run, spaces, theme, updates, window } from "herdr";
 import { AgentList, groupedBySpace } from "./agents.js";
 import { SidebarMenu, formatShortcut, icon } from "./menus.js";
 import { SpaceList } from "./spaces.js";
@@ -14,6 +14,12 @@ export default class SheetSide extends View {
     if (options?.activityMonitor) {
       this.activity = new PoolActivity();
       this.activity.init(options, cx);
+      return;
+    }
+    if (options?.artifactChooser) {
+      this.artifactChooser = options.artifactChooser;
+      this.artifactOverlay = options.overlay;
+      this.artifactOpening = null;
       return;
     }
     if (options?.menu) { this.menu = new SidebarMenu(options, cx); return; }
@@ -159,9 +165,50 @@ export default class SheetSide extends View {
           .on_click(toggleSidebar).child("»"))));
   }
 
+  openArtifactChoice(choice, cx) {
+    if (!choice?.raw || this.artifactOpening) return;
+    this.artifactOpening = choice.raw;
+    cx.notify();
+    const owner = this.artifactChooser?.owner ?? {};
+    cx.spawn(async cx => {
+      try {
+        const result = await exec(`${home()}/.local/bin/herdr-pool`,
+          ["sessions", "--artifact", JSON.stringify({ ...owner, raw: choice.raw })], { timeout: 30000 });
+        if (result.code !== 0) throw new Error("Could not check the file with Herdr Pool.");
+        const { state, path } = JSON.parse(result.stdout);
+        if (state !== "ready" || !path?.startsWith("/")) throw new Error("This sandbox file cannot be previewed.");
+        const opened = await exec("xdg-open", [path], { timeout: 10000 });
+        if (opened.code !== 0) throw new Error("Could not open the file in its default application.");
+        if (this.artifactOverlay) closeOverlay(this.artifactOverlay);
+      } catch (err) {
+        notify({ title: "Sandbox file", body: err?.message || "Could not open the sandbox file.", level: "error" });
+        this.artifactOpening = null;
+        cx.notify();
+      }
+    });
+  }
+
+  renderArtifactChooser(t) {
+    const choices = Array.isArray(this.artifactChooser?.choices) ? this.artifactChooser.choices : [];
+    return v_flex().id("artifact-chooser").size_full().p(6).gap(4).bg(t.popover ?? t.background).text_color(t.foreground)
+      .border_1().border_color(t.border).rounded(8)
+      .child(div().px(6).py(3).text_size(11).font_medium().text_color(t.muted).child("Wrapped link · choose file"))
+      .child(v_flex().flex_1().min_h(0).gap(2).overflow_y_scrollbar().mode("hover")
+        .children(choices.map((choice, idx) =>
+          h_flex().id(`artifact-choice-${idx}`).h(28).px(8).items_center().rounded(5).cursor_pointer()
+            .hover(s => s.bg(t.hover))
+            .on_click((_e, cx) => this.openArtifactChoice(choice, cx))
+            .tooltip(choice.raw || choice.name)
+            .child(div().flex_1().min_w(0).truncate().text_size(12).child(
+              this.artifactOpening === choice.raw ? `Opening ${choice.name}…` : choice.name
+            ))
+        )));
+  }
+
   render() {
     if (this.activity) return this.activity.render();
     const t = theme();
+    if (this.artifactChooser) return this.renderArtifactChooser(t);
     if (this.menu) return this.menu.render(t);
     const root = layout();
     const node = findNode(root, SIDEBAR.id);
