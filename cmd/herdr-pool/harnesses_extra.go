@@ -1540,7 +1540,11 @@ func buildOpencodeSandboxLayout(ctx SandboxBuildCtx) (*SandboxLayout, error) {
 			}
 		}
 	} else if ctx.OpencodeAPIModel.ID != "" {
-		if err := stageOpencodeAPIConfig(runCfg, ctx.OpencodeAPIProvider, ctx.OpencodeAPIModel); err != nil {
+		if ctx.OpencodeAPIProvider.ID == globalRouterProviderID {
+			if err := stageGlobalRouterOpencodeProvider(runCfg, ctx.OpencodeAPIProvider, ctx.OpencodeAPIModel, dataStateDir, filepath.Join(ocConfigDst, "herdr-models.json"), layout); err != nil {
+				return nil, fmt.Errorf("stage %s config: %w", ctx.OpencodeAPIProvider.Label, err)
+			}
+		} else if err := stageOpencodeAPIConfig(runCfg, ctx.OpencodeAPIProvider, ctx.OpencodeAPIModel); err != nil {
 			return nil, fmt.Errorf("stage %s config: %w", ctx.OpencodeAPIProvider.Label, err)
 		}
 	}

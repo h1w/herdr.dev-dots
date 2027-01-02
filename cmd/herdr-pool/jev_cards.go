@@ -17,6 +17,7 @@ import (
 )
 
 func cardStore(p Paths) modelcards.Store {
+	ensureGlobalRouterCardAliases(p)
 	return modelcards.Store{
 		Dir: filepath.Join(p.DataDir, "model-cards"),
 

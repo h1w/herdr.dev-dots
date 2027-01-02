@@ -1,0 +1,892 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"herdr-pool/internal/apipool"
+	"herdr-pool/internal/geminiquota"
+)
+
+// The worker only sees this loopback gateway and an ephemeral launch token.
+// Provider credentials, account proxies, cooldowns and sticky selection stay
+// inside the host gateway process.
+type globalRouterGateway struct {
+	token    string
+	paths    Paths
+	ws       WorkspaceResolution
+	modelID  string
+	client   *http.Client
+	requests atomic.Uint64
+	activity func(apiEvent)
+
+	initialResponseTimeoutOverride time.Duration
+	attemptTimeoutOverride         time.Duration
+
+	mu             sync.Mutex
+	stickyRouteIdx int
+	stickyKeyID    string
+}
+
+func startGlobalRouterGateway(p Paths, ws WorkspaceResolution, modelID, network string) (baseURL, token string, closeGateway func(), err error) {
+	return startGlobalRouterGatewayWithActivity(p, ws, modelID, network, nil)
+}
+
+func startGlobalRouterGatewayWithActivity(p Paths, ws WorkspaceResolution, modelID, network string, activity func(apiEvent)) (baseURL, token string, closeGateway func(), err error) {
+	cfg, err := loadGlobalRouterConfig(p)
+	if err != nil {
+		return "", "", nil, err
+	}
+	model, _, ok := findGlobalRouterModel(cfg, modelID)
+	if !ok {
+		return "", "", nil, fmt.Errorf("global router model %q not found", modelID)
+	}
+	if !model.Enabled {
+		return "", "", nil, fmt.Errorf("global router model %q is disabled", modelID)
+	}
+	if model.Kind != "api_pool" {
+		return "", "", nil, fmt.Errorf("global router model %q is not an api_pool model", modelID)
+	}
+	if network != NetModeOffline {
+		reg, err := loadRegistry(p)
+		if err != nil {
+			return "", "", nil, err
+		}
+		policy := resolveWorkspacePolicy(reg, nil, ws)
+		authorized := false
+		for i, route := range model.Routes {
+			if !route.Enabled {
+				continue
+			}
+			target, err := resolveGlobalRouterRouteTarget(p, reg, policy, model, route, i, nil)
+			if err == nil && !target.Offline && len(target.CredentialIDs) != 0 {
+				authorized = true
+				break
+			}
+		}
+		if !authorized {
+			return "", "", nil, errors.New("no authorized API route for this global router model")
+		}
+	}
+	return startLocalGateway(network, "/v1", func(token string, client *http.Client) http.Handler {
+		return &globalRouterGateway{
+			token: token, paths: p, ws: ws, modelID: modelID,
+			client: client, activity: activity, stickyRouteIdx: -1,
+		}
+	})
+}
+
+func (g *globalRouterGateway) httpClient() *http.Client {
+	if g.client != nil {
+		return g.client
+	}
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func (g *globalRouterGateway) responseTimeout() time.Duration {
+	if g.initialResponseTimeoutOverride > 0 {
+		return g.initialResponseTimeoutOverride
+	}
+	return apiInitialResponseTimeout
+}
+
+type globalRouterActivity struct {
+	gateway        *globalRouterGateway
+	request        uint64
+	started        time.Time
+	deadline       time.Time
+	attemptStarted time.Time
+	attempt        int
+}
+
+func (g *globalRouterGateway) newRequestActivity() *globalRouterActivity {
+	started := time.Now()
+	return &globalRouterActivity{
+		gateway: g, request: g.requests.Add(1), started: started,
+		deadline: started.Add(g.responseTimeout()),
+	}
+}
+
+func (a *globalRouterActivity) beginAttempt(account string) {
+	a.attempt++
+	a.attemptStarted = time.Now()
+	a.emit("attempt", account, 0, "", time.Time{})
+}
+
+func (a *globalRouterActivity) emit(kind, account string, status int, reason string, until time.Time) {
+	a.emitFrom("", kind, account, status, reason, until)
+}
+
+func (a *globalRouterActivity) emitFrom(source, kind, account string, status int, reason string, until time.Time) {
+	if a.gateway.activity == nil {
+		return
+	}
+	if !safeAPIAccountID(account) {
+		account = ""
+	}
+	e := apiEvent{
+		AtMS: time.Now().UnixMilli(), Request: a.request, Attempt: a.attempt,
+		Kind: kind, Account: account, Status: status, Reason: reason, Source: source,
+	}
+	if !until.IsZero() {
+		e.UntilMS = until.UnixMilli()
+	}
+	if kind == "attempt" || source == "deadline" {
+		deadline := a.deadline
+		if !deadline.IsZero() {
+			e.DeadlineMS = deadline.UnixMilli()
+		}
+	}
+	started := a.attemptStarted
+	if started.IsZero() {
+		started = a.started
+	}
+	e.DurationMS = max(0, time.Since(started).Milliseconds())
+	a.gateway.activity(e)
+}
+
+func (a *globalRouterActivity) stopForDeadline(w http.ResponseWriter) {
+	reason := apiDeadlineReason
+	a.emitFrom("deadline", "blocked", "", http.StatusGatewayTimeout, reason, time.Time{})
+	compatibleError(w, http.StatusBadRequest, reason)
+}
+
+func (a *globalRouterActivity) exhausted(w http.ResponseWriter, c apiCooldown) {
+	a.emit("blocked", "", c.status, c.reason, c.until)
+	message := "Pool exhausted"
+	detail := map[string]any{"code": http.StatusBadRequest}
+	if c.reason != "" {
+		detail["cause"] = c.reason
+		message += ". " + c.reason
+	}
+	if c.status != 0 {
+		detail["upstream_status"] = c.status
+		message += " (" + strconv.Itoa(c.status) + ")"
+	}
+	if !c.until.IsZero() {
+		reset := geminiquota.ResetTime(c.until)
+		detail["earliest_reset"] = reset
+		message += ". Earliest reset " + reset
+	}
+	detail["message"] = message
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Should-Retry", "false")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": detail})
+}
+
+func globalRouterRecordFailure(store apipool.Store, target globalRouterResolvedRoute, id string, status int, headers http.Header) (apipool.Block, error) {
+	now := time.Now()
+	if status == http.StatusTooManyRequests {
+		return store.Observe(target.ProviderID, id, target.Model, now, status, headers)
+	}
+	return store.ObserveKeyFailure(target.ProviderID, id, target.Model, now, status, headers)
+}
+
+func globalRouterRewriteBody(body []byte, upstreamModel, reasoningFormat string) ([]byte, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return nil, errors.New("invalid JSON request body")
+	}
+	encodedModel, err := json.Marshal(upstreamModel)
+	if err != nil {
+		return nil, err
+	}
+	obj["model"] = encodedModel
+	effort := ""
+	if raw, ok := obj["reasoning_effort"]; ok {
+		var value string
+		if json.Unmarshal(raw, &value) == nil {
+			effort = strings.TrimSpace(value)
+		}
+	}
+	if effort == "" {
+		if raw, ok := obj["reasoning"]; ok {
+			var reasoning struct {
+				Effort string `json:"effort"`
+			}
+			if json.Unmarshal(raw, &reasoning) == nil {
+				effort = strings.TrimSpace(reasoning.Effort)
+			}
+		}
+	}
+	if effort != "" && !strings.EqualFold(effort, "default") {
+		switch reasoningFormat {
+		case "openai":
+			encodedEffort, err := json.Marshal(effort)
+			if err != nil {
+				return nil, err
+			}
+			obj["reasoning_effort"] = encodedEffort
+		case "openrouter":
+			reasoning := map[string]json.RawMessage{}
+			if raw, ok := obj["reasoning"]; ok {
+				var existing map[string]json.RawMessage
+				if json.Unmarshal(raw, &existing) == nil && existing != nil {
+					reasoning = existing
+				}
+			}
+			encodedEffort, err := json.Marshal(effort)
+			if err != nil {
+				return nil, err
+			}
+			reasoning["effort"] = encodedEffort
+			encodedReasoning, err := json.Marshal(reasoning)
+			if err != nil {
+				return nil, err
+			}
+			obj["reasoning"] = encodedReasoning
+		}
+	}
+	return json.Marshal(obj)
+}
+
+func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+g.token)) != 1 {
+		compatibleError(w, http.StatusUnauthorized, "Invalid Pool token")
+		return
+	}
+	if r.Method != http.MethodPost || r.URL.RawQuery != "" ||
+		(r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses") {
+		compatibleError(w, http.StatusForbidden, "Only chat and responses are allowed for this session")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
+	if err != nil {
+		compatibleError(w, http.StatusRequestEntityTooLarge, "Could not read request (maximum 32 MiB)")
+		return
+	}
+	virtualModel := globalRouterProviderID + "/" + g.modelID
+	if !hasSelectedAPIModel(body, g.modelID) && !hasSelectedAPIModel(body, virtualModel) {
+		compatibleError(w, http.StatusForbidden, "Only the selected model is allowed for this session")
+		return
+	}
+	activity := g.newRequestActivity()
+	cfg, err := loadGlobalRouterConfig(g.paths)
+	if err != nil {
+		activity.emit("blocked", "", 403, "Global router configuration unavailable", time.Time{})
+		compatibleError(w, http.StatusForbidden, "Global router configuration unavailable")
+		return
+	}
+	model, _, ok := findGlobalRouterModel(cfg, g.modelID)
+	if !ok || !model.Enabled || model.Kind != "api_pool" {
+		activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
+		compatibleError(w, http.StatusForbidden, "Model is unavailable")
+		return
+	}
+	var enabledRoutes []int
+	for i, route := range model.Routes {
+		if route.Enabled {
+			enabledRoutes = append(enabledRoutes, i)
+		}
+	}
+	if len(enabledRoutes) == 0 {
+		activity.emit("blocked", "", 403, "No enabled route for this model", time.Time{})
+		compatibleError(w, http.StatusForbidden, "No enabled route for this model")
+		return
+	}
+	g.mu.Lock()
+	stickyRouteIdx, stickyKeyID := g.stickyRouteIdx, g.stickyKeyID
+	g.mu.Unlock()
+	start := 0
+	for i, routeIdx := range enabledRoutes {
+		if routeIdx == stickyRouteIdx {
+			start = i
+			break
+		}
+	}
+	order := append(append([]int(nil), enabledRoutes[start:]...), enabledRoutes[:start]...)
+	tried := make(map[int]map[string]bool, len(order))
+	var earliest apiCooldown
+	sawCredential := false
+	store := apipool.Store{DataDir: g.paths.DataDir}
+	for _, routeIdx := range order {
+		if r.Context().Err() != nil {
+			activity.emit("canceled", "", 0, "Request canceled", time.Time{})
+			return
+		}
+		if !time.Now().Before(activity.deadline) {
+			activity.stopForDeadline(w)
+			return
+		}
+		route := model.Routes[routeIdx]
+		if !route.Enabled {
+			continue
+		}
+		// Resolve the registry and route keys on every failover hop so a
+		// revoked key, closed Space, or edited policy is never reused.
+		reg, regErr := loadRegistry(g.paths)
+		if regErr != nil {
+			activity.emit("blocked", "", 403, "No authorized API key for this model", time.Time{})
+			compatibleError(w, http.StatusForbidden, "No authorized API key for this model")
+			return
+		}
+		policy := resolveWorkspacePolicy(reg, nil, g.ws)
+		target, targetErr := resolveGlobalRouterRouteTarget(g.paths, reg, policy, model, route, routeIdx, nil)
+		if targetErr != nil || target.Offline || len(target.CredentialIDs) == 0 {
+			continue
+		}
+		sawCredential = true
+		upstreamBody, rewriteErr := globalRouterRewriteBody(body, target.Model, target.ReasoningFormat)
+		if rewriteErr != nil {
+			compatibleError(w, http.StatusBadRequest, "Invalid JSON request body")
+			return
+		}
+		targetURL := strings.TrimRight(target.BaseURL, "/") + strings.TrimPrefix(r.URL.Path, "/v1")
+		if tried[routeIdx] == nil {
+			tried[routeIdx] = map[string]bool{}
+		}
+		routeTried := tried[routeIdx]
+		stickyAttempted := false
+		for r.Context().Err() == nil {
+			if !time.Now().Before(activity.deadline) {
+				activity.stopForDeadline(w)
+				return
+			}
+			// Refresh credentials and Space access on every attempt. A key or
+			// provider edited mid-session must not be reused from the launch
+			// snapshot. A reconfigured endpoint fails closed for this hop.
+			freshReg, freshErr := loadRegistry(g.paths)
+			if freshErr != nil {
+				break
+			}
+			freshPolicy := resolveWorkspacePolicy(freshReg, nil, g.ws)
+			freshTarget, freshTargetErr := resolveGlobalRouterRouteTarget(g.paths, freshReg, freshPolicy, model, route, routeIdx, nil)
+			if freshTargetErr != nil || freshTarget.Offline || len(freshTarget.CredentialIDs) == 0 {
+				break
+			}
+			if freshTarget.ProviderID != target.ProviderID || freshTarget.BaseURL != target.BaseURL || freshTarget.ReasoningFormat != target.ReasoningFormat {
+				break
+			}
+			target = freshTarget
+			upstreamBody, rewriteErr = globalRouterRewriteBody(body, target.Model, target.ReasoningFormat)
+			if rewriteErr != nil {
+				compatibleError(w, http.StatusBadRequest, "Invalid JSON request body")
+				return
+			}
+			targetURL = strings.TrimRight(target.BaseURL, "/") + strings.TrimPrefix(r.URL.Path, "/v1")
+			var id string
+			if routeIdx == stickyRouteIdx && stickyKeyID != "" && !stickyAttempted && !routeTried[stickyKeyID] {
+				stickyAttempted = true
+				if _, exists := target.Credentials[stickyKeyID]; exists {
+					ctx, cancel := context.WithDeadline(r.Context(), activity.deadline)
+					selected, block, reserveErr := store.ReserveUntriedContext(ctx, target.ProviderID, []string{stickyKeyID}, target.Model, time.Now(), routeTried)
+					cancel()
+					if reserveErr != nil {
+						activity.emit("blocked", "", 503, "API cooldown state unavailable", time.Time{})
+						compatibleError(w, http.StatusServiceUnavailable, "API cooldown state unavailable")
+						return
+					}
+					if selected != "" {
+						id = selected
+					} else if !block.Until.IsZero() {
+						earliest.earliest(keyCooldown(block))
+					}
+				}
+			}
+			if id == "" {
+				ctx, cancel := context.WithDeadline(r.Context(), activity.deadline)
+				selected, block, reserveErr := store.ReserveUntriedContext(ctx, target.ProviderID, target.CredentialIDs, target.Model, time.Now(), routeTried)
+				cancel()
+				if reserveErr != nil {
+					activity.emit("blocked", "", 503, "API cooldown state unavailable", time.Time{})
+					compatibleError(w, http.StatusServiceUnavailable, "API cooldown state unavailable")
+					return
+				}
+				if selected == "" {
+					if !block.Until.IsZero() {
+						earliest.earliest(keyCooldown(block))
+					}
+					break
+				}
+				id = selected
+			}
+			routeTried[id] = true
+			cred, exists := target.Credentials[id]
+			if !exists {
+				continue
+			}
+			activity.beginAttempt(id)
+			attemptGateway := &apiGateway{
+				route:  apiRoute{provider: target.Provider, paths: g.paths, ws: g.ws},
+				client: g.httpClient(),
+			}
+			helper := &apiActivity{
+				gateway: attemptGateway, request: activity.request, started: activity.started,
+				deadline: activity.deadline, attemptStarted: activity.attemptStarted,
+				attemptDeadline: activity.deadline,
+			}
+			resp, requestErr := helper.requestUpstream(r, targetURL, upstreamBody, cred)
+			if requestErr != nil {
+				if r.Context().Err() != nil {
+					activity.emit("canceled", id, 0, "Request canceled", time.Time{})
+					return
+				}
+				status := apiTransportFailureStatus(requestErr)
+				hadOutput := apiErrorHadOutput(requestErr)
+				block, recordErr := globalRouterRecordFailure(store, target, id, status, nil)
+				if recordErr != nil {
+					activity.emit("error", id, 503, "Could not record API cooldown", time.Time{})
+					compatibleError(w, http.StatusServiceUnavailable, "Could not record API cooldown")
+					return
+				}
+				earliest.earliest(keyCooldown(block))
+				activity.emitFrom("network", "error", id, status, apiStatusReason(status), block.Until)
+				if hadOutput {
+					reason := "Incomplete first response. Pool stopped without retrying to avoid duplicate work"
+					activity.emitFrom("network", "blocked", "", status, reason, time.Time{})
+					compatibleError(w, http.StatusBadRequest, reason)
+					return
+				}
+				continue
+			}
+			if resp == nil {
+				return
+			}
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				status := resp.StatusCode
+				headers := resp.Header
+				source := apiResponseSource(resp)
+				_ = resp.Body.Close()
+				if status == http.StatusTooManyRequests || apipool.IsKeyFailure(status) {
+					block, recordErr := globalRouterRecordFailure(store, target, id, status, headers)
+					if recordErr != nil {
+						activity.emit("error", id, 503, "Could not record API cooldown", time.Time{})
+						compatibleError(w, http.StatusServiceUnavailable, "Could not record API cooldown")
+						return
+					}
+					earliest.earliest(keyCooldown(block))
+					reason := apiStatusReason(status)
+					if block.Until.After(time.Now()) && block.Reason() != "" {
+						reason = block.Reason()
+					}
+					activity.emitFrom(source, "error", id, status, reason, block.Until)
+					if block.Shared {
+						break
+					}
+					continue
+				}
+				activity.emitFrom(source, "error", id, status, apiStatusReason(status), time.Time{})
+				compatibleError(w, status, "Provider returned "+http.StatusText(status))
+				return
+			}
+			g.mu.Lock()
+			g.stickyRouteIdx = routeIdx
+			g.stickyKeyID = id
+			g.mu.Unlock()
+			defer resp.Body.Close()
+			frameFailure := false
+			if apipool.IsEventStream(resp.Header) {
+				resp.Body = &apiErrorStreamBody{ReadCloser: resp.Body, onError: func(status int) {
+					if frameFailure {
+						return
+					}
+					frameFailure = true
+					var block apipool.Block
+					if status == http.StatusTooManyRequests || apipool.IsKeyFailure(status) {
+						block, _ = globalRouterRecordFailure(store, target, id, status, resp.Header)
+					}
+					until := time.Time{}
+					if !block.Until.IsZero() {
+						until = block.Until
+					}
+					activity.emitFrom("stream", "error", id, status, apiStatusReason(status)+" during streaming", until)
+				}}
+			}
+			activity.emit("streaming", id, resp.StatusCode, "", time.Time{})
+			streamAPIResponse(w, resp, func(streamErr error, upstream bool) {
+				failed := frameFailure
+				if streamErr == nil {
+					if !failed {
+						activity.emit("success", id, resp.StatusCode, "", time.Time{})
+					}
+					return
+				}
+				if failed {
+					return
+				}
+				if r.Context().Err() != nil {
+					activity.emit("canceled", id, resp.StatusCode, "Request canceled during streaming", time.Time{})
+					return
+				}
+				if !upstream {
+					activity.emit("canceled", id, resp.StatusCode, "Client disconnected during streaming", time.Time{})
+					return
+				}
+				activity.emit("error", id, resp.StatusCode, "Provider stream truncated", time.Time{})
+			})
+			return
+		}
+	}
+	if !sawCredential {
+		activity.emit("blocked", "", 403, "No authorized API key for this model", time.Time{})
+		compatibleError(w, http.StatusForbidden, "No authorized API key for this model")
+		return
+	}
+	activity.exhausted(w, earliest)
+}
+
+// --- Live activity monitor for the global router -------------------------
+
+type globalRouterActivityMonitor struct {
+	paths   Paths
+	ws      WorkspaceResolution
+	modelID string
+
+	mu      sync.Mutex
+	changed chan struct{}
+	active  map[uint64]apiEvent
+	summary activitySnapshot
+}
+
+func newGlobalRouterActivityMonitor(p Paths, ws WorkspaceResolution, modelID string) *globalRouterActivityMonitor {
+	return &globalRouterActivityMonitor{
+		paths: p, ws: ws, modelID: modelID,
+		active: make(map[uint64]apiEvent),
+		summary: activitySnapshot{
+			State: "live", Events: make([]apiEvent, 0, activityHistory),
+			LiveMembership:   true,
+			ConnectTimeoutMS: apiConnectTimeout.Milliseconds(),
+			InitialTimeoutMS: apiInitialResponseTimeout.Milliseconds(),
+		},
+	}
+}
+
+func (m *globalRouterActivityMonitor) record(event apiEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := &m.summary
+	s.Revision++
+	s.Requests = max(s.Requests, event.Request)
+	switch event.Kind {
+	case "attempt", "streaming":
+		m.active[event.Request] = event
+		if event.Kind == "attempt" {
+			s.Attempts++
+			if event.Attempt > 1 {
+				s.Retries++
+			}
+		}
+	default:
+		delete(m.active, event.Request)
+		if event.Kind == "error" {
+			s.Errors++
+		} else if event.Kind == "blocked" && event.Attempt == 0 {
+			s.Blocked++
+		}
+	}
+	if len(s.Events) == activityHistory {
+		copy(s.Events, s.Events[1:])
+		s.Events = s.Events[:activityHistory-1]
+	}
+	s.Events = append(s.Events, event)
+	if m.changed != nil {
+		close(m.changed)
+		m.changed = nil
+	}
+}
+
+func (m *globalRouterActivityMonitor) snapshot(after *uint64, done <-chan struct{}) activitySnapshot {
+	m.mu.Lock()
+	if after != nil && *after == m.summary.Revision {
+		if m.changed == nil {
+			m.changed = make(chan struct{})
+		}
+		changed := m.changed
+		m.mu.Unlock()
+		select {
+		case <-done:
+			return activitySnapshot{State: "ended"}
+		case <-changed:
+		case <-time.After(activityRefresh):
+		}
+		m.mu.Lock()
+	}
+	s := m.summary
+	s.Events = append([]apiEvent(nil), s.Events...)
+	s.Active = make([]apiEvent, 0, len(m.active))
+	for _, current := range m.active {
+		s.Active = append(s.Active, current)
+	}
+	m.mu.Unlock()
+	slicesSortActive(s.Active)
+	m.readAccounts(&s, time.Now())
+	return s
+}
+
+func slicesSortActive(active []apiEvent) {
+	for i := 1; i < len(active); i++ {
+		for j := i; j > 0 && active[j].Request > active[j-1].Request; j-- {
+			active[j], active[j-1] = active[j-1], active[j]
+		}
+	}
+}
+
+func (m *globalRouterActivityMonitor) readAccounts(s *activitySnapshot, now time.Time) {
+	s.NowMS = now.UnixMilli()
+	s.SharedPause = nil
+	s.JEVPausedUntilMS = 0
+	s.Accounts = []activityAccount{}
+	cfg, err := loadGlobalRouterConfig(m.paths)
+	if err != nil {
+		return
+	}
+	model, _, ok := findGlobalRouterModel(cfg, m.modelID)
+	if !ok {
+		return
+	}
+	reg, err := loadRegistry(m.paths)
+	if err != nil {
+		return
+	}
+	policy := resolveWorkspacePolicy(reg, nil, m.ws)
+	snapshot, loadErr := (apipool.Store{DataDir: m.paths.DataDir}).Load()
+	seen := map[string]bool{}
+	for i, route := range model.Routes {
+		if !route.Enabled {
+			continue
+		}
+		target, err := resolveGlobalRouterRouteTarget(m.paths, reg, policy, model, route, i, nil)
+		if err != nil || target.Offline {
+			continue
+		}
+		if block := snapshot.Blocked(target.ProviderID, "", target.Model, now); loadErr == nil && !block.Until.IsZero() && block.Shared {
+			s.SharedPause = &activityPause{Status: block.Status, UntilMS: block.Until.UnixMilli()}
+		}
+		for _, id := range target.CredentialIDs {
+			key := target.ProviderID + "\x00" + id
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			cred := target.Credentials[id]
+			row := activityAccount{ID: id, Label: firstSidebarValue(historyPlainText(cred.label, 128), id)}
+			if loadErr != nil {
+				row.Reason = "Quota state unavailable"
+			} else if block := snapshot.Blocked(target.ProviderID, id, target.Model, now); !block.Until.IsZero() {
+				row.UntilMS, row.Reason = block.Until.UnixMilli(), block.Reason()
+			}
+			s.Accounts = append(s.Accounts, row)
+		}
+	}
+}
+
+func (m *globalRouterActivityMonitor) listen(sessionDir string, meta SessionMeta) (func(), error) {
+	dir, err := os.Open(sessionDir)
+	if err != nil {
+		return nil, err
+	}
+	path := activitySocket(dir)
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSocket != 0 {
+		_ = os.Remove(path)
+	}
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		dir.Close()
+		return nil, err
+	}
+	done := make(chan struct{})
+	stop := func() {
+		close(done)
+		_ = listener.Close()
+		_ = dir.Close()
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		stop()
+		return nil, err
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(activityRefresh + 2*time.Second))
+				var q activityQuery
+				if json.NewDecoder(io.LimitReader(conn, 4096)).Decode(&q) != nil || !q.matches(meta) {
+					return
+				}
+				_ = json.NewEncoder(conn).Encode(m.snapshot(q.After, done))
+			}()
+		}
+	}()
+	return stop, nil
+}
+
+// --- Sandbox staging ------------------------------------------------------
+
+func globalRouterStageToken(provider apiKeyProvider) string {
+	if token := strings.TrimSpace(provider.Prefix); token != "" {
+		return token
+	}
+	return strings.TrimSpace(os.Getenv(globalRouterTokenEnv))
+}
+
+func stageGlobalRouterOpencodeProvider(runCfgPath string, provider apiKeyProvider, model ModelInfoSnap, dataStateDir, modelsEnvPath string, layout *SandboxLayout) error {
+	token := globalRouterStageToken(provider)
+	if token == "" {
+		return errors.New("missing global router launch token")
+	}
+	if strings.TrimSpace(provider.BaseURL) == "" {
+		return errors.New("missing global router gateway URL")
+	}
+	rawID := workerAPIModelID(provider, model.ID)
+	if rawID == "" {
+		rawID = strings.TrimPrefix(model.ID, globalRouterProviderID+"/")
+	}
+	if rawID == "" {
+		return errors.New("invalid global router model")
+	}
+	cfg, err := readJSONMapFile(runCfgPath)
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSpace(model.Name)
+	if name == "" {
+		name = rawID
+	}
+	nativeModel := map[string]any{
+		"name": name, "modelID": rawID,
+		"package": "@opencode/ai/providers/openai-compatible",
+		"capabilities": map[string]any{
+			"tools": true, "input": []string{"text"}, "output": []string{"text"},
+			"reasoning": map[string]bool{"supported": len(model.ReasoningLevels) > 0},
+		},
+	}
+	var variants []map[string]any
+	for _, level := range model.ReasoningLevels {
+		level = strings.ToLower(strings.TrimSpace(level))
+		if level == "" {
+			continue
+		}
+		variants = append(variants, map[string]any{
+			"id": level, "body": map[string]any{"reasoning_effort": level},
+		})
+	}
+	if len(variants) > 0 {
+		nativeModel["variants"] = variants
+		nativeModel["body"] = variants[0]["body"]
+	}
+	if model.ContextWindow > 0 || model.MaxOutputTokens > 0 {
+		limit := map[string]int64{}
+		if model.ContextWindow > 0 {
+			limit["context"] = model.ContextWindow
+		}
+		if model.MaxOutputTokens > 0 {
+			limit["output"] = model.MaxOutputTokens
+		}
+		nativeModel["limit"] = limit
+	}
+	providerCfg := map[string]any{
+		"name": "Herdr Pool", "package": "@opencode/ai/providers/openai-compatible",
+		"settings": map[string]any{"baseURL": provider.BaseURL, "apiKey": token},
+		"models":   map[string]any{rawID: nativeModel},
+	}
+	delete(cfg, "provider")
+	delete(cfg, "enabled_providers")
+	delete(cfg, "disabled_providers")
+	delete(cfg, "small_model")
+	cfg["providers"] = map[string]any{globalRouterProviderID: providerCfg}
+	policies, _ := cfg["policies"].([]any)
+	cfg["policies"] = append(policies,
+		map[string]string{"action": "provider.use", "resource": "*", "effect": "deny"},
+		map[string]string{"action": "provider.use", "resource": globalRouterProviderID, "effect": "allow"},
+	)
+	if err := writeJSONMapFileAtomic(runCfgPath, cfg, 0o600); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dataStateDir, 0o700); err != nil {
+		return err
+	}
+	auth := map[string]any{
+		globalRouterProviderID: map[string]any{"type": "api", "key": token},
+	}
+	if err := writeJSONMapFileAtomic(filepath.Join(dataStateDir, "auth.json"), auth, 0o600); err != nil {
+		return err
+	}
+	catalog := map[string]any{
+		globalRouterProviderID: map[string]any{
+			"id": globalRouterProviderID, "name": "Herdr Pool",
+			"api": provider.BaseURL,
+			"models": map[string]any{
+				rawID: map[string]any{"id": rawID, "name": name},
+			},
+		},
+	}
+	modelsPath := filepath.Join(filepath.Dir(runCfgPath), "herdr-models.json")
+	if err := writeJSONMapFileAtomic(modelsPath, catalog, 0o600); err != nil {
+		return err
+	}
+	if layout != nil {
+		if modelsEnvPath == "" {
+			modelsEnvPath = modelsPath
+		}
+		layout.ExtraEnv = append(layout.ExtraEnv,
+			"OPENCODE_MODELS_PATH="+modelsEnvPath,
+			"OPENCODE_DISABLE_MODELS_FETCH=1",
+		)
+	}
+	return nil
+}
+
+// globalRouterLaunchModelSnapshot derives the model description used to stage
+// OpenCode from the configured model. It never needs a live provider call.
+func globalRouterLaunchModelSnapshot(p Paths, model GlobalRouterModel) ModelInfoSnap {
+	snap := ModelInfoSnap{
+		ID:              globalRouterProviderID + "/" + model.ID,
+		Name:            model.Name,
+		ReasoningLevels: normalizeGlobalRouterLevels(model.ReasoningLevels),
+	}
+	if snap.Name == "" {
+		snap.Name = model.ID
+	}
+	reg, err := loadRegistry(p)
+	if err != nil {
+		return snap
+	}
+	var infos []ModelInfoSnap
+	var found []bool
+	for i, route := range model.Routes {
+		if !route.Enabled {
+			continue
+		}
+		providerID := strings.TrimSpace(route.Provider)
+		target := globalRouterResolvedRoute{
+			Index: i, Route: route, ProviderID: providerID,
+			Model:          normalizeGlobalRouterRawModel(providerID, route.Model),
+			FormattedModel: formatGlobalRouterModelID(route),
+			Credentials:    map[string]apiCredential{},
+		}
+		if target.Model == "" {
+			continue
+		}
+		info, ok := globalRouterRouteModelInfo(p, reg, PoolStatus{}, nil, target)
+		infos = append(infos, info)
+		found = append(found, ok)
+	}
+	if len(infos) > 0 {
+		if compiled, levels, _ := compileGlobalRouterVirtualModel(model, infos, found); compiled.ContextWindow > 0 || compiled.MaxOutputTokens > 0 || len(levels) > 0 {
+			if len(snap.ReasoningLevels) == 0 {
+				snap.ReasoningLevels = levels
+			}
+			snap.ContextWindow = compiled.ContextWindow
+			snap.MaxOutputTokens = compiled.MaxOutputTokens
+		}
+	}
+	return snap
+}

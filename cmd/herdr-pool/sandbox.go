@@ -1478,17 +1478,21 @@ func runCmd(p Paths, args []string) error {
 	}
 
 	var (
-		reg           Registry
-		profInfo      ProfileInfo
-		policy        ResolvedSpacePolicy
-		chosenAcc     AccountStatus
-		chosenRanked  *RankedAccount
-		chosenSnap    AccountQuotaSnap
-		hasChosenSnap bool
-		chosenProxy   string
-		netMode       string
-		sandboxProxy  string
-		binPath       string
+		reg            Registry
+		profInfo       ProfileInfo
+		policy         ResolvedSpacePolicy
+		chosenAcc      AccountStatus
+		chosenRanked   *RankedAccount
+		chosenSnap     AccountQuotaSnap
+		hasChosenSnap  bool
+		chosenProxy    string
+		netMode        string
+		sandboxProxy   string
+		binPath        string
+		globalVirtual  bool
+		globalModelID  string
+		globalModelCfg GlobalRouterModel
+		globalActivity *globalRouterActivityMonitor
 	)
 	requestedAccount := strings.TrimSpace(*accountFlag)
 	pinned := requestedAccount != "" && !strings.EqualFold(requestedAccount, "auto")
@@ -1532,13 +1536,50 @@ func runCmd(p Paths, args []string) error {
 			}
 		}
 
+		if virtualID, ok := parseGlobalRouterVirtualModelID(modelQuery); ok && !*editProfileFlag {
+			if isOrchestrator {
+				return fmt.Errorf("global router virtual models are only available for OpenCode workers")
+			}
+			if harness != "" && harness != "opencode" {
+				return fmt.Errorf("global router virtual model %q requires the opencode harness", modelQuery)
+			}
+			if pinned {
+				return fmt.Errorf("global router virtual model %q uses its configured routes; use --account auto", modelQuery)
+			}
+			cfg, cfgErr := loadGlobalRouterConfig(p)
+			if cfgErr != nil {
+				return cfgErr
+			}
+			modelCfg, _, found := findGlobalRouterModel(cfg, virtualID)
+			if !found {
+				return fmt.Errorf("global router model %q not found", virtualID)
+			}
+			if modelCfg.Kind != "api_pool" {
+				return fmt.Errorf("global router model %q is not an api_pool model", virtualID)
+			}
+			if !modelCfg.Enabled {
+				return fmt.Errorf("global router model %q is disabled", virtualID)
+			}
+			globalVirtual, globalModelID, globalModelCfg = true, virtualID, modelCfg
+			harness = "opencode"
+			if roleStr != "" {
+				profName = roleStr
+			}
+			var specOK bool
+			spec, _, specOK = findHarnessSpec("opencode")
+			if !specOK {
+				return fmt.Errorf("unsupported harness %q", "opencode")
+			}
+		}
+
 		// If --role was given without --profile, auto-route harness + account by --model and Space quota policy
-		if roleStr != "" {
+		if roleStr != "" && !globalVirtual {
 			if !pinned {
 				snaps := fetchAllQuotaSnapshots(st)
 				leases := pruneAndListLeases(p)
 				leaseCounts := countLeasesByAccount(leases)
-				ranked, _, earliestReset := rankCandidatesForModelWithEffort(reg, st, snaps, policy, "", roleStr, modelQuery, effortQuery, exclude, leaseCounts)
+				rankPolicy := globalRouterNativeLaunchPolicy(p, harness, modelQuery, policy)
+				ranked, _, earliestReset := rankCandidatesForModelWithEffort(reg, st, snaps, rankPolicy, "", roleStr, modelQuery, effortQuery, exclude, leaseCounts)
 				if len(ranked) == 0 {
 					target := "role " + roleStr
 					if modelQuery != "" {
@@ -1690,17 +1731,24 @@ func runCmd(p Paths, args []string) error {
 		}
 
 		// Pick or validate account (if not already selected by --role routing)
+		if globalVirtual {
+			chosenAcc = AccountStatus{
+				ID: globalRouterProviderID, Harness: "opencode", Label: "Herdr Pool",
+				AllowHerdr: true, Active: true, EnabledModels: []string{},
+			}
+		}
 		if chosenAcc.ID == "" {
 			if !pinned {
 				snaps := fetchAllQuotaSnapshots(st)
 				leases := pruneAndListLeases(p)
 				leaseCounts := countLeasesByAccount(leases)
+				rankPolicy := globalRouterNativeLaunchPolicy(p, harness, modelQuery, policy)
 				var ranked []RankedAccount
 				var earliestReset string
 				if !*editProfileFlag && modelQuery != "" {
-					ranked, _, earliestReset = rankCandidatesForModelWithEffort(reg, st, snaps, policy, harness, "", modelQuery, effortQuery, exclude, leaseCounts)
+					ranked, _, earliestReset = rankCandidatesForModelWithEffort(reg, st, snaps, rankPolicy, harness, "", modelQuery, effortQuery, exclude, leaseCounts)
 				} else {
-					ranked, _, earliestReset = rankAccountsForHarness(reg, st, snaps, policy, harness, exclude, leaseCounts)
+					ranked, _, earliestReset = rankAccountsForHarness(reg, st, snaps, rankPolicy, harness, exclude, leaseCounts)
 				}
 				if len(ranked) == 0 {
 					if canUseUnrankedAccountFallback(harness, isOrchestrator, *editProfileFlag) {
@@ -1797,7 +1845,7 @@ func runCmd(p Paths, args []string) error {
 		}
 
 		zcodeOpencode := isZcodeOpencodeLaunch(harness, chosenAcc)
-		if (!isOrchestrator || strings.EqualFold(harness, "zcode") || isCommandCode || zcodeOpencode) && !*editProfileFlag {
+		if !globalVirtual && (!isOrchestrator || strings.EqualFold(harness, "zcode") || isCommandCode || zcodeOpencode) && !*editProfileFlag {
 			if !hasChosenSnap {
 				if provider, ok := reg.apiKeyProvider(chosenAcc.Provider); ok {
 					chosenSnap = workerAPISnapshot(chosenAcc, provider)
@@ -2041,7 +2089,9 @@ func runCmd(p Paths, args []string) error {
 	}
 	var launchAPIKey string
 	var launchAPIModel ModelInfoSnap
-	var activity *activityMonitor
+	var activity interface {
+		listen(string, SessionMeta) (func(), error)
+	}
 	if isAPIKey {
 		snap := workerAPISnapshot(chosenAcc, apiProvider)
 		usable := extractUsableModelsForAccount(harness, chosenAcc.ID, snap, policy, false)
@@ -2065,8 +2115,9 @@ func runCmd(p Paths, args []string) error {
 		}
 		route := newAPIRoute(p, ws, reg, policy, apiProvider, chosenAcc.ID, pinned, exclude, launchAPIModel, effortQuery)
 		if !*editProfileFlag && netMode != NetModeOffline && os.Getenv("HC_TERMINAL_ID") != "" {
-			activity = newActivityMonitor(route)
-			route.activity = activity.record
+			monitor := newActivityMonitor(route)
+			route.activity = monitor.record
+			activity = monitor
 		}
 		base, token, closeGateway, err := startAPIGateway(route, netMode)
 		if err != nil {
@@ -2074,6 +2125,30 @@ func runCmd(p Paths, args []string) error {
 		}
 		defer closeGateway()
 		apiProvider.BaseURL, launchAPIKey = base, token
+	}
+	if globalVirtual {
+		if !*editProfileFlag && netMode != NetModeOffline && os.Getenv("HC_TERMINAL_ID") != "" {
+			globalActivity = newGlobalRouterActivityMonitor(p, ws, globalModelID)
+			activity = globalActivity
+		}
+		var callback func(apiEvent)
+		if globalActivity != nil {
+			callback = globalActivity.record
+		}
+		base, token, closeGateway, gerr := startGlobalRouterGatewayWithActivity(p, ws, globalModelID, netMode, callback)
+		if gerr != nil {
+			return fmt.Errorf("start global router gateway: %v", gerr)
+		}
+		defer closeGateway()
+		launchAPIModel = globalRouterLaunchModelSnapshot(p, globalModelCfg)
+		if strings.TrimSpace(effortQuery) != "" {
+			launchAPIModel.ReasoningLevels = mergeReasoningLevels(launchAPIModel.ReasoningLevels, []string{effortQuery})
+		}
+		apiProvider = apiKeyProvider{
+			ID: globalRouterProviderID, Label: "Herdr Pool", Prefix: token,
+			Env: globalRouterTokenEnv, BaseURL: base, OpenCode: true,
+		}
+		launchAPIKey = token
 	}
 
 	// Scope even offline runs so their staged files never refer to another project.
@@ -2119,7 +2194,7 @@ func runCmd(p Paths, args []string) error {
 	// TUI's first render. Warm the private server only for those pinned
 	// interactive launches so their startup prompt is submitted exactly once.
 	opencodeWarm := opencodeWarmLaunch(pinOpenCode, interactiveTTY, isAPIKey, apiProvider, workerTask)
-	if (commandCode != nil || zcode != nil) && pinOpenCode && interactiveTTY && strings.TrimSpace(workerTask) != "" {
+	if (commandCode != nil || zcode != nil || globalVirtual) && pinOpenCode && interactiveTTY && strings.TrimSpace(workerTask) != "" {
 		opencodeWarm = true
 	}
 	parentRunID, nativeSessionID := workerContinuationIDs(source, resumeSessionValid)
@@ -2163,6 +2238,12 @@ func runCmd(p Paths, args []string) error {
 	}
 	if activity != nil {
 		meta.APIActivityProvider = apiProvider.ID
+	}
+	if globalVirtual {
+		meta.APIPoolProvider = globalRouterProviderID
+		if meta.APIActivityProvider == "" && activity != nil {
+			meta.APIActivityProvider = globalRouterProviderID
+		}
 	}
 	// A refused resume must not overwrite the original account/model metadata.
 	if !resumeSessionValid {

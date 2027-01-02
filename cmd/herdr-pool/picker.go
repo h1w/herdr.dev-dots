@@ -128,6 +128,7 @@ type OrchestratorModel struct {
 	Note            string            `json:"note,omitempty"`
 	CardCriteria    map[string]string `json:"-"`
 	localFacts      map[string]cardFacts
+	cardModel       string `json:"-"`
 }
 
 type OrchestratorProfile struct {
@@ -1665,6 +1666,27 @@ func buildOrchestratorCatalog(
 			continue
 		}
 		profilesByHarnessAll[pr.Harness] = append(profilesByHarnessAll[pr.Harness], buildOrchestratorProfile(pr))
+	}
+
+	if strictModels, strict := buildGlobalRouterStrictModels(reg, st, snaps, policy, harnessFilter, exclude); strict {
+		modelsByHarness := make(map[string][]OrchestratorModel)
+		profilesByHarness := make(map[string][]OrchestratorProfile)
+		for harness, models := range strictModels {
+			if len(models) == 0 {
+				continue
+			}
+			modelsByHarness[harness] = models
+			if profiles := profilesByHarnessAll[harness]; len(profiles) > 0 {
+				profilesByHarness[harness] = profiles
+			}
+		}
+		return OrchestratorCatalog{
+			jevProfilePrompt:  reg.Defaults.JevConfig.ProfilePrompt,
+			jevModelPrompt:    reg.Defaults.JevConfig.ModelPrompt,
+			JevAutoSelect:     policy.JevAutoSelect,
+			ModelsByHarness:   modelsByHarness,
+			ProfilesByHarness: profilesByHarness,
+		}
 	}
 
 	modelsByHarness := make(map[string][]OrchestratorModel)

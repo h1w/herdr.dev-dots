@@ -86,6 +86,7 @@ func (a Account) IsActive() bool {
 const defaultStreamerImage = "localhost/usage-streamer:latest"
 
 type Registry struct {
+	paths               Paths                        `json:"-"`
 	persisted           bool                         `json:"-"`
 	OpenCodeAPIAccounts []Account                    `json:"-"`
 	APIModelSelections  map[string]apiModelSelection `json:"-"`
@@ -299,6 +300,7 @@ func defaultRegistry() Registry {
 
 func loadRegistry(p Paths) (Registry, error) {
 	reg := defaultRegistry()
+	reg.paths = p
 	reg.APIKeyProviders = map[string]apiKeyProvider{
 		openRouterKeys.ID: openRouterKeys, googleStudioKeys.ID: googleStudioKeys,
 	}
@@ -1612,6 +1614,11 @@ Usage:
   herdr-pool jev cards clear-key <benchlm|aa>
   herdr-pool router models
   herdr-pool router set-models --revision=N --entries-json=<array>
+  herdr-pool global-router status [--space <path>] [--space-id <id>]
+  herdr-pool global-router set-strict --enabled=true|false [--revision=N]
+  herdr-pool global-router toggle --id=<id> --enabled=true|false [--revision=N]
+  herdr-pool global-router save --revision=N [--file=<path>|--config-json=<json>]
+  herdr-pool global-router remove --id=<id> [--revision=N]
   herdr-pool hindsight <bank|ensure> [--cwd <path>] [--space <path>] [--url <base-url>]
   herdr-pool hindsight bind --bank-id <project-bank-id> [--cwd <path>]
   herdr-pool pick <%s> [--cwd <path>] [--space <path>] [--exclude-account id1,id2]
@@ -1666,6 +1673,8 @@ func main() {
 		cmdAPIKeys(p, os.Args[2:])
 	case "router":
 		cmdRouter(p, os.Args[2:])
+	case "global-router":
+		cmdGlobalRouter(p, os.Args[2:])
 	case "profile", "profiles":
 		cmdProfile(p, os.Args[2:])
 	case "orchestrator", "orchestrators":
