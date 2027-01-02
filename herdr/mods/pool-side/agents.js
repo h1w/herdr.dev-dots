@@ -66,7 +66,7 @@ function openActivityMonitor(address, activity, agentName, machine) {
   const terminal = terminals().find(item => item.address === address);
   if (!terminal || terminal.state !== "live") return;
   const bareId = address.slice(address.indexOf("/") + 1);
-  openOverlay({ mod: "pool-side", kind: "window", key: `pool-activity:${address}`, width: 0.75, height: 0.75,
+  openOverlay({ mod: "pool-side", kind: "dialog", modal: false, key: `pool-activity:${address}`, width: 0.75, height: 0.75,
     props: { activityMonitor: true,
       session: { ...activity, id: bareId, created_ms: terminal.created_ms, machine },
       agentName, model: activity.model || "Model unavailable" } });

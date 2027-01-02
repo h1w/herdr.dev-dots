@@ -2774,7 +2774,7 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      modal: true,
+      modal: false,
       width: 0.75,
       height: 0.75,
       props: {
@@ -2791,7 +2791,7 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      modal: true,
+      modal: false,
       width: 520,
       height: 360,
       props: {
@@ -2807,7 +2807,7 @@ export default class UsageBar extends View {
     openOverlay({
       mod: "usage-bar",
       kind: "dialog",
-      modal: true,
+      modal: false,
       width: 600,
       height: 500,
       props: {

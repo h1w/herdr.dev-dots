@@ -254,7 +254,8 @@ test("compact rail right-click opens a machine-bound monitor for an eligible ter
   row.events.on_mouse_down("right", { stop_propagation() { stopped = true; } });
   assert.equal(stopped, true);
   assert.equal(opened.length, 2);
-  assert.equal(opened[0].kind, "window");
+  assert.equal(opened[0].kind, "dialog");
+  assert.equal(opened[0].modal, false);
   assert.equal(opened[0].key, `pool-activity:${agent.address}`);
   assert.equal(opened[0].props.session.machine, "vps");
   assert.equal(opened[0].props.session.id, "work519");

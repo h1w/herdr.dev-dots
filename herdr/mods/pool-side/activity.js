@@ -509,6 +509,7 @@ export default class PoolActivity {
       .child(svg("mods/workspace-chrome/x.svg").size(13));
     const retry = this.error || this.state === "unavailable";
     return v_flex().id("pool-activity-window").size_full().min_w(480).min_h(420).overflow_hidden()
+      .on_mouse_down_out((_e, cx) => { this.close(); cx?.stop_propagation?.(); })
       .bg(t.bg).text_color(t.fg).border(1).border_color(t.border).rounded(9)
       .child(h_flex().h(48).px(16).gap(12).flex_none().items_center().border_b(1).border_color(t.border)
         .child(v_flex().flex_1().min_w(0).gap(2)
