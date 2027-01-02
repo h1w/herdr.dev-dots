@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,6 +20,8 @@ import (
 
 	"herdr-pool/internal/apipool"
 	"herdr-pool/internal/geminiquota"
+	"herdr-pool/internal/hindroute"
+	"herdr-pool/shared/commandcode"
 )
 
 // The worker only sees this loopback gateway and an ephemeral launch token.
@@ -63,6 +66,9 @@ func startGlobalRouterGatewayWithActivity(p Paths, ws WorkspaceResolution, model
 	}
 	if model.Kind != "api_pool" {
 		return "", "", nil, fmt.Errorf("global router model %q is not an api_pool model", modelID)
+	}
+	if protocol := globalRouterModelProtocol(model); protocol != globalRouterProtocolOpenAI {
+		return "", "", nil, fmt.Errorf("global router model %q uses the %s protocol; launch it through its native gateway", modelID, protocol)
 	}
 	if network != NetModeOffline {
 		reg, err := loadRegistry(p)
@@ -572,6 +578,395 @@ func (g *globalRouterGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	activity.exhausted(w, earliest)
 }
 
+// --- Global Router Google AI Studio gateway ------------------------------
+
+var globalRouterGoogleUpstreamBase = hindroute.GoogleGeminiBaseURL
+
+type globalRouterGoogleGateway struct {
+	token    string
+	paths    Paths
+	ws       WorkspaceResolution
+	modelID  string
+	client   *http.Client
+	requests atomic.Uint64
+	activity func(apiEvent)
+}
+
+func startGlobalRouterGoogleGateway(p Paths, ws WorkspaceResolution, modelID, network string) (baseURL, token string, closeGateway func(), err error) {
+	return startGlobalRouterGoogleGatewayWithActivity(p, ws, modelID, network, nil)
+}
+
+func startGlobalRouterGoogleGatewayWithActivity(p Paths, ws WorkspaceResolution, modelID, network string, activity func(apiEvent)) (baseURL, token string, closeGateway func(), err error) {
+	cfg, err := loadGlobalRouterConfig(p)
+	if err != nil {
+		return "", "", nil, err
+	}
+	model, _, ok := findGlobalRouterModel(cfg, modelID)
+	if !ok {
+		return "", "", nil, fmt.Errorf("global router model %q not found", modelID)
+	}
+	if !model.Enabled {
+		return "", "", nil, fmt.Errorf("global router model %q is disabled", modelID)
+	}
+	if model.Kind != "api_pool" {
+		return "", "", nil, fmt.Errorf("global router model %q is not an api_pool model", modelID)
+	}
+	if globalRouterModelProtocol(model) != globalRouterProtocolGemini {
+		return "", "", nil, fmt.Errorf("global router model %q is not a google-ai-studio route", modelID)
+	}
+	if network != NetModeOffline {
+		reg, err := loadRegistry(p)
+		if err != nil {
+			return "", "", nil, err
+		}
+		policy := resolveWorkspacePolicy(reg, nil, ws)
+		authorized := false
+		for i, route := range model.Routes {
+			if !route.Enabled || strings.TrimSpace(route.Provider) != googleStudioKeys.ID {
+				continue
+			}
+			target, err := resolveGlobalRouterRouteTarget(p, reg, policy, model, route, i, nil)
+			if err == nil && !target.Offline && len(target.CredentialIDs) != 0 {
+				authorized = true
+				break
+			}
+		}
+		if !authorized {
+			return "", "", nil, errors.New("no authorized Google AI Studio key for this global router model")
+		}
+	}
+	return startLocalGateway(network, "/v1beta", func(token string, client *http.Client) http.Handler {
+		return &globalRouterGoogleGateway{
+			token: token, paths: p, ws: ws, modelID: modelID,
+			client: client, activity: activity,
+		}
+	})
+}
+
+func (g *globalRouterGoogleGateway) httpClient() *http.Client {
+	if g.client != nil {
+		return g.client
+	}
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func (g *globalRouterGoogleGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("x-goog-api-key")), []byte(g.token)) != 1 {
+		googleError(w, http.StatusUnauthorized, "Invalid Pool token")
+		return
+	}
+	cfg, err := loadGlobalRouterConfig(g.paths)
+	if err != nil {
+		googleError(w, http.StatusForbidden, "Global router configuration unavailable")
+		return
+	}
+	model, _, ok := findGlobalRouterModel(cfg, g.modelID)
+	if !ok || !model.Enabled || model.Kind != "api_pool" {
+		googleError(w, http.StatusForbidden, "Model is unavailable")
+		return
+	}
+	routeIdx := -1
+	modelRaw := ""
+	for i, route := range model.Routes {
+		if route.Enabled && strings.TrimSpace(route.Provider) == googleStudioKeys.ID {
+			routeIdx = i
+			modelRaw = normalizeGlobalRouterRawModel(googleStudioKeys.ID, route.Model)
+			break
+		}
+	}
+	if routeIdx < 0 || modelRaw == "" {
+		googleError(w, http.StatusForbidden, "No enabled Google AI Studio route for this model")
+		return
+	}
+	expectedPath := "/v1beta/models/" + modelRaw
+	if r.Method != http.MethodPost || (r.URL.Path != expectedPath+":generateContent" && r.URL.Path != expectedPath+":streamGenerateContent") {
+		googleError(w, http.StatusForbidden, "This session can only generate content with its selected Google model")
+		return
+	}
+	targetURL := globalRouterGoogleUpstreamBase + strings.TrimPrefix(r.URL.Path, "/v1beta")
+	if r.URL.Query().Get("alt") == "sse" {
+		targetURL += "?alt=sse"
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32<<20))
+	if err != nil {
+		googleError(w, http.StatusRequestEntityTooLarge, "Could not read Gemini request (maximum 32 MiB)")
+		return
+	}
+	attemptGateway := &apiGateway{
+		route: apiRoute{
+			provider: googleStudioKeys, paths: g.paths, ws: g.ws,
+			model:    ModelInfoSnap{ID: googleOpencodeProvider + "/" + modelRaw},
+			activity: g.activity,
+		},
+		client: g.httpClient(),
+	}
+	nextRequest := g.requests.Add(1)
+	attemptGateway.requests.Store(nextRequest - 1)
+	activity := attemptGateway.newActivityRequest()
+	unavailable := &googleUnavailableRecord{}
+	r = r.WithContext(context.WithValue(r.Context(), googleUnavailableContextKey{}, unavailable))
+	defer func() {
+		if !activity.localTimeout {
+			unavailable.flush(g.paths.DataDir)
+		}
+	}()
+	quotaStore := geminiquota.Store{DataDir: g.paths.DataDir}
+	apiStore := apipool.Store{DataDir: g.paths.DataDir}
+	triedIDs, triedProjects := map[string]bool{}, map[string]bool{}
+	for r.Context().Err() == nil {
+		liveCfg, liveErr := loadGlobalRouterConfig(g.paths)
+		if liveErr != nil {
+			activity.emit("blocked", "", 403, "Global router configuration unavailable", time.Time{})
+			googleError(w, http.StatusForbidden, "Global router configuration unavailable")
+			return
+		}
+		liveModel, _, liveOK := findGlobalRouterModel(liveCfg, g.modelID)
+		if !liveOK || !liveModel.Enabled || liveModel.Kind != "api_pool" || routeIdx >= len(liveModel.Routes) {
+			activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
+			googleError(w, http.StatusForbidden, "Model is unavailable")
+			return
+		}
+		liveRoute := liveModel.Routes[routeIdx]
+		if !liveRoute.Enabled || strings.TrimSpace(liveRoute.Provider) != googleStudioKeys.ID ||
+			!strings.EqualFold(normalizeGlobalRouterRawModel(googleStudioKeys.ID, liveRoute.Model), modelRaw) {
+			activity.emit("blocked", "", 403, "Model is unavailable", time.Time{})
+			googleError(w, http.StatusForbidden, "Model is unavailable")
+			return
+		}
+		reg, regErr := loadRegistry(g.paths)
+		if regErr != nil {
+			activity.emit("blocked", "", 403, "No authorized Google AI Studio key for this model", time.Time{})
+			googleError(w, http.StatusForbidden, "No authorized Google AI Studio key for this model")
+			return
+		}
+		policy := resolveWorkspacePolicy(reg, nil, g.ws)
+		target, targetErr := resolveGlobalRouterRouteTarget(g.paths, reg, policy, liveModel, liveRoute, routeIdx, nil)
+		if targetErr != nil || target.Offline || len(target.CredentialIDs) == 0 {
+			activity.emit("blocked", "", 403, "No authorized Google AI Studio key for this model", time.Time{})
+			googleError(w, http.StatusForbidden, "No authorized Google AI Studio key for this model")
+			return
+		}
+		creds := target.Credentials
+		apiState, apiErr := apiStore.Load()
+		if apiErr != nil {
+			activity.emit("blocked", "", 503, "API cooldown state unavailable", time.Time{})
+			googleError(w, http.StatusServiceUnavailable, "API cooldown state unavailable")
+			return
+		}
+		quotaState, quotaErr := quotaStore.Load()
+		if quotaErr != nil {
+			activity.emit("blocked", "", 503, "Google AI Studio quota state unavailable", time.Time{})
+			googleError(w, http.StatusServiceUnavailable, "Google AI Studio quota state unavailable")
+			return
+		}
+		now := time.Now()
+		var terminal apiCooldown
+		keys := make([]geminiquota.Key, 0, len(target.CredentialIDs))
+		for _, id := range target.CredentialIDs {
+			project := creds[id].project
+			key := geminiquota.Key{ID: id, Project: project}
+			if block := googleKeyCooldown(quotaState, apiState, key, modelRaw, now); !block.until.IsZero() {
+				terminal.earliest(block)
+				continue
+			}
+			if triedIDs[id] || project != "" && triedProjects[project] {
+				continue
+			}
+			keys = append(keys, key)
+		}
+		if len(keys) == 0 {
+			if activity.localTimeout {
+				activity.stopForDeadline(w)
+				return
+			}
+			activity.exhausted(w, terminal)
+			return
+		}
+		if activity.stopBeforeAttempt(w, r) {
+			return
+		}
+		if len(activity.googleFailures) >= googleOutageAttempts && geminiquota.MultipleProjects(activity.googleFailures) {
+			reason := activity.googleFailureReason("is temporarily unavailable") + activity.googleRoutingNotice()
+			activity.emit("blocked", "", 0, reason, time.Time{})
+			compatibleError(w, http.StatusBadRequest, reason)
+			return
+		}
+		ctx, cancel := context.WithDeadline(r.Context(), activity.deadline)
+		key, block, reserveErr := quotaStore.ReserveContext(ctx, keys, modelRaw, time.Now())
+		cancel()
+		if activity.stopBeforeAttempt(w, r) {
+			return
+		}
+		if reserveErr != nil {
+			activity.emit("blocked", "", 503, "Google AI Studio quota state unavailable", time.Time{})
+			googleError(w, http.StatusServiceUnavailable, "Google AI Studio quota state unavailable")
+			return
+		}
+		if key.ID == "" {
+			terminal.earliest(googleQuotaCooldown(block))
+			activity.exhausted(w, terminal)
+			return
+		}
+		triedIDs[key.ID] = true
+		resp, retry := activity.tryKey(w, r, targetURL, body, key.ID, creds[key.ID])
+		if retry {
+			continue
+		}
+		if resp == nil {
+			return
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			now := time.Now()
+			violations := geminiquota.Parse429(now, resp.Header, raw)
+			if err := quotaStore.Observe(key, modelRaw, now, violations); err != nil {
+				activity.emit("error", key.ID, 503, "Could not record Google AI Studio quota", time.Time{})
+				googleError(w, http.StatusServiceUnavailable, "Google AI Studio quota state unavailable")
+				return
+			}
+			latest := latestGoogleViolation(violations)
+			if apiResponseSource(resp) == "" {
+				activity.lastHTTPStatus = http.StatusTooManyRequests
+			}
+			activity.emitFrom(apiResponseSource(resp), "error", key.ID, 429, latest.Reason(), latest.Until)
+			if key.Project != "" {
+				triedProjects[key.Project] = true
+			}
+			continue
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			activity.emit("error", key.ID, resp.StatusCode, apiStatusReason(resp.StatusCode), time.Time{})
+			googleError(w, resp.StatusCode, "Google AI Studio returned "+http.StatusText(resp.StatusCode))
+			return
+		}
+		unavailable.flush(g.paths.DataDir)
+		var inStreamFailure atomic.Bool
+		quotaStore.TrackResponseWithProviderError(resp, key, modelRaw, func(status int, violations []geminiquota.Violation) {
+			inStreamFailure.Store(true)
+			if status == http.StatusTooManyRequests {
+				latest := latestGoogleViolation(violations)
+				activity.emitFrom("stream", "error", key.ID, status, latest.Reason(), latest.Until)
+				return
+			}
+			activity.streamFailure(key.ID, status, resp.Header)
+		})
+		activity.stream(w, r, resp, key.ID, inStreamFailure.Load)
+		return
+	}
+	activity.emit("canceled", "", 0, "Request canceled", time.Time{})
+}
+
+// --- Global Router ZCode / Command Code Anthropic gateways ---------------
+
+func globalRouterZcodeCredential(p Paths, ws WorkspaceResolution, account string) (apiCredential, string, error) {
+	reg, err := loadRegistry(p)
+	if err != nil {
+		return apiCredential{}, "", err
+	}
+	policy := resolveWorkspacePolicy(reg, nil, ws)
+	if policy.NetworkMode == NetModeOffline {
+		return apiCredential{}, "", errors.New("offline Space")
+	}
+	for _, a := range reg.Accounts {
+		if a.ID != account || a.Pending || !isZcodeOpencodeAccount(a.Harness, a.Provider, a.AuthProvider) {
+			continue
+		}
+		if !globalRouterSpaceAllowsAccount(policy, a.ID) {
+			return apiCredential{}, "", errors.New("ZCode account is not allowed in this Space")
+		}
+		var proxy *url.URL
+		if a.ProxyID != "" {
+			entry, _, ok := findProxyByID(reg.Proxies, a.ProxyID)
+			if !ok {
+				return apiCredential{}, "", errors.New("ZCode proxy is unavailable")
+			}
+			proxy, err = url.Parse(entry.URL)
+			if err != nil || proxy.Hostname() == "" || (proxy.Scheme != "socks5" && proxy.Scheme != "socks5h") {
+				return apiCredential{}, "", errors.New("ZCode proxy is unavailable")
+			}
+		}
+		key, baseURL, err := readZcodeVaultCredential(p.VaultPath(account))
+		if err != nil || key == "" {
+			return apiCredential{}, "", errors.New("sign in to ZCode first")
+		}
+		if _, err := zcodeUpstreamMessagesURL(baseURL); err != nil {
+			return apiCredential{}, "", errors.New("ZCode base URL is invalid")
+		}
+		return apiCredential{secret: key, proxy: proxy}, baseURL, nil
+	}
+	return apiCredential{}, "", errors.New("ZCode account is unavailable")
+}
+
+func startGlobalRouterZcodeGateway(p Paths, ws WorkspaceResolution, network, account string, runtime *zcodeRuntime) (string, func(), error) {
+	base, token, closeGateway, err := startLocalGateway(network, "/v1", func(token string, client *http.Client) http.Handler {
+		return &zcodeGateway{
+			token: token, models: runtime.models, client: client,
+			resolveBaseURL: func() (string, error) {
+				_, baseURL, err := readZcodeVaultCredential(p.VaultPath(account))
+				return baseURL, err
+			},
+			credential: func(ModelInfoSnap, string) (apiCredential, error) {
+				cred, _, err := globalRouterZcodeCredential(p, ws, account)
+				return cred, err
+			},
+		}
+	})
+	runtime.baseURL = base
+	return token, closeGateway, err
+}
+
+func globalRouterCommandCodeCredential(p Paths, ws WorkspaceResolution, account string) (apiCredential, error) {
+	reg, err := loadRegistry(p)
+	if err != nil {
+		return apiCredential{}, err
+	}
+	policy := resolveWorkspacePolicy(reg, nil, ws)
+	if policy.NetworkMode == NetModeOffline {
+		return apiCredential{}, errors.New("offline Space")
+	}
+	for _, a := range reg.Accounts {
+		if a.ID != account || a.Pending || a.Harness != "opencode" || a.Provider != "" || !isCommandCodeAuthProvider(a.AuthProvider) {
+			continue
+		}
+		if !globalRouterSpaceAllowsAccount(policy, a.ID) {
+			return apiCredential{}, errors.New("Command Code account is not allowed in this Space")
+		}
+		var proxy *url.URL
+		if a.ProxyID != "" {
+			entry, _, ok := findProxyByID(reg.Proxies, a.ProxyID)
+			if !ok {
+				return apiCredential{}, errors.New("Command Code proxy is unavailable")
+			}
+			proxy, err = url.Parse(entry.URL)
+			if err != nil || proxy.Hostname() == "" || (proxy.Scheme != "socks5" && proxy.Scheme != "socks5h") {
+				return apiCredential{}, errors.New("Command Code proxy is unavailable")
+			}
+		}
+		key, err := commandcode.ReadKey(p.VaultPath(account))
+		if err != nil {
+			return apiCredential{}, errors.New("sign in to Command Code first")
+		}
+		return apiCredential{secret: key, proxy: proxy}, nil
+	}
+	return apiCredential{}, errors.New("Command Code account is unavailable")
+}
+
+func startGlobalRouterCommandCodeGateway(p Paths, ws WorkspaceResolution, network, account, session string, runtime *commandCodeRuntime) (string, func(), error) {
+	base, token, closeGateway, err := startLocalGateway(network, "/v1", func(token string, client *http.Client) http.Handler {
+		return &commandCodeGateway{
+			token: token, session: session, models: runtime.models,
+			client: client, baseURL: commandcode.APIBase + commandcode.ProviderPath,
+			credential: func(ModelInfoSnap, string) (apiCredential, error) {
+				return globalRouterCommandCodeCredential(p, ws, account)
+			},
+		}
+	})
+	runtime.baseURL = base
+	return token, closeGateway, err
+}
+
 // --- Live activity monitor for the global router -------------------------
 
 type globalRouterActivityMonitor struct {
@@ -687,6 +1082,7 @@ func (m *globalRouterActivityMonitor) readAccounts(s *activitySnapshot, now time
 	}
 	policy := resolveWorkspacePolicy(reg, nil, m.ws)
 	snapshot, loadErr := (apipool.Store{DataDir: m.paths.DataDir}).Load()
+	googleSnapshot, googleErr := (geminiquota.Store{DataDir: m.paths.DataDir}).Load()
 	seen := map[string]bool{}
 	for i, route := range model.Routes {
 		if !route.Enabled {
@@ -696,7 +1092,16 @@ func (m *globalRouterActivityMonitor) readAccounts(s *activitySnapshot, now time
 		if err != nil || target.Offline {
 			continue
 		}
-		if block := snapshot.Blocked(target.ProviderID, "", target.Model, now); loadErr == nil && !block.Until.IsZero() && block.Shared {
+		if target.ProviderID == googleStudioKeys.ID {
+			if googleErr == nil {
+				if until := googleSnapshot.RoutingPauseUntil(target.Model); until.After(now) {
+					s.JEVPausedUntilMS = until.UnixMilli()
+				}
+				if until := googleSnapshot.Availability[strings.TrimPrefix(target.Model, googleOpencodeProvider+"/")].Until; until.After(now) {
+					s.SharedPause = &activityPause{Status: http.StatusServiceUnavailable, UntilMS: until.UnixMilli()}
+				}
+			}
+		} else if block := snapshot.Blocked(target.ProviderID, "", target.Model, now); loadErr == nil && !block.Until.IsZero() && block.Shared {
 			s.SharedPause = &activityPause{Status: block.Status, UntilMS: block.Until.UnixMilli()}
 		}
 		for _, id := range target.CredentialIDs {
@@ -707,7 +1112,23 @@ func (m *globalRouterActivityMonitor) readAccounts(s *activitySnapshot, now time
 			seen[key] = true
 			cred := target.Credentials[id]
 			row := activityAccount{ID: id, Label: firstSidebarValue(historyPlainText(cred.label, 128), id)}
-			if loadErr != nil {
+			if target.ProviderID == googleStudioKeys.ID {
+				if googleErr != nil || loadErr != nil {
+					row.Reason = "Quota state unavailable"
+				} else {
+					reportModel := strings.TrimPrefix(strings.TrimPrefix(target.Model, googleOpencodeProvider+"/"), googleStudioKeys.ID+"/")
+					key := geminiquota.Key{ID: id, Project: cred.project}
+					for _, report := range googleSnapshot.ByAccount([]geminiquota.Key{key}, now)[id] {
+						if report.Model == reportModel {
+							row.Usage = &activityUsage{RPM: report.Local["rpm"], RPD: report.Local["rpd"], RPDLimit: report.Limits["rpd"]}
+							break
+						}
+					}
+					if block := googleKeyCooldown(googleSnapshot, snapshot, key, target.Model, now); !block.until.IsZero() {
+						row.UntilMS, row.Reason = block.until.UnixMilli(), block.reason
+					}
+				}
+			} else if loadErr != nil {
 				row.Reason = "Quota state unavailable"
 			} else if block := snapshot.Blocked(target.ProviderID, id, target.Model, now); !block.Until.IsZero() {
 				row.UntilMS, row.Reason = block.Until.UnixMilli(), block.Reason()

@@ -1548,6 +1548,7 @@ export default class UsageBar extends View {
       this.globalRouterPanel = null;
       this.globalRouterPanelLoading = null;
       this.globalRouterPanelError = "";
+      this.globalRouterStrictJev = p.globalRouterStrictJev === true;
       this.harnesses = Array.isArray(p.harnesses) && p.harnesses.length > 0
         ? p.harnesses
         : DEFAULT_HARNESSES;
@@ -1993,6 +1994,7 @@ export default class UsageBar extends View {
             this.refreshJevAliases(cx);
           }
           if (this.settingsTab === "router") this.loadGlobalRouter(cx);
+          if (this.settingsTab === "accounts") this.loadGlobalRouterStrictStatus(cx);
         }
         cx.timer.every(5000, (cx) => {
           if (
@@ -9991,7 +9993,8 @@ export default class UsageBar extends View {
       this.editingAPIKeyNote.provider === provider && this.editingAPIKeyNote.scope === scope;
     const googleKey = provider === GOOGLE_STUDIO && scope === "shared";
     const keyConfig = this.apiKeyConfigs[provider] ?? {};
-    const poolModeKey = scope === "shared" && (keyConfig.supports_pool_modes === true ||
+    const strictManaged = this.globalRouterStrictJev === true;
+    const poolModeKey = !strictManaged && scope === "shared" && (keyConfig.supports_pool_modes === true ||
       typeof keyConfig.pool_herdr_enabled === "boolean");
     const editingQuotaProject = googleKey && this.editingQuotaProjectId === k.id;
     const quotaLines = googleKey ? googleQuotaLines(this.accounts.find((account) => account.id === k.id &&
@@ -10367,6 +10370,7 @@ export default class UsageBar extends View {
 
   renderAPIKeyCard(t, actionBtn, provider, scope, status = null) {
     const shared = scope === "shared";
+    const strictManaged = this.globalRouterStrictJev === true;
     const hasConfig = Object.hasOwn(this.apiKeyConfigs, provider) && this.apiKeyConfigs[provider] != null;
     const view = this.apiKeyConfigs[provider] ?? {};
     const keys = (shared ? view.keys : view.override_keys) ?? [];
@@ -10376,7 +10380,7 @@ export default class UsageBar extends View {
     this.apiKeyCardExpanded ??= Object.create(null);
     const cardKey = `${provider}:${scope}`;
     const expanded = this.apiKeyCardExpanded[cardKey] === true;
-    const poolList = expanded && shared && ((provider === GOOGLE_STUDIO && !legacyGoogle) ||
+    const poolList = !strictManaged && expanded && shared && ((provider === GOOGLE_STUDIO && !legacyGoogle) ||
       view.supports_pool_modes === true || supportsPoolHerdr)
       ? this.renderPoolModeList(t, provider, keys, this.apiKeyErrors[provider], hasConfig)
       : null;
@@ -10406,7 +10410,7 @@ export default class UsageBar extends View {
     if (shared && supportsPoolHerdr && !expanded) {
       for (const key of keys) if (apiKeyPoolMode(key) === "pool") poolCount++;
     }
-    const showPoolHerdr = shared && supportsPoolHerdr && poolCount > 0;
+    const showPoolHerdr = !strictManaged && shared && supportsPoolHerdr && poolCount > 0;
     const liveById = expanded && provider === "openrouter"
       ? new Map((this.hsPriority.runtime.data?.openrouter_accounts ?? []).map((entry) => [entry.id, entry]))
       : undefined;
@@ -10422,7 +10426,7 @@ export default class UsageBar extends View {
               cx.notify();
             }))
           .child(div().text_size(10).text_color(t.muted).child(message))
-          .when(shared && supportsPoolHerdr && view.pool_herdr_enabled === false, (el) => el.child(
+          .when(!strictManaged && shared && supportsPoolHerdr && view.pool_herdr_enabled === false, (el) => el.child(
             div().id(`${provider}-pool-paused-hint`).px(5).py(2).rounded(4).bg(t.raised).flex_none()
               .text_size(9).text_color(t.muted).tooltip("New Pool keys stay paused until Herdr for Pool is enabled.")
               .child("Herdr paused for Pool")))
@@ -10629,7 +10633,7 @@ export default class UsageBar extends View {
               (_e, cx) => this.addAPIKey(cx, provider, scope)))
       ))
       .when(Boolean(error), (el) => el.child(div().text_size(10.5).text_color(t.blocked).child(error)))
-      .when(legacyGoogle, (el) => el.child(div().text_size(10.5).text_color(t.muted)
+      .when(legacyGoogle && !strictManaged, (el) => el.child(div().text_size(10.5).text_color(t.muted)
         .child("Update Herdr Pool on this machine to use Pool, Separate and Off.")))
       .when(expanded && Boolean(poolList?.bar), (el) => el.child(poolList.bar))
       .when(expanded && Boolean(poolList?.empty), (el) => el.child(poolList.empty))
@@ -13586,6 +13590,29 @@ export default class UsageBar extends View {
       .child(list);
   }
 
+  loadGlobalRouterStrictStatus(cx) {
+    const target = this.target;
+    cx?.spawn?.(async (spawnedCx) => {
+      try {
+        const status = await target.pool(["global-router", "status"]);
+        if (this.target !== target) return;
+        const strict = status?.config?.strict_jev === true;
+        if (this.globalRouterStrictJev !== strict) {
+          this.globalRouterStrictJev = strict;
+          spawnedCx?.notify?.();
+          cx?.notify?.();
+        }
+      } catch (_error) {
+        // Older Pool versions or a disabled router leave legacy controls visible.
+        if (this.target === target && this.globalRouterStrictJev !== false) {
+          this.globalRouterStrictJev = false;
+          spawnedCx?.notify?.();
+          cx?.notify?.();
+        }
+      }
+    });
+  }
+
   loadGlobalRouter(cx) {
     if (this.globalRouterPanel) {
       if (this.settingsTab === "router" && selectedMachine(spaces()) === this.target.machine) {
@@ -13654,6 +13681,7 @@ export default class UsageBar extends View {
     this.editingAPIProviderId = null;
     this.confirmDeleteAPIProviderId = null;
     if (tabKey !== "sync" && tabKey !== "credentials") this.refreshAPIKeyConfigs(cx);
+    if (tabKey === "accounts") this.loadGlobalRouterStrictStatus(cx);
     if (tabKey === "hindsight") this.refreshHindsightStatus(cx, true);
     if (tabKey === "jev" || tabKey === "credentials") this.refreshJevStatus(cx);
     if (tabKey === "jev") this.refreshJevPriority(cx, "router");
@@ -14078,6 +14106,24 @@ export default class UsageBar extends View {
               "Check usage-streamer health and repair broken containers without signing accounts out"
             )
           )
+          .when(this.globalRouterStrictJev === true, (el) => el.child(
+            div()
+              .id("global-router-managed-badge")
+              .h(26)
+              .px(8)
+              .flex_none()
+              .items_center()
+              .justify_center()
+              .rounded(5)
+              .border_1()
+              .border_color(t.accent)
+              .bg(t.selected)
+              .text_size(10)
+              .font_medium()
+              .text_color(t.accent)
+              .tooltip("Global Router Strict JEV is active; routing is managed in the Router tab.")
+              .child("Routing managed by Global Router")
+          ))
           .child(div().flex_1())
           .when(this.busy, (el) =>
             el.child(div().text_size(11).text_color(t.accent).child(this.busyLabel || "Working…"))

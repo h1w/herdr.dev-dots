@@ -1521,21 +1521,22 @@ func runCmd(p Paths, args []string) error {
 	}
 
 	var (
-		reg            Registry
-		profInfo       ProfileInfo
-		policy         ResolvedSpacePolicy
-		chosenAcc      AccountStatus
-		chosenRanked   *RankedAccount
-		chosenSnap     AccountQuotaSnap
-		hasChosenSnap  bool
-		chosenProxy    string
-		netMode        string
-		sandboxProxy   string
-		binPath        string
-		globalVirtual  bool
-		globalModelID  string
-		globalModelCfg GlobalRouterModel
-		globalActivity *globalRouterActivityMonitor
+		reg                 Registry
+		profInfo            ProfileInfo
+		policy              ResolvedSpacePolicy
+		chosenAcc           AccountStatus
+		chosenRanked        *RankedAccount
+		chosenSnap          AccountQuotaSnap
+		hasChosenSnap       bool
+		chosenProxy         string
+		netMode             string
+		sandboxProxy        string
+		binPath             string
+		globalVirtual       bool
+		globalModelID       string
+		globalModelCfg      GlobalRouterModel
+		globalActivity      *globalRouterActivityMonitor
+		stagedModelOverride string
 	)
 	requestedAccount := strings.TrimSpace(*accountFlag)
 	pinned := requestedAccount != "" && !strings.EqualFold(requestedAccount, "auto")
@@ -2178,20 +2179,82 @@ func runCmd(p Paths, args []string) error {
 		if globalActivity != nil {
 			callback = globalActivity.record
 		}
-		base, token, closeGateway, gerr := startGlobalRouterGatewayWithActivity(p, ws, globalModelID, netMode, callback)
-		if gerr != nil {
-			return fmt.Errorf("start global router gateway: %v", gerr)
+		switch globalRouterModelProtocol(globalModelCfg) {
+		case globalRouterProtocolGemini:
+			rawModel := ""
+			for _, route := range globalModelCfg.Routes {
+				if route.Enabled && strings.TrimSpace(route.Provider) == googleStudioKeys.ID {
+					rawModel = normalizeGlobalRouterRawModel(googleStudioKeys.ID, route.Model)
+					break
+				}
+			}
+			if rawModel == "" {
+				return fmt.Errorf("global router model %q has no enabled Google AI Studio route", globalModelID)
+			}
+			base, token, closeGateway, gerr := startGlobalRouterGoogleGatewayWithActivity(p, ws, globalModelID, netMode, callback)
+			if gerr != nil {
+				return fmt.Errorf("start global router Google AI Studio gateway: %v", gerr)
+			}
+			defer closeGateway()
+			launchAPIModel = globalRouterLaunchModelSnapshot(p, globalModelCfg)
+			launchAPIModel.ID = googleOpencodeProvider + "/" + rawModel
+			if strings.TrimSpace(effortQuery) != "" {
+				launchAPIModel.ReasoningLevels = mergeReasoningLevels(launchAPIModel.ReasoningLevels, []string{effortQuery})
+			}
+			apiProvider = apiKeyProvider{
+				ID: googleStudioKeys.ID, Label: googleStudioKeys.Label, Prefix: token,
+				Env: googleStudioKeys.Env, BaseURL: base, OpenCode: true,
+			}
+			launchAPIKey = token
+			stagedModelOverride = googleOpencodeProvider + "/" + rawModel
+		case globalRouterProtocolAnthropic:
+			selection, serr := selectGlobalRouterAnthropicLaunch(p, ws, globalModelCfg, exclude)
+			if serr != nil {
+				return fmt.Errorf("start global router Anthropic gateway: %v", serr)
+			}
+			launchAPIModel = selection.Model
+			launchAPIModel.ID = selection.StagedModel
+			if strings.TrimSpace(effortQuery) != "" {
+				launchAPIModel.ReasoningLevels = mergeReasoningLevels(launchAPIModel.ReasoningLevels, []string{effortQuery})
+			}
+			if selection.ProviderID == "zcode" {
+				zcode = &zcodeRuntime{models: map[string]ModelInfoSnap{selection.ModelRaw: selection.Model}}
+				token, closeGateway, gerr := startGlobalRouterZcodeGateway(p, ws, netMode, selection.AccountID, zcode)
+				if gerr != nil {
+					return fmt.Errorf("start global router ZCode gateway: %v", gerr)
+				}
+				defer closeGateway()
+				zcodeToken = token
+			} else {
+				commandCode = &commandCodeRuntime{models: map[string]ModelInfoSnap{selection.ModelRaw: selection.Model}}
+				session := runID
+				if resumeSessionValid && source.NativeSessionID != "" {
+					session = source.NativeSessionID
+				}
+				token, closeGateway, gerr := startGlobalRouterCommandCodeGateway(p, ws, netMode, selection.AccountID, session, commandCode)
+				if gerr != nil {
+					return fmt.Errorf("start global router Command Code gateway: %v", gerr)
+				}
+				defer closeGateway()
+				commandCodeToken = token
+			}
+			stagedModelOverride = selection.StagedModel
+		default:
+			base, token, closeGateway, gerr := startGlobalRouterGatewayWithActivity(p, ws, globalModelID, netMode, callback)
+			if gerr != nil {
+				return fmt.Errorf("start global router gateway: %v", gerr)
+			}
+			defer closeGateway()
+			launchAPIModel = globalRouterLaunchModelSnapshot(p, globalModelCfg)
+			if strings.TrimSpace(effortQuery) != "" {
+				launchAPIModel.ReasoningLevels = mergeReasoningLevels(launchAPIModel.ReasoningLevels, []string{effortQuery})
+			}
+			apiProvider = apiKeyProvider{
+				ID: globalRouterProviderID, Label: "Herdr Pool", Prefix: token,
+				Env: globalRouterTokenEnv, BaseURL: base, OpenCode: true,
+			}
+			launchAPIKey = token
 		}
-		defer closeGateway()
-		launchAPIModel = globalRouterLaunchModelSnapshot(p, globalModelCfg)
-		if strings.TrimSpace(effortQuery) != "" {
-			launchAPIModel.ReasoningLevels = mergeReasoningLevels(launchAPIModel.ReasoningLevels, []string{effortQuery})
-		}
-		apiProvider = apiKeyProvider{
-			ID: globalRouterProviderID, Label: "Herdr Pool", Prefix: token,
-			Env: globalRouterTokenEnv, BaseURL: base, OpenCode: true,
-		}
-		launchAPIKey = token
 	}
 
 	// Scope even offline runs so their staged files never refer to another project.
@@ -2297,7 +2360,9 @@ func runCmd(p Paths, args []string) error {
 
 	// Build harness-specific sandbox layout (copies OAuth & editable config files to avoid EBUSY)
 	launchModel := effectiveModel
-	if !isOrchestrator && !*editProfileFlag {
+	if stagedModelOverride != "" {
+		launchModel = stagedModelOverride
+	} else if !isOrchestrator && !*editProfileFlag {
 		launchModel = workerHarnessModel(harness, effectiveModel)
 	}
 	var nativeAllowedModels []string
@@ -2578,10 +2643,10 @@ func runCmd(p Paths, args []string) error {
 			return fmt.Errorf("OpenCode worker model verification requires %s: %v", opencodePython, err)
 		}
 		preflightCtx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
-		requested := formatOpencodeModelWithEffort(effectiveModel, effortQuery)
+		requested := formatOpencodeModelWithEffort(launchModel, effortQuery)
 		nativeSession, err := prepareOpencodeSession(preflightCtx, func(ctx context.Context, args ...string) ([]byte, error) {
 			return runPreflight(ctx, opencodePreflightArgs(layout.LaunchBin, requested, opencodeWarm, args...)...)
-		}, ws.Cwd, effectiveModel, effortQuery, meta.NativeSessionID)
+		}, ws.Cwd, launchModel, effortQuery, meta.NativeSessionID)
 		cancel()
 		if err != nil {
 			removeLease(p, runID)

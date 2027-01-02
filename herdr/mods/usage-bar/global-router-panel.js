@@ -311,6 +311,32 @@ export class GlobalRouterPanel {
     });
   }
 
+  seedFromProviders(cx) {
+    if (!this.canEdit) return Promise.resolve(false);
+    return this._write(cx, {
+      prefix: "Could not import Global Router models",
+      run: (target) => target.pool(["global-router", "seed", "--apply"]),
+      onSuccess: () => {
+        this.draft = null;
+        this.formError = "";
+        this.notice = "Imported Global Router models from providers.";
+      },
+    });
+  }
+
+  protocolHint(sourceId) {
+    switch (sourceId) {
+      case "google-ai-studio":
+        return "All enabled Google AI Studio keys auto-rotate with quota_project";
+      case "zcode":
+        return "ZCode uses Anthropic Messages; all enabled ZCode accounts auto-rotate";
+      case "commandcode":
+        return "Command Code uses Anthropic Messages; all enabled Command Code accounts auto-rotate";
+      default:
+        return "";
+    }
+  }
+
   toggleStrict(enabled, cx) {
     const config = this.config;
     if (!this.canEdit || !config || (config.strict_jev === true) === enabled) return Promise.resolve(false);
@@ -665,6 +691,7 @@ export class GlobalRouterPanel {
     const sources = this.sourceOptions();
     const source = sources.find((item) => item.id === draft.source);
     const sourceKind = draft.kind === "native" ? "Harness" : "Provider";
+    const protocolHint = this.protocolHint(draft.source);
     const strategyOptions = [
       { key: "inherit", value: "", label: "Inherit (smallest_first)" },
       { key: "smallest_first", value: "smallest_first", label: "smallest_first" },
@@ -721,6 +748,9 @@ export class GlobalRouterPanel {
           .child(this.renderSelector(t, "Model", "route-model", draft.model, modelOptions, (value) => {
             draft.model = value;
           }, disabled || !source)))
+        .when(Boolean(protocolHint), (el) => el.child(div().id(`${p}-protocol-hint`)
+          .w_full().px(7).py(4).rounded(5).bg(t.background).border_1().border_color(t.border)
+          .text_size(10).text_color(t.muted).child(protocolHint)))
         .child(h_flex().w_full().gap(6).items_center()
           .child(this.renderInput(t, this.customModelInput, `${p}-route-custom`, disabled).flex_1().min_w(0))
           .child(button(t, `${p}-route-add`, "Add route", (_event, cx) => this.addRoute(cx), {
@@ -857,6 +887,8 @@ export class GlobalRouterPanel {
             .when(Boolean(config), (el) => el.child(fieldLabel(t, `${enabledCount} enabled`))))
           .child(fieldLabel(t, "Model routing for JEV and agent spawning")))
         .child(h_flex().gap(6).items_center()
+          .child(button(t, `${p}-seed`, "Import / Seed from providers", (_event, cx) => this.seedFromProviders(cx),
+            { disabled: !this.canEdit, description: "Import / Seed from providers" }))
           .child(button(t, `${p}-refresh`, this.loading ? "Loading…" : "Refresh", (_event, cx) => this.refresh(cx),
             { disabled: this.loading || this.busy, description: "Refresh Global Router status" }))
           .child(button(t, `${p}-add-model`, "+ Add model", (_event, cx) => this.beginEdit(null, cx),

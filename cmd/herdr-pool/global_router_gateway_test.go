@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -457,5 +458,100 @@ func TestGlobalRouterGatewayGoZenVaultCredentials(t *testing.T) {
 	}
 	if gotPath != "/v1/chat/completions" || gotAuth != "Bearer vault-go-secret" || gotModel != "glm-5.3" {
 		t.Fatalf("upstream request path=%q auth=%q model=%q", gotPath, gotAuth, gotModel)
+	}
+}
+
+func TestGlobalRouterGatewayIgnoresLegacyKeyFlagsAndHonorsCustomSpaceList(t *testing.T) {
+	p := globalRouterTestPaths(t)
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer legacy-secret" {
+			t.Errorf("upstream auth = %q", r.Header.Get("Authorization"))
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(raw), `"model":"vendor/legacy"`) {
+			t.Errorf("upstream body = %s", raw)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: legacy-ok\n\n")
+	}))
+	defer upstream.Close()
+	routerTestFile(t, filepath.Join(p.ConfigDir, hindroute.ProvidersFile),
+		`{"providers":[{"id":"fixture-legacy","label":"Fixture Legacy","base_url":"`+upstream.URL+`","reasoning_format":"openai","models":[{"id":"vendor/legacy","name":"Legacy"}]}]}`)
+	provider, err := registeredAPIKeyProvider(p, "fixture-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveAPIKeyConfig(p, provider, APIKeyConfig{ShareModels: boolPtr(false), Keys: []APIKeyEntry{{
+		ID: "api-fixture-legacy-1", Label: "Legacy One", APIKey: "legacy-secret", Enabled: true,
+		AllowHerdr: false, ManualOnly: true, PoolMode: "off", EnabledModels: []string{"fixture-legacy/other"},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	ws := setupGlobalRouterGatewayRegistry(t, p)
+	model := GlobalRouterModel{
+		ID: "legacy-model", Name: "Legacy Model", Kind: "api_pool", Enabled: true,
+		Routes: []GlobalRouterRoute{{Provider: "fixture-legacy", Model: "vendor/legacy", Enabled: true}},
+	}
+	if err := saveGlobalRouterConfig(p, GlobalRouterConfig{Version: 1, Models: []GlobalRouterModel{model}}); err != nil {
+		t.Fatal(err)
+	}
+	base, token, closeGateway, err := startGlobalRouterGateway(p, ws, model.ID, NetModeHost)
+	if err != nil {
+		t.Fatalf("legacy flags blocked global router gateway launch: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, base+"/chat/completions", strings.NewReader(`{"model":"herdr-pool/legacy-model","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	closeGateway()
+	if resp.StatusCode != http.StatusOK || string(raw) != "data: legacy-ok\n\n" || hits.Load() != 1 {
+		t.Fatalf("legacy key route = %d %q hits=%d", resp.StatusCode, raw, hits.Load())
+	}
+
+	// A custom Space account list is still an explicit restriction.
+	reg, err := loadRegistry(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg.Spaces = map[string]SpacePolicy{}
+	reg.Spaces[ws.SpaceKey] = SpacePolicy{Label: "restricted", UseDefaultAccounts: false, AllowedAccounts: []string{"someone-else"}}
+	if err := saveRegistry(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, closeGateway, err := startGlobalRouterGateway(p, ws, model.ID, NetModeHost); err == nil {
+		closeGateway()
+		t.Fatal("custom Space account restriction was ignored")
+	}
+}
+
+func TestGlobalRouterGoZenIgnoresLegacyAccountFlags(t *testing.T) {
+	p := globalRouterTestPaths(t)
+	reg := defaultRegistry()
+	reg.Spaces = map[string]SpacePolicy{}
+	reg.Accounts = []Account{{ID: "opencode-1", Harness: "opencode", Number: 1, Label: "OpenCode 1",
+		AllowHerdr: false, ManualOnly: true, AllowJev: boolPtr(false), ShowUsage: false,
+		EnabledModels: []string{"opencode-go/other"}}}
+	if err := saveRegistry(p, reg); err != nil {
+		t.Fatal(err)
+	}
+	authPath := filepath.Join(p.VaultPath("opencode-1"), ".local", "share", "opencode", "auth.json")
+	routerTestFile(t, authPath, `{"opencode-go":{"type":"api","key":"vault-go-secret"},"opencode":{"type":"api","key":"vault-zen-secret"}}`)
+	reg, err := loadRegistry(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := WorkspaceResolution{SpaceKey: t.TempDir(), explicitSpace: true}
+	policy := resolveWorkspacePolicy(reg, nil, ws)
+	model := GlobalRouterModel{ID: "go-model", Name: "Go Model", Kind: "api_pool", Enabled: true,
+		Routes: []GlobalRouterRoute{{Provider: "go", Model: "glm-5.3", Enabled: true}}}
+	target, err := resolveGlobalRouterRouteTarget(p, reg, policy, model, model.Routes[0], 0, nil)
+	if err != nil || len(target.CredentialIDs) != 1 || target.CredentialIDs[0] != "opencode-1" {
+		t.Fatalf("go route ignored legacy account flags incorrectly: %+v, %v", target, err)
 	}
 }

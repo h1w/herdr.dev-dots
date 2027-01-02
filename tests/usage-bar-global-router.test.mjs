@@ -591,7 +591,7 @@ test("validates the model form and renders remote machines read-only", async () 
   assert.equal(findNode(tree, "gr-model-deepseek-v4.1-flash-1214") !== undefined, true);
 });
 
-async function mainFixture(props = {}) {
+async function mainFixture(props = {}, options = {}) {
   let activeSpaces = [{ id: "local-space", active: true, machine: null, folder: "/projects/repo" }];
   const tasks = [];
   const commands = [];
@@ -615,11 +615,15 @@ async function mainFixture(props = {}) {
     id: "remote-model",
     name: "Remote Model",
   }];
-  const exec = async (command, args, options) => {
+  const exec = async (command, args, execOptions) => {
     const allArgs = command === "sh" ? args.slice(3) : args;
     if (allArgs[0] === "global-router" && allArgs[1] === "status") {
-      poolCalls.push({ args: [...allArgs], on: options?.on ?? null });
-      return { code: 0, stdout: JSON.stringify(options?.on ? remoteStatus : baseStatus()), stderr: "" };
+      poolCalls.push({ args: [...allArgs], on: execOptions?.on ?? null });
+      let status = execOptions?.on ? remoteStatus : baseStatus();
+      if (!execOptions?.on && options.strictJev != null) {
+        status = { ...status, config: { ...status.config, strict_jev: options.strictJev } };
+      }
+      return { code: 0, stdout: JSON.stringify(status), stderr: "" };
     }
     if (allArgs[0] === "mktemp") return { code: 0, stdout: "/tmp/gr-private-main\n", stderr: "" };
     if (allArgs[0] === "rm" || allArgs[0] === "rmdir") return { code: 0, stdout: "", stderr: "" };
@@ -746,4 +750,146 @@ test("Settings Router tab lazy-loads the panel, refreshes on machine switch, and
 
   await f.view.close();
   assert.ok(f.view.globalRouterPanel.inputs.every((input) => input.released));
+});
+
+
+function providerStatus() {
+  const status = baseStatus();
+  status.sources.api_providers.push(
+    {
+      id: "google-ai-studio", label: "Google AI Studio",
+      models: [{ id: "gemini-2.5-flash", name: "Gemini 2.5 Flash" }],
+    },
+    {
+      id: "zcode", label: "ZCode (Z.AI GLM)",
+      models: [{ id: "GLM-5.3", name: "GLM-5.3" }],
+    },
+    {
+      id: "commandcode", label: "Command Code",
+      models: [{ id: "vendor/Model", name: "Command Code Model" }],
+    },
+  );
+  return status;
+}
+
+test("imports and seeds Global Router models from providers", async () => {
+  const initial = providerStatus();
+  initial.config.revision = 20;
+  const f = await panelFixture(initial);
+  await f.loadFirst();
+  let tree = f.panel.render(theme);
+  const seedButton = findNode(tree, "gr-seed");
+  assert.ok(seedButton);
+  assert.ok(hasText(seedButton, "Import / Seed from providers"));
+
+  const seeded = providerStatus();
+  seeded.config.revision = 21;
+  seeded.config.strict_jev = true;
+  seeded.config.models = [
+    ...seeded.config.models,
+    {
+      id: "gemini-2-5-flash",
+      name: "Gemini 2.5 Flash",
+      kind: "api_pool",
+      enabled: true,
+      strategy: "smallest_first",
+      tier: "auto",
+      note: "",
+      card_model: "",
+      routes: [{ provider: "google-ai-studio", model: "gemini-2.5-flash", enabled: true }],
+    },
+  ];
+  f.stubs.pool = async (args) => args[1] === "seed" ? seeded : initial;
+  eventFor(tree, "gr-seed", "on_click")(null, f.cx);
+  await f.flush();
+  assert.deepEqual(f.poolCalls.at(-1), ["global-router", "seed", "--apply"]);
+  assert.ok(f.panel.status.config.models.some((m) => m.id === "gemini-2-5-flash"));
+  tree = f.panel.render(theme);
+  assert.ok(containsText(tree, "Imported Global Router models from providers."));
+});
+
+test("creates Google AI Studio, ZCode, and Command Code routes with protocol hints", async () => {
+  const cases = [
+    {
+      provider: "google-ai-studio", model: "gemini-2.5-flash", prefix: "Google",
+      hint: "All enabled Google AI Studio keys auto-rotate with quota_project",
+    },
+    {
+      provider: "zcode", model: "GLM-5.3", prefix: "ZCode",
+      hint: "ZCode uses Anthropic Messages",
+    },
+    {
+      provider: "commandcode", model: "vendor/Model", prefix: "Command Code",
+      hint: "Command Code uses Anthropic Messages",
+    },
+  ];
+  for (const item of cases) {
+    const initial = providerStatus();
+    initial.config.revision = 30;
+    const f = await panelFixture(initial);
+    await f.loadFirst();
+    await click(f, "gr-add-model");
+    setInput(f.panel, f.panel.idInput, `route-${item.provider}`, f.cx);
+    setInput(f.panel, f.panel.nameInput, `${item.prefix} Route`, f.cx);
+    await addRouteByPicker(f, item.provider, item.model);
+    assert.equal(f.panel.draft.routes.length, 1);
+    assert.equal(JSON.stringify(f.panel.draft.routes[0]),
+      JSON.stringify({ provider: item.provider, model: item.model, enabled: true }));
+    let tree = f.panel.render(theme);
+    assert.ok(findNode(tree, "gr-protocol-hint"));
+    assert.ok(containsText(tree, item.hint));
+
+    let saved = null;
+    f.stubs.pool = async (args) => {
+      if (args[1] === "save") {
+        const path = args.find((arg) => arg.startsWith("--file=")).slice("--file=".length);
+        saved = JSON.parse(f.tempFiles.get(path));
+        const status = providerStatus();
+        status.config = { ...saved, revision: saved.revision + 1 };
+        return status;
+      }
+      return initial;
+    };
+    tree = f.panel.render(theme);
+    eventFor(tree, "gr-save", "on_click")(null, f.cx);
+    await f.flush();
+    assert.ok(saved);
+    assert.equal(JSON.stringify(saved.models.at(-1).routes),
+      JSON.stringify([{ provider: item.provider, model: item.model, enabled: true }]));
+  }
+});
+
+test("Accounts tab shows Global Router badge and hides legacy Pool/Separate controls when Strict JEV is active", async () => {
+  const f = await mainFixture({ view: "settings", tab: "accounts" }, { strictJev: true });
+  let tree = f.view.render(f.cx);
+  assert.ok(findNode(tree, "settings-tab-router"));
+  f.view.selectSettingsTab("accounts", f.cx);
+  await f.flush();
+  assert.equal(f.view.globalRouterStrictJev, true);
+  tree = f.view.render(f.cx);
+  const badge = findNode(tree, "global-router-managed-badge");
+  assert.ok(badge);
+  assert.ok(hasText(badge, "Routing managed by Global Router"));
+
+  // Legacy Pool/Separate bulk filtering and per-key mode controls disappear.
+  f.view.apiKeyConfigs = {
+    openrouter: {
+      supports_pool_modes: true,
+      share_models: true,
+      keys: [{ id: "or-1", label: "OpenRouter One", enabled: true, allow_herdr: true, pool_mode: "pool" }],
+      override_keys: [],
+    },
+  };
+  const actionBtn = (id) => element(id);
+  f.view.apiKeyCardExpanded = { "openrouter:shared": true };
+  const card = f.view.renderAPIKeyCard(theme, actionBtn, "openrouter", "shared");
+  assert.equal(findNode(card, "openrouter-pool-filters"), undefined);
+  assert.equal(findNode(card, "api-key-pool-seg-openrouter-or-1"), undefined);
+  assert.equal(findNode(card, "or-not-present"), undefined);
+
+  // When Strict JEV is off/unset, legacy controls remain available.
+  f.view.globalRouterStrictJev = false;
+  const legacyCard = f.view.renderAPIKeyCard(theme, actionBtn, "openrouter", "shared");
+  assert.ok(findNode(legacyCard, "openrouter-pool-filters"));
+  assert.ok(findNode(legacyCard, "api-key-pool-seg-openrouter-or-1"));
 });
