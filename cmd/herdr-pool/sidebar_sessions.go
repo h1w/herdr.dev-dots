@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,33 +58,97 @@ func collectSidebarSessions(p Paths, terminals []sidebarTerminal) map[string]sid
 			legacy[key] = append(legacy[key], terminal)
 		}
 	}
-	entries, err := os.ReadDir(p.SessionsDir)
-	if err != nil {
-		return result
-	}
 	exact := make(map[string]SessionMeta)
+	exactTime := make(map[string]time.Time)
 	fallback := make(map[string]SessionMeta)
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
+	fallbackTime := make(map[string]time.Time)
+
+	matchMeta := func(dirName string, meta SessionMeta) {
+		if meta.EndedAt != "" || (meta.RunID != "" && meta.RunID != dirName) {
+			return
 		}
-		meta, err := loadSessionMeta(p.SessionDir(entry.Name()))
-		if err != nil || meta.EndedAt != "" || (meta.RunID != "" && meta.RunID != entry.Name()) {
-			continue
-		}
+		started, hasTime := parseSidebarTime(meta.StartedAt)
 		if meta.TerminalID != "" {
 			terminal, ok := wanted[meta.TerminalID]
-			if ok && sidebarLaunchDelay(meta, terminal) >= 0 && meta.StartedAt > exact[terminal.ID].StartedAt {
+			if !ok || sidebarLaunchDelay(meta, terminal) < 0 {
+				return
+			}
+			prev, exists := exactTime[terminal.ID]
+			if !exists {
+				if _, okExact := exact[terminal.ID]; !okExact || (hasTime && !started.Before(prev)) {
+					exact[terminal.ID] = meta
+					if hasTime {
+						exactTime[terminal.ID] = started
+					}
+				}
+			} else if hasTime && started.After(prev) {
 				exact[terminal.ID] = meta
+				exactTime[terminal.ID] = started
 			}
 		} else if meta.Orchestrator {
 			// Older Pool versions did not record terminal IDs. Only correlate
 			// an actual orchestrator launch in the same cwd and startup window.
 			for _, terminal := range legacy[legacyKey{meta.Harness, meta.Cwd}] {
-				if delay := sidebarLaunchDelay(meta, terminal); delay >= 0 && delay <= 30*time.Second &&
-					(fallback[terminal.ID].RunID == "" || meta.StartedAt < fallback[terminal.ID].StartedAt) {
-					fallback[terminal.ID] = meta
+				if delay := sidebarLaunchDelay(meta, terminal); delay < 0 || delay > 30*time.Second {
+					continue
 				}
+				prev, exists := fallbackTime[terminal.ID]
+				if fallback[terminal.ID].RunID == "" || (!exists && hasTime) || (hasTime && exists && started.Before(prev)) {
+					fallback[terminal.ID] = meta
+					if hasTime {
+						fallbackTime[terminal.ID] = started
+					}
+				}
+			}
+		}
+	}
+
+	// Fast path: read only active lease files in p.LeasesDir (O(active)) instead
+	// of scanning every historical session directory in p.SessionsDir.
+	leasesDirExists := false
+	if p.LeasesDir != "" {
+		if leaseIDs, ok := activeLeaseRunIDs(p); ok {
+			leasesDirExists = true
+			for _, runID := range leaseIDs {
+				if !validRunID(runID) {
+					continue
+				}
+				meta, err := loadSessionMeta(p.SessionDir(runID))
+				if err != nil {
+					continue
+				}
+				matchMeta(runID, meta)
+			}
+		}
+	}
+
+	needFallback := !leasesDirExists
+	if !needFallback {
+		for id, terminal := range wanted {
+			if _, ok := exact[id]; ok {
+				continue
+			}
+			if _, ok := fallback[id]; ok {
+				continue
+			}
+			if terminal.Orchestrator != "" && terminal.Cwd != "" && terminal.CreatedMS > 0 {
+				needFallback = true
+				break
+			}
+		}
+	}
+
+	if needFallback {
+		if entries, err := os.ReadDir(p.SessionsDir); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+				meta, err := loadSessionMeta(p.SessionDir(entry.Name()))
+				if err != nil {
+					continue
+				}
+				matchMeta(entry.Name(), meta)
 			}
 		}
 	}
@@ -220,6 +286,62 @@ func sidebarLaunchDelay(meta SessionMeta, terminal sidebarTerminal) time.Duratio
 	}
 	// Session timestamps have second precision, unlike terminal timestamps.
 	return started.Sub(time.UnixMilli(terminal.CreatedMS).Truncate(time.Second))
+}
+
+func parseSidebarTime(s string) (time.Time, bool) {
+	if s == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// activeLeaseRunIDs reads active lease files without modifying or pruning them.
+// The second return value is false if p.LeasesDir cannot be read (e.g. unset in tests).
+func activeLeaseRunIDs(p Paths) ([]string, bool) {
+	entries, err := os.ReadDir(p.LeasesDir)
+	if err != nil {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(entries))
+	ids := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		full := filepath.Join(p.LeasesDir, e.Name())
+		f, err := os.Open(full)
+		if err != nil {
+			continue
+		}
+		var disk leaseFileEntry
+		err = json.NewDecoder(io.LimitReader(f, 32768)).Decode(&disk)
+		active := false
+		if err == nil {
+			if disk.LeaseLock {
+				active = leaseFileLocked(f)
+			} else {
+				active = legacyLeaseActive(disk.PID)
+			}
+		}
+		_ = f.Close()
+		if !active {
+			continue
+		}
+		runID := firstSidebarValue(disk.RunID, strings.TrimSuffix(e.Name(), ".json"))
+		if runID == "" {
+			continue
+		}
+		if _, dup := seen[runID]; dup {
+			continue
+		}
+		seen[runID] = struct{}{}
+		ids = append(ids, runID)
+	}
+	return ids, true
 }
 
 func firstSidebarValue(a, b string) string {

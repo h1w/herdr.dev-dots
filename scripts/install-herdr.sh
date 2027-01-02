@@ -37,7 +37,10 @@ fi
 mkdir -p "$BIN_DIR" "$HERDR_HOME/mods" "$HERDR_HOME/layouts"
 
 echo "Building herdr-pool -> $BIN_DIR/herdr-pool"
-(cd "$REPO_DIR/cmd/herdr-pool" && go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/herdr-pool" .)
+build_dir="$(mktemp -d "$BIN_DIR/.pool-build.XXXXXXXX")"
+trap 'rm -rf -- "$build_dir"' EXIT
+(cd "$REPO_DIR/cmd/herdr-pool" && go build -trimpath -ldflags="-s -w" -o "$build_dir/herdr-pool" .)
+mv -f -- "$build_dir/herdr-pool" "$BIN_DIR/herdr-pool"
 
 # Older images would interpret a Command Code slot as OpenCode Go/Zen.
 if [[ $(podman image inspect --format '{{ index .Labels "dev.herdr.usage-streamer.auth-providers" }}' localhost/usage-streamer:latest 2>/dev/null) != 1 ]]; then

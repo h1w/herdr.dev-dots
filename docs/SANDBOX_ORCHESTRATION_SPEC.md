@@ -1,8 +1,7 @@
 # Herdr Pool — Sandbox Orchestration, Harness Profiles & Space Policies Specification
 
 > **Status:** Approved Design / Ready for Implementation  
-> **Scope:** Local Linux host (`bwrap` + `pasta` + `herdr-core` / `herdr-app` + existing Podman `usage-streamer` pool). Designed cleanly so remote-host sync can be layered on later without breaking schemas.  
-> **Companion Document:** [ADDING_NEW_HARNESS.md](./ADDING_NEW_HARNESS.md) — complete guide & corner-case checklist for adding new harnesses and account types (e.g., OpenCode, GLM CLI, Claude Code).
+> **Scope:** Local Linux host (`bwrap` + `pasta` + `herdr-core` / `herdr-app` + existing Podman `usage-streamer` pool). Designed cleanly so remote-host sync can be layered on later without breaking schemas.
 
 ---
 
@@ -48,7 +47,7 @@
 2. **Account ↔ Profile Decoupling:** Any harness profile (skills, MCP servers, settings) can run with any authorized account of that harness (1 account across 5 profiles, or 5 different accounts across 5 profiles).
 3. **Account Proxy Identity:** The proxy for harness API traffic is **always bound to the Account** (matching `usage-streamer` IP identity), never to the profile. Sandbox general internet traffic can optionally be split (`Same as account` / `Direct` / separate SOCKS5 proxy).
 4. **Global Defaults + Per-Space Overrides:** Every orchestration knob (allowed profiles, allowed accounts, account selection strategy, network mode, sandbox proxy) has a global default and can be overridden per main Space. Nested worktrees inherit their parent Space's policy automatically.
-5. **Zero External Go Dependencies:** Both `cmd/herdr-pool` and `daemon` remain pure Go stdlib modules.
+5. **Minimal External Go Dependencies:** `cmd/herdr-pool` uses only the Go standard library plus `github.com/pelletier/go-toml/v2` for TOML parsing/editing.
 
 ---
 
@@ -621,7 +620,7 @@ Execute in order; each phase should leave the repo compiling and passing unit te
 
 ### Phase 1 — Core Registry, Profiles, Space Policies & Selection Engine (`cmd/herdr-pool/`)
 - [ ] Split `cmd/herdr-pool/` cleanly into focused files:
-  - `harnesses.go` (harness spec registry interface — see [ADDING_NEW_HARNESS.md](./ADDING_NEW_HARNESS.md))
+  - `harnesses.go` (harness spec registry interface)
   - `profiles.go` (`profile list/add/set/remove/path`, directory scaffolding)
   - `spaces.go` (`space list/get/set/reset`, canonical git-repo resolution, `config get/set`)
   - `leases.go` (account lease publication, pruning and counting)

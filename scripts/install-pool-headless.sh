@@ -55,9 +55,22 @@ if [[ $(podman image inspect --format '{{ index .Labels "dev.herdr.usage-streame
 fi
 
 "$repo_dir/scripts/install-orchestrator-skill.sh"
-if [[ ! -e "$bin_dir/herdr-hindsight" && ! -L "$bin_dir/herdr-hindsight" ]]; then
-  chmod +x "$repo_dir/scripts/herdr-hindsight.sh"
-  ln -s "$repo_dir/scripts/herdr-hindsight.sh" "$bin_dir/herdr-hindsight"
+if [[ ! -e "$bin_dir/herdr-hindsight" ]]; then
+  hindsight_root="$HOME/.local/share/herdr-pool/hindsight"
+  mkdir -p -m 700 -- "$hindsight_root/scripts" "$hindsight_root/compose/hindsight"
+  cp -f -- "$repo_dir/scripts/herdr-hindsight.sh" "$hindsight_root/scripts/herdr-hindsight.sh"
+  chmod +x -- "$hindsight_root/scripts/herdr-hindsight.sh"
+  if [[ -d "$repo_dir/compose/hindsight" ]]; then
+    for f in "$repo_dir/compose/hindsight/"*; do
+      [[ -e "$f" ]] || continue
+      base=$(basename -- "$f")
+      if [[ "$base" == ".env" && -f "$hindsight_root/compose/hindsight/.env" ]]; then
+        continue
+      fi
+      cp -Rf -- "$f" "$hindsight_root/compose/hindsight/$base"
+    done
+  fi
+  ln -sfn -- "$hindsight_root/scripts/herdr-hindsight.sh" "$bin_dir/herdr-hindsight"
 fi
 "$build_dir/herdr-pool" orchestrator list >/dev/null
 "$build_dir/herdr-pool" status >/dev/null
