@@ -1342,9 +1342,10 @@ func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string
 	p := globalRouterPathsForRegistry(reg)
 	cfg, err := loadGlobalRouterConfig(p)
 	if err != nil {
-		// Fail closed if a persisted global-router.json exists but cannot be
-		// read or parsed, rather than silently reverting JEV to legacy checkboxes.
-		if _, statErr := os.Stat(p.GlobalRouterFile()); statErr == nil {
+		// Fail closed on any error when global-router.json exists, is a symlink
+		// (even dangling), or cannot be stat'd due to permission errors, rather
+		// than silently reverting JEV to legacy checkboxes.
+		if _, statErr := os.Lstat(p.GlobalRouterFile()); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
 			return map[string][]OrchestratorModel{}, true
 		}
 		return nil, false
