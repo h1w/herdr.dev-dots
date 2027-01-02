@@ -337,8 +337,12 @@ func (b *externalBrowserBlock) bwrapArgsFor(
 		}
 	}
 	if gioTarget != "" {
+		realGioSrc := gioTarget
+		if fi, err := lstatFn(noBrowserRealGio); err == nil && fi.Mode().IsRegular() && !hasSymlinkAncestor(noBrowserRealGio, lstatFn) {
+			realGioSrc = noBrowserRealGio
+		}
 		args = append(args,
-			"--ro-bind", gioTarget, noBrowserRealGio,
+			"--ro-bind", realGioSrc, noBrowserRealGio,
 			"--ro-bind", b.gioWrapperPath, gioTarget,
 		)
 	}

@@ -52,13 +52,13 @@ func questionOnScreen(harness, screen string) bool {
 		return m != nil && strings.HasPrefix("questions", strings.ToLower(m[1])) &&
 			strings.HasPrefix(" to answer", strings.ToLower(strings.TrimRight(m[2], " \t")))
 	case "zcode":
-		return zcodeForm.MatchString(screen) &&
-			(strings.Contains(footer, "Esc declines") || strings.Contains(screen, "Tool AskUserQuestion pending"))
+		return zcodeForm.MatchString(footer) &&
+			(strings.Contains(footer, "Esc declines") || strings.Contains(footer, "Tool AskUserQuestion pending"))
 	case "opencode":
 		// Native OpenCode normally reports kind=question. The Web Search
 		// picker has this footer even in builds without that report.
 		return openCodePicker.MatchString(footer) &&
-			strings.Contains(screen, "┃  1.") && strings.Contains(screen, "┃  2.")
+			strings.Contains(footer, "┃  1.") && strings.Contains(footer, "┃  2.")
 	}
 	return false
 }
@@ -118,9 +118,10 @@ func (q *terminalQuestions) Write(p []byte) (int, error) {
 	defer q.mu.Unlock()
 	n, err := q.filter.Write(p)
 	if q.readScreen != nil && q.state != "blocked" {
-		// Redraws can arrive at animation rates. While the panel is open,
-		// check at most once per second unless there was actual input.
-		if q.synthetic && time.Now().After(q.nextCheck) || !q.synthetic && q.screenHint(p) {
+		// Redraws and noisy output can arrive at animation rates. Check at
+		// most once per second unless there was actual input.
+		hint := !q.synthetic && q.screenHint(p)
+		if (q.synthetic || hint) && time.Now().After(q.nextCheck) {
 			q.nextCheck = time.Now().Add(time.Second)
 			q.scheduleCheck()
 		}

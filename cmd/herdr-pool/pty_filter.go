@@ -174,6 +174,8 @@ func (f *osc7501StartupFilter) Write(p []byte) (int, error) {
 					}
 				}
 			}
+		} else if valid && f.startup {
+			pass = false
 		}
 		if pass {
 			if _, err := f.dst.Write(p[:size]); err != nil {
@@ -249,6 +251,17 @@ type ptyObserver interface {
 	monitor(input io.Writer, stop <-chan struct{}) error
 }
 
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
 // Use a transparent PTY for interactive Pool sessions. Only a launch with
 // an initial task starts out working and suppresses premature idle reports.
 func runInteractiveTerminal(cmd *exec.Cmd, output *terminalQuestions, observer ptyObserver) (int, error) {
@@ -258,6 +271,7 @@ func runInteractiveTerminal(cmd *exec.Cmd, output *terminalQuestions, observer p
 		return 1, err
 	}
 	defer ptmx.Close()
+	ptmxWriter := &lockedWriter{w: ptmx}
 
 	copyWinSize(os.Stdout.Fd(), ptmx.Fd())
 	restoreTTY, rawErr := makeRawTerminal(os.Stdin.Fd())
@@ -286,9 +300,22 @@ func runInteractiveTerminal(cmd *exec.Cmd, output *terminalQuestions, observer p
 	// Close slave fd in parent so reads from ptmx receive EOF when child exits
 	_ = pts.Close()
 
+	pid := cmd.Process.Pid
+	var procMu sync.Mutex
+	procExited := false
+	signalProcGroup := func(sig syscall.Signal) {
+		procMu.Lock()
+		defer procMu.Unlock()
+		if procExited || pid <= 0 {
+			return
+		}
+		_ = syscall.Kill(-pid, sig)
+	}
+
 	// Forward window resize events transparently
 	winchCh := make(chan os.Signal, 4)
 	signal.Notify(winchCh, syscall.SIGWINCH)
+	defer signal.Stop(winchCh)
 	stopCh := make(chan struct{})
 	go func() {
 		for {
@@ -304,14 +331,15 @@ func runInteractiveTerminal(cmd *exec.Cmd, output *terminalQuestions, observer p
 	// Forward termination signals to child process group
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
 	go func() {
 		for {
 			select {
 			case <-stopCh:
 				return
 			case sig := <-sigCh:
-				if cmd.Process != nil {
-					_ = cmd.Process.Signal(sig)
+				if s, ok := sig.(syscall.Signal); ok {
+					signalProcGroup(s)
 				}
 			}
 		}
@@ -321,9 +349,9 @@ func runInteractiveTerminal(cmd *exec.Cmd, output *terminalQuestions, observer p
 	if observer != nil {
 		observed = make(chan error, 1)
 		go func() {
-			err := observer.monitor(ptmx, stopCh)
+			err := observer.monitor(ptmxWriter, stopCh)
 			if err != nil {
-				_ = cmd.Process.Signal(syscall.SIGTERM)
+				signalProcGroup(syscall.SIGTERM)
 			}
 			observed <- err
 		}()
@@ -335,7 +363,7 @@ func runInteractiveTerminal(cmd *exec.Cmd, output *terminalQuestions, observer p
 		for {
 			n, rerr := os.Stdin.Read(buf)
 			if n > 0 {
-				if _, werr := ptmx.Write(buf[:n]); werr != nil {
+				if _, werr := ptmxWriter.Write(buf[:n]); werr != nil {
 					return
 				}
 				output.afterInput()
@@ -366,12 +394,19 @@ func runInteractiveTerminal(cmd *exec.Cmd, output *terminalQuestions, observer p
 	}()
 
 	waitErr := cmd.Wait()
+	procMu.Lock()
+	procExited = true
+	procMu.Unlock()
 	close(stopCh)
-	signal.Stop(winchCh)
-	signal.Stop(sigCh)
 
-	// Wait for output goroutine to drain remaining bytes from PTY
-	<-outDone
+	// Wait briefly for output goroutine to drain remaining bytes from PTY.
+	// If an orphan still holds the slave FD open, close ptmx to unblock Read.
+	select {
+	case <-outDone:
+	case <-time.After(500 * time.Millisecond):
+		_ = ptmx.Close()
+		<-outDone
+	}
 	if observed != nil {
 		if err := <-observed; err != nil {
 			return 1, err

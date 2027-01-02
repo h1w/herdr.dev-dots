@@ -983,3 +983,55 @@ exit 0
 		t.Fatalf("expected opened browser closed on TOCTOU revoke, got:\n%s", raw)
 	}
 }
+
+func TestWorkerBrowserBridgeCloseWaitsAndCancelsInFlight(t *testing.T) {
+	p, _, _, _ := browserFixture(t)
+	home := os.Getenv("HOME")
+	worker := SessionMeta{
+		RunID:       "run-wait-close",
+		TerminalID:  "t5",
+		SpaceID:     "s1",
+		Harness:     "codex",
+		Profile:     "codex/dev",
+		NetworkMode: NetModeHost,
+	}
+	entered := make(chan struct{})
+	ctxCanceled := make(chan struct{})
+	handlerDone := make(chan struct{})
+	bridge, err := startWorkerBrowserBridgeWithContextHandler(home, p, worker, func(ctx context.Context, _ Paths, _ browserRequest) ([]byte, error) {
+		close(entered)
+		<-ctx.Done()
+		close(ctxCanceled)
+		time.Sleep(30 * time.Millisecond)
+		close(handlerDone)
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tempDir := bridge.tempDir
+	conn, err := net.Dial("unix", bridge.sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(`{"args":["status"]}`))
+	_ = conn.(*net.UnixConn).CloseWrite()
+
+	<-entered
+	bridge.Close()
+
+	select {
+	case <-ctxCanceled:
+	default:
+		t.Fatal("expected Close() to cancel in-flight handler context")
+	}
+	select {
+	case <-handlerDone:
+	default:
+		t.Fatal("expected Close() to wait for in-flight serveConn handler to finish")
+	}
+	if _, err := os.Stat(tempDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected tempDir removed after Close, err=%v", err)
+	}
+}

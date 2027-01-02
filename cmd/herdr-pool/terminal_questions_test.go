@@ -38,8 +38,10 @@ func TestQuestionOnScreen(t *testing.T) {
 		{"other inputs", "codex", "• Queued follow-up inputs\n ? 1 question", false},
 		{"question", "zcode", " ┌─Question 1/1: Language────\n │ Enter answers, s skips, o edits Other, Esc declines\n └───", true},
 		{"review", "zcode", "┌─Review answers─────\n│ Enter submits, Tab edits, Esc declines\n└──", true},
+		{"zcode stale scrollback", "zcode", "┌─Question 1/1: Old────\n" + strings.Repeat("old line\n", 30) + "Esc declines", false},
 		{"unrelated", "zcode", "Tool AskUserQuestion pending\nEnter to continue", false},
 		{"web search", "opencode", "┃  Web Search\n┃  Allow OpenCode to search the web for up-to-date information?\n┃  1. Allow search\n┃  2. Choose another web provider\n┃  3. Disable web search\n┃  ↑↓ select  enter submit  esc dismiss", true},
+		{"opencode stale scrollback", "opencode", "┃  1. Old option\n┃  2. Another old option\n" + strings.Repeat("old line\n", 30) + "┃  ↑↓ select  enter submit  esc dismiss", false},
 		{"result", "opencode", "┃  # Questions\n┃  Pick a vegetable?\n┃  Pepper", false},
 		{"command palette", "opencode", "┃  ↑↓ select  enter submit  esc dismiss", false},
 		{"different harness", "kimi", codexOneQuestion, false},
@@ -303,5 +305,22 @@ esac`
 	}
 	if !strings.HasPrefix(string(raw), "unset send --if working t5 Herdr Pool worker t8 needs input.") || strings.Contains(string(raw), "untrusted") || bytes.Count(raw, []byte("\n")) != 1 {
 		t.Fatalf("unexpected delivery %q", raw)
+	}
+}
+
+func TestQuestionHintThrottlesChecks(t *testing.T) {
+	var out bytes.Buffer
+	q := newTerminalQuestions(Paths{}, SessionMeta{Harness: "codex", Orchestrator: true}, &out, false)
+	defer q.Close()
+	q.readScreen = func(context.Context) (string, bool) { return "", true }
+
+	_, _ = io.WriteString(q, "Queued question answer submit")
+	if len(q.check) != 1 {
+		t.Fatalf("expected first hint to schedule check, got len=%d", len(q.check))
+	}
+	<-q.check
+	_, _ = io.WriteString(q, "Queued question answer submit")
+	if len(q.check) != 0 {
+		t.Fatalf("expected rapid second hint throttled by 1s nextCheck cooldown, got len=%d", len(q.check))
 	}
 }

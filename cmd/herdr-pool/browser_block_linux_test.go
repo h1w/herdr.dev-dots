@@ -220,6 +220,57 @@ func TestExternalBrowserBlockBwrapArgsSymlinkSafety(t *testing.T) {
 	}
 }
 
+func TestExternalBrowserBlockNestedRealGio(t *testing.T) {
+	b, err := stageExternalBrowserBlock()
+	if err != nil {
+		t.Fatalf("stageExternalBrowserBlock: %v", err)
+	}
+	t.Cleanup(b.Cleanup)
+
+	t.Run("already-wrapped regular file reuses real-gio", func(t *testing.T) {
+		fakeStats := map[string]fs.FileMode{
+			"/usr/bin":       fs.ModeDir | 0o755,
+			"/usr/bin/gio":   0o755,
+			noBrowserRealGio: 0o755,
+		}
+		lstatFn := func(path string) (os.FileInfo, error) {
+			mode, ok := fakeStats[path]
+			if !ok {
+				return nil, os.ErrNotExist
+			}
+			return fakeFileInfo{name: filepath.Base(path), mode: mode}, nil
+		}
+		args := b.bwrapArgsFor(lstatFn, func(string) (string, error) { return "", os.ErrNotExist })
+		realGioIdx := findTriple(args, "--ro-bind", noBrowserRealGio, noBrowserRealGio)
+		wrapGioIdx := findTriple(args, "--ro-bind", b.gioWrapperPath, "/usr/bin/gio")
+		if realGioIdx < 0 || wrapGioIdx < 0 || realGioIdx >= wrapGioIdx {
+			t.Fatalf("expected nested real-gio self-bind (%d) before wrapper bind (%d) in %v", realGioIdx, wrapGioIdx, args)
+		}
+		if findTriple(args, "--ro-bind", "/usr/bin/gio", noBrowserRealGio) >= 0 {
+			t.Fatalf("nested sandbox must not rebind wrapper /usr/bin/gio onto %s: %v", noBrowserRealGio, args)
+		}
+	})
+
+	t.Run("symlink real-gio falls back to gioTarget", func(t *testing.T) {
+		fakeStats := map[string]fs.FileMode{
+			"/usr/bin":       fs.ModeDir | 0o755,
+			"/usr/bin/gio":   0o755,
+			noBrowserRealGio: fs.ModeSymlink | 0o777,
+		}
+		lstatFn := func(path string) (os.FileInfo, error) {
+			mode, ok := fakeStats[path]
+			if !ok {
+				return nil, os.ErrNotExist
+			}
+			return fakeFileInfo{name: filepath.Base(path), mode: mode}, nil
+		}
+		args := b.bwrapArgsFor(lstatFn, func(string) (string, error) { return "", os.ErrNotExist })
+		if findTriple(args, "--ro-bind", "/usr/bin/gio", noBrowserRealGio) < 0 {
+			t.Fatalf("expected symlinked %s to be ignored in favor of /usr/bin/gio: %v", noBrowserRealGio, args)
+		}
+	})
+}
+
 func TestExternalBrowserBlockRealBwrap(t *testing.T) {
 	bwrapPath, err := exec.LookPath("bwrap")
 	if err != nil {

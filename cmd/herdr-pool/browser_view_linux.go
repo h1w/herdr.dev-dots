@@ -66,6 +66,10 @@ func browserDesktopCommand(ctx context.Context, result any, args ...string) erro
 func handleBrowserRequest(p Paths, q browserRequest, timeout time.Duration) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	return handleBrowserRequestWithContext(ctx, p, q)
+}
+
+func handleBrowserRequestWithContext(ctx context.Context, p Paths, q browserRequest) ([]byte, error) {
 	m, err := q.session(ctx, p)
 	if err != nil {
 		return nil, err
@@ -252,6 +256,11 @@ func (b browserPlugin) ensurePane(ctx context.Context, home string, m SessionMet
 	for b.activeView(m.RunID) != view || !b.ready(browserOwnerID(m)) {
 		select {
 		case <-ctx.Done():
+			if opened {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				closeViewPane(closeCtx, m, view)
+				closeCancel()
+			}
 			return "", false, errors.New("the browser pane did not start in time")
 		case <-tick.C:
 		}
@@ -317,6 +326,44 @@ func closeProfileWorkerBrowsers(p Paths, profileIDs ...string) {
 	}
 }
 
+func closeViewPane(ctx context.Context, m SessionMeta, view string) {
+	var desktop browserDesktop
+	var viewPane string
+	if browserDesktopCommand(ctx, &desktop, "ls") == nil {
+		for _, space := range desktop.Spaces {
+			if space.ID != m.SpaceID || (space.Machine != nil && *space.Machine != "") {
+				continue
+			}
+			for _, tab := range space.Tabs {
+				for _, t := range tab.Terminals {
+					if t.Terminal == view {
+						viewPane = t.Pane
+					}
+				}
+			}
+		}
+	}
+	if viewPane != "" {
+		_ = browserDesktopCommand(ctx, nil, "do", "pane.close", "--pane", viewPane)
+	} else {
+		_ = exec.CommandContext(ctx, "hc", "kill", view).Run()
+	}
+}
+
+func removeLockFileIfSame(f *os.File) {
+	held, err := f.Stat()
+	if err != nil {
+		return
+	}
+	cur, err := os.Lstat(f.Name())
+	if err != nil {
+		return
+	}
+	if os.SameFile(held, cur) {
+		_ = os.Remove(f.Name())
+	}
+}
+
 func closeSessionBrowser(home string, m SessionMeta) {
 	if home == "" || !browserInstalled() || m.SpaceID == "" || !validRunID(m.RunID) {
 		return
@@ -338,27 +385,7 @@ func closeSessionBrowser(home string, m SessionMeta) {
 
 	view := b.activeView(m.RunID)
 	if view != "" {
-		var desktop browserDesktop
-		var viewPane string
-		if browserDesktopCommand(ctx, &desktop, "ls") == nil {
-			for _, space := range desktop.Spaces {
-				if space.ID != m.SpaceID || (space.Machine != nil && *space.Machine != "") {
-					continue
-				}
-				for _, tab := range space.Tabs {
-					for _, t := range tab.Terminals {
-						if t.Terminal == view {
-							viewPane = t.Pane
-						}
-					}
-				}
-			}
-		}
-		if viewPane != "" {
-			_ = browserDesktopCommand(ctx, nil, "do", "pane.close", "--pane", viewPane)
-		} else {
-			_ = exec.CommandContext(ctx, "hc", "kill", view).Run()
-		}
+		closeViewPane(ctx, m, view)
 	}
 	if view != "" || browserStateHasOwner(b, owner) {
 		_, _ = b.run(ctx, owner, "close")
@@ -415,7 +442,7 @@ func runBrowserView(p Paths, runID string) error {
 	if syscall.Flock(int(view.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
 		return errors.New("this chat already has a browser pane")
 	}
-	defer os.Remove(view.Name())
+	defer removeLockFileIfSame(view)
 	if err := view.Truncate(0); err != nil {
 		return err
 	}

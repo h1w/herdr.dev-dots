@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -97,14 +98,18 @@ type workerBrowserWireResponse struct {
 }
 
 type workerBrowserBridge struct {
-	tempDir  string
-	sockPath string
-	binDir   string
-	listener net.Listener
-	home     string
-	p        Paths
-	meta     SessionMeta
-	handleFn func(p Paths, q browserRequest, timeout time.Duration) ([]byte, error)
+	tempDir     string
+	sockPath    string
+	binDir      string
+	listener    net.Listener
+	home        string
+	p           Paths
+	meta        SessionMeta
+	handleCtxFn func(ctx context.Context, p Paths, q browserRequest) ([]byte, error)
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 
 	mu   sync.Mutex
 	used bool
@@ -114,7 +119,7 @@ type workerBrowserBridge struct {
 }
 
 func startWorkerBrowserBridge(home string, p Paths, meta SessionMeta) (*workerBrowserBridge, error) {
-	return startWorkerBrowserBridgeWithHandler(home, p, meta, handleBrowserRequest)
+	return startWorkerBrowserBridgeWithContextHandler(home, p, meta, handleBrowserRequestWithContext)
 }
 
 func startWorkerBrowserBridgeWithHandler(
@@ -123,11 +128,25 @@ func startWorkerBrowserBridgeWithHandler(
 	meta SessionMeta,
 	handler func(p Paths, q browserRequest, timeout time.Duration) ([]byte, error),
 ) (*workerBrowserBridge, error) {
+	if handler == nil {
+		return startWorkerBrowserBridgeWithContextHandler(home, p, meta, handleBrowserRequestWithContext)
+	}
+	return startWorkerBrowserBridgeWithContextHandler(home, p, meta, func(_ context.Context, p Paths, q browserRequest) ([]byte, error) {
+		return handler(p, q, 140*time.Second)
+	})
+}
+
+func startWorkerBrowserBridgeWithContextHandler(
+	home string,
+	p Paths,
+	meta SessionMeta,
+	handler func(ctx context.Context, p Paths, q browserRequest) ([]byte, error),
+) (*workerBrowserBridge, error) {
 	if !validRunID(meta.RunID) {
 		return nil, errors.New("worker browser bridge requires a valid run ID")
 	}
 	if handler == nil {
-		handler = handleBrowserRequest
+		handler = handleBrowserRequestWithContext
 	}
 	tempDir, err := os.MkdirTemp("/tmp", "hpb-")
 	if err != nil {
@@ -161,17 +180,20 @@ func startWorkerBrowserBridgeWithHandler(
 		cleanup()
 		return nil, err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	w := &workerBrowserBridge{
-		tempDir:  tempDir,
-		sockPath: sockPath,
-		binDir:   binDir,
-		listener: listener,
-		home:     home,
-		p:        p,
-		meta:     meta,
-		handleFn: handler,
-		sem:      make(chan struct{}, 4),
-		done:     make(chan struct{}),
+		tempDir:     tempDir,
+		sockPath:    sockPath,
+		binDir:      binDir,
+		listener:    listener,
+		home:        home,
+		p:           p,
+		meta:        meta,
+		handleCtxFn: handler,
+		ctx:         ctx,
+		cancel:      cancel,
+		sem:         make(chan struct{}, 4),
+		done:        make(chan struct{}),
 	}
 	go w.acceptLoop()
 	return w, nil
@@ -189,7 +211,9 @@ func (w *workerBrowserBridge) acceptLoop() {
 		}
 		select {
 		case w.sem <- struct{}{}:
+			w.wg.Add(1)
 			go func(c net.Conn) {
+				defer w.wg.Done()
 				defer func() { <-w.sem }()
 				w.serveConn(c)
 			}(conn)
@@ -239,7 +263,13 @@ func (w *workerBrowserBridge) serveConn(conn net.Conn) {
 		w.used = true
 		w.mu.Unlock()
 	}
-	out, err := w.handleFn(w.p, q, 140*time.Second)
+	if w.ctx.Err() != nil {
+		w.writeResp(conn, workerBrowserWireResponse{OK: false, Stderr: "browser bridge closing", ExitCode: 1})
+		return
+	}
+	reqCtx, reqCancel := context.WithTimeout(w.ctx, 140*time.Second)
+	defer reqCancel()
+	out, err := w.handleCtxFn(reqCtx, w.p, q)
 	if err != nil {
 		w.writeResp(conn, workerBrowserWireResponse{OK: false, Stderr: err.Error(), ExitCode: 1})
 		return
@@ -279,8 +309,10 @@ func (w *workerBrowserBridge) Close() {
 		return
 	}
 	w.once.Do(func() {
+		w.cancel()
 		_ = w.listener.Close()
 		<-w.done
+		w.wg.Wait()
 		w.mu.Lock()
 		used := w.used
 		w.mu.Unlock()

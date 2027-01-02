@@ -375,3 +375,72 @@ test -z "$HC_SOCKET$HC_TERMINAL_SOCKET$HERDR_PLUGIN_STATE_DIR$HERDR_POOL_ORCHEST
 		t.Fatalf("%v %s", err, data)
 	}
 }
+
+func TestRemoveLockFileIfSame(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pool-view-test")
+	f1, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f1.Close()
+
+	// Replace the file at path with a new inode before f1 exits.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+
+	removeLockFileIfSame(f1)
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("expected replacement lockfile to remain intact, err=%v", err)
+	}
+
+	removeLockFileIfSame(f2)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected matching lockfile to be removed, err=%v", err)
+	}
+}
+
+func TestEnsurePaneClosesOrphanedPaneOnTimeout(t *testing.T) {
+	p, m, _, _ := browserFixture(t)
+	home := os.Getenv("HOME")
+	bin := filepath.Join(home, ".local", "bin")
+	logPath := filepath.Join(home, "orphan.log")
+	if err := os.WriteFile(filepath.Join(bin, "herdr-app"), []byte(`#!/bin/sh
+echo "app $*" >>"`+logPath+`"
+if [ "$1" = ls ]; then
+  echo '{"spaces":[{"id":"s1","tabs":[{"terminals":[{"terminal":"t5","pane":"p1"},{"terminal":"t6","pane":"p2"}]}]}]}'
+  exit 0
+fi
+if [ "$1" = do ] && [ "$2" = pane.split ]; then
+  echo '{"terminal":"t6"}'
+  exit 0
+fi
+exit 0
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := prepareBrowserPlugin(home, m.SpaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Very short context timeout so readiness poll immediately times out after pane.split.
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if _, _, err := b.ensurePane(ctx, home, m, "open"); err == nil {
+		t.Fatal("expected timeout error from ensurePane")
+	}
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "app do pane.close --pane p2") {
+		t.Fatalf("expected orphaned pane p2 closed on readiness timeout, got:\n%s", raw)
+	}
+	_ = p
+}

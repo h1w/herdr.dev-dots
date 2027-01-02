@@ -8,11 +8,18 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+)
+
+const (
+	splitProxyMaxConns         = 128
+	splitProxyHandshakeTimeout = 10 * time.Second
 )
 
 // SplitProxyRouter is a lightweight in-process pure-Go proxy that accepts both
@@ -20,11 +27,16 @@ import (
 // Requests whose target hostname matches APIDomains are forwarded through
 // AccountProxyURL; all other requests are forwarded through SandboxProxyURL (or direct).
 type SplitProxyRouter struct {
-	ln              net.Listener
-	apiDomains      []string
-	accountProxyURL string
-	sandboxProxyURL string
-	closeOnce       sync.Once
+	ln                  net.Listener
+	apiDomains          []string
+	accountProxyURL     string
+	sandboxProxyURL     string
+	allowDirectLoopback bool // test-only; always false in production
+	sem                 chan struct{}
+	mu                  sync.Mutex
+	conns               map[net.Conn]struct{}
+	closed              bool
+	closeOnce           sync.Once
 }
 
 func startSplitProxyRouter(apiDomains []string, accountProxyURL, sandboxProxyURL string) (*SplitProxyRouter, error) {
@@ -44,6 +56,8 @@ func startSplitProxyRouter(apiDomains []string, accountProxyURL, sandboxProxyURL
 		apiDomains:      normDomains,
 		accountProxyURL: strings.TrimSpace(accountProxyURL),
 		sandboxProxyURL: strings.TrimSpace(sandboxProxyURL),
+		sem:             make(chan struct{}, splitProxyMaxConns),
+		conns:           make(map[net.Conn]struct{}),
 	}
 	go r.serve()
 	return r, nil
@@ -63,7 +77,35 @@ func (r *SplitProxyRouter) Addr() string {
 func (r *SplitProxyRouter) Close() {
 	r.closeOnce.Do(func() {
 		_ = r.ln.Close()
+		r.mu.Lock()
+		r.closed = true
+		conns := make([]net.Conn, 0, len(r.conns))
+		for c := range r.conns {
+			conns = append(conns, c)
+		}
+		r.conns = nil
+		r.mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
 	})
+}
+
+func (r *SplitProxyRouter) trackConn(c net.Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		_ = c.Close()
+		return false
+	}
+	r.conns[c] = struct{}{}
+	return true
+}
+
+func (r *SplitProxyRouter) untrackConn(c net.Conn) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.conns, c)
 }
 
 func (r *SplitProxyRouter) serve() {
@@ -72,7 +114,22 @@ func (r *SplitProxyRouter) serve() {
 		if err != nil {
 			return
 		}
-		go r.handleConn(c)
+		select {
+		case r.sem <- struct{}{}:
+			if !r.trackConn(c) {
+				<-r.sem
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() {
+					r.untrackConn(conn)
+					<-r.sem
+				}()
+				r.handleConn(conn)
+			}(c)
+		default:
+			_ = c.Close()
+		}
 	}
 }
 
@@ -99,17 +156,49 @@ func (r *SplitProxyRouter) routeProxyForHost(host string) string {
 	return r.sandboxProxyURL
 }
 
+func isBlockedDirectIP(addr string, allowLoopback bool) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return true
+	}
+	ip = ip.Unmap().WithZone("")
+	if ip.IsLoopback() {
+		return !allowLoopback
+	}
+	return ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsPrivate()
+}
+
 func (r *SplitProxyRouter) dialTarget(host string, port int) (net.Conn, error) {
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("invalid target port %d", port)
+	}
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(port))
 	proxyURL := r.routeProxyForHost(host)
 	if proxyURL == "" {
-		return net.DialTimeout("tcp", targetAddr, 12*time.Second)
+		d := net.Dialer{
+			Timeout: 12 * time.Second,
+			Control: func(_, address string, _ syscall.RawConn) error {
+				if isBlockedDirectIP(address, r.allowDirectLoopback) {
+					return fmt.Errorf("direct connection to %s is blocked", address)
+				}
+				return nil
+			},
+		}
+		return d.Dial("tcp", targetAddr)
 	}
 	return dialViaSocks5(proxyURL, host, port, 12*time.Second)
 }
 
 func (r *SplitProxyRouter) handleConn(c net.Conn) {
 	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(splitProxyHandshakeTimeout))
 	br := bufio.NewReader(c)
 	first, err := br.Peek(1)
 	if err != nil || len(first) == 0 {
@@ -174,18 +263,51 @@ func (r *SplitProxyRouter) handleSocks5(c net.Conn, br *bufio.Reader) {
 		return
 	}
 	port := int(binary.BigEndian.Uint16(portBuf))
+	if port < 1 || port > 65535 {
+		_, _ = c.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
+		return
+	}
 
 	upstream, err := r.dialTarget(host, port)
 	if err != nil {
 		_, _ = c.Write([]byte{5, 5, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
-	defer upstream.Close()
+	if !r.trackConn(upstream) {
+		return
+	}
+	defer func() {
+		r.untrackConn(upstream)
+		_ = upstream.Close()
+	}()
 
+	_ = c.SetReadDeadline(time.Time{})
 	if _, err := c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0}); err != nil {
 		return
 	}
 	pipeBidirectional(c, br, upstream)
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	for _, v := range h.Values("Connection") {
+		for _, name := range strings.Split(v, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, name := range []string{
+		"Connection",
+		"Proxy-Connection",
+		"Proxy-Authorization",
+		"Proxy-Authenticate",
+		"Keep-Alive",
+		"TE",
+		"Trailers",
+		"Upgrade",
+	} {
+		h.Del(name)
+	}
 }
 
 func (r *SplitProxyRouter) handleHTTP(c net.Conn, br *bufio.Reader) {
@@ -211,7 +333,14 @@ func (r *SplitProxyRouter) handleHTTP(c net.Conn, br *bufio.Reader) {
 			_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 			return
 		}
-		defer upstream.Close()
+		if !r.trackConn(upstream) {
+			return
+		}
+		defer func() {
+			r.untrackConn(upstream)
+			_ = upstream.Close()
+		}()
+		_ = c.SetReadDeadline(time.Time{})
 		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 			return
 		}
@@ -231,13 +360,19 @@ func (r *SplitProxyRouter) handleHTTP(c net.Conn, br *bufio.Reader) {
 	}
 	port := 80
 	if pStr := req.URL.Port(); pStr != "" {
-		if n, err := strconv.Atoi(pStr); err == nil && n > 0 {
-			port = n
+		n, err := strconv.Atoi(pStr)
+		if err != nil || n < 1 || n > 65535 {
+			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
+			return
 		}
+		port = n
 	} else if _, pStr, err := net.SplitHostPort(req.Host); err == nil {
-		if n, err := strconv.Atoi(pStr); err == nil && n > 0 {
-			port = n
+		n, err := strconv.Atoi(pStr)
+		if err != nil || n < 1 || n > 65535 {
+			_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
+			return
 		}
+		port = n
 	}
 	if targetHost == "" {
 		_, _ = io.WriteString(c, "HTTP/1.1 400 Bad Request\r\n\r\n")
@@ -249,14 +384,21 @@ func (r *SplitProxyRouter) handleHTTP(c net.Conn, br *bufio.Reader) {
 		_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
 		return
 	}
-	defer upstream.Close()
+	if !r.trackConn(upstream) {
+		return
+	}
+	defer func() {
+		r.untrackConn(upstream)
+		_ = upstream.Close()
+	}()
+	_ = c.SetReadDeadline(time.Time{})
 
 	// Rewrite proxy request to origin form
 	outReq := req.Clone(req.Context())
 	outReq.RequestURI = ""
 	outReq.URL.Scheme = ""
 	outReq.URL.Host = ""
-	outReq.Header.Del("Proxy-Connection")
+	stripHopByHopHeaders(outReq.Header)
 	outReq.Header.Set("Connection", "close")
 	if err := outReq.Write(upstream); err != nil {
 		return
