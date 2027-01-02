@@ -1618,6 +1618,7 @@ Usage:
   herdr-pool global-router set-strict --enabled=true|false [--revision=N]
   herdr-pool global-router toggle --id=<id> --enabled=true|false [--revision=N]
   herdr-pool global-router save --revision=N [--file=<path>|--config-json=<json>]
+  herdr-pool global-router seed [--apply]
   herdr-pool global-router remove --id=<id> [--revision=N]
   herdr-pool hindsight <bank|ensure> [--cwd <path>] [--space <path>] [--url <base-url>]
   herdr-pool hindsight bind --bank-id <project-bank-id> [--cwd <path>]

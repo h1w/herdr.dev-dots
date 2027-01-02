@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"herdr-pool/internal/apipool"
+	"herdr-pool/internal/geminiquota"
 	"herdr-pool/internal/modelcards"
+	"herdr-pool/shared/commandcode"
 	"herdr-pool/shared/zcodecatalog"
 )
 
@@ -121,6 +123,23 @@ func cloneGlobalRouterConfig(cfg GlobalRouterConfig) GlobalRouterConfig {
 	return out
 }
 
+const (
+	globalRouterProtocolOpenAI    = "openai"
+	globalRouterProtocolGemini    = "gemini"
+	globalRouterProtocolAnthropic = "anthropic"
+)
+
+func globalRouterRouteProtocol(provider string) string {
+	switch strings.TrimSpace(provider) {
+	case googleStudioKeys.ID:
+		return globalRouterProtocolGemini
+	case "zcode", "commandcode":
+		return globalRouterProtocolAnthropic
+	default:
+		return globalRouterProtocolOpenAI
+	}
+}
+
 func validateGlobalRouterConfig(cfg *GlobalRouterConfig) error {
 	if cfg == nil {
 		return errors.New("global router config is required")
@@ -182,6 +201,9 @@ func validateGlobalRouterConfig(cfg *GlobalRouterConfig) error {
 			m.Routes = []GlobalRouterRoute{}
 		}
 		seenRoutes := map[string]bool{}
+		modelProtocol := ""
+		hasGoogleRoute := false
+		hasNonGoogleRoute := false
 		for j, route := range m.Routes {
 			if !validRouterField(route.Model, 256) {
 				return fmt.Errorf("model %q route %d has an invalid model", m.ID, j+1)
@@ -193,6 +215,21 @@ func validateGlobalRouterConfig(cfg *GlobalRouterConfig) error {
 				}
 				if route.Harness != "" {
 					return fmt.Errorf("model %q route %d cannot set a native harness", m.ID, j+1)
+				}
+				protocol := globalRouterRouteProtocol(route.Provider)
+				if strings.TrimSpace(route.Provider) == googleStudioKeys.ID {
+					hasGoogleRoute = true
+				} else {
+					hasNonGoogleRoute = true
+				}
+				if modelProtocol == "" {
+					modelProtocol = protocol
+				} else if protocol != modelProtocol {
+					googleInvolved := protocol == globalRouterProtocolGemini || modelProtocol == globalRouterProtocolGemini
+					if googleInvolved || strings.TrimSpace(route.Provider) == googleStudioKeys.ID {
+						return fmt.Errorf("model %q cannot mix google-ai-studio with other providers: all enabled gai-* keys already auto-rotate under one google-ai-studio route", m.ID)
+					}
+					return fmt.Errorf("model %q cannot mix Anthropic Messages providers (zcode/commandcode) with OpenAI-compatible providers", m.ID)
 				}
 				key := "api\x00" + route.Provider + "\x00" + route.Model
 				if seenRoutes[key] {
@@ -213,6 +250,9 @@ func validateGlobalRouterConfig(cfg *GlobalRouterConfig) error {
 				}
 				seenRoutes[key] = true
 			}
+		}
+		if hasGoogleRoute && hasNonGoogleRoute {
+			return fmt.Errorf("model %q cannot mix google-ai-studio with other providers: all enabled gai-* keys already auto-rotate under one google-ai-studio route", m.ID)
 		}
 	}
 	return nil
@@ -397,6 +437,12 @@ func normalizeGlobalRouterRawModel(provider, model string) string {
 		prefixes = []string{"opencode/", "opencode-go/", "zen/"}
 	case "openrouter":
 		prefixes = []string{"openrouter/"}
+	case googleStudioKeys.ID:
+		prefixes = []string{googleOpencodeProvider + "/", googleStudioKeys.ID + "/"}
+	case "zcode":
+		prefixes = []string{"zcode/", "zai/", "bigmodel/"}
+	case "commandcode":
+		prefixes = []string{"commandcode/"}
 	default:
 		if provider != "" {
 			prefixes = []string{provider + "/"}
@@ -421,6 +467,8 @@ func formatGlobalRouterModelID(route GlobalRouterRoute) string {
 		return "opencode-go/" + raw
 	case "zen":
 		return "opencode/" + raw
+	case googleStudioKeys.ID:
+		return googleOpencodeProvider + "/" + raw
 	}
 	return provider + "/" + raw
 }
@@ -475,6 +523,7 @@ type globalRouterResolvedRoute struct {
 	Route           GlobalRouterRoute
 	ProviderID      string
 	Provider        apiKeyProvider
+	Protocol        string
 	BaseURL         string
 	ReasoningFormat string
 	Model           string
@@ -482,6 +531,40 @@ type globalRouterResolvedRoute struct {
 	CredentialIDs   []string
 	Credentials     map[string]apiCredential
 	Offline         bool
+}
+
+func globalRouterModelProtocol(model GlobalRouterModel) string {
+	for _, route := range model.Routes {
+		if !route.Enabled {
+			continue
+		}
+		return globalRouterRouteProtocol(route.Provider)
+	}
+	return globalRouterProtocolOpenAI
+}
+
+// Global Router routing replaces legacy per-key Pool/Separate/Off and model
+// checkbox flags. Only a custom Space account list (UseDefaultAccounts=false)
+// restricts membership, in addition to the caller's explicit exclusions.
+func globalRouterSpaceAllowsAccount(policy ResolvedSpacePolicy, id string) bool {
+	if policy.UseDefaultAccounts || policy.RawPolicy.UseDefaultAccounts {
+		return true
+	}
+	if policy.RawPolicy.AllowedAccounts != nil {
+		return slices.Contains(policy.RawPolicy.AllowedAccounts, id)
+	}
+	return slices.Contains(policy.AllowedAccounts, id)
+}
+
+func globalRouterEffectiveAPIKeys(p Paths, provider apiKeyProvider) []APIKeyEntry {
+	cfg, err := loadAPIKeyConfig(p, provider, "")
+	if err != nil {
+		return nil
+	}
+	if cfg.OverrideEnabled {
+		return cfg.OverrideKeys
+	}
+	return cfg.Keys
 }
 
 func validateGlobalRouterProxy(reg Registry, proxyID string) (*url.URL, bool) {
@@ -504,7 +587,8 @@ func resolveGlobalRouterRouteTarget(p Paths, reg Registry, policy ResolvedSpaceP
 	raw := normalizeGlobalRouterRawModel(providerID, route.Model)
 	target := globalRouterResolvedRoute{
 		Index: index, Route: route, ProviderID: providerID,
-		Model: raw, Credentials: map[string]apiCredential{},
+		Protocol: globalRouterRouteProtocol(providerID),
+		Model:    raw, Credentials: map[string]apiCredential{},
 	}
 	if raw == "" || providerID == "" {
 		return target, nil
@@ -513,6 +597,24 @@ func resolveGlobalRouterRouteTarget(p Paths, reg Registry, policy ResolvedSpaceP
 	if policy.NetworkMode == NetModeOffline {
 		target.Offline = true
 		return target, nil
+	}
+	addKey := func(id string, k APIKeyEntry) {
+		id = strings.TrimSpace(id)
+		if id == "" || exclude[id] || !k.Enabled || !validAPIKey(k.APIKey) || !globalRouterSpaceAllowsAccount(policy, id) {
+			return
+		}
+		proxy, ok := validateGlobalRouterProxy(reg, k.ProxyID)
+		if !ok {
+			return
+		}
+		if _, exists := target.Credentials[id]; exists {
+			return
+		}
+		target.CredentialIDs = append(target.CredentialIDs, id)
+		target.Credentials[id] = apiCredential{
+			secret: strings.TrimSpace(k.APIKey), project: strings.TrimSpace(k.QuotaProject),
+			label: safeCatalogText(k.Label, k.APIKey), proxy: proxy,
+		}
 	}
 	switch providerID {
 	case "go", "zen":
@@ -524,7 +626,10 @@ func resolveGlobalRouterRouteTarget(p Paths, reg Registry, policy ResolvedSpaceP
 			target.BaseURL = globalRouterURLEnv("OPENCODE_ZEN_BASE_URL", "https://opencode.ai/zen/v1")
 		}
 		for _, a := range reg.Accounts {
-			if exclude[a.ID] || !slices.Contains(policy.AllowedAccounts, a.ID) || a.ManualOnly || !a.canUseJev() {
+			if a.Pending || exclude[a.ID] || !globalRouterSpaceAllowsAccount(policy, a.ID) {
+				continue
+			}
+			if !strings.EqualFold(strings.TrimSpace(a.Harness), "opencode") || a.Provider != "" || a.AuthProvider != "" {
 				continue
 			}
 			key, ok := readOpencodeVaultKey(p.VaultPath(a.ID), providerID == "go")
@@ -538,9 +643,63 @@ func resolveGlobalRouterRouteTarget(p Paths, reg Registry, policy ResolvedSpaceP
 			target.CredentialIDs = append(target.CredentialIDs, a.ID)
 			target.Credentials[a.ID] = apiCredential{secret: key, label: safeCatalogText(a.Label, key), proxy: proxy}
 		}
+	case googleStudioKeys.ID:
+		target.Provider = googleStudioKeys
+		target.ReasoningFormat = "gemini"
+		target.BaseURL = strings.TrimRight(googleStudioKeys.BaseURL, "/")
+		for _, k := range globalRouterEffectiveAPIKeys(p, googleStudioKeys) {
+			addKey(k.ID, k)
+		}
+	case "zcode":
+		target.Provider = apiKeyProvider{ID: "zcode", Label: zcodeOpencodeLabel, Prefix: "zcode", OpenCode: true}
+		target.ReasoningFormat = "anthropic"
+		target.BaseURL = defaultZcodeAnthropicURL
+		for _, a := range reg.Accounts {
+			if a.Pending || exclude[a.ID] || !globalRouterSpaceAllowsAccount(policy, a.ID) {
+				continue
+			}
+			if !isZcodeOpencodeAccount(a.Harness, a.Provider, a.AuthProvider) {
+				continue
+			}
+			key, baseURL, err := readZcodeVaultCredential(p.VaultPath(a.ID))
+			if err != nil || key == "" {
+				continue
+			}
+			if _, err := zcodeUpstreamMessagesURL(baseURL); err != nil {
+				continue
+			}
+			proxy, ok := validateGlobalRouterProxy(reg, a.ProxyID)
+			if !ok {
+				continue
+			}
+			target.CredentialIDs = append(target.CredentialIDs, a.ID)
+			target.Credentials[a.ID] = apiCredential{secret: key, label: safeCatalogText(a.Label, key), proxy: proxy}
+		}
+	case "commandcode":
+		target.Provider = apiKeyProvider{ID: "commandcode", Label: "Command Code", Prefix: "commandcode", OpenCode: true}
+		target.ReasoningFormat = "anthropic"
+		target.BaseURL = commandcode.APIBase + commandcode.ProviderPath
+		for _, a := range reg.Accounts {
+			if a.Pending || exclude[a.ID] || !globalRouterSpaceAllowsAccount(policy, a.ID) {
+				continue
+			}
+			if a.Harness != "opencode" || a.Provider != "" || !isCommandCodeAuthProvider(a.AuthProvider) {
+				continue
+			}
+			key, err := commandcode.ReadKey(p.VaultPath(a.ID))
+			if err != nil || strings.TrimSpace(key) == "" {
+				continue
+			}
+			proxy, ok := validateGlobalRouterProxy(reg, a.ProxyID)
+			if !ok {
+				continue
+			}
+			target.CredentialIDs = append(target.CredentialIDs, a.ID)
+			target.Credentials[a.ID] = apiCredential{secret: key, label: safeCatalogText(a.Label, key), proxy: proxy}
+		}
 	default:
 		provider, ok := reg.apiKeyProvider(providerID)
-		if !ok || providerID == googleStudioKeys.ID {
+		if !ok {
 			return target, nil
 		}
 		target.Provider = provider
@@ -553,31 +712,8 @@ func resolveGlobalRouterRouteTarget(p Paths, reg Registry, policy ResolvedSpaceP
 		if target.BaseURL == "" {
 			return target, nil
 		}
-		cfg, err := loadAPIKeyConfig(p, provider, "")
-		if err != nil {
-			return target, err
-		}
-		keys := cfg.Keys
-		if cfg.OverrideEnabled {
-			keys = cfg.OverrideKeys
-		}
-		for _, k := range keys {
-			id := strings.TrimSpace(k.ID)
-			if id == "" || exclude[id] || !k.Enabled || !validAPIKey(k.APIKey) {
-				continue
-			}
-			if !apiKeyModeAllows(policy, id, false, k.AllowHerdr, k.ManualOnly) {
-				continue
-			}
-			if !slices.Contains(policy.AllowedAccounts, id) {
-				continue
-			}
-			proxy, ok := validateGlobalRouterProxy(reg, k.ProxyID)
-			if !ok {
-				continue
-			}
-			target.CredentialIDs = append(target.CredentialIDs, id)
-			target.Credentials[id] = apiCredential{secret: strings.TrimSpace(k.APIKey), label: safeCatalogText(k.Label, k.APIKey), proxy: proxy}
+		for _, k := range globalRouterEffectiveAPIKeys(p, provider) {
+			addKey(k.ID, k)
 		}
 	}
 	return target, nil
@@ -598,10 +734,160 @@ func globalRouterRouteAvailable(target globalRouterResolvedRoute, snapshot apipo
 	return false
 }
 
+func globalRouterModelMatchesAnthropic(provider, id, model string) bool {
+	switch provider {
+	case "zcode":
+		return strings.EqualFold(stripZcodeProviderPrefix(id), stripZcodeProviderPrefix(model))
+	case "commandcode":
+		rawID, ok := commandcode.RawID(id)
+		if !ok {
+			rawID = strings.TrimSpace(id)
+		}
+		rawModel := strings.TrimPrefix(strings.TrimSpace(model), commandcode.Provider+"/")
+		return strings.EqualFold(rawID, rawModel)
+	}
+	return false
+}
+
+func globalRouterAnthropicSnapshotModel(provider, account string, snap AccountQuotaSnap, model string) (ModelInfoSnap, bool) {
+	var candidates []ModelInfoSnap
+	if provider == "zcode" {
+		snap = withZcodeSnapshotAccount(account, snap)
+	}
+	for _, raw := range snap.Models {
+		m := normalizeCatalogModelForAccount("opencode", account, snap, raw)
+		if skipModelInCatalogForAccount("opencode", account, snap, m) || isDecisionOnlyModel(m) {
+			continue
+		}
+		candidates = append(candidates, raw)
+		if globalRouterModelMatchesAnthropic(provider, m.ID, model) ||
+			globalRouterModelMatchesAnthropic(provider, formatAccountModelIDForAccount("opencode", account, snap, m), model) ||
+			globalRouterModelMatchesAnthropic(provider, raw.ID, model) {
+			return m, true
+		}
+	}
+	_ = candidates
+	return ModelInfoSnap{}, false
+}
+
+func globalRouterAnthropicAccountReady(provider, account, model string, snaps map[string]AccountQuotaSnap, policy ResolvedSpacePolicy, apiSnapshot apipool.Snapshot, apiErr error, now time.Time) bool {
+	if apiErr != nil {
+		return false
+	}
+	snap, ok := snaps[account]
+	if !ok || snap.Status != "ok" {
+		return false
+	}
+	if provider == "zcode" {
+		snap = withZcodeSnapshotAccount(account, snap)
+		if !isZcodeOpencodeSnapshot("opencode", account, snap) && !strings.EqualFold(strings.TrimSpace(snap.Harness), "zcode") {
+			return false
+		}
+	} else if provider == "commandcode" {
+		if snap.Provider != "" && !isCommandCodeAuthProvider(snap.Provider) {
+			return false
+		}
+	}
+	if len(snap.Models) > 0 {
+		if _, found := globalRouterAnthropicSnapshotModel(provider, account, snap, model); !found {
+			return false
+		}
+	}
+	rawModel := strings.TrimPrefix(strings.TrimPrefix(model, "google/"), provider+"/")
+	if provider == "zcode" {
+		rawModel = stripZcodeProviderPrefix(rawModel)
+	}
+	formatted := provider + "/" + rawModel
+	for _, key := range []string{model, rawModel, formatted} {
+		if cd, inCooldown := modelCooldownForSnap(snap, key); inCooldown && cd.ResetTime != "" {
+			if reset, err := time.Parse(time.RFC3339, cd.ResetTime); err == nil && reset.After(now) {
+				return false
+			}
+		}
+	}
+	if provider == "commandcode" {
+		if snap.creditOnly() {
+			return true
+		}
+		if snap.Limits.Primary == nil && snap.RemainingCredits != nil && *snap.RemainingCredits <= 0 {
+			return false
+		}
+	}
+	if snap.Limits.Primary != nil {
+		if _, _, _, _, _, _, exhausted := evalQuotaGroup(snap.Limits.Primary, policy.MinQuotaPct); exhausted {
+			return false
+		}
+	} else if provider == "zcode" {
+		return false
+	}
+	if block := apiSnapshot.Blocked(provider, account, rawModel, now); !block.Until.IsZero() {
+		return false
+	}
+	return true
+}
+
+func globalRouterRouteHealthy(
+	p Paths, policy ResolvedSpacePolicy, target globalRouterResolvedRoute,
+	snaps map[string]AccountQuotaSnap,
+	apiSnapshot apipool.Snapshot, apiErr error,
+	googleSnapshot geminiquota.Snapshot, googleErr error,
+	now time.Time,
+) bool {
+	if target.Offline || len(target.CredentialIDs) == 0 {
+		return false
+	}
+	switch target.ProviderID {
+	case googleStudioKeys.ID:
+		if apiErr != nil || googleErr != nil {
+			return false
+		}
+		if until := googleSnapshot.RoutingPauseUntil(target.Model); until.After(now) {
+			return false
+		}
+		if block := apiSnapshot.Blocked(googleStudioKeys.ID, "", target.Model, now); !block.Until.IsZero() {
+			return false
+		}
+		for _, id := range target.CredentialIDs {
+			cred := target.Credentials[id]
+			key := geminiquota.Key{ID: id, Project: cred.project}
+			if block := googleKeyCooldown(googleSnapshot, apiSnapshot, key, target.Model, now); block.until.IsZero() {
+				return true
+			}
+		}
+		return false
+	case "zcode", "commandcode":
+		for _, id := range target.CredentialIDs {
+			if globalRouterAnthropicAccountReady(target.ProviderID, id, target.Model, snaps, policy, apiSnapshot, apiErr, now) {
+				return true
+			}
+		}
+		return false
+	default:
+		return globalRouterRouteAvailable(target, apiSnapshot, apiErr, now)
+	}
+}
+
 func globalRouterModelMatchesRoute(m ModelInfoSnap, target globalRouterResolvedRoute) bool {
 	id := strings.TrimSpace(m.ID)
 	if id == "" {
 		return false
+	}
+	switch target.ProviderID {
+	case googleStudioKeys.ID:
+		if strings.EqualFold(id, target.Model) {
+			return true
+		}
+		if raw := googleStudioModelID(id); raw != "" && strings.EqualFold(raw, target.Model) {
+			return true
+		}
+		if raw, ok := strings.CutPrefix(id, googleStudioKeys.ID+"/"); ok && strings.EqualFold(raw, target.Model) {
+			return true
+		}
+		return false
+	case "zcode", "commandcode":
+		if globalRouterModelMatchesAnthropic(target.ProviderID, id, target.Model) {
+			return true
+		}
 	}
 	if target.ProviderID == "go" || target.ProviderID == "zen" {
 		if source, raw := routerOpencodeModelSource(m); source != "" && strings.EqualFold(raw, target.Model) {
@@ -661,6 +947,31 @@ func globalRouterRouteModelInfo(p Paths, reg Registry, st PoolStatus, snaps map[
 				normalized.ID = target.Model
 				return normalized, true
 			}
+		}
+	case googleStudioKeys.ID:
+		for _, m := range loadWorkerAPICatalogWithManual(p, googleStudioKeys) {
+			if globalRouterModelMatchesRoute(m, target) {
+				normalized := m
+				normalized.ID = target.Model
+				return normalized, true
+			}
+		}
+	case "zcode":
+		for _, id := range zcodeCodingPlanSourceModels() {
+			m := normalizeZcodeModel(ModelInfoSnap{ID: id, Name: id})
+			if globalRouterModelMatchesAnthropic("zcode", m.ID, target.Model) {
+				return ModelInfoSnap{ID: target.Model, Name: m.Name, ReasoningLevels: slices.Clone(m.ReasoningLevels), ReasoningDefault: m.ReasoningDefault}, true
+			}
+		}
+		if raw := strings.TrimSpace(target.Model); raw != "" {
+			m := normalizeZcodeModel(ModelInfoSnap{ID: raw, Name: raw})
+			return ModelInfoSnap{ID: target.Model, Name: m.Name, ReasoningLevels: slices.Clone(m.ReasoningLevels), ReasoningDefault: m.ReasoningDefault}, true
+		}
+	case "commandcode":
+		// Snapshot catalogs supply endpoint support; without one, keep a
+		// minimal chat-compatible model description.
+		if raw := strings.TrimSpace(target.Model); raw != "" {
+			return ModelInfoSnap{ID: target.Model, Name: raw, SupportedEndpoints: []string{commandcode.Chat}}, true
 		}
 	case "go", "zen":
 		// Manual catalog entries can add model names and reasoning levels even
@@ -1043,6 +1354,7 @@ func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string
 	}
 	out := map[string][]OrchestratorModel{}
 	snapshot, snapshotErr := apipool.Store{DataDir: p.DataDir}.Load()
+	googleSnapshot, googleErr := geminiquota.Store{DataDir: p.DataDir}.Load()
 	now := time.Now()
 	for _, model := range cfg.Models {
 		if !model.Enabled {
@@ -1060,7 +1372,7 @@ func buildGlobalRouterStrictModels(reg Registry, st PoolStatus, snaps map[string
 					continue
 				}
 				target, terr := resolveGlobalRouterRouteTarget(p, reg, policy, model, route, i, exclude)
-				if terr != nil || !globalRouterRouteAvailable(target, snapshot, snapshotErr, now) {
+				if terr != nil || !globalRouterRouteHealthy(p, policy, target, snaps, snapshot, snapshotErr, googleSnapshot, googleErr, now) {
 					continue
 				}
 				info, ok := globalRouterRouteModelInfo(p, reg, st, snaps, target)
@@ -1187,6 +1499,10 @@ func buildGlobalRouterStatus(p Paths, ws WorkspaceResolution) (globalRouterStatu
 	if err != nil {
 		return globalRouterStatus{}, err
 	}
+	return buildGlobalRouterStatusForConfig(p, ws, cfg)
+}
+
+func buildGlobalRouterStatusForConfig(p Paths, ws WorkspaceResolution, cfg GlobalRouterConfig) (globalRouterStatus, error) {
 	reg, err := loadRegistry(p)
 	if err != nil {
 		return globalRouterStatus{}, err
@@ -1203,6 +1519,7 @@ func buildGlobalRouterStatus(p Paths, ws WorkspaceResolution) (globalRouterStatu
 		Sources:     buildGlobalRouterSources(p, reg, st, snaps),
 	}
 	snapshot, snapshotErr := apipool.Store{DataDir: p.DataDir}.Load()
+	googleSnapshot, googleErr := geminiquota.Store{DataDir: p.DataDir}.Load()
 	now := time.Now()
 	for _, model := range cfg.Models {
 		ms := globalRouterModelStatus{TotalRoutes: len(model.Routes)}
@@ -1214,7 +1531,7 @@ func buildGlobalRouterStatus(p Paths, ws WorkspaceResolution) (globalRouterStatu
 					continue
 				}
 				target, terr := resolveGlobalRouterRouteTarget(p, reg, policy, model, route, i, nil)
-				if terr == nil && globalRouterRouteAvailable(target, snapshot, snapshotErr, now) {
+				if terr == nil && globalRouterRouteHealthy(p, policy, target, snaps, snapshot, snapshotErr, googleSnapshot, googleErr, now) {
 					ms.HealthyRoutes++
 				}
 			}
@@ -1292,7 +1609,7 @@ func buildGlobalRouterSources(p Paths, reg Registry, st PoolStatus, snaps map[st
 		}
 		return apiCatalogs[id]
 	}
-	for _, id := range []string{"go", "zen", openRouterProvider} {
+	for _, id := range []string{"go", "zen", openRouterProvider, googleStudioKeys.ID, "zcode", "commandcode"} {
 		getCollector(id)
 	}
 	for _, id := range reg.APIKeyProviderOrder {
@@ -1309,9 +1626,49 @@ func buildGlobalRouterSources(p Paths, reg Registry, st PoolStatus, snaps map[st
 				}
 			}
 		}
+		if isZcodeOpencodeAccount(a.Harness, a.Provider, a.AuthProvider) {
+			for _, model := range a.EnabledModels {
+				raw := strings.TrimSpace(model)
+				if raw == "" {
+					continue
+				}
+				normalized := normalizeZcodeModel(ModelInfoSnap{ID: raw, Name: raw})
+				if normalized.ID != "" && isRouterChatModel(normalized) {
+					getCollector("zcode").add(normalized.ID, raw)
+				}
+			}
+		}
+		if a.Harness == "opencode" && a.Provider == "" && isCommandCodeAuthProvider(a.AuthProvider) {
+			for _, model := range a.EnabledModels {
+				if raw, ok := commandcode.RawID(model); ok && isRouterChatModel(ModelInfoSnap{ID: model}) {
+					getCollector("commandcode").add(raw, raw)
+				}
+			}
+		}
 	}
 	for accID, snap := range snaps {
 		if snap.Status != "ok" {
+			continue
+		}
+		if isCommandCodeAuthProvider(snap.Provider) {
+			for _, raw := range snap.Models {
+				if id, ok := commandcode.RawID(raw.ID); ok && isRouterChatModel(raw) {
+					getCollector("commandcode").add(id, raw.Name)
+				}
+			}
+			continue
+		}
+		if isZcodeOpencodeSnapshot("opencode", accID, withZcodeSnapshotAccount(accID, snap)) || strings.EqualFold(strings.TrimSpace(snap.Harness), "zcode") {
+			withAcc := withZcodeSnapshotAccount(accID, snap)
+			for _, raw := range withAcc.Models {
+				m := normalizeCatalogModelForAccount("opencode", accID, withAcc, raw)
+				if skipModelInCatalogForAccount("opencode", accID, withAcc, m) || isDecisionOnlyModel(m) || !isRouterChatModel(m) {
+					continue
+				}
+				if id := stripZcodeProviderPrefix(m.ID); id != "" {
+					getCollector("zcode").add(id, m.Name)
+				}
+			}
 			continue
 		}
 		for _, raw := range snap.Models {
@@ -1322,6 +1679,12 @@ func buildGlobalRouterSources(p Paths, reg Registry, st PoolStatus, snaps map[st
 			if source, id := routerOpencodeModelSource(m); source != "" {
 				getCollector(source).add(id, m.Name)
 			}
+		}
+	}
+	for _, id := range zcodeCodingPlanSourceModels() {
+		normalized := normalizeZcodeModel(ModelInfoSnap{ID: id, Name: id})
+		if normalized.ID != "" {
+			getCollector("zcode").add(normalized.ID, normalized.Name)
 		}
 	}
 	for _, provider := range reg.opencodeAPIKeyProviders() {
@@ -1340,6 +1703,18 @@ func buildGlobalRouterSources(p Paths, reg Registry, st PoolStatus, snaps map[st
 				}
 			}
 		case googleStudioKeys.ID:
+			for _, m := range loadWorkerAPICatalogWithManual(p, googleStudioKeys) {
+				if raw := googleStudioModelID(m.ID); raw != "" && isRouterChatModel(m) {
+					getCollector(googleStudioKeys.ID).add(raw, m.Name)
+				}
+			}
+			for _, k := range append(append([]APIKeyEntry{}, loadGlobalRouterAPIKeys(p, provider)...), loadGlobalRouterOverrideAPIKeys(p, provider)...) {
+				for _, model := range k.EnabledModels {
+					if raw := googleStudioModelID(model); raw != "" && isRouterChatModel(ModelInfoSnap{ID: model}) {
+						getCollector(googleStudioKeys.ID).add(raw, raw)
+					}
+				}
+			}
 		default:
 			for _, m := range provider.Models {
 				if isRouterChatModel(ModelInfoSnap{ID: m.ID}) {
@@ -1353,8 +1728,14 @@ func buildGlobalRouterSources(p Paths, reg Registry, st PoolStatus, snaps map[st
 			}
 		}
 	}
-	for _, providerID := range []string{"go", "zen", openRouterProvider} {
+	for _, providerID := range []string{"go", "zen", openRouterProvider, googleStudioKeys.ID} {
 		for _, m := range loadManualAPIModels(p, providerID) {
+			if providerID == googleStudioKeys.ID {
+				if raw := googleStudioModelID(googleOpencodeProvider + "/" + m.ID); raw != "" {
+					getCollector(providerID).add(raw, m.Name)
+				}
+				continue
+			}
 			if isRouterChatModel(ModelInfoSnap{ID: m.ID}) {
 				getCollector(providerID).add(m.ID, m.Name)
 			}
@@ -1362,7 +1743,7 @@ func buildGlobalRouterSources(p Paths, reg Registry, st PoolStatus, snaps map[st
 	}
 
 	apiSource := make([]globalRouterAPIProviderSource, 0, len(apiCatalogs))
-	orderedAPI := []string{"go", "zen", openRouterProvider}
+	orderedAPI := []string{"go", "zen", openRouterProvider, googleStudioKeys.ID, "zcode", "commandcode"}
 	for _, id := range reg.APIKeyProviderOrder {
 		if _, ok := apiCatalogs[id]; ok && !slices.Contains(orderedAPI, id) && id != googleStudioKeys.ID {
 			orderedAPI = append(orderedAPI, id)
@@ -1381,6 +1762,12 @@ func buildGlobalRouterSources(p Paths, reg Registry, st PoolStatus, snaps map[st
 			label = "OpenCode Zen"
 		case openRouterProvider:
 			label = "OpenRouter"
+		case googleStudioKeys.ID:
+			label = googleStudioKeys.Label
+		case "zcode":
+			label = zcodeOpencodeLabel
+		case "commandcode":
+			label = "Command Code"
 		default:
 			if provider, ok := reg.apiKeyProvider(id); ok && strings.TrimSpace(provider.Label) != "" {
 				label = provider.Label
@@ -1452,7 +1839,386 @@ func zcodeCodingPlanSourceModels() []string {
 	return zcodecatalog.CodingPlanModels()
 }
 
-const globalRouterUsage = "usage: herdr-pool global-router <status|set-strict|toggle|save|remove> ..."
+func globalRouterSeedSlug(raw string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		valid := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+		if valid {
+			b.WriteRune(r)
+			lastDash = false
+			continue
+		}
+		if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	out := strings.TrimLeft(b.String(), "-._")
+	if out == "" {
+		out = "model"
+	}
+	if len(out) > 64 {
+		out = out[:64]
+	}
+	return out
+}
+
+func globalRouterSeedUniqueID(base string, used map[string]bool) string {
+	base = globalRouterSeedSlug(base)
+	if !used[base] {
+		used[base] = true
+		return base
+	}
+	for i := 2; ; i++ {
+		suffix := "-" + strconv.Itoa(i)
+		prefix := base
+		if len(prefix)+len(suffix) > 64 {
+			prefix = prefix[:64-len(suffix)]
+		}
+		candidate := prefix + suffix
+		if !used[candidate] {
+			used[candidate] = true
+			return candidate
+		}
+	}
+}
+
+func buildGlobalRouterSeedConfig(p Paths, ws WorkspaceResolution) (GlobalRouterConfig, error) {
+	reg, err := loadRegistry(p)
+	if err != nil {
+		return GlobalRouterConfig{}, err
+	}
+	st, err := computeCurrentStatus(p, reg)
+	if err != nil {
+		return GlobalRouterConfig{}, err
+	}
+	snaps := fetchAllQuotaSnapshots(st)
+	sources := buildGlobalRouterSources(p, reg, st, snaps)
+	cfg := GlobalRouterConfig{Version: globalRouterConfigVersion, StrictJEV: true, Models: []GlobalRouterModel{}}
+	usedIDs := map[string]bool{}
+	addModel := func(rawID, name, kind string, routes []GlobalRouterRoute, idSuffix string) {
+		if len(routes) == 0 {
+			return
+		}
+		if strings.TrimSpace(name) == "" {
+			name = rawID
+		}
+		base := globalRouterSeedSlug(rawID)
+		if usedIDs[base] && idSuffix != "" {
+			base = globalRouterSeedSlug(idSuffix + "-" + rawID)
+		}
+		id := globalRouterSeedUniqueID(base, usedIDs)
+		cfg.Models = append(cfg.Models, GlobalRouterModel{
+			ID: id, Name: name, Kind: kind, Enabled: true, Strategy: StrategySmallestFirst,
+			Tier: "auto", Routes: routes,
+		})
+	}
+
+	type groupedSeedModel struct {
+		rawID  string
+		name   string
+		routes []GlobalRouterRoute
+	}
+	groups := map[string]int{}
+	var grouped []groupedSeedModel
+	addRoute := func(providerID, rawID, name string) {
+		key := strings.TrimSpace(rawID)
+		if key == "" {
+			return
+		}
+		idx, ok := groups[key]
+		if !ok {
+			idx = len(grouped)
+			groups[key] = idx
+			grouped = append(grouped, groupedSeedModel{rawID: key, name: strings.TrimSpace(name)})
+		}
+		if (grouped[idx].name == "" || grouped[idx].name == key) && strings.TrimSpace(name) != "" && strings.TrimSpace(name) != key {
+			grouped[idx].name = strings.TrimSpace(name)
+		}
+		for _, route := range grouped[idx].routes {
+			if route.Provider == providerID && route.Model == key {
+				return
+			}
+		}
+		grouped[idx].routes = append(grouped[idx].routes, GlobalRouterRoute{Provider: providerID, Model: key, Enabled: true})
+	}
+
+	var googleProvider, zcodeProvider, commandCodeProvider *globalRouterAPIProviderSource
+	openAIProviders := []globalRouterAPIProviderSource{}
+	for i := range sources.APIProviders {
+		provider := &sources.APIProviders[i]
+		switch provider.ID {
+		case googleStudioKeys.ID:
+			googleProvider = provider
+		case "zcode":
+			zcodeProvider = provider
+		case "commandcode":
+			commandCodeProvider = provider
+		default:
+			openAIProviders = append(openAIProviders, *provider)
+		}
+	}
+	for _, provider := range openAIProviders {
+		for _, model := range provider.Models {
+			addRoute(provider.ID, model.ID, model.Name)
+		}
+	}
+	for _, group := range grouped {
+		addModel(group.rawID, group.name, "api_pool", group.routes, "")
+	}
+	if googleProvider != nil {
+		for _, model := range googleProvider.Models {
+			addModel(model.ID, model.Name, "api_pool", []GlobalRouterRoute{{
+				Provider: googleStudioKeys.ID, Model: model.ID, Enabled: true,
+			}}, googleStudioKeys.ID)
+		}
+	}
+	if zcodeProvider != nil {
+		for _, model := range zcodeProvider.Models {
+			addModel(model.ID, model.Name, "api_pool", []GlobalRouterRoute{{
+				Provider: "zcode", Model: model.ID, Enabled: true,
+			}}, "zcode")
+		}
+	}
+	if commandCodeProvider != nil {
+		for _, model := range commandCodeProvider.Models {
+			addModel(model.ID, model.Name, "api_pool", []GlobalRouterRoute{{
+				Provider: "commandcode", Model: model.ID, Enabled: true,
+			}}, "commandcode")
+		}
+	}
+	for _, harness := range sources.NativeHarnesses {
+		if !globalRouterNativeHarnesses[harness.Harness] {
+			continue
+		}
+		for _, model := range harness.Models {
+			addModel(model.ID, model.Name, "native", []GlobalRouterRoute{{
+				Harness: harness.Harness, Model: model.ID, Enabled: true,
+			}}, harness.Harness)
+		}
+	}
+	return cfg, nil
+}
+
+func mergeGlobalRouterSeedModels(existing, generated GlobalRouterConfig) GlobalRouterConfig {
+	merged := cloneGlobalRouterConfig(existing)
+	if len(merged.Models) == 0 {
+		merged = cloneGlobalRouterConfig(generated)
+	} else {
+		seen := make(map[string]bool, len(merged.Models))
+		for _, model := range merged.Models {
+			seen[model.ID] = true
+		}
+		for _, model := range generated.Models {
+			if seen[model.ID] {
+				continue
+			}
+			seen[model.ID] = true
+			merged.Models = append(merged.Models, model)
+		}
+	}
+	merged.Version = globalRouterConfigVersion
+	merged.StrictJEV = true
+	return merged
+}
+
+type globalRouterAnthropicSelection struct {
+	ProviderID  string
+	AccountID   string
+	ModelRaw    string
+	Model       ModelInfoSnap
+	StagedModel string
+}
+
+type globalRouterAnthropicCandidate struct {
+	selection   globalRouterAnthropicSelection
+	harness     string
+	number      int
+	minPct      int
+	fiveHourPct int
+	weeklyPct   int
+	monthlyPct  int
+	tierRank    int
+	leases      int
+}
+
+func globalRouterLaunchStrategy(model GlobalRouterModel) string {
+	if model.Strategy == StrategyLargestFirst {
+		return StrategyLargestFirst
+	}
+	return StrategySmallestFirst
+}
+
+func globalRouterAnthropicRuntimeModel(provider, raw string, model GlobalRouterModel, info ModelInfoSnap, found bool) (ModelInfoSnap, string) {
+	if !found {
+		switch provider {
+		case "zcode":
+			info = normalizeZcodeModel(ModelInfoSnap{ID: raw, Name: raw})
+		case "commandcode":
+			info = ModelInfoSnap{ID: commandcode.Provider + "/" + raw, Name: raw, SupportedEndpoints: []string{commandcode.Chat}}
+		}
+	}
+	if provider == "zcode" {
+		info = normalizeZcodeModel(info)
+		raw = stripZcodeProviderPrefix(info.ID)
+		info.ID = zcodeOpencodeProvider + "/" + raw
+	} else {
+		raw = strings.TrimPrefix(raw, commandcode.Provider+"/")
+		info.ID = commandcode.Provider + "/" + raw
+		if len(info.SupportedEndpoints) == 0 {
+			info.SupportedEndpoints = []string{commandcode.Chat}
+		}
+	}
+	if levels := normalizeGlobalRouterLevels(model.ReasoningLevels); len(levels) > 0 {
+		if provider == "zcode" {
+			normalized := make([]string, 0, len(levels))
+			for _, level := range levels {
+				if effort := zcodecatalog.NormalizeEffort(level); effort != "" {
+					normalized = append(normalized, effort)
+				}
+			}
+			info.ReasoningLevels = normalized
+		} else {
+			info.ReasoningLevels = levels
+		}
+	}
+	if info.Name == "" {
+		info.Name = raw
+	}
+	return info, raw
+}
+
+func selectGlobalRouterAnthropicCandidate(
+	p Paths, reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap, policy ResolvedSpacePolicy,
+	model GlobalRouterModel, exclude map[string]bool, apiSnapshot apipool.Snapshot, apiErr error, now time.Time,
+) (globalRouterAnthropicSelection, error) {
+	leases := countLeasesByAccount(pruneAndListLeases(p))
+	accByID := make(map[string]AccountStatus, len(st.Accounts))
+	for _, acc := range st.Accounts {
+		accByID[acc.ID] = acc
+	}
+	strategy := globalRouterLaunchStrategy(model)
+	var candidates []globalRouterAnthropicCandidate
+	for i, route := range model.Routes {
+		if !route.Enabled {
+			continue
+		}
+		providerID := strings.TrimSpace(route.Provider)
+		if providerID != "zcode" && providerID != "commandcode" {
+			continue
+		}
+		target, err := resolveGlobalRouterRouteTarget(p, reg, policy, model, route, i, exclude)
+		if err != nil || target.Offline || len(target.CredentialIDs) == 0 {
+			continue
+		}
+		for _, account := range target.CredentialIDs {
+			snap, hasSnap := snaps[account]
+			if len(snaps) > 0 {
+				if !hasSnap || !globalRouterAnthropicAccountReady(providerID, account, target.Model, snaps, policy, apiSnapshot, apiErr, now) {
+					continue
+				}
+			}
+			info, found := ModelInfoSnap{}, false
+			if hasSnap {
+				info, found = globalRouterAnthropicSnapshotModel(providerID, account, snap, target.Model)
+			}
+			runtimeModel, raw := globalRouterAnthropicRuntimeModel(providerID, target.Model, model, info, found)
+			candidate := globalRouterAnthropicCandidate{
+				selection: globalRouterAnthropicSelection{
+					ProviderID: providerID, AccountID: account, ModelRaw: raw, Model: runtimeModel,
+				},
+				minPct: -1, fiveHourPct: -1, weeklyPct: -1, monthlyPct: -1, leases: leases[account],
+			}
+			if providerID == "zcode" {
+				candidate.selection.StagedModel = formatZcodeOpencodeModelID(runtimeModel)
+				candidate.harness = "zcode"
+			} else {
+				candidate.selection.StagedModel = commandcode.Provider + "/" + raw
+				candidate.harness = "opencode"
+			}
+			if hasSnap {
+				if acc, ok := accByID[account]; ok {
+					candidate.number = acc.Number
+					candidate.harness = acc.Harness
+				}
+				candidate.tierRank = planTierRank(candidate.harness, snap.PlanType)
+				if snap.Limits.Primary != nil && !snap.creditOnly() {
+					p5, pw, pm, minP, _, _, _ := evalQuotaGroup(snap.Limits.Primary, policy.MinQuotaPct)
+					candidate.fiveHourPct, candidate.weeklyPct, candidate.monthlyPct, candidate.minPct = p5, pw, pm, minP
+				}
+			}
+			candidates = append(candidates, candidate)
+		}
+	}
+	if len(candidates) == 0 {
+		return globalRouterAnthropicSelection{}, errors.New("no eligible ZCode or Command Code account is available")
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.leases != b.leases {
+			return a.leases < b.leases
+		}
+		if (a.minPct < 0) != (b.minPct < 0) {
+			return a.minPct >= 0
+		}
+		if strategy == StrategyLargestFirst {
+			if a.tierRank != b.tierRank {
+				return a.tierRank > b.tierRank
+			}
+			if a.minPct != b.minPct {
+				return a.minPct > b.minPct
+			}
+			if a.fiveHourPct != b.fiveHourPct {
+				return a.fiveHourPct > b.fiveHourPct
+			}
+			if a.weeklyPct != b.weeklyPct {
+				return a.weeklyPct > b.weeklyPct
+			}
+			if a.monthlyPct != b.monthlyPct {
+				return a.monthlyPct > b.monthlyPct
+			}
+		} else {
+			if a.tierRank != b.tierRank {
+				return a.tierRank < b.tierRank
+			}
+			if a.minPct != b.minPct {
+				return a.minPct < b.minPct
+			}
+			if a.fiveHourPct != b.fiveHourPct {
+				return a.fiveHourPct < b.fiveHourPct
+			}
+			if a.weeklyPct != b.weeklyPct {
+				return a.weeklyPct < b.weeklyPct
+			}
+			if a.monthlyPct != b.monthlyPct {
+				return a.monthlyPct < b.monthlyPct
+			}
+		}
+		if a.number != b.number {
+			return a.number < b.number
+		}
+		return a.selection.AccountID < b.selection.AccountID
+	})
+	return candidates[0].selection, nil
+}
+
+func selectGlobalRouterAnthropicLaunch(p Paths, ws WorkspaceResolution, model GlobalRouterModel, exclude map[string]bool) (globalRouterAnthropicSelection, error) {
+	reg, err := loadRegistry(p)
+	if err != nil {
+		return globalRouterAnthropicSelection{}, err
+	}
+	st, err := computeCurrentStatus(p, reg)
+	if err != nil {
+		return globalRouterAnthropicSelection{}, err
+	}
+	snaps := fetchAllQuotaSnapshots(st)
+	policy := resolveWorkspacePolicy(reg, st.Profiles, ws)
+	apiSnapshot, apiErr := (apipool.Store{DataDir: p.DataDir}).Load()
+	return selectGlobalRouterAnthropicCandidate(p, reg, st, snaps, policy, model, exclude, apiSnapshot, apiErr, time.Now())
+}
+
+const globalRouterUsage = "usage: herdr-pool global-router <status|set-strict|toggle|save|seed|remove> ..."
 
 func cmdGlobalRouter(p Paths, args []string) {
 	if len(args) == 0 {
@@ -1478,6 +2244,8 @@ func cmdGlobalRouter(p Paths, args []string) {
 		fs.Int64("revision", -1, "current global router revision")
 		fs.String("file", "", "path to the complete global router configuration JSON")
 		fs.String("config-json", "", "complete global router configuration JSON")
+	case "seed":
+		fs.Bool("apply", false, "write imported models to global-router.json")
 	default:
 		fatal("%s", globalRouterUsage)
 	}
@@ -1563,6 +2331,44 @@ func cmdGlobalRouter(p Paths, args []string) {
 			fatal("%v", err)
 		}
 		printJSON(statusFor())
+	case "seed":
+		apply, err := strconv.ParseBool(strings.TrimSpace(fs.Lookup("apply").Value.String()))
+		if err != nil {
+			fatal("--apply must be true or false")
+		}
+		reg, err := loadRegistry(p)
+		if err != nil {
+			fatal("%v", err)
+		}
+		ws, err := resolveSpaceWorkspace(p, reg, "", *spaceFlag, *spaceIDFlag, false)
+		if err != nil {
+			fatal("%v", err)
+		}
+		generated, err := buildGlobalRouterSeedConfig(p, ws)
+		if err != nil {
+			fatal("%v", err)
+		}
+		if !apply {
+			existing, err := loadGlobalRouterConfig(p)
+			if err != nil {
+				fatal("%v", err)
+			}
+			preview := mergeGlobalRouterSeedModels(existing, generated)
+			preview.Revision = existing.Revision
+			status, err := buildGlobalRouterStatusForConfig(p, ws, preview)
+			if err != nil {
+				fatal("%v", err)
+			}
+			printJSON(status)
+			return
+		}
+		if _, err := updateGlobalRouterConfig(p, nil, func(cfg *GlobalRouterConfig) error {
+			*cfg = mergeGlobalRouterSeedModels(*cfg, generated)
+			return nil
+		}); err != nil {
+			fatal("%v", err)
+		}
+		printJSON(statusFor())
 	case "save":
 		if revisionFlag < 0 {
 			fatal("--revision is required")
@@ -1596,6 +2402,12 @@ func cmdGlobalRouter(p Paths, args []string) {
 		}
 		if decoder.Decode(new(json.RawMessage)) != io.EOF {
 			fatal("invalid global router configuration: trailing data")
+		}
+		var strictProbe struct {
+			StrictJEV *bool `json:"strict_jev"`
+		}
+		if err := json.Unmarshal(raw, &strictProbe); err == nil && strictProbe.StrictJEV == nil && len(payload.Models) > 0 {
+			payload.StrictJEV = true
 		}
 		if payload.Version == 0 {
 			payload.Version = globalRouterConfigVersion
