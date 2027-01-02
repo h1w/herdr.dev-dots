@@ -2354,6 +2354,178 @@ func globalRouterSeedUniqueID(base string, used map[string]bool) string {
 	}
 }
 
+const globalRouterSeedMaxUncuratedCatalog = 15
+
+func buildGlobalRouterSeedSources(p Paths, reg Registry, st PoolStatus, snaps map[string]AccountQuotaSnap) globalRouterSources {
+	full := buildGlobalRouterSources(p, reg, st, snaps)
+	apiNames := map[string]map[string]string{}
+	for _, prov := range full.APIProviders {
+		names := make(map[string]string, len(prov.Models))
+		for _, m := range prov.Models {
+			names[strings.ToLower(m.ID)] = m.Name
+		}
+		apiNames[prov.ID] = names
+	}
+	nativeNames := map[string]map[string]string{}
+	for _, h := range full.NativeHarnesses {
+		names := make(map[string]string, len(h.Models))
+		for _, m := range h.Models {
+			names[strings.ToLower(m.ID)] = m.Name
+		}
+		nativeNames[h.Harness] = names
+	}
+	lookupAPIName := func(providerID, rawID string) string {
+		if n := apiNames[providerID][strings.ToLower(rawID)]; n != "" {
+			return n
+		}
+		return rawID
+	}
+	lookupNativeName := func(harness, rawID string) string {
+		if n := nativeNames[harness][strings.ToLower(rawID)]; n != "" {
+			return n
+		}
+		return rawID
+	}
+
+	apiCatalogs := map[string]*globalRouterModelCollector{}
+	getCollector := func(id string) *globalRouterModelCollector {
+		if apiCatalogs[id] == nil {
+			apiCatalogs[id] = &globalRouterModelCollector{}
+		}
+		return apiCatalogs[id]
+	}
+
+	// Only import explicitly enabled models from OAuth/CLI accounts.
+	for _, a := range reg.Accounts {
+		if a.Pending {
+			continue
+		}
+		if isRouterOpencodeAccount(a) {
+			for _, model := range a.EnabledModels {
+				if source, raw := routerOpencodeModelSource(ModelInfoSnap{ID: model}); source != "" && isRouterChatModel(ModelInfoSnap{ID: raw}) {
+					getCollector(source).add(raw, lookupAPIName(source, raw))
+				}
+			}
+		}
+		if isZcodeOpencodeAccount(a.Harness, a.Provider, a.AuthProvider) {
+			for _, model := range a.EnabledModels {
+				raw := strings.TrimSpace(model)
+				if raw == "" {
+					continue
+				}
+				normalized := normalizeZcodeModel(ModelInfoSnap{ID: raw, Name: raw})
+				if normalized.ID != "" && isRouterChatModel(normalized) {
+					getCollector("zcode").add(normalized.ID, lookupAPIName("zcode", normalized.ID))
+				}
+			}
+		}
+		if a.Harness == "opencode" && a.Provider == "" && isCommandCodeAuthProvider(a.AuthProvider) {
+			for _, model := range a.EnabledModels {
+				if raw, ok := commandcode.RawID(model); ok && isRouterChatModel(ModelInfoSnap{ID: model}) {
+					getCollector("commandcode").add(raw, lookupAPIName("commandcode", raw))
+				}
+			}
+		}
+	}
+
+	// For API-key providers, import models explicitly enabled on enabled keys.
+	// If no key specifies EnabledModels, only fall back to the provider's catalog
+	// when it is a small curated set (never dumping hundreds of unchecked catalog models).
+	for _, provider := range reg.opencodeAPIKeyProviders() {
+		keys := globalRouterEffectiveAPIKeys(p, provider)
+		enabledKeys := make([]APIKeyEntry, 0, len(keys))
+		for _, k := range keys {
+			if k.Enabled && validAPIKey(k.APIKey) {
+				enabledKeys = append(enabledKeys, k)
+			}
+		}
+		if len(enabledKeys) == 0 {
+			continue
+		}
+		col := getCollector(provider.ID)
+		explicitCount := 0
+		for _, k := range enabledKeys {
+			for _, model := range k.EnabledModels {
+				switch provider.ID {
+				case openRouterProvider:
+					if id := routerOpenRouterModelID(model); id != "" && isRouterChatModel(ModelInfoSnap{ID: model}) {
+						col.add(id, lookupAPIName(provider.ID, id))
+						explicitCount++
+					}
+				case googleStudioKeys.ID:
+					if raw := googleStudioModelID(model); raw != "" && isRouterChatModel(ModelInfoSnap{ID: model}) {
+						col.add(raw, lookupAPIName(provider.ID, raw))
+						explicitCount++
+					}
+				default:
+					raw := normalizeGlobalRouterRawModel(provider.ID, model)
+					if raw != "" && isRouterChatModel(ModelInfoSnap{ID: raw}) {
+						col.add(raw, lookupAPIName(provider.ID, raw))
+						explicitCount++
+					}
+				}
+			}
+		}
+		if explicitCount == 0 {
+			for _, prov := range full.APIProviders {
+				if prov.ID == provider.ID && len(prov.Models) > 0 && len(prov.Models) <= globalRouterSeedMaxUncuratedCatalog {
+					for _, m := range prov.Models {
+						col.add(m.ID, m.Name)
+					}
+					break
+				}
+			}
+		}
+	}
+
+	apiSource := make([]globalRouterAPIProviderSource, 0, len(apiCatalogs))
+	orderedAPI := []string{"go", "zen", openRouterProvider, googleStudioKeys.ID, "zcode", "commandcode"}
+	for _, id := range reg.APIKeyProviderOrder {
+		if _, ok := apiCatalogs[id]; ok && !slices.Contains(orderedAPI, id) && id != googleStudioKeys.ID {
+			orderedAPI = append(orderedAPI, id)
+		}
+	}
+	for _, id := range orderedAPI {
+		collector := apiCatalogs[id]
+		if collector == nil || len(collector.models) == 0 {
+			continue
+		}
+		label := id
+		for _, prov := range full.APIProviders {
+			if prov.ID == id {
+				label = prov.Label
+				break
+			}
+		}
+		apiSource = append(apiSource, globalRouterAPIProviderSource{ID: id, Label: label, Models: collector.finish()})
+	}
+
+	nativeSource := make([]globalRouterNativeHarnessSource, 0, 4)
+	for _, spec := range harnessSpecs {
+		h := spec.Meta.ID
+		if !globalRouterNativeHarnesses[h] {
+			continue
+		}
+		collector := &globalRouterModelCollector{}
+		for _, a := range reg.Accounts {
+			if a.Pending || !strings.EqualFold(a.Harness, h) || a.AuthProvider != "" || a.Provider != "" {
+				continue
+			}
+			for _, model := range a.EnabledModels {
+				if isRouterChatModel(ModelInfoSnap{ID: model}) {
+					collector.add(model, lookupNativeName(h, model))
+				}
+			}
+		}
+		if len(collector.models) > 0 {
+			nativeSource = append(nativeSource, globalRouterNativeHarnessSource{
+				Harness: h, Label: spec.Meta.Label, Models: collector.finish(),
+			})
+		}
+	}
+	return globalRouterSources{APIProviders: apiSource, NativeHarnesses: nativeSource}
+}
+
 func buildGlobalRouterSeedConfig(p Paths, ws WorkspaceResolution) (GlobalRouterConfig, error) {
 	reg, err := loadRegistry(p)
 	if err != nil {
@@ -2364,7 +2536,7 @@ func buildGlobalRouterSeedConfig(p Paths, ws WorkspaceResolution) (GlobalRouterC
 		return GlobalRouterConfig{}, err
 	}
 	snaps := fetchAllQuotaSnapshots(st)
-	sources := buildGlobalRouterSources(p, reg, st, snaps)
+	sources := buildGlobalRouterSeedSources(p, reg, st, snaps)
 	cfg := GlobalRouterConfig{Version: globalRouterConfigVersion, StrictJEV: true, Models: []GlobalRouterModel{}}
 	usedIDs := map[string]bool{}
 	addModel := func(rawID, name, kind string, routes []GlobalRouterRoute, idSuffix string) {
@@ -2466,6 +2638,39 @@ func buildGlobalRouterSeedConfig(p Paths, ws WorkspaceResolution) (GlobalRouterC
 	}
 	for _, harness := range sources.NativeHarnesses {
 		if !globalRouterNativeHarnesses[harness.Harness] {
+			continue
+		}
+		if harness.Harness == "agy" {
+			type agyVariantGroup struct {
+				base   string
+				routes []GlobalRouterRoute
+			}
+			byBase := map[string]int{}
+			var agyGroups []agyVariantGroup
+			for _, model := range harness.Models {
+				if base, _, hasEffort := splitNativeEffortModel("agy", model.ID, ""); hasEffort {
+					idx, ok := byBase[strings.ToLower(base)]
+					if !ok {
+						idx = len(agyGroups)
+						byBase[strings.ToLower(base)] = idx
+						agyGroups = append(agyGroups, agyVariantGroup{base: base})
+					}
+					agyGroups[idx].routes = append(agyGroups[idx].routes, GlobalRouterRoute{
+						Harness: "agy", Model: model.ID, Enabled: true,
+					})
+					continue
+				}
+				addModel(model.ID, model.Name, "native", []GlobalRouterRoute{{
+					Harness: "agy", Model: model.ID, Enabled: true,
+				}}, "agy")
+			}
+			for _, g := range agyGroups {
+				if len(g.routes) == 1 {
+					addModel(g.routes[0].Model, g.routes[0].Model, "native", g.routes, "agy")
+				} else {
+					addModel(g.base, g.base, "native", g.routes, "agy")
+				}
+			}
 			continue
 		}
 		for _, model := range harness.Models {

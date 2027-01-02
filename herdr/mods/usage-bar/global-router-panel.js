@@ -166,6 +166,8 @@ function routeProtocol(provider, modelId) {
   return "openai";
 }
 
+const MODEL_LIST_PAGE_SIZE = 20;
+
 const ROUTE_EFFORT_OPTIONS = [
   { value: "", label: "Auto" },
   { value: "off", label: "Off" },
@@ -241,6 +243,8 @@ export class GlobalRouterPanel {
     this.formError = "";
     this.draft = null;
     this.expandedId = null;
+    this.listQuery = "";
+    this.listPage = 0;
     this.generation = 0;
 
     this.idInput = InputState.new({ placeholder: "Model ID (slug, e.g. deepseek-v4.1-flash-1214)" });
@@ -250,9 +254,10 @@ export class GlobalRouterPanel {
     this.customModelInput = InputState.new({ placeholder: "Custom model ID (optional, if not in list)" });
     this.modelSearchInput = InputState.new({ placeholder: "Search models (e.g. deepseek)…" });
     this.quickSearchInput = InputState.new({ placeholder: "Quick add: search across ALL providers (e.g. deepseek 1214)…" });
+    this.listSearchInput = InputState.new({ placeholder: "Filter configured models…" });
     this.inputs = [
       this.idInput, this.nameInput, this.noteInput, this.cardModelInput,
-      this.customModelInput, this.modelSearchInput, this.quickSearchInput,
+      this.customModelInput, this.modelSearchInput, this.quickSearchInput, this.listSearchInput,
     ];
     this.idInput.on("change", (_event, cx) => {
       if (this.draft) {
@@ -294,6 +299,11 @@ export class GlobalRouterPanel {
       if (this.draft) this.draft.quickQuery = this.quickSearchInput.value();
       cx?.notify?.();
     });
+    this.listSearchInput.on("change", (_event, cx) => {
+      this.listQuery = this.listSearchInput.value();
+      this.listPage = 0;
+      cx?.notify?.();
+    });
   }
 
   get remote() {
@@ -329,6 +339,9 @@ export class GlobalRouterPanel {
     this.formError = "";
     this.draft = null;
     this.expandedId = null;
+    this.listQuery = "";
+    this.listPage = 0;
+    this.listSearchInput.set_value("");
   }
 
   close() {
@@ -1219,11 +1232,29 @@ export class GlobalRouterPanel {
         }))));
   }
 
+  filteredModels() {
+    const models = this.config?.models ?? [];
+    const query = String(this.listQuery || "").trim();
+    if (!query) return models;
+    return models.filter((model) => {
+      const routeText = (model.routes ?? [])
+        .map((r) => `${r.provider} ${this.sourceLabel(r.provider)} ${r.model}`)
+        .join(" ");
+      return matchesSearchQuery(`${model.id} ${model.name} ${model.kind} ${model.note} ${routeText}`, query);
+    });
+  }
+
   render(t) {
     const p = this.idPrefix;
     const config = this.config;
     const models = config?.models ?? [];
     const enabledCount = models.filter((model) => model.enabled !== false).length;
+    const filtered = this.filteredModels();
+    const totalPages = Math.max(1, Math.ceil(filtered.length / MODEL_LIST_PAGE_SIZE));
+    const page = Math.min(Math.max(0, this.listPage), totalPages - 1);
+    const pageStart = page * MODEL_LIST_PAGE_SIZE;
+    const visibleModels = filtered.slice(pageStart, pageStart + MODEL_LIST_PAGE_SIZE);
+    const showListTools = models.length > 8 || Boolean(String(this.listQuery || "").trim());
     return v_flex().id(`${p}-panel`).w_full().flex_shrink_0()
       .rounded(7).bg(t.surface).border_1().border_color(t.border).overflow_hidden()
       .child(h_flex().w_full().flex_shrink_0().gap(8).items_center().justify_between().p(9)
@@ -1231,11 +1262,11 @@ export class GlobalRouterPanel {
           .child(h_flex().gap(6).items_center().flex_wrap()
             .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Global Router"))
             .when(Boolean(config), (el) => el.child(fieldLabel(t, `v${config.revision}`)))
-            .when(Boolean(config), (el) => el.child(fieldLabel(t, `${enabledCount} enabled`))))
+            .when(Boolean(config), (el) => el.child(fieldLabel(t, `${enabledCount}/${models.length} enabled`))))
           .child(fieldLabel(t, "Model routing for JEV and agent spawning")))
         .child(h_flex().gap(6).items_center()
           .child(button(t, `${p}-seed`, "Import / Seed from providers", (_event, cx) => this.seedFromProviders(cx),
-            { disabled: !this.canEdit, description: "Import / Seed from providers" }))
+            { disabled: !this.canEdit, description: "Import currently enabled models from your accounts & API keys" }))
           .child(button(t, `${p}-refresh`, this.loading ? "Loading…" : "Refresh", (_event, cx) => this.refresh(cx),
             { disabled: this.loading || this.busy, description: "Refresh Global Router status" }))
           .child(button(t, `${p}-add-model`, "+ Add model", (_event, cx) => this.beginEdit(null, cx),
@@ -1253,6 +1284,19 @@ export class GlobalRouterPanel {
         .child(this.loading ? "Loading Global Router…" : "Global Router status not loaded.")))
       .when(Boolean(this.draft), (el) => el.child(this.renderEditor(t)))
       .when(Boolean(this.status), (el) => el
+        .when(showListTools, (sec) => sec.child(h_flex().id(`${p}-list-tools`).w_full().flex_shrink_0()
+          .gap(6).items_center().px(9).py(6).border_t(1).border_color(t.border)
+          .child(this.renderInput(t, this.listSearchInput, `${p}-list-search`, false).flex_1().min_w(0))
+          .when(filtered.length > MODEL_LIST_PAGE_SIZE, (bar) => bar.child(h_flex().gap(4).items_center().flex_none()
+            .child(fieldLabel(t, `${pageStart + 1}–${pageStart + visibleModels.length} of ${filtered.length}`))
+            .child(button(t, `${p}-page-prev`, "‹", (_event, cx) => {
+              this.listPage = Math.max(0, page - 1);
+              cx?.notify?.();
+            }, { disabled: page === 0, description: "Previous page" }))
+            .child(button(t, `${p}-page-next`, "›", (_event, cx) => {
+              this.listPage = Math.min(totalPages - 1, page + 1);
+              cx?.notify?.();
+            }, { disabled: page >= totalPages - 1, description: "Next page" }))))))
         .child(h_flex().flex_shrink_0().gap(7).px(9).h(24).items_center().border_t(1).border_color(t.border)
           .child(div().w(23).flex_none())
           .child(div().flex_1().min_w(0).child(fieldLabel(t, "Model")))
@@ -1260,7 +1304,9 @@ export class GlobalRouterPanel {
         .child(v_flex().id(`${p}-model-list`).w_full().flex_shrink_0()
           .when(!models.length, (list) => list.child(div().id(`${p}-empty`).px(9).py(12)
             .text_size(10.5).text_color(t.muted).child("No Global Router models configured. Add a model to route requests.")))
-          .children(models.map((model) => this.renderModelRow(t, model)))))
+          .when(models.length > 0 && !visibleModels.length, (list) => list.child(div().id(`${p}-no-match`).px(9).py(12)
+            .text_size(10.5).text_color(t.muted).child("No models match your filter.")))
+          .children(visibleModels.map((model) => this.renderModelRow(t, model)))))
       .child(h_flex().w_full().flex_shrink_0().gap(6).justify_between().items_center().flex_wrap()
         .border_t(1).border_color(t.border).px(9).py(6)
         .child(div().text_size(10.5).text_color(t.muted)

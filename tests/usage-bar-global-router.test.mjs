@@ -992,3 +992,33 @@ test("native AGY effort-suffix routes render unified efforts pill and default ma
   assert.ok(containsText(expanded, "medium"));
   assert.ok(containsText(expanded, "low"));
 });
+
+test("paginates and filters large model lists so render stays bounded", async () => {
+  const status = baseStatus();
+  status.config.models = Array.from({ length: 45 }, (_, idx) => ({
+    id: `model-${String(idx + 1).padStart(2, "0")}`,
+    name: `Model ${idx + 1}`,
+    kind: "api_pool",
+    enabled: true,
+    strategy: "",
+    tier: "auto",
+    note: "",
+    card_model: "",
+    routes: [{ provider: "go", model: `m-${idx + 1}`, enabled: true }],
+  }));
+  const f = await panelFixture(status);
+  await f.loadFirst();
+  let tree = f.panel.render(theme);
+  assert.ok(findNode(tree, "gr-list-tools"));
+  assert.ok(findNode(tree, "gr-model-model-01"));
+  assert.ok(findNode(tree, "gr-model-model-20"));
+  assert.equal(findNode(tree, "gr-model-model-21"), undefined, "page 1 caps rendered rows at 20");
+  await click(f, "gr-page-next");
+  tree = f.panel.render(theme);
+  assert.equal(findNode(tree, "gr-model-model-20"), undefined);
+  assert.ok(findNode(tree, "gr-model-model-21"));
+  setInput(f.panel, f.panel.listSearchInput, "model-45", f.cx);
+  tree = f.panel.render(theme);
+  assert.ok(findNode(tree, "gr-model-model-45"));
+  assert.equal(findNode(tree, "gr-model-model-21"), undefined);
+});
